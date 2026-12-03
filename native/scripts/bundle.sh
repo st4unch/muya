@@ -103,6 +103,15 @@ done
 bash "$NATIVE/helpers/notifier/build.sh" "$RELEASE_TARGET/helper" "$VERSION" "$BUILD" >/dev/null
 cp -R "$RELEASE_TARGET/helper/MuyaNotifier.app" "$APP/Contents/Helpers/"
 cp "$REPO/src-tauri/icons/icon.icns" "$APP/Contents/Resources/Muya.icns"
+# The Swift app's OWN resources. The shipping bundle is assembled from scratch and only the binary is taken from the
+# app build, so anything in its Resources has to be carried over by hand. Without MenuBarIcon.png the menu bar item
+# falls back to a text title, and without Fonts/ the whole UI quietly runs on system fonts instead of the bundled
+# IBM Plex Sans / JetBrains Mono — neither is visible in the finished package, so this is a hard gate (L105's lesson).
+APP_RES=$(cd "$(dirname "$APP_BIN")/../Resources" && pwd)
+for r in MenuBarIcon.png Fonts; do
+  [ -e "$APP_RES/$r" ] || { log "the app build has no Resources/$r, so it would ship without it"; exit 1; }
+  cp -R "$APP_RES/$r" "$APP/Contents/Resources/"
+done
 [ -f "$NATIVE/THIRD_PARTY_NOTICES.md" ] && cp "$NATIVE/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/"
 chmod 755 "$APP"/Contents/MacOS/*
 plutil -lint "$APP/Contents/Info.plist" "$APP"/Contents/Library/LaunchAgents/*.plist >&2
