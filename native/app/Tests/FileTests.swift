@@ -144,6 +144,51 @@ func runFileTests() {
         check(MarkdownParser.parse("") == [], "empty")
     }
 
+    test("markdown: tables, task lists, setext headings, images, front matter, lazy continuation") {
+        let md = """
+        ---
+        status: active
+        created: 2026-12-03
+        ---
+        Title
+        =====
+        Subtitle
+        ---
+        | Key | What it does | Default |
+        | --- | :----------: | ------: |
+        | `a` | first thing | on |
+        | `b` | second | off |
+
+        - [ ] open task
+        - [x] done task
+        - plain item
+          continues on the next line
+        ![shot](assets/shot.png)
+        """
+        let b = MarkdownParser.parse(md)
+        check(b.first == .frontMatter("status: active\ncreated: 2026-12-03"), "front matter is one dim block, not rule/paragraph/rule: \(b.first as Any)")
+        check(b.contains(.heading(level: 1, text: "Title")), "=== underline is an h1")
+        check(b.contains(.heading(level: 2, text: "Subtitle")), "--- under a line is an h2, not a rule")
+        guard case let .table(t)? = b.first(where: { if case .table = $0 { return true }; return false }) else { return check(false, "no table parsed") }
+        check(t.header == ["Key", "What it does", "Default"], "header cells: \(t.header)")
+        check(t.aligns == [.left, .center, .right], "alignments from the delimiter row: \(t.aligns)")
+        check(t.rows.count == 2 && t.rows[0] == ["`a`", "first thing", "on"], "rows: \(t.rows)")
+        check(b.contains(.task(depth: 0, done: false, text: "open task")), "unchecked task")
+        check(b.contains(.task(depth: 0, done: true, text: "done task")), "checked task")
+        check(b.contains(.bullet(depth: 0, text: "plain item continues on the next line")), "a line under an item continues it: \(b)")
+        check(b.contains(.image(alt: "shot", source: "assets/shot.png")), "an image on its own line is an image block")
+        // Shapes that must NOT be mistaken for a table or a heading.
+        check(MarkdownParser.parse("a | b\nc | d") == [.paragraph("a | b c | d")], "pipes without a delimiter row stay text")
+        check(MarkdownParser.parse("| a |\n| - |") == [.table(MarkdownTable(header: ["a"], aligns: [.left], rows: []))], "a one-column header with no rows")
+        check(MarkdownParser.parse("| a | b |\n| - | - |\n| 1 |") == [.table(MarkdownTable(header: ["a", "b"], aligns: [.left, .left], rows: [["1", ""]]))], "a short row is padded")
+        check(MarkdownParser.parse("x\n\n---\n\ny") == [.paragraph("x"), .rule, .paragraph("y")], "--- after a blank line is a rule")
+        check(MarkdownParser.parse("- [ ]") == [.task(depth: 0, done: false, text: "")], "an empty task")
+        check(MarkdownParser.parse("- [z] no") == [.bullet(depth: 0, text: "[z] no")], "only [ ] and [x] are checkboxes")
+        check(MarkdownParser.parse("![a](b.png) and text") == [.paragraph("![a](b.png) and text")], "an image inside a sentence stays inline")
+        check(MarkdownParser.parse("---\nno close") == [.rule, .paragraph("no close")], "an unclosed front matter is just a rule")
+        check(MarkdownFence.language("bash") == .shell && MarkdownFence.language("ts") == .typescript && MarkdownFence.language("") == .plain && MarkdownFence.language("swift") == .swift, "fence language names and aliases")
+    }
+
     test("large files: thresholds are the Tauri app's (50 MB / 128 MB / 1 MB markdown), set by measurement") {
         let MB = 1_048_576
         check(LargeFile.decide(size: 0, binary: false, markdown: false) == .normal, "empty")

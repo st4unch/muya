@@ -140,6 +140,9 @@ final class Store: @unchecked Sendable {
     let service = ServiceState()
     let socketPath: String
     let home: String
+    /// Settings > "Keep running when the window is closed" (muya-core owns it; the daemon's default is on). The red close
+    /// button has to answer at once, so the value is cached: `connect()` reads it and SettingsPalette updates it when it writes.
+    var keepRunningInBackground = true
     var theme: TerminalTheme = .dark
     /// Grid of the visible terminal view; new sessions start at this size.
     var grid = (cols: 100, rows: 30)
@@ -217,6 +220,7 @@ final class Store: @unchecked Sendable {
             delegate?.store(self, connectionChanged: true, message: "")
             delegate?.storeDidChangeSessions(self)
             if sessionsShownAt == nil { sessionsShownAt = Date() }
+            readKeepRunning()
             select(sessions.first(where: { $0.exited == nil }) ?? sessions.first)
             serviceConnected()
         } catch {
@@ -272,6 +276,14 @@ final class Store: @unchecked Sendable {
         connection = nil
         delegate?.store(self, connectionChanged: false, message: "muyad went away")
         scheduleReconnect()
+    }
+
+    /// Refreshes the cached close-button behaviour from the daemon (also after a reconnect: another window may have changed it).
+    private func readKeepRunning() {
+        call("prefs.get") { [weak self] r in
+            guard case let .success(v) = r, let d = v as? [String: Any], let on = d["keepRunningInBackground"] as? Bool else { return }
+            DispatchQueue.main.async { self?.keepRunningInBackground = on }
+        }
     }
 
     func scheduleReconnect() {

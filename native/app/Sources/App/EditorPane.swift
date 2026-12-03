@@ -32,6 +32,10 @@ enum MonacoPalette {
 // MARK: Text view
 
 final class EditorTextView: NSTextView {
+    /// The file's own indentation step, read once when the file is loaded (AutoIndent.unit). Reading it again on
+    /// every keystroke would both cost a scan on a large file and drift: indenting a 2-space file once would make
+    /// the next Tab think the file indents by 4, so Tab and Shift-Tab would not undo each other.
+    var indentUnit = "    "
     var onSave: (() -> Void)?
     var onGoToLine: (() -> Void)?
 
@@ -52,6 +56,7 @@ final class EditorTextView: NSTextView {
         if m == .command, key == "g" { finder(.nextMatch); return true }
         if m == [.command, .shift], key == "g" { finder(.previousMatch); return true }
         if m == .command, key == "e" { finder(.setSearchString); return true }
+        if m == [.option, .shift], key == "f" || e.keyCode == 3 { session?.formatDocument(); return true }   // Format Document, as in VS Code
         if m == .control, key == "g" { onGoToLine?(); return true }
         if m == .command, key == "d" { session?.addNextOccurrence(); return true }                 // Monaco: add selection to next find match
         if m == .command, key == "a" { selectAll(nil); return true }
@@ -98,7 +103,35 @@ final class EditorTextView: NSTextView {
         } else { super.insertText(string, replacementRange: replacementRange) }
     }
 
-    override func insertNewline(_ sender: Any?) { if multi { applyToAll { ($0, "\n") } } else { super.insertNewline(sender) } }
+    /// Return keeps the line's indentation (AutoIndent.insertion), for one caret and for every cursor in a
+    /// multi-cursor edit. Each caret gets the indentation of ITS own line, not the first one's.
+    override func insertNewline(_ sender: Any?) {
+        // The storage's own string: no copy of the document on every Return (a file here can be tens of MB).
+        let ns = (textStorage?.string ?? "") as NSString
+        if multi { applyToAll { ($0, AutoIndent.insertion(ns, caret: $0.location)) }; return }
+        let r = selectedRange()
+        // insertText does the delegate, undo and typing-attribute work; nothing else has to be told.
+        super.insertText(AutoIndent.insertion(ns, caret: r.location), replacementRange: r)
+    }
+
+    /// Tab: one step in. With something selected it moves every line the selection touches, instead of AppKit's
+    /// own answer, which replaces the selection with a single tab and throws the text away (L108). The step is the
+    /// file's own (AutoIndent.unit), so a two-space file stays two spaces.
+    override func insertTab(_ sender: Any?) {
+        let ns = (textStorage?.string ?? "") as NSString
+        if multi { applyToAll { ($0, indentUnit) }; return }
+        let e = BlockIndent.indent(ns, selection: selectedRange(), unit: indentUnit)
+        super.insertText(e.replacement, replacementRange: e.range)
+        setSelectedRange(e.selection)
+    }
+
+    /// Shift-Tab: one step out, for every line the selection touches (AppKit does nothing at all).
+    override func insertBacktab(_ sender: Any?) {
+        let ns = (textStorage?.string ?? "") as NSString
+        guard !multi, let e = BlockIndent.outdent(ns, selection: selectedRange(), unit: indentUnit) else { return }
+        super.insertText(e.replacement, replacementRange: e.range)
+        setSelectedRange(e.selection)
+    }
 
     override func deleteBackward(_ sender: Any?) {
         guard multi else { return super.deleteBackward(sender) }
@@ -322,6 +355,7 @@ final class EditorSession: NSObject, NSTextStorageDelegate, NSTextViewDelegate, 
     private let readOnlyLabel = NSTextField(labelWithString: "read-only")
     private var badge: NSButton!
     private var wrapButton: PillButton!, mapButton: PillButton!, diffButton: PillButton!, saveButton: PillButton!
+    private var formatButton: PillButton!
     private var minimapWidth: NSLayoutConstraint!
 
     private var checkpoints = Checkpoints()
@@ -454,9 +488,10 @@ final class EditorSession: NSObject, NSTextStorageDelegate, NSTextViewDelegate, 
         mapButton = PillButton("Map", tip: "Toggle minimap", target: self, action: #selector(toggleMap))
         diffButton = PillButton("Diff", tip: "Show diff against HEAD", target: self, action: #selector(toggleDiff))
         diffButton.style = .warning
+        formatButton = PillButton("Format", tip: "Format this document (⌥⇧F)", target: self, action: #selector(formatTapped))
         saveButton = PillButton("Save", tip: "Save (⌘S)", target: self, action: #selector(saveTapped))
         saveButton.style = .primary
-        let bar = NSStackView(views: [pathLabel, badge, dirtyLabel, readOnlyLabel, wrapButton, mapButton, diffButton, saveButton])
+        let bar = NSStackView(views: [pathLabel, badge, dirtyLabel, readOnlyLabel, wrapButton, mapButton, diffButton, formatButton, saveButton])
         bar.orientation = .horizontal; bar.spacing = 8; bar.alignment = .centerY
         bar.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
         let sep = NSBox(); sep.boxType = .separator
@@ -488,6 +523,9 @@ final class EditorSession: NSObject, NSTextStorageDelegate, NSTextViewDelegate, 
         readOnlyLabel.isHidden = doc.features.editable
         readOnlyLabel.stringValue = doc.features.readOnly == .notWritable ? "read-only (no write permission)" : "read-only"
         saveButton.isEnabled = doc.isDirty && doc.features.editable
+        let canFormat = DocFormat.supports(language)
+        formatButton.isEnabled = canFormat && doc.features.editable
+        formatButton.toolTip = canFormat ? "Format this document (⌥⇧F)" : "No formatter for \(language.displayName) — only JSON, HTML / XML / SVG and CSS can be laid out without guessing"
         wrapButton.on = wrap; mapButton.on = showMap; diffButton.on = inDiff
         onChange?()
     }
@@ -500,6 +538,7 @@ final class EditorSession: NSObject, NSTextStorageDelegate, NSTextViewDelegate, 
         isLoading = true
         folds = []; matchRanges = []
         storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: text)
+        textView.indentUnit = AutoIndent.unit(text as NSString) // the file's style, as it was when it was opened
         resetAttributes()
         textView.setSelectedRange(NSRange(location: 0, length: 0))
         textView.undoManager?.removeAllActions()
@@ -958,6 +997,30 @@ final class EditorSession: NSObject, NSTextStorageDelegate, NSTextViewDelegate, 
 
     // MARK: Save
 
+    @objc private func formatTapped() { formatDocument() }
+
+    /// Format Document: one undoable edit through the text view, so the dirty flag, the highlighter and the minimap
+    /// all see it. The formatter is pure and refuses what it cannot prove safe; a refusal leaves the text alone.
+    @discardableResult
+    func formatDocument() -> String {
+        guard doc.features.editable else { return "read-only" }
+        guard DocFormat.supports(language) else { return "unsupported \(language.rawValue)" }
+        // NSTextStorage.string hands back its live backing store, so the text has to be copied before the edit.
+        let before = (storage.string as NSString).substring(with: NSRange(location: 0, length: storage.length))
+        switch DocFormat.format(before, language: language, indent: textView.indentUnit) {
+        case let .failure(f):
+            Toasts.center?.show(title: "Could not format \(url.lastPathComponent)", message: "\(f.message) (line \(f.line), column \(f.column)). The file was left as it is.", seconds: 8)
+            return "error \(f.line):\(f.column) \(f.message)"
+        case let .success(out):
+            guard out != before else { return "ok unchanged" }
+            let caret = textView.selectedRange().location
+            let all = NSRange(location: 0, length: (before as NSString).length)
+            textView.insertText(out, replacementRange: all)
+            textView.setSelectedRange(NSRange(location: min(caret, (out as NSString).length), length: 0))
+            return "ok \((before as NSString).length)->\((out as NSString).length)"
+        }
+    }
+
     @objc private func saveTapped() { save() }
 
     @discardableResult
@@ -1210,6 +1273,34 @@ final class EditorSession: NSObject, NSTextStorageDelegate, NSTextViewDelegate, 
             sc.append((CFAbsoluteTimeGetCurrent() - a) * 1000)
         }
         return String(format: "median=%.1f max=%.1f n=%d (insert %.1f, highlight %.1f, paint %.1f) scroll median=%.1f max=%.1f", med(lat), lat.max() ?? 0, n, med(ins), med(hl), med(disp), med(sc), sc.max() ?? 0)
+    }
+    /// A real Return keystroke into the text view (keyDown -> interpretKeyEvents -> insertNewline), which is
+    /// what the user presses; `editor-type \n` would put a newline in as plain text and prove nothing.
+    func debugReturn() {
+        guard let w = container.window,
+              let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) else { return }
+        w.makeFirstResponder(textView)
+        textView.keyDown(with: e)
+    }
+    /// A real Tab / Shift-Tab keystroke (keyDown -> interpretKeyEvents -> insertTab/insertBacktab), the way the
+    /// user presses it; `editor-type` would only put a tab character in and prove nothing.
+    func debugTab(shift: Bool) {
+        guard let w = container.window,
+              let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: shift ? [.shift] : [], timestamp: 0, windowNumber: w.windowNumber, context: nil, characters: shift ? "\u{19}" : "\t", charactersIgnoringModifiers: shift ? "\u{19}" : "\t", isARepeat: false, keyCode: 48) else { return }
+        w.makeFirstResponder(textView)
+        textView.keyDown(with: e)
+    }
+    /// Selects a range, the way dragging over lines does.
+    func debugSelect(_ r: NSRange) { textView.setSelectedRange(r) }
+    /// A trackpad / wheel scroll through the scroll view's own path (no system event).
+    func debugWheel(_ pixels: Double) {
+        guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: Int32(pixels), wheel2: 0, wheel3: 0), let e = NSEvent(cgEvent: cg) else { return }
+        scroll.scrollWheel(with: e)
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+    /// Where the text stands: the scroll offset, the caret, and the sizes the offset is measured against.
+    var debugScroll: String {
+        "y=\(Int(scroll.contentView.bounds.origin.y)) doc=\(Int(scroll.documentView?.frame.height ?? 0)) view=\(Int(scroll.contentView.bounds.height)) caret=\(textView.selectedRange().location)"
     }
     var debugState: String {
         "path=\((doc.path as NSString).lastPathComponent) dirty=\(doc.isDirty) diskChanged=\(doc.diskChanged) deleted=\(doc.diskDeleted) lang=\(language.rawValue) highlight=\(highlightOn) minimap=\(doc.features.minimap) diff=\(doc.features.diff) readOnly=\(String(describing: doc.features.readOnly)) len=\(storage.length) lines=\(totalLinesEstimate) wrap=\(wrap) map=\(showMap) inDiff=\(inDiff) sideBySide=\(diffSideBySide) folds=\(folds.count) cursors=\(cursorCount) eol=\(doc.eol.label) save=\(saveButton.isEnabled)"

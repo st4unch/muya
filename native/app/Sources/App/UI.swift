@@ -277,7 +277,7 @@ final class TileContainer: NSView {
     }
 }
 
-final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSplitViewDelegate, StoreDelegate, NSMenuDelegate {
+final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSplitViewDelegate, StoreDelegate, NSMenuDelegate, NSWindowDelegate {
     let store: Store
     let window: NSWindow
     let tileView: TileContainer
@@ -361,6 +361,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         statusStrip.onRestart = { [weak self] in self?.installUpdate() }
         NotificationCenter.default.addObserver(forName: UpdateCenter.changed, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.refreshFrame() } }
         window.title = AppInfo.name
+        window.delegate = self // the red close button: hide or quit (windowShouldClose)
         window.isRestorable = false
         window.minSize = NSSize(width: 760, height: 420)
         window.titlebarAppearsTransparent = true; window.titleVisibility = .hidden
@@ -471,6 +472,25 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func showAfterTakeover() {
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(terminal)
+    }
+
+    /// Brings Muya back from the menu bar or the Dock after the close button hid the window.
+    @objc func showMainWindow() {
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeFirstResponder(terminal)
+    }
+
+    /// The red close button. With "Keep running when the window is closed" on (the default, and what Settings promises),
+    /// Muya stays alive in the menu bar and the Dock with every session running, and the window only hides — classic's
+    /// behaviour (docs/prd-native-menubar-icon.md). With the setting off the window really closes and the app quits
+    /// (applicationShouldTerminateAfterLastWindowClosed).
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === window, store.keepRunningInBackground else { return true }
+        window.orderOut(nil)
+        store.flushPrefs()
+        return false
     }
 
     func confirmQuit() -> Bool {

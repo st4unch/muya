@@ -429,6 +429,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             if id == "autoApprove" { store.evaluateAutoAllow() }
             if id == "openAtLogin", let problem = LoginItem.apply(v == "on", home: store.home) { footer = .error(problem) }
         case "keepRunningInBackground", "claudeStatusInFooter":
+            if id == "keepRunningInBackground" { store.keepRunningInBackground = v == "on" } // the close button reads this cache
             store.call("prefs.set", [id: v == "on"], completion: done)
         case "claudeCleanupDays":
             let days = SettingsSchema.cleanupChoices.firstIndex(of: v).map { SettingsSchema.cleanupDays[$0] } ?? 30

@@ -335,9 +335,19 @@ extension DebugServer {
         case "editor-bench": return c.viewer.currentSession?.debugBench(Int(arg) ?? 40) ?? "no editor"
         case "viewer-open-ms": return "\(c.viewer.lastOpenMs)"
         case "md-edit": c.viewer.debugToggleMarkdownEdit(); return "ok"
+        case "md-blocks": return c.viewer.markdownPane?.describe ?? "no markdown"
+        case "md-metrics": return c.viewer.markdownPane?.metrics ?? "no markdown"
+        case "md-find": c.viewer.markdownPane?.debugFind(); return c.viewer.markdownPane?.metrics ?? "no markdown"
+        case "editor-format": return c.viewer.currentSession?.formatDocument() ?? "no editor"
         case "editor-fold": c.viewer.currentSession?.debugFold(Int(arg) ?? 1); return c.viewer.currentSession?.debugState ?? "no editor"
         case "editor-cursor": c.viewer.currentSession?.debugAddCursor(Int(arg) ?? 0); return c.viewer.currentSession?.debugSelections ?? "no editor"
         case "editor-addnext": c.viewer.currentSession?.debugAddNext(); return c.viewer.currentSession?.debugSelections ?? "no editor"
+        case "editor-tab": c.viewer.currentSession?.debugTab(shift: arg == "shift"); return c.viewer.currentSession?.debugState ?? "no editor"
+        case "editor-select":
+            let p = arg.split(separator: " ").compactMap { Int($0) }
+            guard p.count == 2 else { return "error: editor-select <location> <length>" }
+            c.viewer.currentSession?.debugSelect(NSRange(location: p[0], length: p[1]))
+            return "ok"
         case "editor-selections": return c.viewer.currentSession?.debugSelections ?? "no editor"
         case "editor-diff-text": return jsonStringFaz3((c.viewer.currentSession?.debugDiffStrings).map { $0.0 + "\n=====\n" + $0.1 } ?? "")
         case "editor-cmd-s":
@@ -370,6 +380,33 @@ extension DebugServer {
         case "editor-quit": return "\(c.confirmQuit())"
         case "editor-reconcile": c.viewer.reconcileAll(); return "ok"
         case "viewer-scroll": return "\(c.viewer.scrollForTest(fraction: CGFloat(Double(arg) ?? 0)))"
+        // Where the text stands in the editor that is in view: the user's "the page does not stay put" is this number.
+        case "editor-scrollpos": return c.viewer.currentSession?.debugScroll ?? "no editor"
+        // The real way a file arrives from Finder (Open With, double-click, a drop on the Dock icon): AppDelegate
+        // application(_:open:) -> ShortcutRouter.receive(paths:). Nothing here fakes the step being tested.
+        case "finder-open":
+            guard let sc = (NSApp.delegate as? AppDelegate)?.shortcuts else { return "error: no shortcuts" }
+            sc.receive(paths: [arg]); return "ok"
+        // The Return key in the editor, as a keystroke.
+        case "editor-return": c.viewer.currentSession?.debugReturn(); return c.viewer.currentSession?.debugState ?? "no editor"
+        // A wheel / trackpad scroll in the editor: `editor-wheel <pixels>` (negative = towards the end of the file).
+        case "editor-wheel":
+            guard let s = c.viewer.currentSession, let px = Double(arg) else { return "no editor" }
+            s.debugWheel(px); return s.debugScroll
+        // The rail's FILES item, the way a click on it goes.
+        case "show-files": c.railSelected(.files); return "ok"
+        // Which screen the user is looking at, and what it holds.
+        case "menubar":
+            return (NSApp.delegate as? AppDelegate)?.menuBar?.describe ?? "no menu bar item"
+        case "menubar-click":
+            return (NSApp.delegate as? AppDelegate)?.menuBar?.click(arg) ?? "no menu bar item"
+        case "window-close": // the red close button, through windowShouldClose
+            c.window.performClose(nil)
+            return "ok"
+        case "window-state":
+            return "visible=\(c.window.isVisible ? "yes" : "no") keepRunning=\(c.store.keepRunningInBackground ? "yes" : "no") policy=\(NSApp.activationPolicy() == .regular ? "regular" : "accessory")"
+        case "screen-state":
+            return "filesMode=\(c.filesMode) page=\(c.currentPage == nil ? "none" : "page") viewer=\(c.viewer.isHidden ? "hidden" : "shown") open=\(c.openFilePaths.count) current=\(c.viewerPath.map { ($0 as NSString).lastPathComponent } ?? "-")"
         case "minimize": c.window.miniaturize(nil); return "ok"
         case "restore": c.window.deminiaturize(nil); return "ok"
         case "visibility": return "visible=\(c.windowVisible) suspended=\(TerminalView.drawingSuspended) occlusion=\(c.window.occlusionState.contains(.visible)) minimized=\(c.window.isMiniaturized)"

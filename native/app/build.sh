@@ -43,6 +43,7 @@ cp Info.plist "$APP/Contents/"
 PRODUCT_VERSION=${MUYA_PRODUCT_VERSION:-$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' ../../src-tauri/tauri.conf.json | head -1)}
 [ -n "$PRODUCT_VERSION" ] && /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $PRODUCT_VERSION" "$APP/Contents/Info.plist"
 cp ../../src-tauri/icons/icon.icns "$APP/Contents/Resources/Muya.icns"   # Dock / Finder / Cmd-Tab icon (CFBundleIconFile=Muya)
+cp ../../src-tauri/icons/tray-icon.png "$APP/Contents/Resources/MenuBarIcon.png" # menu bar icon, the same panda classic used (MenuBarItem.swift)
 cp ../THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
 # The release build is Muya 5: classic's own id (no .dev), so macOS permissions carry over (docs/prd-muya-v5-replace.md).
 # This is only the donor of the binary; scripts/bundle.sh makes the real flavours (release / bridge) from it.

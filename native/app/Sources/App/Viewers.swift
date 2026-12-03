@@ -20,6 +20,8 @@ final class ViewerPane: NSView {
     private var openAnyway: URL?
     /// Editor documents by path: they live while the file is in the open-files list (unsaved edits survive a switch).
     private(set) var sessions: [String: EditorSession] = [:]
+    /// The rendered Markdown view while it is on screen (the debug hooks read its block list and metrics).
+    private(set) var markdownPane: MarkdownPane?
     /// Markdown files shown in the editor instead of rendered.
     private var markdownEditing = Set<String>()
     private let editButton = NSButton()
@@ -207,6 +209,7 @@ final class ViewerPane: NSView {
 
     private func install(_ v: NSView, note: String, name: String) {
         content?.removeFromSuperview()
+        if !(v is MarkdownPane) { markdownPane = nil }
         kindLabel.stringValue = note
         // Spoken name of the content: a screen reader would otherwise meet an anonymous text area / image.
         let spoken = "\(note.isEmpty ? "File" : note), \(name)"
@@ -317,8 +320,10 @@ final class ViewerPane: NSView {
     private func markdownView(_ url: URL, probe p: FileProbe.Result, loaded: Loaded) -> (NSView, String) {
         if loaded.editor != nil { return editorView(url, probe: p, loaded: loaded) }   // editing, or too big to render
         guard let text = loaded.text else { return message("This file could not be read.") }
-        let attr = MarkdownRenderer.render(MarkdownParser.parse(sessions[url.path]?.currentText ?? text))
-        return (scrollText(attr, monospaced: false, inset: 22), "Markdown")
+        let blocks = MarkdownParser.parse(sessions[url.path]?.currentText ?? text)
+        let pane = MarkdownPane(blocks: blocks, baseURL: url.deletingLastPathComponent(), name: url.lastPathComponent)
+        markdownPane = pane
+        return (pane, "Markdown")
     }
 
     private func promptView(_ url: URL, size: Int) -> (NSView, String) {
@@ -415,86 +420,5 @@ enum HexDump {
             lines.append(String(format: "%08x  ", off) + hex + pad + "  |" + asc + "|")
         }
         return lines.joined(separator: "\n")
-    }
-}
-
-enum MarkdownRenderer {
-    private static let body = NSFont.systemFont(ofSize: 14)
-    private static let mono = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
-
-    /// Inline Markdown (bold, italic, code, links) through AttributedString; falls back to plain text.
-    static func inline(_ text: String, base: NSFont, color: NSColor = .textColor) -> NSAttributedString {
-        let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        guard let a = try? AttributedString(markdown: text, options: opts) else {
-            return NSAttributedString(string: text, attributes: [.font: base, .foregroundColor: color])
-        }
-        let out = NSMutableAttributedString()
-        for run in a.runs {
-            let piece = String(a[run.range].characters)
-            var font = base
-            if let i = run.inlinePresentationIntent {
-                var traits: NSFontDescriptor.SymbolicTraits = []
-                if i.contains(.stronglyEmphasized) { traits.insert(.bold) }
-                if i.contains(.emphasized) { traits.insert(.italic) }
-                if i.contains(.code) { font = NSFont.monospacedSystemFont(ofSize: base.pointSize - 1, weight: .regular) }
-                else if !traits.isEmpty { font = NSFont(descriptor: base.fontDescriptor.withSymbolicTraits(traits), size: base.pointSize) ?? base }
-            }
-            var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-            if run.inlinePresentationIntent?.contains(.code) == true { attrs[.backgroundColor] = NSColor.quaternaryLabelColor }
-            if let link = run.link { attrs[.link] = link; attrs[.foregroundColor] = NSColor.linkColor }
-            if run.inlinePresentationIntent?.contains(.strikethrough) == true { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-            out.append(NSAttributedString(string: piece, attributes: attrs))
-        }
-        return out
-    }
-
-    static func render(_ blocks: [MarkdownBlock]) -> NSAttributedString {
-        let out = NSMutableAttributedString()
-        func para(_ spacingAfter: CGFloat, indent: CGFloat = 0, first: CGFloat? = nil, before: CGFloat = 0) -> NSMutableParagraphStyle {
-            let p = NSMutableParagraphStyle()
-            p.paragraphSpacing = spacingAfter
-            p.paragraphSpacingBefore = before
-            p.headIndent = indent
-            p.firstLineHeadIndent = first ?? indent
-            p.lineSpacing = 2
-            return p
-        }
-        func add(_ s: NSAttributedString, style: NSParagraphStyle) {
-            let m = NSMutableAttributedString(attributedString: s)
-            m.append(NSAttributedString(string: "\n"))
-            m.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: m.length))
-            out.append(m)
-        }
-        for b in blocks {
-            switch b {
-            case let .heading(level, text):
-                let size: CGFloat = [26, 21, 17, 15, 14, 13][min(max(level, 1), 6) - 1]
-                add(inline(text, base: .systemFont(ofSize: size, weight: level <= 2 ? .bold : .semibold)), style: para(8, before: level <= 2 ? 10 : 4))
-            case let .paragraph(text):
-                add(inline(text, base: body), style: para(10))
-            case let .bullet(depth, text):
-                let ind = CGFloat(18 + depth * 18)
-                let s = NSMutableAttributedString(string: "•\t", attributes: [.font: body, .foregroundColor: NSColor.secondaryLabelColor])
-                s.append(inline(text, base: body))
-                let p = para(3, indent: ind, first: ind - 14)
-                p.tabStops = [NSTextTab(textAlignment: .left, location: ind)]
-                add(s, style: p)
-            case let .numbered(depth, n, text):
-                let ind = CGFloat(24 + depth * 18)
-                let s = NSMutableAttributedString(string: "\(n).\t", attributes: [.font: body, .foregroundColor: NSColor.secondaryLabelColor])
-                s.append(inline(text, base: body))
-                let p = para(3, indent: ind, first: ind - 22)
-                p.tabStops = [NSTextTab(textAlignment: .left, location: ind)]
-                add(s, style: p)
-            case let .code(_, text):
-                let s = NSAttributedString(string: text, attributes: [.font: mono, .foregroundColor: NSColor.textColor, .backgroundColor: NSColor.quaternaryLabelColor])
-                add(s, style: para(12, indent: 12, first: 12, before: 2))
-            case let .quote(text):
-                add(inline(text, base: body, color: .secondaryLabelColor), style: para(10, indent: 16, first: 16))
-            case .rule:
-                add(NSAttributedString(string: String(repeating: "─", count: 40), attributes: [.font: body, .foregroundColor: NSColor.separatorColor]), style: para(10))
-            }
-        }
-        return out
     }
 }

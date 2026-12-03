@@ -102,12 +102,7 @@ extension MainController {
     func railSelected(_ item: RailItem) {
         switch item {
         case .control: filesMode = false; showPage(nil)
-        case .files:
-            filesMode = true; showPage(nil)   // the tree keeps whatever open/closed state the FILES header was left in (one shared state, like FilesSection.tsx)
-            if let host = viewer.superview {
-                if filesHome.superview == nil { filesHome.translatesAutoresizingMaskIntoConstraints = false; host.addSubview(filesHome, positioned: .below, relativeTo: viewer); Kit.pin(filesHome, in: host) }
-            }
-            refreshFrame()
+        case .files: showFiles()
         case .sessions: showPage(sessionsPage)
         case .queue: showPage(queuePage); queuePage.select(tab: .queue); refreshFrame()
         case .kanban: showPage(queuePage); queuePage.select(tab: .kanban); refreshFrame()   // the rail follows the tab, which is set after the page is shown
@@ -115,6 +110,21 @@ extension MainController {
         case .ssh: showPage(sshPage)
         case .schedules: showPage(schedulesPage)
         }
+    }
+
+    /// The FILES screen: the tree and the open files on the left, the file (or the empty state) in the middle.
+    /// Every way in comes through here — the rail's FILES item, ⌘O, a file from Finder — so a file never opens
+    /// onto a screen that does not show it (the Finder route used to leave the app on Control: L106).
+    /// The tree keeps whatever open/closed state the FILES header was left in (one shared state, FilesSection.tsx).
+    func showFiles() {
+        filesMode = true
+        showPage(nil)
+        if let host = viewer.superview, filesHome.superview == nil {
+            filesHome.translatesAutoresizingMaskIntoConstraints = false
+            host.addSubview(filesHome, positioned: .below, relativeTo: viewer)
+            Kit.pin(filesHome, in: host)
+        }
+        refreshFrame()
     }
 
     /// The panel has come or gone and the split has settled: save what is true now (open/closed; the widths were kept while it moved).

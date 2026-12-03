@@ -427,6 +427,7 @@ if let socket = ProcessInfo.processInfo.environment["MUYA_TEST_SOCKET"] {
 }
 
 runFileTests()
+runFormatTests()
 runEditorTests()
 runEditorExtraTests()
 runPageTests()

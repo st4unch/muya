@@ -4,6 +4,19 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.8] - 2026-12-03
+
+### Added
+- **Markdown files are made to be read.** A `.md` file used to arrive as one long run of text: tables came out as rows of `|` characters, code sat in a ragged grey smear, a quote was only an indent, `- [ ]` showed as brackets, a rule was a row of dashes, images did not appear, and on a wide window the lines ran from edge to edge. The rendered view now sets the text in a measured column that stays readable however wide the window is, draws real tables with their column alignment, puts code in a padded block in the editor's own colours, puts a bar next to a quote, shows ☐ / ☑ for task lists, shows images that sit next to the file, dims the `---` header our documents start with, and finds text with ⌘F. Edit / Preview still switches to the editor.
+- **Format Document (⌥⇧F).** A new Format button in the editor lays out JSON, XML, HTML, SVG and CSS: a minified file becomes a tree you can read, with the file's own indentation. JSON keeps its keys in their order and its numbers and escapes exactly as they were written. A file it cannot read without guessing is left untouched, and it says which line and column stopped it. For languages where a wrong guess would break code — Swift, Rust, Python, YAML, JavaScript, shell — the button stays off and says so, rather than reformatting them badly.
+
+### Fixed
+- **Muya is back in the menu bar, and closing the window no longer quits it.** The little panda next to the clock was gone, and the red close button shut Muya down with its sessions — although Settings said "Keep running when the window is closed" and had it switched on. Closing the window now only hides it: the sessions, the schedules and the agents go on, and the menu bar icon brings Muya back (Open Muya), opens Settings or quits for good. Clicking Muya in the Dock brings it back too. Turn that setting off and the close button quits, as it says.
+- **The two fixes 5.0.7 promised are really in it this time.** 5.0.7's package was built from the previous version's app, so ⌘T still opened a terminal inside an old split and an update still came up as a second Muya — the notes said otherwise. Both fixes are in this build, and the release now refuses to go out if the app it packages is older than the code it was built from.
+- **A file opened from Finder shows up where files live.** Double-clicking a file, "Open With → Muya" or dropping one on the Dock icon opened it behind whatever screen you were on, so it looked as if nothing had happened. It now brings up the Files screen with the file in it — the same screen ⌘O and the FILES list use.
+- **Tab works in the editor.** Pressing Tab with lines selected replaced everything you had picked with a single tab character, and Shift-Tab did nothing at all. Tab now moves every line you picked one step in, Shift-Tab takes that step back, and a plain Tab at the cursor inserts one step — in the file's own indentation, so a two-space file stays two spaces. (In the terminal Tab is unchanged: it still goes to the shell for completion.)
+- **Return keeps the indentation.** The editor started every new line at the far left, so indented code had to be re-indented by hand. A new line now begins under the line above, one step deeper after a line that opens a block, and in the file's own indentation — tabs stay tabs, a two-space file stays two spaces. Every cursor in a multi-cursor edit keeps its own line's indentation.
+
 ## [5.0.7] - 2026-11-26
 
 ### Fixed

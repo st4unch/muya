@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     #endif
     var shortcuts: ShortcutRouter!
     var panelPrefs: PanelPrefs?
+    var menuBar: MenuBarItem?
     private var signalSources: [DispatchSourceSignal] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -35,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shortcuts = ShortcutRouter(controller: controller)
         shortcuts.install()
         buildMenu()
+        menuBar = MenuBarItem(controller: controller) // the window may be closed to the menu bar; the icon has to be there first
         #if MUYA_TEST_HOOKS
         if let p = env["MUYA_DEBUG_SOCKET"] {
             debug = DebugServer(path: p, controller: controller)
@@ -97,7 +99,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) { controller?.resume.rememberAtQuit(); controller?.store.flushPrefs() }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// "Keep running when the window is closed": with it on, Muya stays in the menu bar and the Dock with its sessions
+    /// alive. AppKit asks this when the last window goes away — including the order-out in MainController.windowShouldClose,
+    /// which is why hiding the window alone was not enough to keep the app up.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !(controller?.store.keepRunningInBackground ?? false)
+    }
+
+    /// Clicking the Dock icon with the window hidden brings Muya back, like the menu bar item's Open Muya.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { controller?.showMainWindow() }
+        return true
+    }
 
     private func buildMenu() {
         let main = NSMenu()

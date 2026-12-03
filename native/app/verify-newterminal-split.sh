@@ -110,5 +110,26 @@ dbg split-add >/dev/null; sleep 2
 check "Split still groups two terminals on purpose" "$(st groups | tr ',' '\n' | grep -c .)" "2"
 check "two panes after a deliberate split" "$(npanes)" "2"
 
+echo "== phase 3: prefs carried over from Muya 4 (keys of a kind no terminal here has), then ⌘T"
+# What an upgraded Mac really has: groups written by Muya 4 under ITS session keys ("aopen:<ms>:<rand>",
+# "resume:<uuid>") next to groups written by an early Muya 5 under bare session ids. Not one of these keys can
+# name a terminal in this run, so the Control area must hold a plain terminal: the old-form ones are dropped as
+# they are read, the rest when the daemon's session list turns out not to contain them.
+stop_stack
+cat > "$PREFS" <<'JSON'
+{"muya.splitGroups":"[{\"id\":\"split-group-aopen:1793046523158:aaaaa\",\"keys\":[\"aopen:1793046523158:aaaaa\",\"aopen:1793046523315:bbbbb\",\"aopen:1793047888236:ccccc\",\"aopen:1793047979835:ddddd\"]},{\"id\":\"split-group-aopen:1794421634165:eeeee\",\"keys\":[\"resume:00000000-0000-4000-8000-000000000000\",\"aopen:1794421634165:eeeee\"]},{\"id\":\"split-group-7-9\",\"keys\":[\"7\",\"19\"]},{\"id\":\"split-group-12-1794746093\",\"keys\":[\"2\",\"12\",\"3\",\"4\",\"6\"]}]","muya.splitGroupsCollapsed":"[\"split-group-aopen:1793046523158:aaaaa\"]"}
+JSON
+start_stack
+dbg "p3-key cmd+t" >/dev/null; sleep 2.5
+check "⌘T opened one terminal on the carried-over prefs" "$(nsess)" "1"
+check "it is NOT in a split group" "$(st groups)" "[]"
+check "no split panes in view" "$(npanes)" "0"
+sleep 2   # the 1 s debounce
+LEFT=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("muya.splitGroups",""))' "$PREFS" 2>/dev/null)
+case "$LEFT" in
+  *'"7"'*|*'"12"'*|*'aopen:'*) bad "the stale groups are still in the prefs, so they come back next launch: $LEFT" ;;
+  *) ok "the stale groups are gone from the prefs for good: ${LEFT:-<empty>}" ;;
+esac
+
 echo "RESULT: $([ $fails = 0 ] && echo PASS || echo "FAIL ($fails)")"
 exit $fails

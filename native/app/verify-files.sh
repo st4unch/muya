@@ -107,14 +107,23 @@ step "rename + trash"
 
 echo "--- viewers"
 shotv() { # name path expected-description
-  expect "$1 opens in the right viewer" "$(dbg "viewer-open $2")" "$3"
+  # The file is read in the background, so `viewer-open` answers "Loading…" and the description arrives a moment
+  # later: wait for the loaded one instead of reading the reply (this check asserted the reply and had been
+  # failing for every file type since the editor's background read landed).
+  dbg "viewer-open $2" >/dev/null
+  local d=
+  for _ in $(seq 30); do
+    d=$(dbg viewer)
+    case "$d" in *Loading*) sleep 0.1 ;; *) break ;; esac
+  done
+  expect "$1 opens in the right viewer" "$d" "$3"
   sleep 0.6
   both "viewer-$1"
 }
 shotv image "$FIX/assets/gradient.png" "NSImageView Image · 320×200"; step "image viewer"
 shotv pdf "$FIX/docs/report.pdf" "PDF · 2 pages"; step "pdf viewer"
 shotv markdown "$FIX/docs/notes.md" "Markdown"; step "markdown viewer"
-shotv text "$FIX/src/main.rs" "read-only preview"; step "text viewer"
+shotv text "$FIX/src/main.rs" "EditorContainer Rust"; step "text viewer"   # the editor, not the old read-only preview
 shotv binary "$FIX/data/blob.bin" "Binary · 1 KB"; step "binary viewer"
 dbg "viewer-close" >/dev/null
 expect "closing the viewer returns to the terminal" "$(dbg viewer)" "hidden"

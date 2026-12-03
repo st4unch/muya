@@ -5,7 +5,8 @@
 #   native/scripts/bundle.sh                    -> native/target-release/bundle/release/Muya.app
 #   MUYA_FLAVOR=bridge native/scripts/bundle.sh -> native/target-release/bundle/bridge/"Muya Native.app"
 #   MUYA_E2E_ID=com.staunch.muya.e2e ...        -> a throwaway copy under that id (bundle/e2e-<flavor>/); never the real id
-#   MUYA_REBUILD_APP=1 ...                      rebuild the Swift app first (default: reuse native/app/build-release)
+#   MUYA_SKIP_APP_BUILD=1 ...                   reuse native/app/build-release as it is (throwaway e2e runs only; a
+#                                               release always rebuilds, and the binary must be newer than the sources)
 #   MUYA_SIDECAR=<path> ...                     ship this muya-ssh-mcp instead of building it
 #
 # Flavours (docs/prd-muya-v5-replace.md):
@@ -53,9 +54,23 @@ export RUSTFLAGS="--remap-path-prefix=$REPO=/src --remap-path-prefix=${CARGO_HOM
 (cd "$NATIVE" && cargo build --release --locked --target-dir "$RELEASE_TARGET" -p muya-ptyd -p muyad -p muyactl ${RUST_FEATURES[@]+"${RUST_FEATURES[@]}"})
 
 APP_BIN=$NATIVE/app/build-release/MuyaNative.app/Contents/MacOS/MuyaNative
-if [ -n "${MUYA_REBUILD_APP:-}" ] || [ ! -x "$APP_BIN" ]; then
+# ALWAYS build the Swift app. This was once "only if the binary is missing", and 5.0.7 shipped 5.0.6's app
+# binary: the Rust daemons and Info.plist were fresh, so the package said 5.0.7 and notarized clean while
+# none of that release's Swift work (⌘T split fix, update takeover) was in it (L105). MUYA_SKIP_APP_BUILD is
+# for throwaway e2e runs only, never for a release: the gate below refuses a binary older than the sources.
+if [ -z "${MUYA_SKIP_APP_BUILD:-}" ]; then
   log "building the Swift app"; MUYA_RELEASE=1 bash "$NATIVE/app/build.sh"
 fi
+[ -x "$APP_BIN" ] || { log "the Swift app was not built: $APP_BIN"; exit 1; }
+# Freshness gate: the binary that goes into the bundle must be newer than every Swift source and than HEAD.
+# A stale binary is invisible in the finished package (right version, right signature, right sha), so it is
+# checked here, mechanically, on every flavour.
+NEWER=$(find "$NATIVE/app/Sources" "$NATIVE/app/CGhostty" "$NATIVE/app/build.sh" -newer "$APP_BIN" -type f 2>/dev/null | head -3)
+[ -z "$NEWER" ] || { log "the app binary is older than the sources (stale build, see L105):
+$NEWER"; exit 1; }
+HEAD_EPOCH=$(git -C "$REPO" log -1 --format=%ct 2>/dev/null || echo 0)
+BIN_EPOCH=$(stat -f %m "$APP_BIN")
+[ "$BIN_EPOCH" -ge "$HEAD_EPOCH" ] || { log "the app binary ($(date -r "$BIN_EPOCH" '+%F %T')) is older than HEAD ($(date -r "$HEAD_EPOCH" '+%F %T')): stale build (L105)"; exit 1; }
 # The sidecar lives in the Tauri crate (its own target dir; builds the whole lib, ~3 min cold). The prebuilt
 # src-tauri/binaries copy is NOT used: it carries cargo-registry paths (the leak gate below caught it).
 if [ -z "${MUYA_SIDECAR:-}" ]; then
