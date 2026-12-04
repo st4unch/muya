@@ -3,12 +3,12 @@
 import Foundation
 
 func runSettingsSizingTests() {
-    test("settings size plan: 2 columns at 1120 and 1913, 1 column when small, clamped to the screen") {
+    test("settings size plan: 2 columns at 1120, 4 at 1913, 1 column when small, clamped to the screen") {
         typealias P = SettingsSizePlan
         let a = P.plan(hostWidth: 1120, hostHeight: 732)
         check(a.columns == 2 && a.width == 1024 && a.maxHeight == 688, "1120 window: \(a)")
         let b = P.plan(hostWidth: 1913, hostHeight: 1000)
-        check(b.columns == 3 && b.width == 1528 && b.maxHeight == 940, "1913 window grows to three columns: \(b)")
+        check(b.columns == 4 && b.width == 1798 && b.maxHeight == 940, "1913 window grows to four columns: \(b)")
         let c = P.plan(hostWidth: 800, hostHeight: 600)
         check(c.columns == 1 && c.width == 480, "800 window stays one column: \(c)")
         let d = P.plan(hostWidth: 380, hostHeight: 500)

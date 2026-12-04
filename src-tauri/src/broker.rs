@@ -72,10 +72,6 @@ impl BrokerHost for TauriBrokerHost {
         crate::credstore::secret_for_ref(&self.0.state::<crate::credstore::CredStore>(), reference)
     }
 
-    fn vault_secret_for(&self, id: &str) -> Result<Zeroizing<String>, String> {
-        crate::credstore::secret_for(&self.0.state::<crate::credstore::CredStore>(), id)
-    }
-
     fn vault_edit_credential(
         &self,
         reference: &str,

@@ -420,6 +420,9 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
     private(set) var form: CredFormCard?
     private var hideTimer: Timer?
     private var touchOn = false
+    /// False on a Mac with no store yet: there is no password to type, so the create flow keeps its "Unlock…" button.
+    private var storeInitialized = true
+    let unlockCard = UnlockCard()
     private static let collapsedKey = "muya.vault.collapsed"
     private var collapsed: Set<String> {
         get { Set(UserDefaults.standard.stringArray(forKey: Self.collapsedKey) ?? []) }
@@ -468,6 +471,15 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
             scroll.topAnchor.constraint(equalTo: listBox.topAnchor), scroll.bottomAnchor.constraint(equalTo: listBox.bottomAnchor),
             scroll.leadingAnchor.constraint(equalTo: listBox.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: listBox.trailingAnchor),
         ])
+        // Locked: classic shows the password field on the page itself (one step), centred where the state view would be.
+        unlockCard.isHidden = true
+        addSubview(unlockCard)
+        NSLayoutConstraint.activate([
+            unlockCard.centerXAnchor.constraint(equalTo: listBox.centerXAnchor), unlockCard.centerYAnchor.constraint(equalTo: listBox.centerYAnchor),
+            unlockCard.widthAnchor.constraint(lessThanOrEqualTo: listBox.widthAnchor, constant: -32),
+        ])
+        unlockCard.onSubmit = { [weak self] typed in self?.unlockWithMaster(typed) }
+        unlockCard.onTouchID = { [weak self] in self?.unlockWithTouchID() }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -498,9 +510,51 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
         hub.service.vaultStatus { [weak self] st in
             guard let self else { return }
             self.touchOn = st.biometricAvailable
+            self.storeInitialized = st.initialized
+            self.syncUnlockCard()
             self.needsLayout = true
         }
+        syncUnlockCard()
         rebuild()
+    }
+
+    /// Whether the inline card is what the locked Password Store shows (an existing store, locked).
+    var showsUnlockCard: Bool { if case .locked = hub.vault.secrets { return storeInitialized } else { return false } }
+
+    /// Swaps the shared "Unlock…" state view for the card when a password can be typed.
+    private func syncUnlockCard() {
+        let show = showsUnlockCard
+        let was = !unlockCard.isHidden
+        if show { stateView.hide() }
+        unlockCard.isHidden = !show
+        unlockCard.biometricAvailable = touchOn
+        if !show { unlockCard.clearError() }
+        if show, !was { DispatchQueue.main.async { [weak self] in self?.unlockCard.focus() } }
+    }
+
+    private func unlockWithMaster(_ typed: String) {
+        let buf = SecretBuffer(typed)
+        unlockCard.setBusy(.password)
+        hub.service.unlock(master: buf, enableTouchId: false) { [weak self] r in
+            guard let self else { return }
+            self.unlockCard.setBusy(.none)
+            switch r {
+            case let .success(note):
+                self.showMessage(note.map { "Unlocked. Touch ID was not turned on: \($0)" } ?? "", error: note != nil)
+                self.hub.reloadAll()
+            case let .failure(e): self.unlockCard.show(error: "\(e.message) — type the password again to retry."); self.unlockCard.focus()
+            }
+        }
+    }
+
+    /// A failed or cancelled fingerprint leaves the person in the card, with the password field, never in a sheet.
+    private func unlockWithTouchID() {
+        unlockCard.clearError(); unlockCard.setBusy(.touchID)
+        hub.unlockBiometric { [weak self] failure in
+            guard let self else { return }
+            self.unlockCard.setBusy(.none)
+            if let failure { self.unlockCard.show(error: failure.message); self.unlockCard.focus() }
+        }
     }
 
     /// Redraws the cards from the rows, keeping the scroll position.
@@ -868,13 +922,20 @@ final class SSHHubPage: PageView {
             if st.unlocked { return self.reloadAll() }
             if !st.initialized { return self.askMaster(create: true) }
             guard st.biometricAvailable else { return self.askMaster(create: false) }
-            self.vaultPane.showMessage("Waiting for Touch ID…", error: false)
-            self.service.unlock(biometric: true) { [weak self] r in
-                guard let self else { return }
-                switch r {
-                case .success: self.vaultPane.showMessage("", error: false); self.reloadAll()
-                case let .failure(e): self.vaultPane.showMessage(e.message, error: true); self.askMaster(create: false)
-                }
+            self.unlockBiometric { [weak self] failure in
+                if failure != nil { self?.askMaster(create: false) }
+            }
+        }
+    }
+
+    /// Touch ID unlock, shared by the sheet flow and the Password Store card. `done(nil)` on success, else the failure.
+    func unlockBiometric(_ done: @escaping @MainActor (RpcFailure?) -> Void) {
+        vaultPane.showMessage("Waiting for Touch ID…", error: false)
+        service.unlock(biometric: true) { [weak self] r in
+            guard let self else { return }
+            switch r {
+            case .success: self.vaultPane.showMessage("", error: false); self.reloadAll(); done(nil)
+            case let .failure(e): self.vaultPane.showMessage(e.message, error: true); done(e)
             }
         }
     }
@@ -1041,6 +1102,7 @@ final class SSHHubPage: PageView {
 
     func debugState() -> String {
         let p = panes[section]
-        return "section=\(section.title) \(p?.debugState() ?? "")"
+        // Only whether the card is up and whether it shows an error: never what was typed.
+        return "section=\(section.title) \(p?.debugState() ?? "") unlockCard=\(vaultPane.unlockCard.isHidden ? 0 : 1) unlockError=\(vaultPane.unlockCard.showsError ? 1 : 0)"
     }
 }

@@ -69,7 +69,14 @@ extension MainController {
         f.footer.onComposer = { [weak self] in guard let self else { return }; self.store.prefs.set("muya.composerOpen", !(((self.store.prefs.get("muya.composerOpen") as? Bool) ?? true))); self.refreshFrame(); self.refreshTiles() }
         f.footer.onFields = { [weak self] rect in self?.fieldsPopover(rect) }
         Toasts.center = ToastCenter(host: window.contentView)
-        Toasts.center.topInset = { [unowned self] in MainActor.assumeIsolated { autoAllowSuggest.isShown } ? 204 : 66 }
+        // Below the Auto-allow card when that one is up — measured, not a constant: the card is as tall
+        // as its wrapped sentence makes it (a long session name adds a line).
+        Toasts.center.topInset = { [unowned self] in
+            MainActor.assumeIsolated {
+                guard autoAllowSuggest.isShown, let t = autoAllowSuggest.toast else { return 66 }
+                return 66 + max(126, t.fittingSize.height) + 12
+            }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.checkStorageHeadsUp() }
         agentsPanel.sessions = { [unowned self] in store.scopedSessions }
         agentsPanel.selected = { [unowned self] in store.selected }
@@ -155,6 +162,10 @@ extension MainController {
     func refreshFrame() {
         guard let f = frameView else { return }
         let page = currentPage
+        // The centred terminal-area message ("No sessions yet…", "Not connected to the background
+        // service…") belongs to the terminal. While a page or the Files screen covers that area it is
+        // just text lying under other text, waiting for a gap to show through, so it steps aside.
+        banner.isHidden = page != nil || filesMode
         filesHome.isHidden = !ScreenRoute(page: page == nil ? nil : "page", filesMode: filesMode).filesEmptyStateVisible(fileOpen: !viewer.isHidden)
         filesHome.count = viewer.isHidden ? 0 : 1
         f.rail.active = page == nil ? (filesMode ? .files : .control) : page === sessionsPage ? .sessions : page === schedulesPage ? .schedules : page === sshPage ? .ssh

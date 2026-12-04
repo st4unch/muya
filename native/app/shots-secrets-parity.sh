@@ -24,7 +24,8 @@ HOME=$DEV/home "$CLASSIC" add old-switch test-pass-CCC333 Lab netops
 HOME=$DEV/home "$CLASSIC" add old-db test-pass-BBB222 Production dba
 HOME=$DEV/home "$CLASSIC" add old-vpn test-pass-DDD444 "" ops
 dbg "ssh-section servers" >/dev/null; dbg "ssh-section vault" >/dev/null; sleep 0.8
-dbg ssh-unlock >/dev/null; sleep 1; dbg "ssh-form set master $MUYA_TEST_MASTER" >/dev/null; dbg "ssh-form submit" >/dev/null
+sleep 1; echo "i: inline locked card"; both "i-locked-card"
+dbg "ssh-unlock-inline set $MUYA_TEST_MASTER" >/dev/null; dbg "ssh-unlock-inline submit" >/dev/null
 for _ in $(seq 40); do [[ "$(dbg ssh-state)" == *"rows=4"* ]] && break; sleep 0.5; done; sleep 1
 echo "a: list"; both "a-list"
 echo "b: revealed"; dbg "ssh-secret show old-router" >/dev/null; sleep 1; both "b-revealed"; dbg "ssh-secret show old-router" >/dev/null

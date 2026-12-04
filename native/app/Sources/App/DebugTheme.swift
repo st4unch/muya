@@ -191,6 +191,17 @@ extension DebugServer {
             return MainActor.assumeIsolated { controller.sshPage.reloadAll(); return "ok" }
         case "ssh-unlock":   // ssh-unlock: what "Unlock…" does (Touch ID if set up, else the sheet)
             return MainActor.assumeIsolated { controller.sshPage.unlockStore(); return "ok" }
+        case "ssh-unlock-inline":   // ssh-unlock-inline set <value> | submit: the Password Store's on-page master password card (never echoes the value)
+            let p = arg.split(separator: " ", maxSplits: 1).map(String.init)
+            return MainActor.assumeIsolated {
+                let card = controller.sshPage.vaultPane.unlockCard
+                guard !card.isHidden else { return "error: inline unlock card not shown" }
+                switch p.first ?? "" {
+                case "set" where p.count == 2: card.debugSet(p[1]); return "ok"
+                case "submit": card.submit(); return "ok"
+                default: return "error: ssh-unlock-inline set <value> | submit"
+                }
+            }
         case "ssh-state":   // ssh-state: the section, the pane's message and the open form (secure fields shown as •)
             return MainActor.assumeIsolated { let h = controller.sshPage; return h.debugState() + (h.openForm.map { "\n--form--\n" + $0.debugState() } ?? "") }
         case "ssh-secret":   // ssh-secret show|copy|edit|delete|lock|rows [label]: the Password Store buttons, acting on the row with that name

@@ -870,29 +870,14 @@ pub fn credstore_cred_remove(id: String, state: &CredStore) -> Result<(), String
     seal_to_path(&path, &u.key, &u.kdf, &u.data)
 }
 
-/// Read a stored credential's secret from the unlocked in-memory store for
-/// in-process use (SSH PTY password injection). The secret is returned wrapped
-/// in `Zeroizing` and MUST NOT be forwarded to the JS/webview layer (§9).
-pub fn secret_for(store: &CredStore, id: &str) -> Result<Zeroizing<String>, String> {
-    let guard = store.0.lock().map_err(|_| "state poisoned")?;
-    let u = guard
-        .as_ref()
-        .ok_or(LOCKED_MSG)?;
-    let cred = u
-        .data
-        .credentials
-        .iter()
-        .find(|c| c.id == id)
-        .ok_or("stored credential not found")?;
-    Ok(cred.secret.clone())
-}
-
 /// Resolve a secret by human-facing REFERENCE — its NAME (label) or its id — for
 /// operator-authored agent operations (`muya-agent-ops.json`). Operators reference
 /// a secret by the name they gave it (e.g. `test-apikey-demo`), not the internal
-/// hex id, so match `label` first and fall back to `id`. Same unlock gate + no-leak
-/// contract as `secret_for`. (Fix: ops used `secret_for` (id-only) → a name ref
-/// always failed with "stored credential not found".)
+/// hex id, so match `label` first and fall back to `id`. Unlock-gated, and the value
+/// never leaves the daemon (§9). This is the ONLY secret reader: an id-only one used
+/// to exist beside it and every caller that reached for it was a bug waiting to happen
+/// — agent operations, then SSH `ssh_open`/`ssh_run`/`ssh_scp`, each failing with
+/// "stored credential not found" for a server whose credential is named, not id'd.
 pub fn secret_for_ref(store: &CredStore, reference: &str) -> Result<Zeroizing<String>, String> {
     let guard = store.0.lock().map_err(|_| "state poisoned")?;
     let u = guard

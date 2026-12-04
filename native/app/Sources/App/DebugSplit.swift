@@ -58,6 +58,13 @@ extension DebugServer {
             }
             return "ok"
         case "agents-scroll": return c.agentsPanel.debugScroll(Double(arg).map { CGFloat($0) })
+        case "agents-rows":   // one line per card: <name> <height> <y> — proves idle rows are one line (38) and working cards three (76)
+            c.agentsPanel.reloadNow()
+            return c.agentsPanel.doc.subviews.compactMap { v in
+                guard let card = v as? AgentCard else { return nil }
+                let g = card.group == .waiting ? "waiting" : card.group == .working ? "working" : "idle"
+                return "\(card.session.name)\t\(g)\t\(Int(card.frame.height))\t\(Int(card.frame.minY))"
+            }.joined(separator: "\n")
         case "agents-order":   // the sessions as listed on screen (what ⌘1–9 pick), ids
             c.agentsPanel.reloadNow(); return c.agentsPanel.onScreenSessions.map { String($0.id) }.joined(separator: ",")
         case "split-collapse": c.agentsPanel.onToggleGroup?(arg); return "ok"

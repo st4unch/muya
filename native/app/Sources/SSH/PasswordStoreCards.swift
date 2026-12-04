@@ -380,3 +380,92 @@ final class CredFormCard: CardBox, FitCard {
 
 /// The Password Store calls the same card by its old name.
 typealias CredGroupView = GroupCardView
+
+/// Classic's "Store locked" card (SshPage.tsx): the master password is typed on the page, so unlocking is one step
+/// instead of a button that opens a sheet. The card owns no secret logic: it hands the typed text to `onSubmit` and
+/// empties the field in the same call, exactly like the sheet's submit does.
+@MainActor
+final class UnlockCard: NSView {
+    enum Busy { case none, password, touchID }
+    var onSubmit: ((String) -> Void)?
+    var onTouchID: (() -> Void)?
+    private let field = NSSecureTextField()
+    private let touchButton = ModalButton("Unlock with Touch ID", icon: .fingerprint, height: 32, label: "Unlock the Password Store with Touch ID")
+    private let unlockButton = ModalButton("Unlock", style: .primary, icon: .unlock, height: 32, label: "Unlock the Password Store with the master password")
+    private let divider = NSStackView()
+    private let error = Kit.label("", size: 12, color: Token.statePermission, lines: 3)
+    private var busy = Busy.none
+
+    var showsError: Bool { !error.isHidden }
+    var isBusy: Bool { busy != .none }
+    var biometricAvailable = false { didSet { touchButton.isHidden = !biometricAvailable; divider.isHidden = !biometricAvailable } }
+
+    init() {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        let box = ThemedBox(.card)
+        box.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(box)
+        let lock = GlyphView(.lockIcon, size: 16, token: .warning)
+        let heading = Kit.label("Store locked", size: 13, bold: true)
+        let head = NSStackView(views: [lock, heading]); head.orientation = .horizontal; head.spacing = 8; head.alignment = .centerY
+        let or = Kit.label("or use your master password", size: 10, color: Theme.dynamic(.textFaint))
+        let l = ModalRule(.border), r = ModalRule(.border)
+        for v in [l, or, r] as [NSView] { divider.addArrangedSubview(v) }
+        divider.orientation = .horizontal; divider.spacing = 8; divider.alignment = .centerY
+        l.widthAnchor.constraint(equalTo: r.widthAnchor).isActive = true
+        field.placeholderString = "Master password"
+        field.usesSingleLineMode = true
+        field.target = self; field.action = #selector(enterPressed)   // Enter submits
+        // A secure field never exposes its text to accessibility; the label only names it.
+        field.setAccessibilityLabel("Master password")
+        let fieldBox = FieldBox(field, height: 32)
+        error.isHidden = true
+        error.setAccessibilityLabel("Unlock error")
+        touchButton.onClick = { [weak self] in self?.onTouchID?() }
+        unlockButton.onClick = { [weak self] in self?.submit() }
+        touchButton.isHidden = true; divider.isHidden = true
+        let stack = NSStackView(views: [head, touchButton, divider, fieldBox, error, unlockButton])
+        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(stack)
+        var cs = [
+            box.topAnchor.constraint(equalTo: topAnchor), box.bottomAnchor.constraint(equalTo: bottomAnchor),
+            box.leadingAnchor.constraint(equalTo: leadingAnchor), box.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.topAnchor.constraint(equalTo: box.topAnchor, constant: 16), stack.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -16),
+            stack.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 16), stack.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -16),
+            widthAnchor.constraint(equalToConstant: 380),
+        ]
+        for v in [touchButton, divider, fieldBox, error, unlockButton] as [NSView] { cs.append(v.widthAnchor.constraint(equalTo: stack.widthAnchor)) }
+        NSLayoutConstraint.activate(cs)
+        setAccessibilityElement(false)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func enterPressed() { submit() }
+
+    func submit() {
+        guard !isBusy else { return }
+        let typed = field.stringValue
+        guard !typed.isEmpty else { show(error: "Type the master password"); return }
+        field.stringValue = ""
+        showError(nil)
+        onSubmit?(typed)
+    }
+
+    func setBusy(_ b: Busy) {
+        busy = b
+        field.isEnabled = b == .none; touchButton.isEnabled = b == .none; unlockButton.isEnabled = b == .none
+        unlockButton.title = b == .password ? "Unlocking…" : "Unlock"
+        touchButton.title = b == .touchID ? "Waiting for Touch ID…" : "Unlock with Touch ID"
+    }
+
+    func show(error text: String) { showError(text) }
+    func clearError() { showError(nil) }
+    private func showError(_ t: String?) { error.stringValue = t ?? ""; error.isHidden = t == nil }
+
+    func focus() { window?.makeFirstResponder(field) }
+    /// Test hooks: fill the field / press Unlock the way a person would.
+    func debugSet(_ v: String) { field.stringValue = v }
+}

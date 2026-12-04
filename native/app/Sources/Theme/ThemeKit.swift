@@ -12,7 +12,22 @@ private func fillRounded(_ r: NSRect, radius: CGFloat, fill: NSColor?, stroke: N
 }
 
 /// A helper line with the web's line height (modalKit helperStyle: lineHeight 1.45 → 17.4 px at 12 px). Setting the text later keeps it.
-public final class HelperField: NSTextField {
+/// A label that wraps. AppKit can only work out how TALL a wrapping label must be once it knows how
+/// WIDE it will be, and that width is only known after layout — so a label that keeps the fixed guess
+/// it was built with (Muya's rows said 360pt) silently loses the lines it needed when the column turns
+/// out narrower, and the sentence ends mid-word. Re-asking at the real width fixes every such label at
+/// once (found in Settings on 2026-12-04: three helper texts cut off).
+public class WrappingLabel: NSTextField {
+    public override func layout() {
+        if maximumNumberOfLines == 0, bounds.width > 1, abs(preferredMaxLayoutWidth - bounds.width) > 0.5 {
+            preferredMaxLayoutWidth = bounds.width
+            invalidateIntrinsicContentSize()
+        }
+        super.layout()
+    }
+}
+
+public final class HelperField: WrappingLabel {
     private static let style: NSParagraphStyle = { let p = NSMutableParagraphStyle(); p.minimumLineHeight = 17.4; p.maximumLineHeight = 17.4; return p }()
     public override var stringValue: String {
         get { super.stringValue }
@@ -42,7 +57,7 @@ public enum ThemedText {
     }
     /// The same line with the font's natural line height (pages whose reference text is not modalKit's helperStyle).
     public static func plainHelper(_ s: String) -> NSTextField {
-        let f = NSTextField(wrappingLabelWithString: s)
+        let f = WrappingLabel(wrappingLabelWithString: s)
         f.font = ThemeFont.sans(12); f.textColor = Theme.dynamic(.textFaint)
         return f
     }

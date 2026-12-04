@@ -461,8 +461,11 @@ final class AutoAllowToast: NSView {
         super.init(frame: frame)
         let title = ThemedText.title(AutoAllowSuggestLogic.title)
         bodyLabel.textColor = Theme.dynamic(.textTertiary)
-        bodyLabel.preferredMaxLayoutWidth = 276
-        bodyLabel.maximumNumberOfLines = 1; bodyLabel.lineBreakMode = .byClipping   // the reference shows the sentence on one line, cut at the card's edge
+        // The sentence WRAPS, as it does in today's Muya (AutoAllowSuggest.tsx draws it in a plain
+        // <span> inside a min-width:0 column, so the browser breaks it over as many lines as it needs).
+        // Muya 5 pinned it to one clipped line and the message ended mid-word on screen.
+        bodyLabel.preferredMaxLayoutWidth = 314   // card 370 − 2×14 padding − the × button and its gap
+        bodyLabel.maximumNumberOfLines = 0; bodyLabel.lineBreakMode = .byWordWrapping
         close.onClick = { [weak self] in self?.onDismiss?() }
         notNow.onClick = { [weak self] in self?.onDismiss?() }
         turnOn.onClick = { [weak self] in self?.onEnable?() }

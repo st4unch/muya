@@ -115,16 +115,14 @@ struct Shots {
         // Locked store
         let (lockedHub, lockedRpc, lockedWin) = makeHub(.locked)
         lockedHub.select(.vault)
-        expect(lockedHub.vault.statusText == "Locked" && lockedHub.vaultPane.stateView.text.contains("locked"), "locked store shows the locked state: \(lockedHub.vaultPane.stateView.text)")
+        expect(lockedHub.vault.statusText == "Locked" && lockedHub.vaultPane.showsUnlockCard, "locked store shows the inline unlock card: \(lockedHub.vault.statusText)")
         both(lockedWin, "vault-locked")
-        lockedHub.vaultPane.stateView.button.onClick?()
-        // Unlock asks for the master password first (Touch ID is off in the fake), exactly as classic does.
-        expect(lockedHub.form != nil, "Unlock opens the master-password sheet")
-        if let f = lockedHub.form {
-            f.set("master", "placeholder-not-a-secret")
-            both(f.window, "vault-unlock-sheet")
-            f.submitTapped()
-        }
+        // One step, like classic: the password field is ON THE PAGE. The modal sheet is only
+        // for creating the store and for the Servers / CyberArk panes.
+        lockedHub.vaultPane.unlockCard.debugSet("placeholder-not-a-secret")
+        both(lockedWin, "vault-unlock-card")
+        lockedHub.vaultPane.unlockCard.submit()
+        expect(lockedHub.form == nil, "unlocking from the page opens no sheet")
         expect(lockedRpc.unlocks == 1 && lockedHub.vault.statusText.hasPrefix("Unlocked"), "Unlock calls the daemon and the list appears")
         both(lockedWin, "vault-after-unlock")
 

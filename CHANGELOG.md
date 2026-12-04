@@ -4,6 +4,35 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.9] - 2026-12-04
+
+### Added
+
+- **A schedule can run once.** Beside "every few minutes", "daily" and "weekly" there is now
+  **Once**: a date and a time, one run, nothing after it. The editor shows a date field, the card
+  reads "Once, 5 Dec 2026 at 08:00", and an agent can create one with `schedule_create`. A moment
+  that has already passed is refused, and a one-off missed while Muya was closed is skipped — the
+  same rule a missed daily run follows.
+- **Settings uses a fourth column** where the screen is wide enough, so the whole page fits on a
+  1080p screen without scrolling. It still falls back to three, two or one column as the window
+  narrows.
+
+### Fixed
+
+- **SSH through CyberArk PSMP failed for agents** with "stored credential not found", while the very
+  same server connected fine from the Servers page. A server's password is remembered by id when you
+  pick it in the Password Store and by name when an agent adds the server; only the Servers page
+  understood both. `ssh_open`, `ssh_run` and `ssh_scp` now do too.
+- **The agents list is as compact as it used to be.** An idle session is one line again, not a
+  three-line card, and past twenty sessions every row is one line — a long list is a column you can
+  scan instead of a page you scroll.
+- **The Password Store unlocks in one step again.** The master password field is back on the page:
+  type it, press Return or Unlock. The separate window is only used for creating the store.
+- **Text no longer runs out of its box.** Three explanations in Settings ended mid-sentence, and the
+  "Turn on Auto-allow?" card cut its message at the edge: every wrapping line now measures itself at
+  the width it really gets. The terminal's centred message also stopped lying under the Schedules,
+  SSH and Files screens.
+
 ## [5.0.8] - 2026-12-03
 
 ### Added

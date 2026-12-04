@@ -24,9 +24,9 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     private var saveButton: ModalButton!
     private var docView: NSView!
     private var sectionViews: [NSView] = []
-    private let leftCol = Kit.vstack([], spacing: 22), midCol = Kit.vstack([], spacing: 22), rightCol = Kit.vstack([], spacing: 22)
+    private let leftCol = Kit.vstack([], spacing: 22), midCol = Kit.vstack([], spacing: 22), rightCol = Kit.vstack([], spacing: 22), farCol = Kit.vstack([], spacing: 22)
     private var columnsHost: NSView!
-    private var oneColumn: [NSLayoutConstraint] = [], twoColumns: [NSLayoutConstraint] = [], threeColumns: [NSLayoutConstraint] = []
+    private var oneColumn: [NSLayoutConstraint] = [], twoColumns: [NSLayoutConstraint] = [], threeColumns: [NSLayoutConstraint] = [], fourColumns: [NSLayoutConstraint] = []
     private var columns = 1
     #if MUYA_TEST_HOOKS
     var debugColumns: Int { columns }
@@ -158,17 +158,19 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             for blk in part { blk.translatesAutoresizingMaskIntoConstraints = false; blk.widthAnchor.constraint(equalTo: v.widthAnchor).isActive = true }
             sectionViews.append(v)
         }
-        for c in [leftCol, midCol, rightCol] {   // a column is as tall as its sections, never stretched to the other one
+        for c in [leftCol, midCol, rightCol, farCol] {   // a column is as tall as its sections, never stretched to the other one
             c.translatesAutoresizingMaskIntoConstraints = false
             c.setHuggingPriority(.required, for: .vertical); c.distribution = .gravityAreas
         }
         // Two plain columns pinned to the top: each is exactly as tall as its sections (a horizontal NSStackView would stretch the shorter one).
         columnsHost = NSView(); columnsHost.translatesAutoresizingMaskIntoConstraints = false
-        for c in [leftCol, midCol, rightCol] { columnsHost.addSubview(c) }
+        for c in [leftCol, midCol, rightCol, farCol] { columnsHost.addSubview(c) }
         NSLayoutConstraint.activate([
             leftCol.topAnchor.constraint(equalTo: columnsHost.topAnchor), leftCol.leadingAnchor.constraint(equalTo: columnsHost.leadingAnchor),
             midCol.topAnchor.constraint(equalTo: columnsHost.topAnchor), rightCol.topAnchor.constraint(equalTo: columnsHost.topAnchor),
-            columnsHost.bottomAnchor.constraint(greaterThanOrEqualTo: leftCol.bottomAnchor), columnsHost.bottomAnchor.constraint(greaterThanOrEqualTo: midCol.bottomAnchor), columnsHost.bottomAnchor.constraint(greaterThanOrEqualTo: rightCol.bottomAnchor),
+            farCol.topAnchor.constraint(equalTo: columnsHost.topAnchor),
+            columnsHost.bottomAnchor.constraint(greaterThanOrEqualTo: leftCol.bottomAnchor), columnsHost.bottomAnchor.constraint(greaterThanOrEqualTo: midCol.bottomAnchor),
+            columnsHost.bottomAnchor.constraint(greaterThanOrEqualTo: rightCol.bottomAnchor), columnsHost.bottomAnchor.constraint(greaterThanOrEqualTo: farCol.bottomAnchor),
         ])
         oneColumn = [leftCol.trailingAnchor.constraint(equalTo: columnsHost.trailingAnchor)]
         let gap = SettingsSizePlan.columnGap
@@ -176,6 +178,12 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
                       rightCol.trailingAnchor.constraint(equalTo: columnsHost.trailingAnchor), rightCol.widthAnchor.constraint(equalTo: leftCol.widthAnchor)]
         threeColumns = [midCol.leadingAnchor.constraint(equalTo: leftCol.trailingAnchor, constant: gap), rightCol.leadingAnchor.constraint(equalTo: midCol.trailingAnchor, constant: gap),
                         rightCol.trailingAnchor.constraint(equalTo: columnsHost.trailingAnchor), midCol.widthAnchor.constraint(equalTo: leftCol.widthAnchor), rightCol.widthAnchor.constraint(equalTo: leftCol.widthAnchor)]
+        // A fourth column on a wide screen: Settings grows sideways, never downwards (ui-502). On a 1080p
+        // screen three columns of today's sections no longer fit the 984pt of height, and the remainder is a
+        // scroll, not a sliver.
+        fourColumns = [midCol.leadingAnchor.constraint(equalTo: leftCol.trailingAnchor, constant: gap), rightCol.leadingAnchor.constraint(equalTo: midCol.trailingAnchor, constant: gap),
+                       farCol.leadingAnchor.constraint(equalTo: rightCol.trailingAnchor, constant: gap), farCol.trailingAnchor.constraint(equalTo: columnsHost.trailingAnchor),
+                       midCol.widthAnchor.constraint(equalTo: leftCol.widthAnchor), rightCol.widthAnchor.constraint(equalTo: leftCol.widthAnchor), farCol.widthAnchor.constraint(equalTo: leftCol.widthAnchor)]
         arrange(columns: 1)
         let doc = ModalDocView()
         doc.translatesAutoresizingMaskIntoConstraints = false
@@ -230,12 +238,12 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     /// Puts the sections in `n` columns (left to right in their order, as even as the section heights allow).
     private func arrange(columns n: Int, dialogWidth: CGFloat = SettingsController.modalWidth) {
         columns = n
-        NSLayoutConstraint.deactivate(oneColumn + twoColumns + threeColumns)
-        NSLayoutConstraint.activate(n <= 1 ? oneColumn : n == 2 ? twoColumns : threeColumns)
-        let cols = [leftCol, midCol, rightCol]
+        NSLayoutConstraint.deactivate(oneColumn + twoColumns + threeColumns + fourColumns)
+        NSLayoutConstraint.activate(n <= 1 ? oneColumn : n == 2 ? twoColumns : n == 3 ? threeColumns : fourColumns)
+        let cols = [leftCol, midCol, rightCol, farCol]
         for c in cols { for v in c.arrangedSubviews { c.removeArrangedSubview(v); v.removeFromSuperview() } }
         func place(_ v: NSView, in c: NSStackView) { c.addArrangedSubview(v); v.widthAnchor.constraint(equalTo: c.widthAnchor).isActive = true }
-        midCol.isHidden = n < 3; rightCol.isHidden = n < 2
+        midCol.isHidden = n < 3; rightCol.isHidden = n < 2; farCol.isHidden = n < 4
         if n <= 1 { for v in sectionViews { place(v, in: leftCol) }; return }
         // Measure each section at the column width, then split.
         let colW = SettingsSizePlan.columnWidth(dialogWidth: dialogWidth, columns: n)

@@ -31,8 +31,14 @@ HOME=$DEV/home "$CLASSIC" add old-db test-pass-BBB222 Production dba
 sleep 2.5; for _ in 1 2 3 4 5; do [[ "$(dbg "rail SSH")" == ok* ]] && break; sleep 1; done; sleep 0.8; dbg "ssh-section vault" >/dev/null; sleep 0.8
 for _ in $(seq 40); do dbg "ssh-reload" >/dev/null; sleep 1; [[ "$(dbg ssh-state)" != *"Starting the background"* ]] && break; done
 echo "--- old vault opens and shows its entries"
-dbg "ssh-unlock" >/dev/null; sleep 1.0
-dbg "ssh-form set master $MUYA_TEST_MASTER" >/dev/null; dbg "ssh-form submit" >/dev/null; waitfor "rows=2"
+# One step, like classic: the password field is on the locked page itself (no sheet).
+waitfor "unlockCard=1"
+expect "inline unlock card is on the locked page" "$(dbg ssh-state)" "unlockCard=1"
+nexpect "no sheet open for the inline card" "$(dbg ssh-state)" "--form--"
+dbg "ssh-unlock-inline set wrong-password-123" >/dev/null; dbg "ssh-unlock-inline submit" >/dev/null; waitfor "unlockError=1"
+expect "wrong password shows an inline error" "$(dbg ssh-state)" "unlockError=1"
+nexpect "typed password never echoed in state" "$(dbg ssh-state)" "wrong-password-123"
+dbg "ssh-unlock-inline set $MUYA_TEST_MASTER" >/dev/null; dbg "ssh-unlock-inline submit" >/dev/null; waitfor "rows=2"
 expect "2 old entries listed" "$(dbg ssh-state)" "rows=2"
 ROWS=$(dbg "ssh-secret rows")
 expect "username + group shown" "$ROWS" "old-router|admin|Lab|password|••••••••"
@@ -53,7 +59,7 @@ expect "the edit was saved (group changed)" "$(dbg 'ssh-secret rows')" "old-db|d
 expect "the value survived the edit" "$(HOME=$DEV/home "$CLASSIC" reveal old-db)" "test-pass-BBB222"
 echo "--- delete + lock"
 dbg "ssh-secret lock" >/dev/null; sleep 1
-expect "lock locks it" "$(dbg ssh-state)" "locked"
+expect "lock locks it" "$(dbg ssh-state)" "unlockCard=1"
 nexpect "no values after lock" "$(dbg 'ssh-secret rows')" "AAA111"
 echo "FAILS=$FAILS"
 exit $FAILS

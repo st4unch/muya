@@ -18,7 +18,9 @@ public struct SettingsSizePlan: Equatable, Sendable {
     public static let columnMin: CGFloat = 400
     public static let sidePadding: CGFloat = 20
     public static let columnGap: CGFloat = 24
-    public static let maxColumns = 3
+    /// Four on a wide screen: three columns of today's sections are taller than a 1080p screen, and the
+    /// dialog's rule is to grow sideways rather than scroll (ui-502).
+    public static let maxColumns = 4
 
     /// Dialog width for `n` columns, never wider than `available`.
     public static func width(columns n: Int, available: CGFloat) -> CGFloat {

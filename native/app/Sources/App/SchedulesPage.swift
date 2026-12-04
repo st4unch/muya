@@ -473,8 +473,9 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
     let name = Kit.field("Nightly report", label: "Schedule name")
     let prompt = DialogTextView()
     let folder = Kit.field("/path/to/project", label: "Folder the prompt runs in")
-    let kind = IconSegmented(options: ["Every few minutes", "Daily", "Weekly"])
+    let kind = IconSegmented(options: ["Every few minutes", "Daily", "Weekly", "Once"])
     let minutes = Kit.field("60", label: "Minutes between runs")
+    let date = Kit.field("2026-12-05", label: "Date, year-month-day")
     let timesBox = NSStackView()
     let daysBox = NSStackView()
     let promptHint = NSTextField(wrappingLabelWithString: "Summarize yesterday's commits and open PRs, then write it to docs/standup.md")
@@ -487,7 +488,8 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
     let save: ModalButton
     private var timeFields: [NSTextField] = []
     private var dayButtons: [DayToggle] = []
-    private var intervalRow: NSView!, timesRow: NSView!, daysRow: NSView!
+    private var addTimeButton: ModalButton!
+    private var intervalRow: NSView!, dateRow: NSView!, timesRow: NSView!, daysRow: NSView!
     private(set) var saving = false
 
     init(store: Store, draft: ScheduleDraft, isNew: Bool) {
@@ -508,7 +510,7 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
         for sw in [enabled, bypass, chrome] { sw.target = self; sw.action = #selector(controlChanged) }
         save.onClick = { [weak self] in self?.saveTapped() }
         let cancel = ModalButton("Cancel", height: 32); cancel.onClick = { [weak self] in self?.cancelTapped() }
-        name.delegate = self; folder.delegate = self; minutes.delegate = self; timeout.delegate = self; model.delegate = self
+        name.delegate = self; folder.delegate = self; minutes.delegate = self; date.delegate = self; timeout.delegate = self; model.delegate = self
         effort.plain = true; effort.setAccessibilityLabel("Effort")
         model.font = ThemeFont.mono(12)
         kind.target = self; kind.action = #selector(controlChanged)
@@ -546,6 +548,7 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
         timesBox.orientation = .vertical; timesBox.alignment = .leading; timesBox.spacing = 6
         let addTime = ModalButton("Add time", icon: .plus, height: 32, label: "Add another time of day")
         addTime.onClick = { [weak self] in self?.addTimeTapped() }
+        addTimeButton = addTime
         daysBox.orientation = .horizontal; daysBox.spacing = 4
         for (i, d) in ScheduleJob.dayNames.enumerated() {
             let b = DayToggle(d, tag: i); b.target = self; b.action = #selector(controlChanged)
@@ -555,10 +558,12 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
         intervalRow = every
         let atRow = Kit.hstack([Self.plainLabel("at"), timesBox, addTime], spacing: 8, alignment: .top)
         timesRow = atRow
+        let onRow = Kit.hstack([Self.plainLabel("on"), FieldBox(date, width: 128)], spacing: 8)
+        dateRow = onRow
         daysRow = daysBox
 
         error.font = ThemeFont.sans(12); error.textColor = Theme.dynamic(.dangerText); error.maximumNumberOfLines = 0
-        let schedBlock = Kit.vstack([kind, every, daysBox, atRow], spacing: 10)
+        let schedBlock = Kit.vstack([kind, every, daysBox, onRow, atRow], spacing: 10)
         kind.translatesAutoresizingMaskIntoConstraints = false; kind.widthAnchor.constraint(equalTo: schedBlock.widthAnchor).isActive = true
 
         let hint = ThemedText.plainHelper("⌘ Enter to save"); hint.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -617,8 +622,9 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
         name.stringValue = draft.name
         prompt.string = draft.prompt
         folder.stringValue = draft.folder
-        kind.selected = ["interval": 0, "daily": 1, "weekly": 2][draft.kind] ?? 1
+        kind.selected = ["interval": 0, "daily": 1, "weekly": 2, "once": 3][draft.kind] ?? 1
         minutes.stringValue = "\(draft.minutes)"
+        date.stringValue = draft.date
         timeout.stringValue = "\(draft.timeoutMin)"
         model.stringValue = draft.model
         effort.selected = max(0, ScheduleDraft.efforts.firstIndex(of: draft.effort) ?? 0)
@@ -632,7 +638,8 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
         draft.name = name.stringValue
         draft.prompt = prompt.string
         draft.folder = folder.stringValue.trimmingCharacters(in: .whitespaces)
-        draft.kind = ["interval", "daily", "weekly"][max(0, kind.selected)]
+        draft.kind = ["interval", "daily", "weekly", "once"][max(0, kind.selected)]
+        draft.date = date.stringValue.trimmingCharacters(in: .whitespaces)
         draft.minutes = Int(minutes.stringValue.trimmingCharacters(in: .whitespaces)) ?? 0
         draft.timeoutMin = Int(timeout.stringValue.trimmingCharacters(in: .whitespaces)) ?? 0
         draft.times = timeFields.map { $0.stringValue.trimmingCharacters(in: .whitespaces) }
@@ -647,6 +654,12 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
         intervalRow.isHidden = k != 0
         timesRow.isHidden = k == 0
         daysRow.isHidden = k != 2
+        dateRow.isHidden = k != 3
+        addTimeButton.isHidden = k == 3   // a one-off has exactly one moment
+        if k == 3, date.stringValue.trimmingCharacters(in: .whitespaces).isEmpty {
+            let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"   // today, so the field is never empty when the form opens
+            date.stringValue = f.string(from: Date())
+        }
         collect()
         summary.stringValue = draft.summary
         promptHint.isHidden = !prompt.string.isEmpty
@@ -704,9 +717,10 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
         case "prompt": prompt.string = value
         case "folder": folder.stringValue = value
         case "kind":
-            guard let i = ["interval", "daily", "weekly"].firstIndex(of: value) else { return false }
+            guard let i = ["interval", "daily", "weekly", "once"].firstIndex(of: value) else { return false }
             kind.selected = i
         case "minutes": minutes.stringValue = value
+        case "date": date.stringValue = value
         case "timeout": timeout.stringValue = value
         case "model": model.stringValue = value
         case "scroll":   // "end": show the bottom of the form (screenshots)

@@ -311,6 +311,11 @@ extension DebugServer {
             guard let t = walk(c.window, 0) else { return "none" }
             if arg == "text" { return jsonString((t.accessibilityValue() as? String) ?? "") }
             return "role=AXTextArea label=\(t.accessibilityLabel() ?? "") chars=\(t.accessibilityNumberOfCharacters()) visible=\(NSStringFromRange(t.accessibilityVisibleCharacterRange()))"
+        case "text-audit":
+            // text-audit [main|settings]: text that lands on top of other text, or does not fit its box.
+            // No argument = the key window, so an open sheet audits itself.
+            let tw: NSWindow = arg == "settings" ? c.settings.window : arg == "main" ? c.window : (NSApp.keyWindow ?? c.window)
+            return LayoutAudit.report(tw, name: arg.isEmpty ? "key" : arg)
         case "ax-tree": return axTree(dump: arg == "dump")
         case "ax-audit":
             // ax-audit [settings]: controls of the key window (or of the Settings window) without an accessibility label.

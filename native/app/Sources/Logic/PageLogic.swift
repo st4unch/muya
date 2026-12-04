@@ -162,8 +162,9 @@ public struct ScheduleTarget: Equatable, Sendable {
 public struct ScheduleJob: Equatable, Sendable {
     public var id: String, name: String, prompt: String, folder: String
     public var target: ScheduleTarget?
-    public var kind: String            // interval | daily | weekly
+    public var kind: String            // interval | daily | weekly | once
     public var minutes: Int
+    public var date: String            // "YYYY-MM-DD", only for kind "once"
     public var times: [String]         // first = main time, rest = extra times
     public var days: [Int]             // 0 = Monday ... 6 = Sunday
     public var enabled: Bool
@@ -185,6 +186,7 @@ public struct ScheduleJob: Equatable, Sendable {
         folder = (d["folder"] as? String) ?? ""
         target = ScheduleTarget(json: d["target"] as? [String: Any])
         minutes = (sch["minutes"] as? NSNumber)?.intValue ?? 60
+        date = (sch["date"] as? String) ?? ""
         let main = (sch["time"] as? String).map { [$0] } ?? []
         times = main + ((sch["extraTimes"] as? [String]) ?? [])
         days = ((sch["days"] as? [NSNumber]) ?? []).map(\.intValue)
@@ -219,6 +221,7 @@ public struct ScheduleJob: Equatable, Sendable {
         switch kind {
         case "interval": return minutes % 60 == 0 ? (minutes == 60 ? "Every hour" : "Every \(minutes / 60) hours") : "Every \(minutes) min"
         case "daily": return "Every day at \(at)"
+        case "once": return "Once, \(date) at \(times.first ?? "")"   // a one-off has one moment; extra times are ignored
         default:
             let d = Set(days)
             if d == [0, 1, 2, 3, 4] { return "Weekdays at \(at)" }
@@ -324,6 +327,8 @@ public struct ScheduleDraft: Equatable, Sendable {
     public var target: ScheduleTarget?
     public var kind = "daily"
     public var minutes = 60
+    /// "YYYY-MM-DD" in local time; used only by kind "once".
+    public var date = ""
     public var times = ["09:00"]
     public var days: Set<Int> = [0, 1, 2, 3, 4]
     public var enabled = true
@@ -340,7 +345,7 @@ public struct ScheduleDraft: Equatable, Sendable {
     public init() {}
 
     public init(_ j: ScheduleJob) {
-        id = j.id; name = j.name; prompt = j.prompt; folder = j.folder; target = j.target; kind = j.kind; minutes = j.minutes
+        id = j.id; name = j.name; prompt = j.prompt; folder = j.folder; target = j.target; kind = j.kind; minutes = j.minutes; date = j.date
         times = j.times.isEmpty ? ["09:00"] : j.times
         days = Set(j.days)
         enabled = j.enabled; bypass = j.bypass; chrome = j.chrome; timeoutMin = j.timeoutMin
@@ -352,6 +357,7 @@ public struct ScheduleDraft: Equatable, Sendable {
         switch kind {
         case "interval": sch["minutes"] = minutes
         case "daily": sch["time"] = times.first ?? ""; sch["extraTimes"] = Array(times.dropFirst())
+        case "once": sch["date"] = date; sch["time"] = times.first ?? ""
         default: sch["days"] = days.sorted(); sch["time"] = times.first ?? ""; sch["extraTimes"] = Array(times.dropFirst())
         }
         var job: [String: Any] = ["name": name, "prompt": prompt, "folder": folder, "schedule": sch, "enabled": enabled,
@@ -364,7 +370,7 @@ public struct ScheduleDraft: Equatable, Sendable {
 
     /// "Runs: ..." line under the schedule picker.
     public var summary: String {
-        var j: [String: Any] = ["id": "x", "name": "x", "schedule": ["kind": kind, "minutes": minutes, "time": times.first ?? "", "extraTimes": Array(times.dropFirst()), "days": days.sorted()] as [String: Any]]
+        var j: [String: Any] = ["id": "x", "name": "x", "schedule": ["kind": kind, "minutes": minutes, "date": date, "time": times.first ?? "", "extraTimes": Array(times.dropFirst()), "days": days.sorted()] as [String: Any]]
         j["enabled"] = true
         return "Runs: " + (ScheduleJob(json: j)?.describe.lowercasedFirst ?? "")
     }

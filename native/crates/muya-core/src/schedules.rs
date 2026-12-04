@@ -55,6 +55,9 @@ pub enum Schedule {
         #[serde(default, rename = "extraTimes", skip_serializing_if = "Vec::is_empty")]
         extra_times: Vec<String>,
     },
+    /// Exactly once, on local "YYYY-MM-DD" at local "HH:MM". After that moment there
+    /// is no next run, which is what makes the scheduler drop it (docs/prd-native-schedule-once.md).
+    Once { date: String, time: String },
 }
 
 /// Most runs one daily/weekly schedule may have in a day; more is an interval job.
@@ -270,6 +273,12 @@ pub fn next_after(s: &Schedule, after: DateTime<Local>) -> Option<DateTime<Local
                     .min()
             })
         }
+        Schedule::Once { date, time } => {
+            let d = chrono::NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").ok()?;
+            // A moment that is already behind us has no next run; that is also how a
+            // one-off missed while Muya was closed is skipped instead of firing late.
+            local_at(d, parse_hhmm(time)?).filter(|t| *t > after)
+        }
     }
 }
 
@@ -293,6 +302,14 @@ pub fn validate(input: &JobInput) -> Result<String, String> {
         return Err(match input.schedule {
             Schedule::Interval { .. } => format!("Run at most every {MIN_INTERVAL_MIN} minutes."),
             Schedule::Weekly { ref days, .. } if days.is_empty() => "Pick at least one day.".into(),
+            Schedule::Once { ref date, .. }
+                if chrono::NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").is_err() =>
+            {
+                "Use a date like 2026-12-05.".into()
+            }
+            Schedule::Once { ref time, .. } if parse_hhmm(time).is_some() => {
+                "Pick a date and time in the future.".into()
+            }
             Schedule::Daily { ref time, ref extra_times }
             | Schedule::Weekly { ref time, ref extra_times, .. }
                 if extra_times.len() + 1 > MAX_TIMES_PER_DAY
@@ -2002,6 +2019,84 @@ mod daemon_tests {
             target: None,
         })
         .unwrap()
+    }
+
+    fn once(date: chrono::NaiveDate, time: &str) -> Schedule {
+        Schedule::Once { date: date.format("%Y-%m-%d").to_string(), time: time.into() }
+    }
+
+    #[test]
+    fn once_has_a_next_run_only_while_it_is_in_the_future() {
+        let now = Local::now();
+        let tomorrow = now.date_naive() + ChronoDuration::days(1);
+        let t = next_after(&once(tomorrow, "08:00"), now).unwrap();
+        assert_eq!(t.date_naive(), tomorrow);
+        assert_eq!(t.format("%H:%M").to_string(), "08:00");
+        assert!(next_after(&once(now.date_naive() - ChronoDuration::days(1), "08:00"), now).is_none());
+        // Exactly at the moment is already "not after", so it cannot repeat.
+        assert!(next_after(&once(tomorrow, "08:00"), t).is_none());
+        let bad = Schedule::Once { date: "nope".into(), time: "08:00".into() };
+        assert!(next_after(&bad, now).is_none());
+    }
+
+    #[test]
+    fn once_validation_messages() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let st = ScheduleState::daemon_at(home.path());
+        let input = |schedule| JobInput {
+            id: None,
+            name: "t".into(),
+            prompt: "p".into(),
+            folder: work.path().to_str().unwrap().into(),
+            schedule,
+            enabled: true,
+            timeout_min: 1,
+            bypass: true,
+            agent: false,
+            model: String::new(),
+            effort: String::new(),
+            chrome: false,
+            target: None,
+        };
+        let yesterday = Local::now().date_naive() - ChronoDuration::days(1);
+        assert_eq!(validate(&input(once(yesterday, "08:00"))).unwrap_err(), "Pick a date and time in the future.");
+        let bad = Schedule::Once { date: "2026-13-45".into(), time: "08:00".into() };
+        assert_eq!(validate(&input(bad)).unwrap_err(), "Use a date like 2026-12-05.");
+        let tomorrow = Local::now().date_naive() + ChronoDuration::days(1);
+        assert!(validate(&input(once(tomorrow, "08:00"))).is_ok());
+        drop(st);
+    }
+
+    #[test]
+    fn a_due_once_job_fires_exactly_once() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let d = ScheduleState::daemon_at(home.path());
+        let tomorrow = Local::now().date_naive() + ChronoDuration::days(1);
+        let j = job(&d, work.path(), once(tomorrow, "08:00"));
+        // Step the clock past the moment instead of waiting for it.
+        let later = Local::now() + ChronoDuration::days(3);
+        let (fire, _) = d.tick(later);
+        assert_eq!(fire, vec![(j.id.clone(), "schedule")], "the due one-off fires");
+        let (fire, _) = d.tick(later + ChronoDuration::seconds(15));
+        assert!(fire.is_empty(), "…and never again");
+    }
+
+    #[test]
+    fn once_round_trips_and_old_kinds_still_load() {
+        let s = once(chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap(), "08:00");
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v, serde_json::json!({"kind":"once","date":"2026-12-05","time":"08:00"}));
+        assert_eq!(serde_json::from_value::<Schedule>(v).unwrap(), s);
+        for old in [
+            r#"{"kind":"interval","minutes":10}"#,
+            r#"{"kind":"daily","time":"09:30"}"#,
+            r#"{"kind":"weekly","days":[0,2],"time":"09:30"}"#,
+        ] {
+            let s: Schedule = serde_json::from_str(old).unwrap();
+            assert_eq!(serde_json::to_string(&s).unwrap(), old);
+        }
     }
 
     /// Regression for the src-tauri flake: a child spawned by another thread while the lock was

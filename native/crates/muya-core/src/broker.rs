@@ -123,8 +123,10 @@ pub trait BrokerHost: Send + Sync + 'static {
         kind: String,
         value: String,
     ) -> Result<SecretMeta, String>;
+    /// Resolve a stored secret by NAME or id. There is deliberately no id-only
+    /// counterpart: half the server records hold a name (agent-added) and half an id
+    /// (picked in the UI), so an id-only lookup is always a latent bug.
     fn vault_secret_for_ref(&self, reference: &str) -> Result<Zeroizing<String>, String>;
-    fn vault_secret_for(&self, id: &str) -> Result<Zeroizing<String>, String>;
     fn vault_edit_credential(
         &self,
         reference: &str,
@@ -4216,12 +4218,19 @@ async fn resolve_injectable_secret<H: BrokerHost>(
                     crate::credstore::LOCKED_MSG.into(),
                 );
             }
-            let id = server
+            // By NAME or id: the Servers-page picker stores the credential's id, while a
+            // server an agent added (`ssh_add_server credential: "<name>"`) stores the NAME.
+            // Resolving id-only here made every agent-added server — PSMP ones above all —
+            // fail with "stored credential not found" while the same server connected fine
+            // from the UI, which has always used the by-reference lookup (ssh_connect.rs).
+            let reference = server
                 .credential_source
                 .local_cred_id
                 .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
                 .ok_or("server uses the local store but no credential is selected")?;
-            host.vault_secret_for(id).map(Some)
+            host.vault_secret_for_ref(reference).map(Some)
         }
         "cyberark" => {
             let acct = server
@@ -5473,9 +5482,6 @@ mod tests {
                 .map(|(_, _, v)| Zeroizing::new(v.clone()))
                 .ok_or_else(|| "locked".to_string())
         }
-        fn vault_secret_for(&self, _: &str) -> Result<Zeroizing<String>, String> {
-            Err("locked".into())
-        }
         fn vault_edit_credential(&self, _: &str, _: SecretEdit) -> Result<SecretMeta, String> {
             Err("locked".into())
         }
@@ -5891,9 +5897,6 @@ mod tests {
                 Err("l".into())
             }
             fn vault_secret_for_ref(&self, _: &str) -> Result<Zeroizing<String>, String> {
-                Err("l".into())
-            }
-            fn vault_secret_for(&self, _: &str) -> Result<Zeroizing<String>, String> {
                 Err("l".into())
             }
             fn vault_edit_credential(&self, _: &str, _: SecretEdit) -> Result<SecretMeta, String> {
@@ -6406,6 +6409,40 @@ mod tests {
         );
         assert_eq!(r["ok"], false, "{r}");
         assert!(h.typed.lock().unwrap().is_empty());
+    }
+
+    /// A server whose credential is stored as a NAME, not an id — which is every server an
+    /// agent added with `ssh_add_server credential: "<name>"`, PSMP ones included — has to
+    /// resolve for the agent tools too. It used to die with "stored credential not found"
+    /// while the very same server connected fine from the Servers page, because this path
+    /// looked the secret up by id only (2026-12-04).
+    #[tokio::test]
+    async fn agent_ssh_resolves_a_credential_stored_by_name() {
+        let mut host = term_host(vec![]);
+        host.vault = vec![("psmp-vault".into(), String::new(), "s3cr3t".into())];
+        let mut server = srv("srv1", "box", true, "local");
+        server.connection_type = "psmp".into();
+        server.psmp_profile_id = Some("p1".into());
+        server.credential_source.local_cred_id = Some("psmp-vault".into());
+        let got = resolve_injectable_secret(&host, &server, "ssh_run")
+            .await
+            .expect("by name")
+            .expect("some");
+        assert_eq!(got.as_str(), "s3cr3t");
+
+        // ...and an id still works, since the Servers page stores one.
+        host.vault = vec![("other".into(), String::new(), "x".into())];
+        let e = resolve_injectable_secret(&host, &server, "ssh_run")
+            .await
+            .unwrap_err();
+        assert!(e.contains("no stored secret named") || e.contains("locked"), "{e}");
+
+        // Blank means "nothing selected", not a lookup for the empty string.
+        server.credential_source.local_cred_id = Some("   ".into());
+        let e = resolve_injectable_secret(&host, &server, "ssh_run")
+            .await
+            .unwrap_err();
+        assert!(e.contains("no credential is selected"), "{e}");
     }
 
     #[test]

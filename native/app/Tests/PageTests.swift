@@ -110,6 +110,12 @@ func runPageTests() {
         d.kind = "interval"; d.minutes = 15
         sch = (d.toParams()["job"] as! [String: Any])["schedule"] as! [String: Any]
         check(sch["minutes"] as? Int == 15 && sch["time"] == nil, "interval")
+        d.kind = "once"; d.date = "2026-12-05"; d.times = ["08:00", "12:00"]
+        sch = (d.toParams()["job"] as! [String: Any])["schedule"] as! [String: Any]
+        check(sch["kind"] as? String == "once" && sch["date"] as? String == "2026-12-05" && sch["time"] as? String == "08:00" && sch["extraTimes"] == nil, "once carries a date and one time")
+        check(d.summary == "Runs: once, 2026-12-05 at 08:00", "once summary: \(d.summary)")
+        check(job(schedule: ["kind": "once", "date": "2026-12-05", "time": "08:00"]).describe == "Once, 2026-12-05 at 08:00", "once describe")
+        d.kind = "interval"; d.times = ["08:00", "12:00"]
         for _ in 0 ..< 10 { d.addTime() }
         check(d.times.count == ScheduleDraft.maxTimes, "at most 6 times")
         check(p["model"] as? String == "" && p["effort"] as? String == "", "model and effort default to Claude's own")

@@ -16,8 +16,21 @@ enum DropOutline {
 
 final class AgentCard: NSView, NSDraggingSource {
     enum Group { case waiting, working, idle }
+    /// Row heights, from classic (AgentList.tsx): a three-line card for a session that is
+    /// working or waiting, and ONE line for an idle one — which is what made Muya 5's list
+    /// look so much heavier than today's Muya, where a long IDLE section is a tidy column
+    /// of single lines. `pitch` is the height plus classic's 4px gap.
+    static let full: CGFloat = 76
+    static let line: CGFloat = 38
+    static func height(_ g: Group, compact: Bool) -> CGFloat { compact || g == .idle ? line : full }
+    static func pitch(_ g: Group, compact: Bool) -> CGFloat { height(g, compact: compact) + 4 }
+    /// Past this many sessions EVERY row is one line, so a long list stays scannable
+    /// (classic COMPACT_AFTER = 20).
+    static let compactAfter = 20
     let session: SessionModel
     let group: Group
+    /// Draws as a single line: name on the left, folder right-aligned, no status line.
+    let oneLine: Bool
     var selected: Bool { didSet { if selected != oldValue { needsDisplay = true } } }
     var onSelect: (() -> Void)?
     var onClose: (() -> Void)?
@@ -30,8 +43,9 @@ final class AgentCard: NSView, NSDraggingSource {
     private let home: String
     var pinned = false
 
-    init(session: SessionModel, group: Group, selected: Bool, home: String) {
+    init(session: SessionModel, group: Group, selected: Bool, home: String, oneLine: Bool = false) {
         self.session = session; self.group = group; self.selected = selected; self.home = home
+        self.oneLine = oneLine
         super.init(frame: .zero)
         setAccessibilityRole(.button); setAccessibilityLabel("\(session.name), \(session.state.text)")
         registerForDraggedTypes([Self.dragType])
@@ -39,7 +53,7 @@ final class AgentCard: NSView, NSDraggingSource {
     required init?(coder: NSCoder) { fatalError() }
     override var isFlipped: Bool { true }
 
-    private var closeRect: NSRect { NSRect(x: bounds.width - 28, y: 10, width: 18, height: 18) }
+    private var closeRect: NSRect { NSRect(x: bounds.width - 28, y: oneLine ? 7 : 10, width: 18, height: 18) }
     private var statusText: String {
         if let l = session.statusLine { return l }
         if session.exited != nil || session.screen == nil { return session.state.text == "Shell" ? "Idle" : session.state.text }
@@ -48,12 +62,18 @@ final class AgentCard: NSView, NSDraggingSource {
 
     override func draw(_ dirtyRect: NSRect) {
         let r = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let p = NSBezierPath(roundedRect: r, xRadius: 9, yRadius: 9)
+        let radius: CGFloat = oneLine ? 8 : 9
+        let p = NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius)
         if group == .waiting { Theme.dynamic(.warningCardBg).setFill(); p.fill(); Theme.dynamic(.warningBorder).setStroke(); p.stroke() }
         else if selected { Theme.dynamic(.bgSelected).setFill(); p.fill(); Theme.dynamic(.borderSelected).setStroke(); p.stroke() }
-        if let m = dropOver { DropOutline.draw(m, in: r, radius: 9) }
+        if let m = dropOver { DropOutline.draw(m, in: r, radius: radius) }
         let st = session.state
-        st.color.setFill(); NSBezierPath(ovalIn: NSRect(x: 14, y: 15.5, width: 7, height: 7)).fill()
+        let dot = NSBezierPath(ovalIn: NSRect(x: 14, y: 15.5, width: 7, height: 7))
+        if oneLine, group == .idle {   // classic draws an idle dot hollow
+            Theme.dynamic(.textFaint).setStroke(); dot.lineWidth = 1.5; dot.stroke()
+        } else {
+            st.color.setFill(); dot.fill()
+        }
         let (kind, kindColor) = session.kindIconChoice
         toolTip = session.openedByTooltip
         if let ctx = NSGraphicsContext.current?.cgContext {
@@ -64,12 +84,12 @@ final class AgentCard: NSView, NSDraggingSource {
             ThemeIcons.draw(.plus, in: ctx, size: 10, color: Theme.dynamic(.textFaint))   // a plus turned 45° = ×
             ctx.restoreGState()
         }
-        if pinned, let ctx = NSGraphicsContext.current?.cgContext {   // lucide pin
+        if pinned, !oneLine, let ctx = NSGraphicsContext.current?.cgContext {   // lucide pin
             ctx.saveGState(); ctx.translateBy(x: closeRect.minX - 30, y: 13); ctx.scaleBy(x: 12 / 24, y: 12 / 24)
             ctx.setStrokeColor(Theme.dynamic(.textFaint).cgColor); ctx.setLineWidth(2); ctx.setLineCap(.round); ctx.setLineJoin(.round)
             ctx.addPath(SVGPath.parse("M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z")); ctx.strokePath(); ctx.restoreGState()
         }
-        if let e = session.elapsed {
+        if let e = session.elapsed, !oneLine {
             let a: [NSAttributedString.Key: Any] = [.font: ThemeFont.sans(11), .foregroundColor: Theme.dynamic(group == .waiting ? .warningText : .textMuted)]
             let w = (e as NSString).size(withAttributes: a).width
             (e as NSString).draw(at: NSPoint(x: closeRect.minX - w - 4, y: 11.5), withAttributes: a)
@@ -79,10 +99,24 @@ final class AgentCard: NSView, NSDraggingSource {
             (s as NSString).draw(in: NSRect(x: x, y: y, width: maxW, height: 16), withAttributes: [.font: f, .foregroundColor: c, .paragraphStyle: ps])
         }
         let w = bounds.width - 48 - 36
+        let folder = session.cwd.abbreviatingHome(home)
+        if oneLine {
+            // One line, classic's IdleRow: the name keeps its own width up to 70% of the row
+            // and only then truncates; the folder takes what is left, right-aligned, and is
+            // the first thing to be cut (a long path used to eat the name — AgentList.tsx).
+            let nf = ThemeFont.sans(13)
+            let nameW = min((session.name as NSString).size(withAttributes: [.font: nf]).width + 1, w * 0.7)
+            text(session.name, 48, 11, nf, Theme.dynamic(.text), maxW: nameW)
+            let px = 48 + nameW + 8
+            let ps = NSMutableParagraphStyle(); ps.lineBreakMode = .byTruncatingHead; ps.alignment = .right
+            (folder as NSString).draw(in: NSRect(x: px, y: 12, width: max(0, bounds.width - 32 - px), height: 15),
+                                      withAttributes: [.font: ThemeFont.mono(11), .foregroundColor: Theme.dynamic(.textMuted), .paragraphStyle: ps])
+            return
+        }
         text(session.name, 48, 11, ThemeFont.sans(13, .semibold), Theme.dynamic(.text), maxW: w)
         let sc: NSColor = group == .waiting ? Theme.dynamic(.warningText) : group == .working ? Theme.dynamic(.successText) : Theme.dynamic(.textMuted)
         text(statusText, 13, 31, ThemeFont.sans(12), sc, maxW: bounds.width - 26)
-        text(session.cwd.abbreviatingHome(home), 13, 50, ThemeFont.mono(11), Theme.dynamic(.textFaint), maxW: bounds.width - 26, head: true)
+        text(folder, 13, 50, ThemeFont.mono(11), Theme.dynamic(.textFaint), maxW: bounds.width - 26, head: true)
     }
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
@@ -251,10 +285,12 @@ final class AgentsPanel: FillView {
         var first = true
         var onScreen: [SessionModel] = []
         let width = bounds.width
+        // Over 20 sessions every row collapses to one line, as in classic (COMPACT_AFTER).
+        let compactAll = all.count > AgentCard.compactAfter
         func card(_ s: SessionModel, _ g: AgentCard.Group, x: CGFloat, w: CGFloat) -> AgentCard {
-            let c = AgentCard(session: s, group: g, selected: s === sel, home: home)
+            let c = AgentCard(session: s, group: g, selected: s === sel, home: home, oneLine: compactAll || g == .idle)
             c.pinned = pins.contains(s.name)
-            c.frame = NSRect(x: x, y: y, width: w, height: 76)
+            c.frame = NSRect(x: x, y: y, width: w, height: AgentCard.height(g, compact: compactAll))
             c.onSelect = { [weak self] in self?.onSelect?(s) }
             c.onClose = { [weak self] in self?.onClose?(s) }
             c.onMenu = { [weak self] e, v in self?.menu(for: s, event: e, in: v) }
@@ -268,7 +304,7 @@ final class AgentsPanel: FillView {
             let l = FrameText(title.uppercased(), font: ThemeFont.sans(11, .semibold), color: color)
             l.frame = NSRect(x: 16, y: y + 2, width: width - 32, height: 16); doc.addSubview(l); y += 26
             for (s, g) in items {
-                doc.addSubview(card(s, g, x: 10, w: width - 21)); y += 80
+                doc.addSubview(card(s, g, x: 10, w: width - 21)); y += AgentCard.pitch(g, compact: compactAll)
                 onScreen.append(s)
             }
         }
@@ -295,8 +331,15 @@ final class AgentsPanel: FillView {
                 row.onDropSession = { [weak self] from in self?.onGroupInto?(from, g.id) }
                 doc.addSubview(row); y += SplitGroupRow.height + 2
                 if !collapsed {
-                    for s in members { doc.addSubview(card(s, group(of: s), x: 24, w: width - 35)); y += 80; onScreen.append(s) }
-                    let rule = FillView(.border); rule.frame = NSRect(x: 17, y: y - 80 * CGFloat(members.count) - 2, width: 1, height: 80 * CGFloat(members.count)); doc.addSubview(rule)
+                    var ruleH: CGFloat = 0
+                    for s in members {
+                        let g = group(of: s)
+                        doc.addSubview(card(s, g, x: 24, w: width - 35))
+                        let step = AgentCard.pitch(g, compact: compactAll)
+                        y += step; ruleH += step
+                        onScreen.append(s)
+                    }
+                    let rule = FillView(.border); rule.frame = NSRect(x: 17, y: y - ruleH - 2, width: 1, height: ruleH); doc.addSubview(rule)
                 }
             }
         }

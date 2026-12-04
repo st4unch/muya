@@ -625,10 +625,11 @@ fn tools_list() -> Value {
                         "folder": { "type": "string", "description": "Absolute path of an existing folder to run in." },
                         "schedule": {
                     "type": "object",
-                    "description": "When it runs. One of: {\"kind\":\"interval\",\"minutes\":N} (N >= 5), {\"kind\":\"daily\",\"time\":\"HH:MM\"}, {\"kind\":\"weekly\",\"days\":[0..6],\"time\":\"HH:MM\"} with 0 = Monday … 6 = Sunday. Local time. daily/weekly may add \"extraTimes\":[\"HH:MM\",…] to run several times a day (at most 6 in total).",
+                    "description": "When it runs. One of: {\"kind\":\"interval\",\"minutes\":N} (N >= 5), {\"kind\":\"daily\",\"time\":\"HH:MM\"}, {\"kind\":\"weekly\",\"days\":[0..6],\"time\":\"HH:MM\"} with 0 = Monday … 6 = Sunday, or {\"kind\":\"once\",\"date\":\"YYYY-MM-DD\",\"time\":\"HH:MM\"} to run exactly one time (the moment must be in the future; a one-off missed while Muya was closed is skipped). Local time. daily/weekly may add \"extraTimes\":[\"HH:MM\",…] to run several times a day (at most 6 in total).",
                     "properties": {
-                        "kind": { "type": "string", "enum": ["interval", "daily", "weekly"] },
+                        "kind": { "type": "string", "enum": ["interval", "daily", "weekly", "once"] },
                         "minutes": { "type": "integer", "minimum": 5 },
+                        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "description": "Only for kind once: local date YYYY-MM-DD." },
                         "time": { "type": "string", "pattern": "^\\d{2}:\\d{2}$" },
                         "days": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 6 } },
                         "extraTimes": { "type": "array", "maxItems": 5, "items": { "type": "string", "pattern": "^\\d{2}:\\d{2}$" } }
@@ -658,10 +659,11 @@ fn tools_list() -> Value {
                         "folder": { "type": "string", "description": "Absolute path of an existing folder to run in." },
                         "schedule": {
                     "type": "object",
-                    "description": "When it runs. One of: {\"kind\":\"interval\",\"minutes\":N} (N >= 5), {\"kind\":\"daily\",\"time\":\"HH:MM\"}, {\"kind\":\"weekly\",\"days\":[0..6],\"time\":\"HH:MM\"} with 0 = Monday … 6 = Sunday. Local time. daily/weekly may add \"extraTimes\":[\"HH:MM\",…] to run several times a day (at most 6 in total).",
+                    "description": "When it runs. One of: {\"kind\":\"interval\",\"minutes\":N} (N >= 5), {\"kind\":\"daily\",\"time\":\"HH:MM\"}, {\"kind\":\"weekly\",\"days\":[0..6],\"time\":\"HH:MM\"} with 0 = Monday … 6 = Sunday, or {\"kind\":\"once\",\"date\":\"YYYY-MM-DD\",\"time\":\"HH:MM\"} to run exactly one time (the moment must be in the future; a one-off missed while Muya was closed is skipped). Local time. daily/weekly may add \"extraTimes\":[\"HH:MM\",…] to run several times a day (at most 6 in total).",
                     "properties": {
-                        "kind": { "type": "string", "enum": ["interval", "daily", "weekly"] },
+                        "kind": { "type": "string", "enum": ["interval", "daily", "weekly", "once"] },
                         "minutes": { "type": "integer", "minimum": 5 },
+                        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "description": "Only for kind once: local date YYYY-MM-DD." },
                         "time": { "type": "string", "pattern": "^\\d{2}:\\d{2}$" },
                         "days": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 6 } },
                         "extraTimes": { "type": "array", "maxItems": 5, "items": { "type": "string", "pattern": "^\\d{2}:\\d{2}$" } }

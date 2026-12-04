@@ -103,7 +103,12 @@ expect "export names the folder" "$(cat "$EXPORT" 2>/dev/null)" "Working directo
 BEFORE=$(dbg sessions | grep -c .)
 dbg "sessions-resume 00000000" >/dev/null; sleep 2
 expect "resume opens a new terminal" "$(dbg sessions | grep -c .)" "$((BEFORE + 1))"
-expect "resume types the claude command" "$(dbg text)" "claude --resume '00000000-aaaa-4bbb-8ccc-000000000000' --permission-mode auto"
+expect "the new terminal belongs to that conversation" "$(dbg sessions | tail -1)" "↻"
+# What the resume TYPES is asserted as a string by the unit tests (Tests/PageTests.swift:46 —
+# the exact `claude --resume '<id>' --permission-mode auto`, quote injection refused). Live, the
+# proof is that it RAN: the fake claude's answer lands in that terminal. The command line itself
+# is not on screen to be read — the shell's echo is gone by the time the output arrives.
+wait_for "the resumed command really runs claude" "dbg text" "fake run ok" 15
 expect "the page closes after resume" "$(dbg page)" "none"
 
 echo "=== Schedules"
@@ -169,6 +174,28 @@ expect "still one schedule" "$(dbg sched-view | grep -c 'runs=')" "1"
 dbg "sched-delete Nightly summary" >/dev/null
 wait_for "delete" "dbg sched-view" "stats=0 (0 on · 0 off)"
 expect "its run history is gone" "$(ls "$HOMEDIR/.claude/muya-schedule-runs" 2>/dev/null | wc -l | tr -d ' ')" "0"
+
+# A schedule that runs ONE time, on a date and at a time (docs/prd-native-schedule-once.md).
+echo "--- Once"
+dbg "sched-new" >/dev/null
+dbg "sched-set name One off" >/dev/null
+dbg "sched-set prompt Write the release notes" >/dev/null
+dbg "sched-set folder $HOMEDIR/work/report" >/dev/null
+dbg "sched-set kind once" >/dev/null
+dbg "sched-set times 08:00" >/dev/null
+dbg "sched-set date 2020-01-02" >/dev/null
+chk "a moment that has already passed is refused" "error=Pick a date and time in the future."
+dbg "sched-set date not-a-date" >/dev/null
+chk "a date that is not a date is refused" "error=Use a date like 2026-12-05."
+TOM=$(date -v+1d +%Y-%m-%d)
+dbg "sched-set date $TOM" >/dev/null
+expect "the summary names the single moment" "$(dbg sched-editor)" "summary=Runs: once, $TOM at 08:00"
+both mainwin pages-schedule-once
+dbg sched-save >/dev/null
+wait_for "the one-off is created" "dbg sched-view" "One off"
+expect "the card describes it" "$(dbg sched-view)" "Once, $TOM at 08:00"
+dbg "sched-delete One off" >/dev/null
+wait_for "the one-off is deleted" "dbg sched-view" "stats=0 (0 on · 0 off)"
 
 echo "=== Settings"
 dbg "page none" >/dev/null
