@@ -5,6 +5,11 @@ import AppKit
 extension MainController {
     func modeMenu(_ anchor: NSView) {
         guard let s = store.selected, s.exited == nil else { return }
+        if s.agentKind == "codex" {
+            // Open the agent's own permission picker so its active policy remains authoritative.
+            store.sendText("/permissions ")
+            return
+        }
         let current = s.screen?.mode ?? "default"
         let m = NSMenu(title: "Permission mode")
         let head = NSMenuItem(title: "PERMISSION MODE", action: nil, keyEquivalent: ""); head.isEnabled = false; m.addItem(head)

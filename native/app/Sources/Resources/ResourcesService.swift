@@ -30,16 +30,20 @@ final class ResourcesService {
         }
     }
 
-    func installSkill(_ s: MarketSkill, _ done: @escaping @MainActor (Result<Void, RpcFailure>) -> Void) {
-        rpc.call("resources.install_skill", ["name": s.name, "githubUrl": s.githubUrl]) { done($0.map { _ in () }) }
+    func installSkill(_ s: MarketSkill, agent: String = "claude", _ done: @escaping @MainActor (Result<Void, RpcFailure>) -> Void) {
+        var params: [String: Any] = ["name": s.name, "githubUrl": s.githubUrl]
+        if agent != "claude" { params["agent"] = agent }
+        rpc.call("resources.install_skill", params) { done($0.map { _ in () }) }
     }
 
-    func installMcp(_ m: MarketMcp, _ done: @escaping @MainActor (Result<Void, RpcFailure>) -> Void) {
-        rpc.call("resources.install_mcp", ["name": m.name, "command": m.command, "args": m.args]) { done($0.map { _ in () }) }
+    func installMcp(_ m: MarketMcp, agent: String = "claude", _ done: @escaping @MainActor (Result<Void, RpcFailure>) -> Void) {
+        var params: [String: Any] = ["name": m.name, "command": m.command, "args": m.args]
+        if agent != "claude" { params["agent"] = agent }
+        rpc.call("resources.install_mcp", params) { done($0.map { _ in () }) }
     }
 
-    func installMuyaPlugin(_ done: @escaping @MainActor (Result<String, RpcFailure>) -> Void) {
-        rpc.call("resources.install_muya_plugin", [:]) { done($0.map { ($0 as? String) ?? "" }) }
+    func installMuyaPlugin(agent: String = "claude", _ done: @escaping @MainActor (Result<String, RpcFailure>) -> Void) {
+        rpc.call(agent == "codex" ? "resources.install_muya_codex_mcp" : "resources.install_muya_plugin", [:]) { done($0.map { ($0 as? String) ?? "" }) }
     }
 
     /// Custom commands and skills found on disk; a failure just means none (the built-ins still show).

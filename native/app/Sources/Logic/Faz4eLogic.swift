@@ -23,6 +23,7 @@ public struct AgentRow: Equatable, Sendable {
 
     /// Today's rule (muya-core agents::map_agent): a session is attachable when it is a background one or has an id.
     public var attachable: Bool { kind == "background" || attachId != nil }
+    public var isCodex: Bool { kind == "codex" }
     public var isOpencode: Bool { kind.lowercased().contains("opencode") }
 
     public init?(json d: [String: Any]) {

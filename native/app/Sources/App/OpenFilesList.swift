@@ -5,7 +5,7 @@ import AppKit
 
 final class OpenFilesList: NSView, NSViewToolTipOwner {
     var paths: [String] = [] { didSet { if paths != oldValue { scrollOffset = layoutModel.clamp(scrollOffset); needsDisplay = true; onResize?() } } }
-    var current: String? { didSet { revealCurrent(); needsDisplay = true } }
+    var current: String? { didSet { if current != oldValue { needsDisplay = true } } }
     /// Files with unsaved edits: an amber dot after the name.
     var dirty = Set<String>() { didSet { if dirty != oldValue { needsDisplay = true } } }
     var home = NSHomeDirectory()
@@ -22,16 +22,16 @@ final class OpenFilesList: NSView, NSViewToolTipOwner {
     /// The empty hint wraps like the web's (line height 18): one more line adds 18 px.
     private var emptyTextHeight: CGFloat { ceil((Self.emptyText as NSString).boundingRect(with: NSSize(width: max(bounds.width - 32, 40), height: 200), options: .usesLineFragmentOrigin, attributes: Self.emptyAttrs).height / 18) * 18 }
     var wantedHeight: CGFloat { paths.isEmpty ? max(99, 63 + emptyTextHeight) : OpenFilesLayout.wantedHeight(count: paths.count) }
-    override func layout() { super.layout(); scrollOffset = layoutModel.clamp(scrollOffset); revealCurrent(); refreshTooltips(); onResize?() }
+    override func layout() { super.layout(); scrollOffset = layoutModel.clamp(scrollOffset); refreshTooltips(); onResize?() }
 
     override var isFlipped: Bool { true }
     override init(frame: NSRect) { super.init(frame: frame); setAccessibilityRole(.group); setAccessibilityLabel("Open files") }
     required init?(coder: NSCoder) { fatalError() }
 
-    private func revealCurrent() {
+    func revealCurrent() {
         guard let c = current, let i = paths.firstIndex(of: c) else { return }
         let o = layoutModel.offsetRevealing(i, from: scrollOffset)
-        if o != scrollOffset { scrollOffset = o; needsDisplay = true }
+        if o != scrollOffset { scroll(to: o) }
     }
     func scroll(to offset: CGFloat) { scrollOffset = layoutModel.clamp(offset); refreshTooltips(); needsDisplay = true }
     override func scrollWheel(with event: NSEvent) {

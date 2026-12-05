@@ -104,6 +104,20 @@ enum SlashBuiltins {
         ("web-setup", "Set up cloud sessions with your GitHub account"),
     ]
 
+    static let codex: [(String, String)] = [
+        ("status", "Show the current session and settings"),
+        ("model", "Choose the model and reasoning effort"),
+        ("permissions", "Change the approval and sandbox policy"),
+        ("plan", "Switch to Plan mode"),
+        ("review", "Review changes"),
+        ("new", "Open a new conversation"),
+        ("resume", "Resume a previous conversation"),
+        ("fork", "Fork the current conversation"),
+        ("compact", "Summarize the conversation to free context"),
+        ("mcp", "List MCP servers and tools"),
+        ("skills", "List available skills"),
+    ]
+
     static let opencode: [(String, String)] = [
         ("agents", "Switch agent"),
         ("connect", "Connect provider"),

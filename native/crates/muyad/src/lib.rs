@@ -279,7 +279,7 @@ impl Muyad {
     /// Creates the session's actor and registry entry (no attach yet).
     fn start_actor(self: &Arc<Self>, info: SessionInfo, replaying: bool) -> io::Result<()> {
         let (tx, rx) = channel();
-        let (id, cols, rows) = (info.id, info.cols, info.rows);
+        let (id, pid, cols, rows) = (info.id, info.pid, info.cols, info.rows);
         let weak = Arc::downgrade(self);
         std::thread::Builder::new().name(format!("session-{id}")).spawn(move || {
             let to_pty = move |data: &[u8]| {
@@ -287,7 +287,7 @@ impl Muyad {
                     me.send_input(id, data.to_vec());
                 }
             };
-            actor::run(id, cols, rows, rx, to_pty, replaying);
+            actor::run(id, pid, cols, rows, rx, to_pty, replaying);
         })?;
         if let Some(status) = info.exited {
             let _ = tx.send(Cmd::Exited(status));
@@ -505,7 +505,19 @@ impl Muyad {
                         detail: None,
                     }),
                     (_, Frame::Control(Control::Upgrade)) => Some(self.upgrade()),
-                    (_, Frame::Control(Control::List)) => Some(Control::Sessions { sessions: self.sessions() }),
+                    (_, Frame::Control(Control::List)) => {
+                        // The list is how an app finds the terminals again after an update. muyad may have
+                        // come up before ptyd was listening (launchd starts both), served UNLINKED — no
+                        // sessions — and be waiting for something that needs ptyd before it links. Link
+                        // here, so the answer is ptyd's truth instead of an empty list the app would hold
+                        // on to for ever (operator after 5.0.9: "sessions did not load after the update";
+                        // quitting and reopening Muya was the only way back). Linking is idempotent and
+                        // fails fast when ptyd really is not there.
+                        if !self.is_linked() {
+                            let _ = self.ensure_link();
+                        }
+                        Some(Control::Sessions { sessions: self.sessions() })
+                    }
                     #[cfg(debug_assertions)]
                     (_, Frame::Control(Control::Inspect { id })) => match (
                         self.ask(id, |reply| Cmd::Modes { reply }),

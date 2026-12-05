@@ -100,10 +100,17 @@ pub fn call(
 ) -> Option<Result<Value, String>> {
     let from = |f: &dyn Fn(Value) -> Result<Value, String>| Some(parse(params).and_then(f));
     match method {
+        "agents.codex_bin" => Some(Ok(json!(muya_core::codex::usable()))),
+        "agents.codex_transcript" => from(&|v| {
+            let id = v["sessionId"].as_str().ok_or("Missing Codex conversation id.")?;
+            Ok(json!(muya_core::codex::transcript(id)?))
+        }),
+        "agents.codex_list" => Some(to_value(&muya_core::codex::list_sessions())),
         "agents.channels_supported" => Some(Ok(json!(agents::claude_channels_supported()))),
         "agents.bins" => Some(Ok(json!({
             "claude": agents::claude_usable(),
             "opencode": muya_core::opencode::opencode_usable(),
+            "codex": muya_core::codex::usable(),
         }))),
         "agents.stop" => from(&|v| {
             let p: StopParams =

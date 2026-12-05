@@ -27,6 +27,9 @@ extension DebugServer {
             guard w.count == 2, let n = c.newAgentSheet else { return "error: newagent-set <field> <value> with the dialog open" }
             return n.debugSet(w[0], w[1]) ? "ok" : "error: unknown field"
         case "newagent-launch": c.newAgentSheet?.launchTapped(); return "ok"
+        case "codex-terminal-state":
+            guard let s = c.store.selected else { return "none" }
+            return "kind=\(s.agentKind ?? "-") daemonKind=\(s.screen?.agentKind ?? "-")"
         case "newagent-state": return c.newAgentSheet?.debugState() ?? "none"
         case "notifications-open": if c.notificationsPopover == nil { c.showNotifications() }; return c.notificationsPopover == nil ? "error" : "ok"
         case "popover-close": c.notificationsPopover?.close(); return "ok"
@@ -50,8 +53,8 @@ extension DebugServer {
         case "sessions-cancel": sp.cancelSearch(); return "ok searching=\(sp.searching)"
         case "sessions-select": return sp.select(id: arg) ? "ok" : "error: not listed"
         case "sessions-resume":
-            guard sp.select(id: arg), let e = sp.selectedEntry else { return "error: not listed" }
-            sp.resume(e); return "ok"
+            guard sp.select(id: arg) else { return "error: not listed" }
+            sp.resumeTapped(); return "ok"
         case "sessions-export":
             // sessions-export <id> <dest>
             guard w.count == 2, let e = sp.entry(id: w[0]) else { return "error: sessions-export <id> <dest>" }

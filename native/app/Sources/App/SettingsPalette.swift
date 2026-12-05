@@ -76,13 +76,13 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     private static let helperText: [String: String] = [
         "openAtLogin": "Muya starts by itself when you log in to this Mac.",
         "keepRunningInBackground": "The red close button hides the window; sessions and schedules keep running. Click Muya in the Dock to bring it back, ⌘Q to quit.",
-        "resumeOnLaunch": "Claude tabs from last time pick up their conversations without a click. If there are none, a new Claude session opens.",
+        "resumeOnLaunch": "Claude and Codex tabs with a known conversation pick it up when no terminals are running.",
         "claudeStatusInFooter": "Model, context, cost and limits of the session you're looking at. Muya adds its status line to ~/.claude/settings.json and keeps yours running. Off puts your own back.",
         "permissionMode": "What Claude sessions start with: new ones, ones Muya resumes, forks and the ones an agent opens. Bypass means Claude never asks before it acts. A session Muya kept running in the background is re-attached, not restarted, so it keeps its mode until it next starts.",
         "claudeCleanupDays": "Claude deletes sessions not used for this long when it starts. Old sessions make Muya and Claude slower. Sessions you archive in Sessions are kept.",
         "autoSave": "Files you edit in Muya are saved a second after you stop typing. Either way, Muya keeps their earlier versions; see Activity or File ▸ Version History (⇧⌘H).",
         "debugLog": "Each CyberArk logon/list/retrieve and SSH connect step is appended with a timestamp. Metadata only — never passwords, tokens or account secrets.",
-        "autoApprove": "If you don't answer a Claude permission prompt within 2 seconds, Muya clicks Allow for you. Applies to every session, including ones you can't see.",
+        "autoApprove": "If you don't answer a Claude permission prompt within 2 seconds, Muya clicks Allow for you. Applies to Claude sessions, including ones you can't see.",
     ]
     private static let startupOrder = ["openAtLogin", "keepRunningInBackground", "resumeOnLaunch", "autoApprove"]
     private static var orderedRows: [SettingRow] {
@@ -347,6 +347,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         case (.popup, let p as NSPopUpButton):
             if row.id == "claudeCleanupDays" { p.selectItem(withTitle: SettingsSchema.cleanupLabel(days: (value as? NSNumber)?.intValue)) }
             if row.id == "permissionMode" { p.selectItem(withTitle: NewAgentCommand.mode(for: value as? String).label) }
+            if row.id == "codexPermissionMode" { p.selectItem(withTitle: NewAgentCommand.codexMode(for: value as? String).label) }
         case (.text, let f as NSTextField): f.stringValue = (value as? String) ?? ""
         default: break
         }
@@ -430,6 +431,9 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             stored[id] = v
         case "permissionMode":
             store.prefs.set(id, NewAgentCommand.modes.first { $0.label == v }?.value ?? NewAgentCommand.defaultMode)
+            stored[id] = v
+        case "codexPermissionMode":
+            store.prefs.set(id, NewAgentCommand.codexModes.first { $0.label == v }?.value ?? "default")
             stored[id] = v
         case _ where row.store == "ui":
             store.prefs.set(id, v == "on")

@@ -472,6 +472,23 @@ pub fn list_agent_sessions_fresh(include_all: Option<bool>) -> Result<Vec<AgentS
 }
 
 fn fetch_agent_sessions(include_all: Option<bool>) -> Result<Vec<AgentSession>, String> {
+    let claude = fetch_claude_sessions(include_all);
+    let include_codex = include_all.unwrap_or(false);
+    let mut other = if include_codex { crate::codex::list_sessions() } else { Vec::new() };
+    other.extend(crate::opencode::list_sessions().into_iter().map(map_opencode));
+    let mut sessions = match claude {
+        Ok(rows) => rows,
+        Err(_) if !other.is_empty() || crate::codex::usable().is_some() => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    sessions.extend(other);
+    dedupe_by_session_id(&mut sessions);
+    disambiguate_names(&mut sessions);
+    sort_newest_first(&mut sessions);
+    Ok(sessions)
+}
+
+fn fetch_claude_sessions(include_all: Option<bool>) -> Result<Vec<AgentSession>, String> {
     let mut cmd = Command::new(claude_bin());
     cmd.args(["agents", "--json"]);
     if include_all.unwrap_or(false) {
@@ -489,20 +506,10 @@ fn fetch_agent_sessions(include_all: Option<bool>) -> Result<Vec<AgentSession>, 
     }
     let raw: Vec<RawAgent> = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("failed to parse claude agents JSON: {e}"))?;
-    let mut sessions: Vec<AgentSession> = raw.into_iter().map(map_agent).collect();
-    // opencode sessions join the same list. `list_sessions` never errors — a
-    // machine without opencode is the normal case, and a broken opencode must not
-    // be able to empty the Claude list, which is the one people depend on.
-    sessions.extend(
-        crate::opencode::list_sessions()
-            .into_iter()
-            .map(map_opencode),
-    );
-    dedupe_by_session_id(&mut sessions);
-    disambiguate_names(&mut sessions);
-    sort_newest_first(&mut sessions);
-    Ok(sessions)
+    Ok(raw.into_iter().map(map_agent).collect())
 }
+
+
 
 /// Order sessions most-recently-started first. `created_at` holds the start time
 /// as a millisecond-epoch string (empty when the CLI didn't report one); entries

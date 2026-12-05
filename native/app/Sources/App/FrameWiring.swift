@@ -108,7 +108,7 @@ extension MainController {
 
     func railSelected(_ item: RailItem) {
         switch item {
-        case .control: filesMode = false; showPage(nil)
+        case .control: showControl()
         case .files: showFiles()
         case .sessions: showPage(sessionsPage)
         case .queue: showPage(queuePage); queuePage.select(tab: .queue); refreshFrame()
@@ -123,13 +123,17 @@ extension MainController {
     /// Every way in comes through here — the rail's FILES item, ⌘O, a file from Finder — so a file never opens
     /// onto a screen that does not show it (the Finder route used to leave the app on Control: L106).
     /// The tree keeps whatever open/closed state the FILES header was left in (one shared state, FilesSection.tsx).
-    func showFiles() {
+    func showFiles(restoreSelection: Bool = true) {
         filesMode = true
         showPage(nil)
         if let host = viewer.superview, filesHome.superview == nil {
             filesHome.translatesAutoresizingMaskIntoConstraints = false
             host.addSubview(filesHome, positioned: .below, relativeTo: viewer)
             Kit.pin(filesHome, in: host)
+        }
+        if restoreSelection, viewer.isHidden, let path = viewerPath {
+            let url = URL(fileURLWithPath: path)
+            openViewer(url, FileKind.detect(url), revealInList: false)
         }
         refreshFrame()
     }
@@ -207,7 +211,10 @@ extension MainController {
         composer.configure(store.selected)
         statusStrip.configure(single ? store.selected : nil, updateReady: (store.mockMode && single) || UpdateCenter.available != nil, composerOpen: composerOpen)
         sidebar?.count = { [unowned self] in store.mockMode ? 3 : Set(store.sessions.map(\.cwd)).count }
-        sidebar?.openFiles.onOpen = { [weak self] p in self?.files.onOpen?(URL(fileURLWithPath: p), FileKind.detect(URL(fileURLWithPath: p))) }
+        sidebar?.openFiles.onOpen = { [weak self] path in
+            let url = URL(fileURLWithPath: path)
+            self?.openViewer(url, FileKind.detect(url), revealInList: false)
+        }
         sidebar?.openFiles.onClose = { [weak self] p in self?.closeFile(p) }
         viewer.onDirtyChange = { [weak self] in guard let self else { return }; self.sidebar?.openFiles.dirty = Set(self.viewer.dirtyPaths) }
         viewer.autoSaveEnabled = { [weak self] in self?.store.prefs.bool("autoSave") ?? false }
@@ -258,7 +265,7 @@ extension MainController {
     @objc func commandDialog() {
         MainActor.assumeIsolated {
             guard !Dialogs.shared.isOpen else { return }
-            let candidates = store.sessions.map { CommandCandidate(id: $0.id, name: $0.name, isAgent: $0.screen?.modeDetected == true || $0.kind == "claude", exited: $0.exited != nil) }
+            let candidates = store.sessions.map { CommandCandidate(id: $0.id, name: $0.name, isAgent: $0.agentKind != nil, exited: $0.exited != nil) }
             let cur = store.selected
             let groupIds = splitModel.group(of: cur).map { $0.keys.compactMap(UInt64.init) }
             Dialogs.shared.command(over: window, current: cur?.id, groupIds: groupIds, candidates: candidates) { [weak self] text, ids, done in

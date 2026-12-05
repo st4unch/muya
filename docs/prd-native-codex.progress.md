@@ -1,0 +1,12 @@
+# Codex support progress
+
+- [x] Checked the existing Claude and opencode launch, session, resource and schedule paths.
+- [x] Added Codex launch options, permissions, known-conversation restore and fork, Sessions viewing and Markdown export, slash commands, resource creation and installation, and standalone scheduled prompts.
+- [x] Verified 21 Codex workflow checks with a controlled CLI fixture. The real CLI reached its sign-in screen and was identified as Codex in the terminal in a separate 5-check run.
+- [x] Inspected the Codex New agent sheet in both themes. Swift passed all 408 checks. Rust passed the 18 scheduler checks. The workspace run passed 743 checks. Its two failed checks passed on a targeted rerun after correcting the test binary path and running the terminal checks serially. The sidecar reported 45 tools with Codex in the open and schedule schemas.
+- [x] Verified stable file order and scroll position, including a 59-point offset with 12 files open. The Finder entry point kept both previous files open and selected the third file. Files passed 34 checks and late terminal recovery passed all three checks. Pages passed 102 checks, the Files panel passed 22 checks, and the text layout audit passed 49 checks.
+- [x] Added `verify-codex-ux.sh`: the real New Agent sheet is captured and checked in dark and light appearances for named controls, no overlapping/clipped text, and visible Codex configuration. The UX run plus workflow fixture passed 31 checks; `verify-files-flows.sh` passed again with stable order, preserved editor scroll, and Finder-open behavior.
+- [x] 5.0.10 release candidate on `release/5.0.10`: version guard passed; Swift 408/0; Rust workspace 745 passed, 0 failed, 21 ignored; MCP `tools/list` matched its 48,230-byte snapshot; Codex CLI real smoke passed 5 checks.
+- [x] Release live gates passed: late-ptyd recovery 3 checks, Pages ALL PASS, text layout RESULT PASS, agent density RESULT PASS, SSH ALL PASS, secrets parity FAILS=0, Settings sizing RESULT PASS, Files flows RESULT PASS, rail FAILS=0, v5 UI RESULT PASS, Codex UX RESULT PASS. The existing `native-beta` pointer already targets bridge 4.1.27; this release leaves it unchanged.
+
+Codex restoration and history-preserving split use a known conversation ID. The real CLI proof used an isolated account-free environment. Scheduled reply capture used the controlled CLI fixture. Claude-specific Channels, browser control, footer metrics, and timed auto-allow have separate provider requirements.

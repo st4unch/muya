@@ -61,6 +61,8 @@ struct QueryParams {
 
 #[derive(Deserialize)]
 struct SkillParams {
+    #[serde(default)]
+    agent: Option<String>,
     name: String,
     #[serde(rename = "githubUrl", alias = "github_url")]
     github_url: String,
@@ -68,6 +70,8 @@ struct SkillParams {
 
 #[derive(Deserialize)]
 struct McpParams {
+    #[serde(default)]
+    agent: Option<String>,
     name: String,
     command: String,
     #[serde(default)]
@@ -105,7 +109,10 @@ pub fn call(
             ensure_statusline();
             Ok(statusline::statusline_get(a.pty_id).unwrap_or(Value::Null))
         })(),
-        "resources.list" => core_fs::list_claude_resources().and_then(|r| enc(&r)),
+        "resources.list" => core_fs::list_claude_resources().and_then(|mut r| {
+            r.mcps.extend(muya_core::codex::list_mcps());
+            enc(&r)
+        }),
         "resources.skills_market" => p::<QueryParams>(params)
             .and_then(|a| block_on(core_fs::fetch_skill_marketplace(a.query)))
             .and_then(|r| enc(&r)),
@@ -113,11 +120,27 @@ pub fn call(
             .and_then(|a| block_on(core_fs::fetch_mcp_marketplace(a.query)))
             .and_then(|r| enc(&r)),
         "resources.install_skill" => p::<SkillParams>(params)
-            .and_then(|a| core_fs::install_skill(a.name, a.github_url))
+            .and_then(|a| match a.agent.as_deref() {
+                None | Some("claude") => core_fs::install_skill(a.name, a.github_url),
+                Some("codex") => core_fs::install_codex_skill(a.name, a.github_url),
+                Some(_) => Err("Unknown skill installation target.".into()),
+            })
             .map(|()| Value::Null),
         "resources.install_mcp" => p::<McpParams>(params)
-            .and_then(|a| core_fs::install_mcp(a.name, a.command, a.args))
+            .and_then(|a| match a.agent.as_deref() {
+                None | Some("claude") => core_fs::install_mcp(a.name, a.command, a.args),
+                Some("codex") => muya_core::codex::install_mcp(a.name, a.command, a.args),
+                Some(_) => Err("Unknown MCP installation target.".into()),
+            })
             .map(|()| Value::Null),
+        "resources.install_muya_codex_mcp" => std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| muya_core::app_location::stable_mcp_binary(&exe))
+            .and_then(|path| {
+                if !path.is_file() { return Err("The Muya MCP helper is missing from this build.".into()); }
+                muya_core::codex::install_mcp("muya-mcp".into(), path.to_string_lossy().into_owned(), vec![])
+            })
+            .map(|()| json!("Muya MCP server installed in Codex.")),
         "resources.install_muya_plugin" => {
             block_on(core_fs::install_muya_plugin()).map(Value::String)
         }

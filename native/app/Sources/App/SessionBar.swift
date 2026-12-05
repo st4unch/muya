@@ -92,15 +92,15 @@ final class SessionBar: FillView {
 
     private var sig = ""
     func configure(_ s: SessionModel?, home: String) {
-        let n = "\(s?.id ?? 0)|\(s?.name ?? "")|\(s?.cwd ?? "")|\(s?.state.text ?? "")|\(s?.elapsed ?? "")|\(s?.screen?.mode ?? "")|\(s?.kind ?? "")|\(s?.openedBy ?? "")|\(s?.exited != nil)"
+        let n = "\(s?.id ?? 0)|\(s?.name ?? "")|\(s?.cwd ?? "")|\(s?.state.text ?? "")|\(s?.elapsed ?? "")|\(s?.screen?.mode ?? "")|\(s?.agentKind ?? "")|\(s?.openedBy ?? "")|\(s?.exited != nil)"
         guard n != sig else { return }; sig = n
         gridButton.title = "Split to grid"; broadcastButton.isHidden = true; moreButton.isHidden = false
         commandButton.isHidden = false; splitButton.isHidden = false
         guard let s else { name.text = ""; sub.text = ""; kindLabel.text = ""; pill?.removeFromSuperview(); pill = nil; return }
         name.text = s.name
-        let isClaude = s.screen?.modeDetected == true || s.kind == "claude"
+        let isClaude = s.agentKind == "claude"
         let branch = AgentsLogic.branch(of: s.cwd)
-        kindLabel.text = s.kind == "opencode" ? "opencode ·" : isClaude ? "Claude Code ·" : "Terminal ·"
+        kindLabel.text = s.agentKind == "codex" ? "Codex ·" : s.kind == "opencode" ? "opencode ·" : isClaude ? "Claude Code ·" : "Terminal ·"
         kindIcon.isHidden = false
         (kindIcon.icon, kindIcon.color) = s.kindIconChoice; kindIcon.toolTip = s.openedByTooltip
         sub.text = s.cwd.abbreviatingHome(home) + (branch.isEmpty || branch == "—" ? "" : " · " + branch)

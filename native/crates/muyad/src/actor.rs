@@ -91,6 +91,7 @@ pub enum Cmd {
 /// Runs the actor. `to_pty` receives terminal replies (DA, DSR, Kitty queries) for the program.
 pub fn run(
     id: u64,
+    pid: i32,
     cols: u16,
     rows: u16,
     rx: Receiver<Cmd>,
@@ -122,6 +123,7 @@ pub fn run(
     // Screen state (Claude mode/activity/dialog) is parsed at most every SCREEN_EVERY while output
     // keeps coming, and pushed to subscribers only when it changes.
     let mut screen_dirty = false;
+    let mut codex_probe_until = None;
     let mut screen_state = String::new();
     let mut last_parse = std::time::Instant::now() - SCREEN_EVERY;
     loop {
@@ -130,13 +132,23 @@ pub fn run(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
         };
-        if screen_dirty && last_parse.elapsed() >= SCREEN_EVERY {
+        let probing_codex = codex_probe_until.is_some_and(|deadline| std::time::Instant::now() < deadline);
+        if (screen_dirty || probing_codex) && last_parse.elapsed() >= SCREEN_EVERY {
             screen_dirty = false;
             last_parse = std::time::Instant::now();
-            let state = serde_json::to_string(&muya_core::screen::parse_claude_screen(
-                &visible_lines(&term),
-            ))
-            .unwrap_or_default();
+            let lines = visible_lines(&term);
+            let codex = muya_core::codex::terminal(pid);
+            if codex.is_none() && codex_probe_until.is_none() && lines.iter().any(|line| line.contains("OpenAI Codex") || line.contains("Welcome to Codex")) {
+                codex_probe_until = Some(last_parse + std::time::Duration::from_secs(3));
+            }
+            let state = if let Some(codex) = codex {
+                codex_probe_until = None;
+                // Never pass a Codex prompt to the Claude auto-allow parser.
+                let busy = lines.iter().any(|line| line.contains("Working (") && line.contains("esc to interrupt"));
+                serde_json::json!({"agentKind": "codex", "agentSessionId": codex.thread_id, "busy": busy}).to_string()
+            } else {
+                serde_json::to_string(&muya_core::screen::parse_claude_screen(&lines)).unwrap_or_default()
+            };
             if state != screen_state {
                 screen_state = state;
                 let frame = Frame::Control(muya_proto::Control::Screen {

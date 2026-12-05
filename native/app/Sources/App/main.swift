@@ -97,7 +97,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) { controller?.viewer.reconcileAll() }
 
-    func applicationWillTerminate(_ notification: Notification) { controller?.resume.rememberAtQuit(); controller?.store.flushPrefs() }
+    func applicationWillTerminate(_ notification: Notification) {
+        guard let c = controller else { return }
+        c.resume.rememberAtQuit()
+        if c.store.connected { c.resume.rememberCodex(c.store.sessions) }
+        c.store.flushPrefs()
+    }
 
     /// "Keep running when the window is closed": with it on, Muya stays in the menu bar and the Dock with its sessions
     /// alive. AppKit asks this when the last window goes away — including the order-out in MainController.windowShouldClose,

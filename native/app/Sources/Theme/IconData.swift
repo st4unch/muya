@@ -51,6 +51,7 @@ public enum ThemeIcon: String, CaseIterable {
     case splitPane
     case plus
     case claudeKind
+    case codexKind
     case opencodeKind
     case terminalKind
     case agentOpened
@@ -94,6 +95,7 @@ public enum ThemeIcon: String, CaseIterable {
         case .splitPane: return ThemeIconDef(size: 15, stroke: 1.8, shapes: [.rect(x: 3, y: 4, w: 18, h: 16, rx: 2), .path("M12 4v16")]) // src/redesign/icons.tsx:334
         case .plus: return ThemeIconDef(size: 14, stroke: 2, shapes: [.path("M12 5v14M5 12h14")]) // src/redesign/icons.tsx:343
         case .claudeKind: return ThemeIconDef(size: 14, stroke: 2, shapes: [.path("M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4")]) // src/redesign/icons.tsx:353
+        case .codexKind: return ThemeIconDef(size: 14, stroke: 1.8, shapes: [.path("M9 5 3 12l6 7m6-14 6 7-6 7")])
         case .opencodeKind: return ThemeIconDef(size: 14, stroke: 1.8, shapes: [.rect(x: 3, y: 3, w: 18, h: 18, rx: 3), .path("m10 9-3 3 3 3M14 9l3 3-3 3")]) // src/redesign/icons.tsx:361
         case .terminalKind: return ThemeIconDef(size: 14, stroke: 2, shapes: [.path("m5 7 5 5-5 5M12 18h7")]) // src/redesign/icons.tsx:370
         case .agentOpened: return ThemeIconDef(size: 14, stroke: 1.8, shapes: [.path("M12 8V4H8"), .rect(x: 4, y: 8, w: 16, h: 12, rx: 2), .path("M2 14h2M20 14h2M15 13v2M9 13v2")]) // lucide bot: a terminal an agent opened

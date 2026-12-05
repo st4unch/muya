@@ -59,6 +59,16 @@ final class TranscriptPanel: NSView {
     var contentText: String { text.string }
     var noteText: String { note.stringValue }
 
+    func show(id: String, title: String, markdown: String) {
+        serial += 1
+        shownId = id
+        titleLabel.stringValue = title
+        note.stringValue = "Codex"
+        text.string = markdown
+        isHidden = false
+        text.scrollToEndOfDocument(nil)
+    }
+
     /// Reads the end of the transcript off the main thread and shows it.
     func show(_ e: HistoryEntry, projectsRoot: String) {
         serial += 1

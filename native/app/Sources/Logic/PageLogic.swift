@@ -171,6 +171,7 @@ public struct ScheduleJob: Equatable, Sendable {
     public var timeoutMin: Int
     public var bypass: Bool
     public var chrome: Bool
+    public var provider: String
     public var model: String       // claude --model; "" = Claude's default
     public var effort: String      // claude --effort; "" = Claude's default
     public var nextRun: Int64?
@@ -194,6 +195,7 @@ public struct ScheduleJob: Equatable, Sendable {
         timeoutMin = (d["timeoutMin"] as? NSNumber)?.intValue ?? 30
         bypass = (d["bypass"] as? Bool) ?? true
         chrome = (d["chrome"] as? Bool) ?? true
+        provider = (d["provider"] as? String) ?? "claude"
         model = (d["model"] as? String) ?? ""
         effort = (d["effort"] as? String) ?? ""
         nextRun = (d["nextRun"] as? NSNumber)?.int64Value
@@ -334,6 +336,7 @@ public struct ScheduleDraft: Equatable, Sendable {
     public var enabled = true
     public var bypass = true
     public var chrome = true
+    public var provider = "claude"
     public var timeoutMin = 30
     public var model = ""
     public var effort = ""
@@ -348,7 +351,7 @@ public struct ScheduleDraft: Equatable, Sendable {
         id = j.id; name = j.name; prompt = j.prompt; folder = j.folder; target = j.target; kind = j.kind; minutes = j.minutes; date = j.date
         times = j.times.isEmpty ? ["09:00"] : j.times
         days = Set(j.days)
-        enabled = j.enabled; bypass = j.bypass; chrome = j.chrome; timeoutMin = j.timeoutMin
+        enabled = j.enabled; bypass = j.bypass; chrome = j.chrome; provider = j.provider; timeoutMin = j.timeoutMin
         model = j.model; effort = j.effort
     }
 
@@ -361,7 +364,7 @@ public struct ScheduleDraft: Equatable, Sendable {
         default: sch["days"] = days.sorted(); sch["time"] = times.first ?? ""; sch["extraTimes"] = Array(times.dropFirst())
         }
         var job: [String: Any] = ["name": name, "prompt": prompt, "folder": folder, "schedule": sch, "enabled": enabled,
-                                  "timeoutMin": timeoutMin, "bypass": bypass, "chrome": chrome,
+                                  "timeoutMin": timeoutMin, "bypass": bypass, "chrome": chrome, "provider": provider,
                                   "model": model.trimmingCharacters(in: .whitespaces), "effort": effort]
         if let id { job["id"] = id }
         if let target { job["target"] = target.json }
@@ -454,11 +457,12 @@ public enum SettingsSchema {
         SettingRow(id: "appearance", section: "Appearance", title: "Theme", helper: "System follows your macOS appearance.", kind: .segmented(appearanceChoices), store: "ui"),
         SettingRow(id: "keepRunningInBackground", section: "Startup", title: "Keep running when the window is closed", helper: "Sessions and schedules stay alive; closing the window only hides it.", kind: .toggle, store: "core"),
         SettingRow(id: "openAtLogin", section: "Startup", title: "Open at login", helper: "Starts Muya when you log in to your Mac.", kind: .toggle, store: "ui"),
-        SettingRow(id: "resumeOnLaunch", section: "Startup", title: "Resume Claude sessions on launch", helper: "Reopen the Claude sessions that were open when Muya quit.", kind: .toggle, store: "ui"),
+        SettingRow(id: "resumeOnLaunch", section: "Startup", title: "Resume agent sessions on launch", helper: "Reopen Claude and known Codex conversations.", kind: .toggle, store: "ui"),
         SettingRow(id: "autoApprove", section: "Startup", title: "Auto-allow permission prompts", helper: "Answers a Claude permission prompt for you after 2 seconds.", kind: .toggle, store: "ui"),
         SettingRow(id: "permissionMode", section: "Claude", title: "Default permission mode", helper: "How Claude sessions start.", kind: .popup(NewAgentCommand.modes.map(\.label)), store: "ui"),
         SettingRow(id: "claudeStatusInFooter", section: "Claude", title: "Claude status in Muya's footer", helper: "Shows model, context and cost through a statusLine in ~/.claude/settings.json.", kind: .toggle, store: "core"),
         SettingRow(id: "claudeCleanupDays", section: "Claude", title: "Delete old Claude sessions after", helper: "Claude removes session history older than this (cleanupPeriodDays).", kind: .popup(cleanupChoices), store: "core"),
+        SettingRow(id: "codexPermissionMode", section: "Codex", title: "Default permission mode", helper: "How Muya starts Codex sessions. Codex defaults uses your existing approval and sandbox policy.", kind: .popup(NewAgentCommand.codexModes.map(\.label)), store: "ui"),
         SettingRow(id: "autoSave", section: "Editor", title: "Auto-save files", helper: "Saves a changed file a moment after you stop typing.", kind: .toggle, store: "ui"),
         SettingRow(id: "spotlightRoots", section: "Command palette", title: "Search files in these folders", helper: "Comma-separated folders for the palette's “Files on this Mac” results. Empty: no file search.", kind: .text, store: "ui"),
         SettingRow(id: "debugLog", section: "Debug logging", title: "Log CyberArk + SSH connection steps", helper: "Writes the steps (never secrets) to the log file below.", kind: .toggle, store: "core"),
@@ -473,7 +477,7 @@ public enum SettingsSchema {
 
 /// The app's own preferences (theme, terminal font size, ...) in one JSON file, written atomically.
 public final class UIPrefs: @unchecked Sendable {
-    public static let defaults: [String: Any] = ["appearance": "System", "resumeOnLaunch": false, "openAtLogin": false, "spotlightRoots": "", "autoApprove": false, "autoSave": false, "terminalFontSize": 13, "permissionMode": NewAgentCommand.defaultMode]
+    public static let defaults: [String: Any] = ["appearance": "System", "resumeOnLaunch": false, "openAtLogin": false, "spotlightRoots": "", "autoApprove": false, "autoSave": false, "terminalFontSize": 13, "permissionMode": NewAgentCommand.defaultMode, "codexPermissionMode": "default"]
     private let url: URL
     private let lock = NSLock()
     private var values: [String: Any]

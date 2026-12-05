@@ -128,7 +128,7 @@ final class ShortcutRouter: NSObject {
     }
 
     func open(_ url: URL) {
-        controller.showFiles()   // the screen that shows a file, not whichever one happened to be up
+        controller.showFiles(restoreSelection: false)   // the screen that shows a file, not whichever one happened to be up
         controller.openViewer(url, FileKind.detect(url))
     }
 

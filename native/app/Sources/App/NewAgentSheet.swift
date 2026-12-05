@@ -14,10 +14,14 @@ final class NewAgentSheet: NSObject {
     private var scrim: ModalScrim?
     private var frameParts: ModalFrame!
 
-    private let tabs = IconSegmented(options: ["Claude Code", "opencode", "Terminal"])
+    private let tabs = IconSegmented(options: ["Claude Code", "opencode", "Terminal", "Codex"])
     private let workspace = NSComboBox()
     private let name = Kit.field("Tab name", label: "Agent name")
     private let mode = ThemedSelect(NewAgentCommand.modes.map(\.label), selected: 0)
+    private let codexMode = ThemedSelect(NewAgentCommand.codexModes.map(\.label), selected: 0)
+    private let codexManager = NSButton(checkboxWithTitle: "Open the Codex agent command center", target: nil, action: nil)
+    private let codexWorktree = NSButton(checkboxWithTitle: "Create an isolated worktree", target: nil, action: nil)
+    private let codexHint = ThemedText.helper("")
     private let modeHint = ThemedText.helper("")
     private let manager = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let channels = NSButton(checkboxWithTitle: "Load Muya channel", target: nil, action: nil)
@@ -27,6 +31,8 @@ final class NewAgentSheet: NSObject {
     /// Absolute paths of the CLIs muyad found AND probed (agents.bins); nil = not answered yet. A Finder-launched app and
     /// the daemon's sessions have a minimal PATH, so a bare `claude` would not be found there.
     private var bins: (claude: String?, opencode: String?)?
+    private var codexPath: String?
+    private var checkedCodex = false
     private let branch = Kit.field("feature/my-task", label: "Branch")
     private let prompt = DialogTextView()
     private let filesLabel = ThemedText.helper("")
@@ -84,6 +90,13 @@ final class NewAgentSheet: NSObject {
         let modeBlock = Kit.vstack([FieldBox(mode), modeHint, managerRow, channelsRow], spacing: 8)
         for v in modeBlock.arrangedSubviews { v.translatesAutoresizingMaskIntoConstraints = false }
         FieldBoxFill.fill(modeBlock)
+        codexMode.plain = true
+        codexMode.selected = codexMode.titles.firstIndex(of: NewAgentCommand.codexMode(for: store.prefs.string("codexPermissionMode")).label) ?? 0
+        codexMode.onChange = { [weak self] _ in self?.kindChanged() }
+        codexMode.setSpokenLabel("Codex permissions")
+        for control in [codexManager, codexWorktree] { control.target = self; control.action = #selector(kindChanged) }
+        let codexBlock = Kit.vstack([FieldBox(codexMode), codexHint, codexManager, codexWorktree], spacing: 8)
+        FieldBoxFill.fill(codexBlock)
         let filesRow = Kit.hstack([addFiles, filesLabel], spacing: 10)
 
         f.body.spacing = 16   // NewAgentModal.tsx: body gap 16, group gap 6 + the label's line (modalKit's Group uses 20 / 8)
@@ -92,6 +105,7 @@ final class NewAgentSheet: NSObject {
         let g1 = grp("Workspace", wsRow); f.add(g1)
         f.add(grp("Name (optional)", FieldBox(name)))
         let g3 = grp("Permission mode", modeBlock); groups["mode"] = g3; f.add(g3)
+        let codexGroup = grp("Codex options", codexBlock); groups["codex"] = codexGroup; f.add(codexGroup)
         let g4 = grp("Branch (optional)", FieldBox(branch), helper: ThemedText.helper("Creates an isolated git worktree")); groups["branch"] = g4; f.add(g4)
         let g5 = grp("Initial prompt (optional)", promptFrame); groups["prompt"] = g5; f.add(g5)
         let g6 = grp("Files", filesRow); groups["files"] = g6; f.add(g6)
@@ -102,6 +116,12 @@ final class NewAgentSheet: NSObject {
         kindChanged()
         store.call("agents.bins") { [weak self] r in
             if case let .success(v) = r, let d = v as? [String: Any] { self?.bins = (d["claude"] as? String, d["opencode"] as? String) }
+        }
+        store.call("agents.codex_bin") { [weak self] result in
+            guard let self else { return }
+            if case let .success(value) = result { self.codexPath = value as? String }
+            self.checkedCodex = true
+            self.kindChanged()
         }
         store.call("agents.channels_supported") { [weak self] r in
             if case let .success(v) = r, (v as? Bool) == true { self?.channelsOk = true } else { self?.channelsOk = false }
@@ -121,15 +141,21 @@ final class NewAgentSheet: NSObject {
 
     @objc private func kindChanged() {
         error.isHidden = true
-        let claude = kind == 0, terminal = kind == 2
+        let claude = kind == 0, terminal = kind == 2, codex = kind == 3
+        let managerOnly = (claude && manager.state == .on) || (codex && codexManager.state == .on)
+        groups["codex"]?.isHidden = !codex
+        codexMode.isEnabled = codexManager.state != .on
+        codexWorktree.isEnabled = codexManager.state != .on
+        codexHint.stringValue = NewAgentCommand.codexModes[codexMode.selected].hint
         groups["mode"]?.isHidden = !claude
         channelsRow?.isHidden = manager.state == .on
         let m = pickedMode
         modeHint.stringValue = manager.state == .on ? "Not used by the agents manager" : m.hint
         groups["branch"]?.isHidden = !claude
-        groups["prompt"]?.isHidden = terminal || (claude && manager.state == .on)
-        groups["files"]?.isHidden = terminal || (claude && manager.state == .on)
+        groups["prompt"]?.isHidden = terminal || managerOnly
+        groups["files"]?.isHidden = terminal || managerOnly
         launch.title = "Launch agent"
+        launch.isEnabled = !codex || checkedCodex
     }
 
     private func browse() {
@@ -148,8 +174,8 @@ final class NewAgentSheet: NSObject {
 
     /// The command Launch would type (empty for Terminal) — shown by the test hook.
     var command: String {
-        let m = pickedMode
-        return NewAgentCommand.build(kind: kind, mode: m.value, agentsManager: manager.state == .on, branch: branch.stringValue, prompt: prompt.string, files: files, channels: channels.state == .on && channelsOk == true, claudePath: bins?.claude, opencodePath: bins?.opencode)
+        let m = kind == 3 ? NewAgentCommand.codexModes[codexMode.selected] : pickedMode
+        return NewAgentCommand.build(kind: kind, mode: m.value, agentsManager: (kind == 3 ? codexManager : manager).state == .on, branch: branch.stringValue, prompt: prompt.string, files: files, channels: channels.state == .on && channelsOk == true, claudePath: bins?.claude, opencodePath: bins?.opencode, codexPath: codexPath, codexWorktree: codexWorktree.state == .on)
     }
 
     func present(on window: NSWindow) {
@@ -189,6 +215,10 @@ final class NewAgentSheet: NSObject {
             showError("That folder doesn't exist.")
             panel.makeFirstResponder(workspace); return
         }
+        if kind == 3 {
+            guard checkedCodex else { return }
+            guard codexPath != nil else { showError("Codex CLI was not found. Install it, then try again."); return }
+        }
         if let b = bins {
             if kind == 0 && b.claude == nil { showError("Claude Code was not found on this Mac (or it is too old). Install it from claude.com/claude-code, then try again."); return }
             if kind == 1 && b.opencode == nil { showError("opencode was not found on this Mac. Install it, then try again."); return }
@@ -196,19 +226,26 @@ final class NewAgentSheet: NSObject {
         error.isHidden = true
         let cmd = command
         let title = name.stringValue.trimmingCharacters(in: .whitespaces)
-        store.spawn(cwd: ws, name: title.isEmpty ? nil : title)
-        if !cmd.isEmpty { store.sendText(cmd + "\n") }
+        if kind == 3 {
+            let fallback = URL(fileURLWithPath: ws).lastPathComponent
+            store.openShell(cwd: ws, name: title.isEmpty ? fallback : title, typing: cmd, agent: "codex")
+        } else {
+            store.spawn(cwd: ws, name: title.isEmpty ? nil : title)
+            if !cmd.isEmpty { store.sendText(cmd + "\n") }
+        }
         close()
     }
 
     /// Test hook: sets a field the way typing would.
     func debugSet(_ field: String, _ value: String) -> Bool {
         switch field {
-        case "kind": guard let i = ["claude", "opencode", "terminal"].firstIndex(of: value) else { return false }; tabs.selected = i
+        case "kind": guard let i = ["claude", "opencode", "terminal", "codex"].firstIndex(of: value) else { return false }; tabs.selected = i
         case "workspace": workspace.stringValue = value
         case "name": name.stringValue = value
         case "mode": guard let i = mode.titles.firstIndex(of: value) else { return false }; mode.selected = i
-        case "manager": manager.state = value == "on" ? .on : .off
+        case "manager": (kind == 3 ? codexManager : manager).state = value == "on" ? .on : .off
+        case "codex-mode": guard let i = codexMode.titles.firstIndex(of: value) else { return false }; codexMode.selected = i
+        case "codex-worktree": codexWorktree.state = value == "on" ? .on : .off
         case "channels": channels.state = value == "on" && channelsOk == true ? .on : .off
         case "branch": branch.stringValue = value
         case "prompt": prompt.string = value

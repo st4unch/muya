@@ -20,20 +20,50 @@ enum NewAgentCommand {
     /// The only place a mode becomes a command-line flag; every way a Claude session starts calls it with the stored value.
     static func flag(for stored: String?) -> String { mode(for: stored).flag }
 
+    static let codexModes: [Mode] = [
+        Mode(value: "default", label: "Codex defaults", hint: "Use the approval and sandbox settings configured in Codex", flag: ""),
+        Mode(value: "readOnly", label: "Read only", hint: "Read files and ask before running outside the sandbox", flag: "--sandbox read-only --ask-for-approval on-request"),
+        Mode(value: "workspace", label: "Workspace write", hint: "Allow edits inside the workspace and ask before running outside it", flag: "--sandbox workspace-write --ask-for-approval on-request"),
+        Mode(value: "review", label: "Automatic review", hint: "Use Codex automatic review for approval requests", flag: "--approve-for-me"),
+        Mode(value: "bypass", label: "Bypass permissions", hint: "Run commands without approval or sandbox restrictions", flag: "--dangerously-bypass-approvals-and-sandbox"),
+    ]
+
+    static func codexMode(for stored: String?) -> Mode { codexModes.first { $0.value == stored } ?? codexModes[0] }
+
+    static func codexBase(path: String? = nil, mode: String = "default", subcommand: String? = nil) -> String {
+        let command: String
+        if let path, path.hasPrefix("/") {
+            // npm installs Codex as a Node launcher. A Finder-started terminal has a minimal PATH.
+            let directory = (path as NSString).deletingLastPathComponent
+            command = "env PATH=\(singleQuote(directory)):\"$PATH\" \(singleQuote(path))"
+        } else {
+            command = path.map(singleQuote) ?? "codex"
+        }
+        let bin = command + (subcommand.map { " " + $0 } ?? "")
+        let flag = codexMode(for: mode).flag
+        guard !flag.isEmpty else { return bin }
+        return "\(bin) \(flag)"
+    }
+
     static func singleQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
-    /// "" for Terminal (no command). kind: 0 Claude Code, 1 opencode, 2 Terminal.
+    /// "" for Terminal (no command). kind: 0 Claude Code, 1 opencode, 2 Terminal, 3 Codex.
     static let channelFlag = "--dangerously-load-development-channels server:muya-mcp" // src/lib/statusline.ts CHANNEL_FLAG
 
-    static func build(kind: Int, mode: String, agentsManager: Bool, branch: String, prompt: String, files: [String], channels: Bool = false, claudePath: String? = nil, opencodePath: String? = nil) -> String {
+    static func build(kind: Int, mode: String, agentsManager: Bool, branch: String, prompt: String, files: [String], channels: Bool = false, claudePath: String? = nil, opencodePath: String? = nil, codexPath: String? = nil, codexWorktree: Bool = false) -> String {
         let claudeCmd = claudePath.map(singleQuote) ?? "claude", opencodeCmd = opencodePath.map(singleQuote) ?? "opencode"
         if kind == 2 { return "" }
         if kind == 0 && agentsManager { return "\(claudeCmd) agents" }
+        let arg = (files.map { "@\($0)" } + [prompt.trimmingCharacters(in: .whitespacesAndNewlines)]).filter { !$0.isEmpty }.joined(separator: " ")
+        if kind == 3 {
+            if agentsManager { return codexBase(path: codexPath, subcommand: "agents") }
+            let base = codexBase(path: codexPath, mode: mode) + (codexWorktree ? " --worktree" : "")
+            return arg.isEmpty ? base : "\(base) -- \(singleQuote(arg))"
+        }
         let flag = Self.flag(for: mode)
         var base = kind == 1 ? "\(opencodeCmd) --auto" : (channels ? "\(claudeCmd) \(channelFlag) \(flag)" : "\(claudeCmd) \(flag)")
         let b = branch.trimmingCharacters(in: .whitespaces)
         if kind == 0, !b.isEmpty { base += " --worktree \(singleQuote(b))" }
-        let arg = (files.map { "@\($0)" } + [prompt.trimmingCharacters(in: .whitespacesAndNewlines)]).filter { !$0.isEmpty }.joined(separator: " ")
         if arg.isEmpty { return base }
         return kind == 1 ? "\(base) --prompt \(singleQuote(arg))" : "\(base) \(singleQuote(arg))"
     }

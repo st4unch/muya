@@ -4,6 +4,17 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.10] - 2026-12-05
+
+### Added
+
+- **Codex is now an agent option in Muya.** Launch it with its own permission and worktree settings, continue a known conversation from Sessions, use Codex in schedules and resources, and manage it through the command center. Claude settings remain separate.
+
+### Fixed
+
+- **Open files stay where you put them.** Selecting a file no longer reorders the Files list or moves its scroll position. Opening another document from Finder, or switching pages and returning, keeps the files that were already open.
+- **Existing terminals return after an update.** If Muya starts before its terminal service is ready, it now retries the empty session list and finds the running sessions without requiring an app restart.
+
 ## [5.0.9] - 2026-12-04
 
 ### Added

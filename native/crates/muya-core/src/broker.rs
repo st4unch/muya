@@ -2286,8 +2286,9 @@ fn normalize_agent(raw: Option<&str>) -> Result<String, String> {
         None => Ok("claude".to_string()),
         Some(a) if a.eq_ignore_ascii_case("claude") => Ok("claude".to_string()),
         Some(a) if a.eq_ignore_ascii_case("opencode") => Ok("opencode".to_string()),
+        Some(a) if a.eq_ignore_ascii_case("codex") => Ok("codex".to_string()),
         Some(other) => Err(format!(
-            "unknown agent '{other}' — expected \"claude\" or \"opencode\""
+            "unknown agent '{other}' — expected \"claude\", \"opencode\" or \"codex\""
         )),
     }
 }

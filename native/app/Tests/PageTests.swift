@@ -164,8 +164,9 @@ func runPageTests() {
 
     test("settings rows cover the Tauri Settings and persist") {
         let titles = SettingsSchema.rows.map(\.title)
-        for t in ["Keep running when the window is closed", "Resume Claude sessions on launch", "Auto-allow permission prompts", "Claude status in Muya's footer",
+        for t in ["Keep running when the window is closed", "Resume agent sessions on launch", "Auto-allow permission prompts", "Claude status in Muya's footer",
                   "Delete old Claude sessions after", "Auto-save files", "Log CyberArk + SSH connection steps", "Log file"] { check(titles.contains(t), "row '\(t)'") }
+        check(SettingsSchema.rows.contains { $0.id == "codexPermissionMode" && $0.section == "Codex" }, "Codex permissions have a separate setting")
         check(Set(SettingsSchema.rows.map(\.id)).count == SettingsSchema.rows.count, "unique ids")
         check(SettingsSchema.cleanupLabel(days: 60) == "60 days" && SettingsSchema.cleanupLabel(days: 365) == "1 year" && SettingsSchema.cleanupLabel(days: nil) == "30 days" && SettingsSchema.cleanupLabel(days: 45) == "45 days", "cleanup labels")
         let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("uiprefs-\(UUID().uuidString)")

@@ -154,8 +154,14 @@ public enum SplitLogic {
     public static func isSafeSessionId(_ id: String) -> Bool {
         !id.isEmpty && id.unicodeScalars.allSatisfy { ("A" ... "Z").contains($0) || ("a" ... "z").contains($0) || ("0" ... "9").contains($0) || $0 == "." || $0 == "_" || $0 == "-" }
     }
-    public static func cloneSpec(name: String, agent: String?, sessionId: String?, sessionCwd: String?, mode: String? = nil) -> SplitClone {
+    public static func cloneSpec(name: String, agent: String?, sessionId: String?, sessionCwd: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default") -> SplitClone {
         guard let agent else { return SplitClone(name: name, command: nil, forked: false) }
+        if agent == "codex" {
+            let bin = NewAgentCommand.codexBase(path: codexPath, mode: codexMode)
+            guard let id = sessionId, UUID(uuidString: id) != nil else { return SplitClone(name: name, command: bin, forked: false) }
+            let cmd = "\(NewAgentCommand.codexBase(path: codexPath, mode: codexMode, subcommand: "fork")) \(OpenAgentSession.quote(id))"
+            return SplitClone(name: "\(name) (fork)", command: cmd, forked: true)
+        }
         if agent == "claude", let id = sessionId, isSafeSessionId(id) {
             let fork = "claude --resume \(OpenAgentSession.quote(id)) --fork-session \(NewAgentCommand.flag(for: mode))"
             return SplitClone(name: "\(name) (fork)", command: sessionCwd.map { "cd \(OpenAgentSession.quote($0)) && \(fork)" } ?? fork, forked: true)
@@ -184,7 +190,9 @@ public struct OpenAgentSession: Equatable, Sendable {
         guard let d = payload.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               let n = o["name"] as? String, !n.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
         name = n; cwd = o["cwd"] as? String; initialMessage = o["initialMessage"] as? String
-        agent = (o["agent"] as? String) == "opencode" ? "opencode" : "claude"
+        let provider = (o["agent"] as? String) ?? "claude"
+        guard ["claude", "opencode", "codex"].contains(provider) else { return nil }
+        agent = provider
         splitWith = o["splitWith"] as? String; openedBy = o["openedBy"] as? String
         unattended = (o["unattended"] as? Bool) ?? true
     }
@@ -192,7 +200,12 @@ public struct OpenAgentSession: Equatable, Sendable {
     static func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
     /// The shell command of the new session. `openerName`: the opener's tab name, when known.
-    public func command(openerName: String?, mode: String? = nil) -> String {
+    public func command(openerName: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default") -> String {
+        if agent == "codex" {
+            let bin = NewAgentCommand.codexBase(path: codexPath, mode: codexMode)
+            let prompt = (initialMessage ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return prompt.isEmpty ? bin : "\(bin) -- \(Self.quote(prompt))"
+        }
         let who = openerName.map { "session \"\($0)\"" } ?? "another Claude session"
         let headless = agent == "claude" && unattended
         var base: String

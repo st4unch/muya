@@ -199,13 +199,13 @@ fn tools_list() -> Value {
             },
             {
                 "name": "open_session",
-                "description": "Open a NEW local agent session as a terminal tab in Muya (the local analog of ssh_open — no server, no credentials) and, optionally, hand it a first message right away. Use this to spin up a session to work on something in parallel, then message it — WITHOUT asking the operator first. The new session runs in Claude Code's auto permission mode (--permission-mode auto: a classifier approves safe actions), same as Muya's own \"+ New Agent\" default. `agent` picks which CLI to run: \"claude\" (default) or \"opencode\" — use opencode when the user asks for it by name, or to run a second opinion alongside a Claude session. `name` is the session name — for Claude it also becomes the CLI's own --name; opencode has no equivalent flag, so for opencode it names the Muya tab, which is what you address with send_to_session either way. Pass a short, descriptive one. `cwd` defaults to the operator's current workspace when omitted. If you pass `initial_message`, it's given to the new session as its first prompt directly on launch (reliable even before the session is fully up) — prefer this over opening the session and then immediately calling send_to_session, which may not find it yet. For follow-up messages after the session is running, use send_to_session(target: name, deliver: \"muya\") — Claude Code's own SendMessage can hold a message to another session for the operator's approval, so deliver:\"muya\" (typed straight into its terminal) is the reliable path here.",
+                "description": "Open a new local agent terminal tab in Muya. Select Claude Code, Codex or opencode with agent, or select a plain shell with kind. The name identifies the Muya tab. Use cwd to set the workspace and initial_message to hand the agent its first prompt. Codex uses its own approval and sandbox settings. Only Claude supports Muya’s unattended system-prompt options.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "name": { "type": "string", "description": "Name for the new session (used later with send_to_session; also the CLI --name for claude)." },
-                        "kind": { "type": "string", "enum": ["claude", "shell"], "description": "What to open. \"claude\" (default): a Claude/opencode session (see `agent`). \"shell\": a plain terminal tab with NO agent in it — address it by name with send_to_session(deliver:\"keys\") (end a command with \"\\n\" to run it) and read its output with read_session. With \"shell\", `initial_message` is typed as the first command, and `agent`, `split`, `unattended` do not apply." },
-                        "agent": { "type": "string", "enum": ["claude", "opencode"], "description": "Which agent CLI to launch. Defaults to claude." },
+                        "kind": { "type": "string", "enum": ["claude", "shell"], "description": "What to open. \"claude\" (default) starts the chosen agent CLI. \"shell\" starts a plain terminal and interprets initial_message as a shell command." },
+                        "agent": { "type": "string", "enum": ["claude", "opencode", "codex"], "description": "Which agent CLI to launch. Defaults to claude." },
                         "cwd": { "type": "string", "description": "Working directory for the new session. Defaults to the operator's current workspace." },
                         "initial_message": { "type": "string", "description": "Optional first message/prompt to give the new session immediately on launch." },
                         "split": { "type": "boolean", "description": "Open the new session as a split pane next to YOUR OWN terminal (same split group, side by side) instead of a separate tab. Falls back to a normal tab if your terminal can't be found or its split group is full (8 panes)." },
@@ -616,12 +616,13 @@ fn tools_list() -> Value {
             },
             {
                 "name": "schedule_create",
-                "description": "Create a scheduled Claude prompt in Muya. It runs headless in `folder` on the given timing while Muya is open. Only create one when the user asked for it: with bypass on the prompt runs any command without asking, unattended, until it is turned off. You may set bypass true or false; model and effort choose the Claude model and effort level.",
+                "description": "Create a scheduled prompt for Claude Code or Codex. Only create a schedule when the user asks for it. The prompt runs in folder with the chosen model and effort. Enabling bypass removes approval checks.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "name": { "type": "string", "description": "Short name shown on the card." },
-                        "prompt": { "type": "string", "description": "The Claude prompt to run (claude -p)." },
+                        "prompt": { "type": "string", "description": "The prompt for the selected agent." },
+                        "provider": { "type": "string", "enum": ["claude", "codex"], "description": "Agent for the headless run. Defaults to claude." },
                         "folder": { "type": "string", "description": "Absolute path of an existing folder to run in." },
                         "schedule": {
                     "type": "object",
@@ -655,7 +656,8 @@ fn tools_list() -> Value {
                     "properties": {
                         "schedule_ref": { "type": "string", "description": "The schedule's id or its exact name (case-insensitive), from schedules_list." },
                         "name": { "type": "string", "description": "Short name shown on the card." },
-                        "prompt": { "type": "string", "description": "The Claude prompt to run (claude -p)." },
+                        "prompt": { "type": "string", "description": "The prompt for the selected agent." },
+                        "provider": { "type": "string", "enum": ["claude", "codex"], "description": "Agent for the headless run. Defaults to claude." },
                         "folder": { "type": "string", "description": "Absolute path of an existing folder to run in." },
                         "schedule": {
                     "type": "object",
@@ -2000,6 +2002,7 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
                 for k in [
                     "name",
                     "prompt",
+                    "provider",
                     "folder",
                     "schedule",
                     "enabled",

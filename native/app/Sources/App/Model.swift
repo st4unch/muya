@@ -15,6 +15,8 @@ struct ScreenSummary: Equatable {
     var working: Bool { busy || activity != nil || subagents > 0 }
     var mode = "default"
     var modeDetected = false
+    var agentKind: String?
+    var agentSessionId: String?
     var permission = false
     /// The key that answers "Allow" and an id of what is being asked (tool + target), from the daemon's screen state.
     var approveKey: String?
@@ -36,6 +38,8 @@ struct ScreenSummary: Equatable {
         subagents = (obj["subagents"] as? Int) ?? 0
         mode = (obj["mode"] as? String) ?? "default"
         modeDetected = (obj["modeDetected"] as? Bool) ?? false
+        agentKind = obj["agentKind"] as? String
+        agentSessionId = obj["agentSessionId"] as? String
         permission = obj["permission"] != nil
         if let p = obj["permission"] as? [String: Any] {
             promptKey = "\((p["tool"] as? String) ?? "")|\((p["target"] as? String) ?? "")|\((p["question"] as? String) ?? "")"
@@ -75,12 +79,17 @@ final class SessionModel {
         self.id = id; self.pid = pid; self.name = name; self.cwd = cwd; self.replica = replica
     }
 
+    var agentKind: String? {
+        screen?.agentKind ?? kind ?? (screen?.modeDetected == true ? "claude" : nil)
+    }
+
     /// State label + colour token for the sidebar row.
     var state: (text: String, color: NSColor) {
         if let code = exited { return ("Exited (\(code))", Token.stateExited) }
-        guard let s = screen else { return ("Shell", Token.stateIdle) }
+        guard let s = screen else { return (agentKind == "codex" ? "Codex" : "Shell", Token.stateIdle) }
         if s.permission { return ("Needs permission", Token.statePermission) }
         if s.working { return ("Working" + (s.activity.map { " · \($0)" } ?? (s.subagents > 0 ? " · \(s.subagents) subagent\(s.subagents == 1 ? "" : "s") running" : "")), Token.stateBusy) }
+        if agentKind == "codex" { return ("Codex", Token.stateIdle) }
         if s.modeDetected { return ("Claude · \(s.mode)", Token.stateClaude) }
         return ("Shell", Token.stateIdle)
     }
@@ -100,7 +109,8 @@ extension SessionModel {
     /// The kind icon and its colour: Claude / opencode / terminal, and a robot for a terminal an agent opened (open_session).
     var kindIconChoice: (icon: ThemeIcon, color: NSColor) {
         if openedBy != nil { return (.agentOpened, Theme.dynamic(.agentClaude)) }
-        let isClaude = screen?.modeDetected == true || kind == "claude"
+        if agentKind == "codex" { return (.codexKind, Theme.dynamic(.accent)) }
+        let isClaude = agentKind == "claude"
         return (kind == "opencode" ? .opencodeKind : isClaude ? .claudeKind : .terminalKind, Theme.dynamic(kind == "opencode" ? .agentOpencode : isClaude ? .agentClaude : .accent))
     }
     var openedByTooltip: String? { SessionOrigin.tooltip(openedBy: openedBy) }
@@ -219,6 +229,11 @@ final class Store: @unchecked Sendable {
             connected = true
             delegate?.store(self, connectionChanged: true, message: "")
             delegate?.storeDidChangeSessions(self)
+            // An EMPTY list right after connecting is usually a daemon that is still finding its
+            // terminals again (an update restarts muyad; it adopts ptyd's sessions as it comes up).
+            // The socket is healthy by then, so nothing would ever ask a second time and the window
+            // stayed empty until the operator quit and reopened Muya (reported after 5.0.9).
+            if list.isEmpty { settleAfterEmptyList() }
             if sessionsShownAt == nil { sessionsShownAt = Date() }
             readKeepRunning()
             select(sessions.first(where: { $0.exited == nil }) ?? sessions.first)
@@ -242,6 +257,19 @@ final class Store: @unchecked Sendable {
         publishSnapshot()
         delegate?.storeDidChangeSessions(self)
         select(nil)
+    }
+
+    /// Connected, but the daemon had nothing yet: ask again a few times while it settles. Each try is the
+    /// same harmless re-sync the Mac does after waking, and they stop as soon as something shows up.
+    private func settleAfterEmptyList() {
+        settleTimer?.invalidate()
+        let until = Date().addingTimeInterval(60)
+        let t = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] tm in
+            guard let self, self.connected, self.sessions.isEmpty, Date() < until else { tm.invalidate(); return }
+            self.resyncAfterWake()
+        }
+        t.tolerance = 0.5
+        settleTimer = t
     }
 
     /// After the Mac woke from sleep: ask muyad for its session list again. Sessions the daemon still has stay;
@@ -285,6 +313,8 @@ final class Store: @unchecked Sendable {
             DispatchQueue.main.async { self?.keepRunningInBackground = on }
         }
     }
+
+    private var settleTimer: Timer?
 
     func scheduleReconnect() {
         reconnectTimer?.invalidate()
@@ -389,6 +419,7 @@ final class Store: @unchecked Sendable {
                 if let old = s.screen, old.permission, sum.permission, old.promptKey == sum.promptKey {
                     self.autoAllow.renew("\(id)|\(sum.promptKey)", now: Date())
                 }
+                if s.screen?.agentKind == "codex", sum.agentKind == nil, s.kind == "codex" { s.kind = nil }
                 s.screen = sum
                 self.delegate?.store(self, didUpdate: s)
                 self.evaluateAutoAllow()
@@ -608,10 +639,10 @@ final class Store: @unchecked Sendable {
     private var wantFocus: UInt64?
 
     /// Opens a shell in `cwd` and types `command` into it (resume a Claude session).
-    func openShell(cwd: String, name: String, typing command: String) {
+    func openShell(cwd: String, name: String, typing command: String, agent: String? = nil) {
         if !mockMode, ExitDiag.isClaudeCommand(command), launchClaude(cwd: cwd, name: name, command: command) != nil { return }
-        spawn(cwd: cwd, name: name)
-        guard let s = selected, let conn = connection else { return }
+        guard let s = spawn(cwd: cwd, name: name), let conn = connection else { return }
+        if let agent { s.kind = agent; delegate?.store(self, didUpdate: s) }
         conn.send(.paste(id: s.id, text: command))
         conn.send(.key(id: s.id, key: "enter", mods: 0, text: nil))
     }

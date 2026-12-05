@@ -84,12 +84,22 @@ pub struct TargetSession {
     pub cwd: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    #[default]
+    Claude,
+    Codex,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
     pub id: String,
     pub name: String,
     pub prompt: String,
+    #[serde(default)]
+    pub provider: Provider,
     pub folder: String,
     pub schedule: Schedule,
     pub enabled: bool,
@@ -175,6 +185,8 @@ pub struct JobInput {
     pub id: Option<String>,
     pub name: String,
     pub prompt: String,
+    #[serde(default)]
+    pub provider: Provider,
     pub folder: String,
     pub schedule: Schedule,
     pub enabled: bool,
@@ -359,6 +371,46 @@ pub fn claude_args(prompt: &str, bypass: bool, chrome: bool, model: &str, effort
     a.push("--".into());
     a.push(prompt.into());
     a
+}
+
+fn codex_args(job: &Job) -> Vec<String> {
+    let mut args = vec!["--ask-for-approval".into(), "never".into(), "exec".into(), "--json".into(), "--skip-git-repo-check".into()];
+    if job.bypass {
+        args.push("--dangerously-bypass-approvals-and-sandbox".into());
+    } else {
+        args.extend(["--sandbox".into(), "workspace-write".into()]);
+    }
+    if !job.model.is_empty() {
+        args.extend(["--model".into(), job.model.clone()]);
+    }
+    if !job.effort.is_empty() {
+        args.extend(["-c".into(), format!("model_reasoning_effort=\"{}\"", job.effort)]);
+    }
+    args.extend(["--".into(), job.prompt.clone()]);
+    args
+}
+
+fn classify_codex(exit_code: Option<i32>, stdout: &str, stderr: &str) -> (RunStatus, Option<f64>, String) {
+    let mut messages = Vec::new();
+    let mut completed = false;
+    for event in stdout.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()) {
+        let message = match event["type"].as_str() {
+            Some("turn.completed") => { completed = true; None }
+            Some("item.completed") if event["item"]["type"] == "agent_message" => event["item"]["text"].as_str(),
+            Some("turn.failed") => event["error"]["message"].as_str(),
+            Some("error") => event["message"].as_str(),
+            _ => None,
+        };
+        messages.extend(message.map(str::to_owned));
+    }
+    let ok = exit_code == Some(0) && completed;
+    if !ok && !stderr.trim().is_empty() {
+        messages.push(stderr.trim().to_owned());
+    }
+    if !ok && messages.is_empty() {
+        messages.push("Codex did not complete the scheduled turn.".into());
+    }
+    (if ok { RunStatus::Success } else { RunStatus::Failed }, None, truncate(messages.join("\n\n")))
 }
 
 /// Status, cost and readable text of a finished `claude -p --output-format json`.
@@ -1349,19 +1401,26 @@ impl ScheduleState {
                 .await
                 .map(|e| e.clone())
                 .unwrap_or_default();
-            let bin = crate::agents::claude_bin().to_string();
-            let args = claude_args(&job.prompt, job.bypass, job.chrome, &job.model, &job.effort);
+            type Classify = fn(Option<i32>, &str, &str) -> (RunStatus, Option<f64>, String);
+            let (bin, args, classify_run): (_, _, Classify) = match job.provider {
+                Provider::Claude => (
+                    crate::agents::claude_bin(),
+                    claude_args(&job.prompt, job.bypass, job.chrome, &job.model, &job.effort),
+                    classify,
+                ),
+                Provider::Codex => (crate::codex::usable().unwrap_or("codex"), codex_args(&job), classify_codex),
+            };
             let timeout = std::time::Duration::from_secs(u64::from(job.timeout_min) * 60);
             let cloexec = state.inner.lock().map(|g| g.role == Role::Daemon).unwrap_or(false);
             let ran = if cloexec {
-                spawn_run_cloexec(&bin, &args, &job.folder, &env, timeout).await
+                spawn_run_cloexec(bin, &args, &job.folder, &env, timeout).await
             } else {
-                spawn_run(&bin, &args, &job.folder, &env, timeout).await
+                spawn_run(bin, &args, &job.folder, &env, timeout).await
             };
             let (status, exit_code, cost, output) =
                 match ran {
                     Ok(s) if s.timed_out => {
-                        let (_, cost, text) = classify(s.exit_code, &s.stdout, &s.stderr);
+                        let (_, cost, text) = classify_run(s.exit_code, &s.stdout, &s.stderr);
                         (
                             RunStatus::Timeout,
                             None,
@@ -1372,7 +1431,7 @@ impl ScheduleState {
                         )
                     }
                     Ok(s) => {
-                        let (st, cost, text) = classify(s.exit_code, &s.stdout, &s.stderr);
+                        let (st, cost, text) = classify_run(s.exit_code, &s.stdout, &s.stderr);
                         (st, s.exit_code, cost, text)
                     }
                     Err(e) => (RunStatus::Failed, None, None, e),
@@ -1600,6 +1659,7 @@ pub fn upsert(inner: &mut Inner, input: JobInput) -> Result<Job, String> {
                 .ok_or("Schedule not found.")?;
             j.name = input.name.trim().into();
             j.prompt = input.prompt;
+            j.provider = input.provider;
             j.folder = folder;
             j.schedule = input.schedule;
             j.enabled = input.enabled;
@@ -1619,6 +1679,7 @@ pub fn upsert(inner: &mut Inner, input: JobInput) -> Result<Job, String> {
                 id,
                 name: input.name.trim().into(),
                 prompt: input.prompt,
+                provider: input.provider,
                 folder,
                 schedule: input.schedule,
                 enabled: input.enabled,
@@ -1736,7 +1797,7 @@ pub fn input_from_agent(base: Option<&Job>, patch: &serde_json::Value, agent: bo
         Some(j) => serde_json::json!({
             "id": j.id, "name": j.name, "prompt": j.prompt, "folder": j.folder, "schedule": j.schedule,
             "enabled": j.enabled, "timeoutMin": j.timeout_min, "bypass": j.bypass, "chrome": j.chrome,
-            "target": j.target, "agent": j.agent, "model": j.model, "effort": j.effort,
+            "target": j.target, "agent": j.agent, "model": j.model, "effort": j.effort, "provider": j.provider,
         }),
         None => serde_json::json!({ "enabled": true, "timeoutMin": 30, "bypass": false, "chrome": true }),
     };
@@ -1746,6 +1807,7 @@ pub fn input_from_agent(base: Option<&Job>, patch: &serde_json::Value, agent: bo
     for k in [
         "name",
         "prompt",
+        "provider",
         "folder",
         "schedule",
         "enabled",
@@ -1758,6 +1820,11 @@ pub fn input_from_agent(base: Option<&Job>, patch: &serde_json::Value, agent: bo
     ] {
         if let Some(x) = obj.get(k).filter(|x| !x.is_null()) {
             v[k] = x.clone();
+        }
+    }
+    if let Some(base) = base {
+        if obj.get("bypass").is_none() && v["provider"] != serde_json::json!(base.provider) {
+            v["bypass"] = serde_json::json!(false);
         }
     }
     for k in ["name", "prompt", "folder", "schedule"] {
@@ -1972,7 +2039,7 @@ mod daemon_tests {
         off["bypass"] = serde_json::json!(false);
         assert!(!input_from_agent(None, &off, true).unwrap().bypass);
         // editing the prompt keeps the bypass the job has
-        let job = Job { id: "i".into(), name: "n".into(), prompt: "p".into(), folder: "/".into(), schedule: on.schedule.clone(), enabled: true, timeout_min: 30, bypass: true, agent: false, model: String::new(), effort: String::new(), chrome: true, target: None, created: 0, updated: 0 };
+        let job = Job { id: "i".into(), name: "n".into(), prompt: "p".into(), folder: "/".into(), schedule: on.schedule.clone(), enabled: true, timeout_min: 30, bypass: true, agent: false, provider: Provider::Claude, model: String::new(), effort: String::new(), chrome: true, target: None, created: 0, updated: 0 };
         assert!(input_from_agent(Some(&job), &serde_json::json!({"prompt": "other"}), true).unwrap().bypass);
         assert!(claude_args("x", true, false, "", "").contains(&"--dangerously-skip-permissions".to_string()));
         let a = claude_args("x", false, false, "", "");
@@ -2013,6 +2080,7 @@ mod daemon_tests {
             timeout_min: 1,
             bypass: true,
             agent: false,
+            provider: Provider::Claude,
             model: String::new(),
             effort: String::new(),
             chrome: false,
@@ -2054,6 +2122,7 @@ mod daemon_tests {
             timeout_min: 1,
             bypass: true,
             agent: false,
+            provider: Provider::Claude,
             model: String::new(),
             effort: String::new(),
             chrome: false,
@@ -2273,6 +2342,7 @@ mod daemon_tests {
             timeout_min: 30,
             bypass: false,
             agent: false,
+            provider: Provider::Claude,
             model: String::new(),
             effort: String::new(),
             chrome: false,

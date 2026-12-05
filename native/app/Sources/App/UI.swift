@@ -386,10 +386,13 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         files.onOpen = { [weak self] url, kind in self?.openViewer(url, kind) }
         files.onTerminalHere = { [weak self] dir in
             guard let self else { return }
-            self.closeViewer()
+            self.hideViewer()
             self.store.spawn(cwd: dir)
         }
-        viewer.onClose = { [weak self] in self?.closeViewer() }
+        viewer.onClose = { [weak self] in
+            guard let self, let path = self.viewerPath else { return }
+            self.closeFile(path)
+        }
         SettingsController.applyAppearance(store.prefs.string("appearance"))
         queuePage.cwdProvider = { [weak self] in self?.store.selected?.cwd }
         queuePage.pathsProvider = { [weak self] in self?.store.sessions.map(\.cwd) ?? [] }
@@ -442,19 +445,35 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     var openFilePaths: [String] = [] { didSet { onOpenFilesChanged?(openFilePaths); sidebar?.openFiles.paths = openFilePaths } }
     private(set) var viewerPath: String?
 
-    func openViewer(_ url: URL, _ kind: FileKind) {
-        openFilePaths.removeAll { $0 == url.path }; openFilePaths.append(url.path); viewerPath = url.path; sidebar?.openFiles.current = url.path
-        viewer.show(url, kind: kind)
+    func openViewer(_ url: URL, _ kind: FileKind, revealInList: Bool = true) {
+        let path = url.path
+        if !openFilePaths.contains(path) { openFilePaths.append(path) }
+        if viewerPath != path || viewer.isHidden { viewer.show(url, kind: kind) }
+        viewerPath = path
+        sidebar?.openFiles.current = path
         viewer.isHidden = false
-        refreshFrame()   // the Files screen's "No file open" must step aside for the file
+        refreshFrame()
+        if revealInList {
+            sidebar?.layoutSubtreeIfNeeded()
+            sidebar?.openFiles.revealCurrent()
+        }
+    }
+
+    func hideViewer() {
+        guard !viewer.isHidden else { return }
+        viewer.isHidden = true
+        refreshFrame()
+        window.makeFirstResponder(terminal)
     }
 
     func closeViewer() {
-        guard !viewer.isHidden else { return }
-        if let p = viewerPath { openFilePaths.removeAll { $0 == p }; viewerPath = nil; sidebar?.openFiles.current = nil; viewer.discardSession(p) }
-        viewer.isHidden = true
-        refreshFrame()   // ... and come back when the last file is closed
-        window.makeFirstResponder(terminal)
+        if let path = viewerPath {
+            openFilePaths.removeAll { $0 == path }
+            viewerPath = nil
+            sidebar?.openFiles.current = nil
+            viewer.discardSession(path)
+        }
+        hideViewer()
     }
 
     /// Closes one open file the way every entry point should (⌘W, the list's ×, Reopen): a dirty document asks first.
@@ -472,6 +491,10 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func showAfterTakeover() {
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(terminal)
+        // The copy an update started connects while the old one is still alive and the daemon is being
+        // replaced under it, so what it listed then may be stale or empty. Ask once more now that it is
+        // the visible Muya: the re-sync keeps the sessions it has and adopts the ones it missed.
+        store.resyncAfterWake()
     }
 
     /// Brings Muya back from the menu bar or the Dock after the close button hid the window.
@@ -536,10 +559,22 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         settings.beta.reload()   // an update the background check already found: the footer shows it right away
         let plan = ResumeLogic.plan(saved: resume.saved, enabled: store.prefs.bool("resumeOnLaunch"), liveTerminals: store.sessions.filter { $0.exited == nil }.count,
                                     existingFolders: { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0, isDirectory: &d) && d.boolValue })
+        let codexPlan = ResumeLogic.plan(saved: resume.savedCodex.filter { UUID(uuidString: $0.sessionId) != nil }, enabled: store.prefs.bool("resumeOnLaunch"), liveTerminals: store.sessions.filter { $0.exited == nil }.count,
+                                         existingFolders: { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0, isDirectory: &d) && d.boolValue })
         for e in plan {
             guard let cmd = SessionsLogic.resumeCommand(e.sessionId, mode: store.permissionMode) else { continue }
             store.openShell(cwd: e.cwd, name: "↻ \(e.name.isEmpty ? String(e.sessionId.prefix(8)) : e.name)", typing: cmd)
             resumedAtLaunch.append(e.name)
+        }
+        if !codexPlan.isEmpty {
+            store.call("agents.codex_bin") { [weak self] result in
+                guard let self, case let .success(value) = result, let bin = value as? String else { return }
+                let base = NewAgentCommand.codexBase(path: bin, mode: self.store.prefs.string("codexPermissionMode"), subcommand: "resume")
+                for e in codexPlan {
+                    self.store.openShell(cwd: e.cwd, name: "↻ \(e.name)", typing: "\(base) \(NewAgentCommand.singleQuote(e.sessionId))", agent: "codex")
+                    self.resumedAtLaunch.append(e.name)
+                }
+            }
         }
     }
 
@@ -562,7 +597,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     @objc func returnToClassic() { settings.show(); settings.beta.confirmSwitchBack() }
     @objc func saveFile() { if !viewer.isHidden, let p = viewerPath { viewer.sessions[p]?.save() } }
     @objc func goToLine() { if !viewer.isHidden, let p = viewerPath { viewer.sessions[p]?.goToLineSheet() } }
-    @objc func showControl() { filesMode = false; showPage(nil) }
+    @objc func showControl() { filesMode = false; hideViewer(); showPage(nil) }
     @objc func togglePalette() { if palette.isOpen { palette.dismiss() } else { palette.open() } }
 
     /// Shows one page over the terminal area, or none (back to the terminals).
@@ -574,7 +609,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         currentPage?.didHide()
         currentPage = page
         if let page {
-            closeViewer()
+            hideViewer()
             page.isHidden = false
             page.didShow()
         } else {
@@ -892,7 +927,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         t.terminal.onOpenFile = { [weak self] url in self?.openViewer(url, FileKind.detect(url)) }
         t.terminal.onTerminalHere = { [weak self] dir in
             guard let self else { return }
-            self.closeViewer()
+            self.hideViewer()
             self.store.spawn(cwd: dir)
         }
         t.terminal.onFocusRequest = { [weak self] view in
@@ -1000,7 +1035,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         syncSelection()
         refreshTiles()
         refreshFileRoots(); inspector.cwd = session?.cwd
-        closeViewer()
+        if !filesMode { hideViewer() }
     }
 
     func store(_ store: Store, connectionChanged connected: Bool, message: String) {

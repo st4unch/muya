@@ -80,6 +80,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private let service: ResourcesService
     /// Opens a terminal running `command` (Create with Claude).
     var openTerminal: (String, String) -> Void = { _, _ in }
+    var openCodex: (String, String) -> Void = { _, _ in }
     /// Settings > Default permission mode (the stored value).
     var permissionMode: () -> String = { "" }
     /// Asks the user (a sheet or alert text); tests and verify scripts replace it.
@@ -107,7 +108,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
 
     private let search = NSSearchField()
     private let refresh = ThemedButton("Refresh", style: .ghost)
-    private let create = ThemedButton("Create with Claude", style: .primary)
+    private let create = ThemedButton("Create with agent", style: .primary)
     private let tabs = ThemedSegmented(options: ResourceTab.allCases.map(\.title))
     private let kinds = ThemedSegmented(options: ["Skills", "MCPs"])
     private let listStack = NSStackView()
@@ -129,7 +130,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         search.placeholderString = "Search…"; search.setSpokenLabel("Search resources"); search.delegate = self
         search.widthAnchor.constraint(equalToConstant: 190).isActive = true
         refresh.onClick = { [weak self] in self?.reload() }; refresh.setAccessibilityLabel("Refresh resources")
-        create.onClick = { [weak self] in self?.showCreate() }; create.setAccessibilityLabel("Create with Claude")
+        create.onClick = { [weak self] in self?.showCreate() }; create.setAccessibilityLabel("Create with agent")
         for v in [search, refresh, create] as [NSView] { accessory.addArrangedSubview(v) }
         tabs.onChange = { [weak self] i in self?.select(tab: ResourceTab(rawValue: i) ?? .skills) }
         kinds.onChange = { [weak self] i in self?.marketKind = i; self?.selectedKey = nil; self?.scheduleMarket(immediately: true); self?.render() }
@@ -223,9 +224,9 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         }
     }
 
-    func installPlugin() {
+    func installPlugin(agent: String = "claude") {
         pluginInstalling = true; pluginResult = nil; render()
-        service.installMuyaPlugin { [weak self] r in
+        service.installMuyaPlugin(agent: agent) { [weak self] r in
             guard let self else { return }
             self.pluginInstalling = false
             switch r { case let .success(m): self.pluginResult = (true, m); case let .failure(e): self.pluginResult = (false, e.message) }
@@ -233,26 +234,26 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         }
     }
 
-    func install(skill s: MarketSkill) {
+    func install(skill s: MarketSkill, agent: String = "claude") {
         guard !s.githubUrl.isEmpty else { return }
         installing = s.name; render()
-        service.installSkill(s) { [weak self] r in
+        service.installSkill(s, agent: agent) { [weak self] r in
             guard let self else { return }
             self.installing = nil
             switch r {
-            case .success: self.report("✓ \(s.name) Install to ~/.claude/skills/ndi."); self.reload()
+            case .success: self.report("✓ Installed \(s.name) for \(agent == "codex" ? "Codex" : "Claude Code")."); self.reload()
             case let .failure(e): self.report("Error: \(e.message)"); self.render()
             }
         }
     }
 
-    func install(mcp m: MarketMcp) {
+    func install(mcp m: MarketMcp, agent: String = "claude") {
         installing = m.name; render()
-        service.installMcp(m) { [weak self] r in
+        service.installMcp(m, agent: agent) { [weak self] r in
             guard let self else { return }
             self.installing = nil
             switch r {
-            case .success: self.report("✓ \(m.name) Add to ~/.claude/.mcp.jsonndi."); self.reload()
+            case .success: self.report("✓ Installed \(m.name) for \(agent == "codex" ? "Codex" : "Claude Code")."); self.reload()
             case let .failure(e): self.report("Error: \(e.message)"); self.render()
             }
         }
@@ -321,7 +322,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         case .hooks: if f.hooks.isEmpty { add(note("No results")) }; for h in f.hooks { addRow(key: h.path, ResourceRow(icon: "ϟ", iconColor: .systemYellow, title: h.name, lines: [])) }
         case .mcps:
             if f.mcps.isEmpty { add(note("No results")) }
-            for m in f.mcps { addRow(key: "\(m.agent):\(m.name)", ResourceRow(icon: "⏚", iconColor: .systemTeal, title: m.agent == "opencode" ? "\(m.name)  · opencode" : m.name, lines: [(m.description, false), (m.command, true)])) }
+            for m in f.mcps { addRow(key: "\(m.agent):\(m.name)", ResourceRow(icon: "⏚", iconColor: .systemTeal, title: m.agent == "claude" ? m.name : "\(m.name)  · \(m.agent == "codex" ? "Codex" : m.agent)", lines: [(m.description, false), (m.command, true)])) }
         case .marketplace: break
         }
     }
@@ -357,7 +358,10 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         let body = NSTextField(wrappingLabelWithString: "Muya's own agent skill — teaches Claude how to use Muya's SSH/session tools."); body.font = .systemFont(ofSize: 11); body.textColor = Theme.dynamic(.textMuted)
         let b = ThemedButton(pluginInstalling ? "Loading…" : "Install", style: .ghost); b.onClick = { [weak self] in self?.installPlugin() }; b.isEnabled = !pluginInstalling
         b.setAccessibilityLabel("Install the Muya plugin")
-        var views: [NSView] = [title, body, b]
+        let codex = ThemedButton("Install in Codex", style: .ghost)
+        codex.onClick = { [weak self] in self?.installPlugin(agent: "codex") }
+        codex.isEnabled = !pluginInstalling
+        var views: [NSView] = [title, body, Kit.hstack([b, codex], spacing: 8)]
         if let r = pluginResult {
             let l = NSTextField(wrappingLabelWithString: (r.ok ? "✓ " : "✗ ") + r.message); l.font = .systemFont(ofSize: 11); l.textColor = Theme.dynamic(r.ok ? .successText : .dangerText); views.append(l)
         }
@@ -448,6 +452,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
             v.append(box("GitHub", s.githubUrl)); v.append(link)
         }
         v.append(wideButton(installing == s.name ? "Loading…" : ResourcesLogic.skillInstallLabel, enabled: installing != s.name && !s.githubUrl.isEmpty) { [weak self] in self?.install(skill: s) })
+        v.append(wideButton("Install in Codex", enabled: installing != s.name && !s.githubUrl.isEmpty, primary: false) { [weak self] in self?.install(skill: s, agent: "codex") })
         return panel(v)
     }
 
@@ -457,6 +462,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         if !m.command.isEmpty { v.append(box("Command", m.command + (m.args.isEmpty ? "" : "\n" + m.args.joined(separator: " ")))) }
         if !m.command.isEmpty {
             v.append(wideButton(installing == m.name ? "Ekleniyor…" : ResourcesLogic.mcpInstallLabel, enabled: installing != m.name) { [weak self] in self?.install(mcp: m) })
+            v.append(wideButton("Install in Codex", enabled: installing != m.name, primary: false) { [weak self] in self?.install(mcp: m, agent: "codex") })
         } else if ResourcesLogic.isHttps(m.source) {
             v.append(wideButton("Open on Glama.ai", enabled: true, primary: false) { if let u = URL(string: m.source), ResourcesLogic.isHttps(m.source) { NSWorkspace.shared.open(u) } })
         }
@@ -491,21 +497,26 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private var createSheet: NSWindow?
 
     /// What the sheet's Create button does: Claude Code opens in a new terminal with the wrapped request.
-    func createWith(kind: String, request: String) {
+    func createWith(kind: String, request: String, agent: String = "claude") {
+        if agent == "codex" {
+            openCodex("Create \(kind)", ResourcesLogic.createPrompt(kind: kind, request: request, agent: agent))
+            return
+        }
         openTerminal("Create \(kind)", ResourcesLogic.createCommand(prompt: ResourcesLogic.createPrompt(kind: kind, request: request), mode: permissionMode()))
     }
 
     func showCreate() {
         guard let win = window, createSheet == nil else { return }
+        let agent = ThemedSegmented(options: ["Claude Code", "Codex"]); agent.setAccessibilityLabel("Agent")
         let kind = ThemedSegmented(options: ["Skill", "Agent", "Hook", "MCP"]); kind.setAccessibilityLabel("What to create")
-        let text = DialogTextView(); text.isRichText = false; text.font = .systemFont(ofSize: 13); text.setAccessibilityLabel("What should Claude create?")
+        let text = DialogTextView(); text.isRichText = false; text.font = .systemFont(ofSize: 13); text.setAccessibilityLabel("What should the agent create?")
         let sc = NSScrollView(); sc.documentView = text; sc.hasVerticalScroller = true; sc.borderType = .lineBorder
         sc.heightAnchor.constraint(equalToConstant: 96).isActive = true
-        let hint = Kit.helper("Describe it in a sentence or two; Claude Code opens in a new terminal and writes the files under ~/.claude.")
+        let hint = Kit.helper("Describe what to create. The selected agent opens in a new terminal.")
         let go = ThemedButton("Create", style: .primary), cancel = ThemedButton("Cancel", style: .ghost)
-        let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 250), styleMask: [.titled], backing: .buffered, defer: false)
-        sheet.title = "Create with Claude"
-        let stack = Kit.vstack([Kit.label("Create with Claude", size: 15, bold: true), kind, sc, hint, Kit.hstack([NSView(), cancel, go])], spacing: 12, alignment: .leading)
+        let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 282), styleMask: [.titled], backing: .buffered, defer: false)
+        sheet.title = "Create with agent"
+        let stack = Kit.vstack([Kit.label("Create with agent", size: 15, bold: true), agent, kind, sc, hint, Kit.hstack([NSView(), cancel, go])], spacing: 12, alignment: .leading)
         stack.translatesAutoresizingMaskIntoConstraints = false
         sheet.contentView = NSView(); sheet.contentView!.addSubview(stack)
         NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: sheet.contentView!.leadingAnchor, constant: 20), stack.trailingAnchor.constraint(equalTo: sheet.contentView!.trailingAnchor, constant: -20), stack.topAnchor.constraint(equalTo: sheet.contentView!.topAnchor, constant: 18), stack.bottomAnchor.constraint(lessThanOrEqualTo: sheet.contentView!.bottomAnchor, constant: -16), sc.widthAnchor.constraint(equalTo: stack.widthAnchor)])
@@ -515,7 +526,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
             guard !req.isEmpty else { hint.stringValue = "Please describe what you want to create."; hint.textColor = Theme.dynamic(.dangerText); return }
             let k = ["Skill", "Agent", "Hook", "MCP"][kind.selected]
             win.endSheet(sheet); self?.createSheet = nil
-            self?.createWith(kind: k, request: req)
+            self?.createWith(kind: k, request: req, agent: agent.selected == 1 ? "codex" : "claude")
         }
         createSheet = sheet
         win.beginSheet(sheet)

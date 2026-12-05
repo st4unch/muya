@@ -70,6 +70,18 @@ final class ResumeService: @unchecked Sendable {
 
     var saved: [ResumeEntry] { ((prefs.get("lastClaudeSessions") as? [[String: Any]]) ?? []).compactMap(ResumeEntry.init(json:)) }
 
+    var savedCodex: [ResumeEntry] { ((prefs.get("lastCodexSessions") as? [[String: Any]]) ?? []).compactMap(ResumeEntry.init(json:)) }
+
+    func rememberCodex(_ sessions: [SessionModel]) {
+        guard prefs.bool("resumeOnLaunch") else { return }
+        let rows = sessions.compactMap { session -> ResumeEntry? in
+            guard session.exited == nil, session.agentKind == "codex",
+                  let id = session.screen?.agentSessionId, UUID(uuidString: id) != nil else { return nil }
+            return ResumeEntry(sessionId: id, cwd: session.cwd, name: session.name)
+        }
+        prefs.set("lastCodexSessions", rows.map(\.json))
+    }
+
     /// Called whenever the agent list was read anyway (the Sessions page), and every 5 minutes while the setting is on.
     func remember(_ rows: [AgentRow]) {
         guard prefs.bool("resumeOnLaunch") else { return }

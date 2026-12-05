@@ -404,6 +404,7 @@ pub(crate) mod tests {
                 timeout_min: 5,
                 bypass: false,
                 agent: false,
+                provider: crate::schedules::Provider::Claude,
                 model: String::new(),
                 effort: String::new(),
                 chrome: false,

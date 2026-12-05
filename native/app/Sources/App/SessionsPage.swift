@@ -37,6 +37,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     private let transcript = TranscriptPanel()
     private(set) var cleanup: CleanupSheet?
     private(set) var agentRows: [AgentRow] = []
+    private var codexRows: [AgentRow] = []
     private(set) var agentError: String?
     private var agentTimer: Timer?
     /// Called with every fresh live-session list (the resume-on-launch snapshot listens).
@@ -184,6 +185,19 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
 
     func reloadAgents() {
         if store.mockMode { agentRows = MockData.agents(home: store.home); agentError = nil; applyFilter(); return }   // dev mock mode
+        store.call("agents.codex_list") { [weak self] result in
+            guard let self, case let .success(value) = result, let rows = value as? [[String: Any]] else { return }
+            self.codexRows = rows.compactMap { row in
+                var data = row
+                data["sessionId"] = row["id"]
+                data["id"] = nil
+                data["cwd"] = row["worktree"]
+                data["kind"] = "codex"
+                data["startedAt"] = (row["createdAt"] as? String).flatMap(Int64.init)
+                return AgentRow(json: data)
+            }
+            self.applyFilter()
+        }
         agents.refresh { [weak self] r in
             guard let self else { return }
             switch r {
@@ -228,7 +242,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         let shown = SessionsLogic.filter(entries, query, matches: matches)
         let q = query
         // Content filters cannot apply to a running session's live list: `include=` hides it.
-        let liveShown = !q.include.isEmpty ? [] : agentRows.filter { a in
+        let liveShown = !q.include.isEmpty ? [] : (agentRows + codexRows).filter { a in
             (q.name.isEmpty || a.name.localizedCaseInsensitiveContains(q.name)) && (q.path.isEmpty || a.cwd.localizedCaseInsensitiveContains(q.path))
                 && (q.id.isEmpty || a.sessionId.lowercased().hasPrefix(q.id.lowercased()))
                 && (q.text.isEmpty || a.name.localizedCaseInsensitiveContains(q.text) || a.cwd.localizedCaseInsensitiveContains(q.text) || a.sessionId.lowercased().hasPrefix(q.text.lowercased()))
@@ -329,12 +343,15 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     var selectedAgent: AgentRow? { (outline.item(atRow: outline.selectedRow) as? SessionNode)?.agent }
 
     private func updateButtons() {
-        let on = selectedEntry != nil
+        let on = selectedEntry != nil || selectedAgent?.isCodex == true
         for b in [resumeButton, exportButton, viewButton] { b.isEnabled = on }
         copyButton.isEnabled = on || selectedAgent != nil
     }
 
-    @objc func viewTapped() { if let e = selectedEntry { showTranscript(e) } }
+    @objc func viewTapped() {
+        if let e = selectedEntry { showTranscript(e) }
+        else if let a = selectedAgent, a.isCodex { viewCodex(a) }
+    }
     func showTranscript(_ e: HistoryEntry) { transcript.show(e, projectsRoot: store.home + "/.claude/projects") }
     var transcriptPanel: TranscriptPanel { transcript }
 
@@ -348,8 +365,65 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         return sheet
     }
 
-    @objc func resumeTapped() { if let e = selectedEntry { resume(e) } }
-    @objc func exportTapped() { if let e = selectedEntry { export(e) } }
+    @objc func resumeTapped() {
+        if let e = selectedEntry { resume(e) }
+        else if let a = selectedAgent, a.isCodex { resumeCodex(a) }
+    }
+
+    func resumeCodex(_ row: AgentRow) {
+        guard UUID(uuidString: row.sessionId) != nil else { return }
+        let cwd = FileManager.default.fileExists(atPath: row.cwd) ? row.cwd : store.home
+        store.call("agents.codex_bin") { [weak self] result in
+            guard let self else { return }
+            guard case let .success(value) = result, let bin = value as? String else {
+                self.status.stringValue = "Codex CLI was not found."
+                return
+            }
+            let base = NewAgentCommand.codexBase(path: bin, mode: self.store.prefs.string("codexPermissionMode"), subcommand: "resume")
+            self.store.openShell(cwd: cwd, name: row.name, typing: "\(base) \(NewAgentCommand.singleQuote(row.sessionId))", agent: "codex")
+            self.onClose?()
+        }
+    }
+
+    private func readCodex(_ row: AgentRow, use: @escaping (String) -> Void) {
+        store.call("agents.codex_transcript", ["sessionId": row.sessionId]) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case let .success(value):
+                if let markdown = value as? String { use(markdown) }
+            case let .failure(error):
+                self.status.stringValue = "Could not read Codex conversation: \(describe(error))"
+            }
+        }
+    }
+
+    private func viewCodex(_ row: AgentRow) {
+        readCodex(row) { [weak self] markdown in
+            self?.transcript.show(id: row.sessionId, title: row.name, markdown: markdown)
+        }
+    }
+
+    private func exportCodex(_ row: AgentRow) {
+        let panel = NSSavePanel()
+        panel.title = "Export conversation as Markdown"
+        panel.nameFieldStringValue = SessionsLogic.exportFilename(label: row.name, id: row.sessionId)
+        panel.allowedContentTypes = [.init(filenameExtension: "md") ?? .plainText]
+        panel.beginSheetModal(for: window ?? NSApp.mainWindow ?? NSWindow()) { [weak self] response in
+            guard response == .OK, let self, let url = panel.url else { return }
+            self.readCodex(row) { [weak self] markdown in
+                do {
+                    try markdown.write(to: url, atomically: true, encoding: .utf8)
+                    self?.status.stringValue = "Exported to \(url.lastPathComponent)"
+                } catch {
+                    self?.status.stringValue = "Export failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+    @objc func exportTapped() {
+        if let e = selectedEntry { export(e) }
+        else if let a = selectedAgent, a.isCodex { exportCodex(a) }
+    }
     @objc func copyIDTapped() {
         guard let id = selectedEntry?.sessionId ?? selectedAgent?.sessionId else { return }
         NSPasteboard.general.clearContents()
@@ -447,10 +521,11 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
             card.attention = waiting
             var pills: [SessionCard.Pill] = []
             if waiting { pills.append(.init(text: "NEEDS YOU", fg: .warningText, bg: .warningBg, border: .warningBorder, dot: .warning)) }
+            if a.isCodex { pills.append(.init(text: "CODEX", fg: .accent, bg: nil)) }
             if a.isOpencode { pills.append(.init(text: "OPENCODE", fg: .successText, bg: nil, raw: StatusPillColors.opencode)) }
             pills.append(.init(text: a.status.uppercased(), fg: .textMuted, bg: nil, raw: StatusPillColors.status(a.status)))
             card.pills = pills
-            card.model = a.isOpencode ? "" : a.kind
+            card.model = a.isOpencode || a.isCodex ? "" : a.kind
             card.agentMeta = (a.cwd.abbreviatingHome(store.home), AgentsLogic.branch(of: a.cwd), AgentsLogic.duration(startedAt: a.startedAt, now: now))
             if store.mockMode, let m = MockData.sessionMeta(a.name) { card.agentMeta = (card.agentMeta!.folder, "main", m.duration); if !m.model { card.model = "" } }   // the web mock's rows
             // Today's buttons: .md always; opencode → Resume; attachable claude → Attach + Stop (red); otherwise Open.
@@ -458,7 +533,13 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
                 if let e = self?.entry(id: a.sessionId) { self?.export(e) } else { self?.status.stringValue = "No transcript for this session yet." }
             })]
             let cwd = FileManager.default.fileExists(atPath: a.cwd) ? a.cwd : store.home
-            if a.isOpencode {
+            if a.isCodex {
+                acts = [
+                    (".md", .ghost, { [weak self] in self?.exportCodex(a) }),
+                    ("View", .ghost, { [weak self] in self?.viewCodex(a) }),
+                    ("Resume", .ghost, { [weak self] in self?.resumeCodex(a) }),
+                ]
+            } else if a.isOpencode {
                 acts.append(("Resume", .ghost, { [weak self] in
                     guard let self, let cmd = AgentsLogic.opencodeResumeCommand(a.sessionId) else { return }
                     self.store.openShell(cwd: cwd, name: a.name, typing: cmd); self.onClose?()
@@ -510,6 +591,11 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         let row = outline.clickedRow
         if row >= 0, let n = outline.item(atRow: row) as? SessionNode, n.entry != nil { outline.selectRowIndexes([row], byExtendingSelection: false) }
         if let a = selectedAgent {
+            if a.isCodex {
+                for (title, action) in [("Resume", #selector(resumeTapped)), ("View", #selector(viewTapped)), ("Export .md…", #selector(exportTapped))] {
+                    menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+                }
+            }
             let i = menu.addItem(withTitle: "Copy ID", action: #selector(copyIDTapped), keyEquivalent: ""); i.target = self
             if canSchedule?(a) == true { let sc = menu.addItem(withTitle: "Schedule…", action: #selector(scheduleAgentTapped), keyEquivalent: ""); sc.target = self }
             return
@@ -585,7 +671,8 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
 
     func select(id: String) -> Bool {
         for r in 0 ..< outline.numberOfRows {
-            if let e = (outline.item(atRow: r) as? SessionNode)?.entry, e.sessionId.hasPrefix(id) {
+            let node = outline.item(atRow: r) as? SessionNode
+            if (node?.entry?.sessionId ?? node?.agent?.sessionId)?.hasPrefix(id) == true {
                 outline.selectRowIndexes([r], byExtendingSelection: false); return true
             }
         }

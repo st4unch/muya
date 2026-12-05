@@ -54,17 +54,24 @@ extension MainController {
         if currentPage != nil { showPage(nil) }
         let live = SessionModel.currentDirectory(of: src.pid)
         let cwd = [live, src.cwd].compactMap { $0 }.first { FileManager.default.fileExists(atPath: $0) } ?? store.home
-        let agent: String? = src.kind == "opencode" ? "opencode" : (src.screen?.modeDetected == true || src.kind == "claude") ? "claude" : nil
-        let begin = { [weak self] (sid: String?, scwd: String?) in
+        let agent = src.agentKind
+        let begin = { [weak self] (sid: String?, scwd: String?, codexPath: String?) in
             guard let self, self.store.sessions.contains(where: { $0 === src }) else { return }
-            let spec = SplitLogic.cloneSpec(name: src.name, agent: agent, sessionId: sid, sessionCwd: scwd.flatMap { $0 == cwd ? nil : $0 }, mode: self.store.permissionMode)
+            let spec = SplitLogic.cloneSpec(name: src.name, agent: agent, sessionId: sid, sessionCwd: scwd.flatMap { $0 == cwd ? nil : $0 }, mode: self.store.permissionMode, codexPath: codexPath, codexMode: self.store.prefs.string("codexPermissionMode"))
             self.splitModel.pendingAnchor = SplitModel.key(src)
             self.splitModel.pendingKnownIds = Set(self.store.sessions.map(\.id))
-            if let c = spec.command { self.store.openShell(cwd: cwd, name: spec.name, typing: c) } else { self.store.spawn(cwd: cwd, name: spec.name) }
+            if let c = spec.command { self.store.openShell(cwd: cwd, name: spec.name, typing: c, agent: agent == "codex" ? agent : nil) } else { self.store.spawn(cwd: cwd, name: spec.name) }
             if self.splitModel.pendingAnchor != nil { self.splitAdoptPending() }   // spawn failed or came back without a delegate call
             self.splitModel.pendingAnchor = nil
         }
-        guard agent == "claude" else { begin(nil, nil); return }
+        if agent == "codex" {
+            store.call("agents.codex_bin") { result in
+                guard case let .success(value) = result, let bin = value as? String else { return }
+                begin(src.screen?.agentSessionId, nil, bin)
+            }
+            return
+        }
+        guard agent == "claude" else { begin(nil, nil, nil); return }
         // Which conversation is running in this terminal? `claude agents` lists them with their folder; the one under this shell wins.
         agents.refresh { r in
             var sid: String?, scwd: String?
@@ -73,7 +80,7 @@ extension MainController {
                 let mine = here.first { $0.pid.map { Self.isDescendant($0, of: src.pid) } ?? false } ?? (here.count == 1 ? here[0] : nil)
                 sid = mine?.sessionId; scwd = mine?.cwd
             }
-            begin(sid, scwd)
+            begin(sid, scwd, nil)
         }
     }
 
@@ -182,7 +189,14 @@ extension MainController {
     /// that terminal is found (its folder, via `claude agents`) and its group has room; otherwise as a plain session.
     func openAgentSession(_ req: OpenAgentSession, anchor forced: SessionModel? = nil) {
         let dir = (req.cwd.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }) ?? store.selected?.cwd ?? store.home
-        func start(anchor: SessionModel?) {
+        func start(anchor: SessionModel?, codexPath: String? = nil) {
+            if req.agent == "codex", codexPath == nil {
+                store.call("agents.codex_bin") { [weak self] result in
+                    guard self != nil, case let .success(value) = result, let bin = value as? String else { return }
+                    start(anchor: anchor, codexPath: bin)
+                }
+                return
+            }
             let opener = req.openedBy.flatMap { _ in anchor?.name }
             if let a = anchor, SplitLogic.canSplit(splitModel.groups, SplitModel.key(a)) {
                 splitModel.pendingAnchor = SplitModel.key(a)
@@ -190,7 +204,7 @@ extension MainController {
             }
             showPage(nil)
             let known = Set(store.sessions.map(\.id))
-            store.openShell(cwd: dir, name: req.name, typing: req.command(openerName: opener, mode: store.permissionMode))
+            store.openShell(cwd: dir, name: req.name, typing: req.command(openerName: opener, mode: store.permissionMode, codexPath: codexPath, codexMode: store.prefs.string("codexPermissionMode")), agent: req.agent == "codex" ? "codex" : nil)
             if let s = store.sessions.last(where: { !known.contains($0.id) }) { store.markOpened(s, by: opener ?? "another session") }
             splitAdoptPending(); splitModel.pendingAnchor = nil
         }

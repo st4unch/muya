@@ -370,6 +370,7 @@ mod tests {
             id: None,
             name: "Daily report".into(),
             prompt: "summarize".into(),
+            provider: Provider::Claude,
             folder: folder.into(),
             schedule: Schedule::Daily {
                 time: "09:00".into(),
@@ -378,7 +379,11 @@ mod tests {
             enabled: true,
             timeout_min: 30,
             bypass: true,
+            agent: false,
+            model: String::new(),
+            effort: String::new(),
             chrome: true,
+            target: None,
         }
     }
 

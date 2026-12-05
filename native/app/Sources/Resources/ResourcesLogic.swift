@@ -82,7 +82,15 @@ enum ResourcesLogic {
     static let mcpInstallLabel = "Add to ~/.claude/.mcp.json"
 
     /// What the prompt typed in "Create with Claude" turns into (the wrapper text of today's modal).
-    static func createPrompt(kind: String, request: String) -> String {
+    static func createPrompt(kind: String, request: String, agent: String = "claude") -> String {
+        if agent == "codex" {
+            return """
+            Create a Codex-compatible \(kind.lowercased()) for the request below. Use Codex's documented user-scoped format and location. Preserve unrelated configuration and verify the resulting files before reporting what changed.
+
+            Request:
+            \(request)
+            """
+        }
         let wrapper: String
         switch kind {
         case "Agent": wrapper = "You are a Claude Code agent definition author. Create a new agent definition file at ~/.claude/agents/{name}.md.\n\nThe agent file must include:\n- Name and one-line description\n- An explicit list of allowed tools (Read, Write, Edit, Bash, etc.)\n- Detailed behavioral instructions and constraints\n- Example scenarios where this agent should be invoked\n\nAfter creating the file, read it back and confirm its full path."
@@ -108,7 +116,8 @@ struct SlashItem: Equatable { var name: String; var description: String; var sou
 
 enum SlashLogic {
     static func builtins(agent: String) -> [SlashItem] {
-        (agent == "opencode" ? SlashBuiltins.opencode : SlashBuiltins.claude).map { SlashItem(name: $0.0, description: $0.1, source: .builtin) }
+        let rows = agent == "codex" ? SlashBuiltins.codex : agent == "opencode" ? SlashBuiltins.opencode : SlashBuiltins.claude
+        return rows.map { SlashItem(name: $0.0, description: $0.1, source: .builtin) }
     }
 
     /// Built-ins first, then the disk items (project, user, skills). A custom command that shadows a built-in

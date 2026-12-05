@@ -93,12 +93,14 @@ echo "== 2 clicking an open file leaves the text where it stood"
 dbg "finder-open $B" >/dev/null; sleep 1.5
 dbg show-files >/dev/null; sleep 0.8   # the FILES screen, so the open-files list is on screen to be clicked
 check "two files are open now" "$(field of-state count)" "2"
+check "files are listed in their opening order" "$(field p4-state openFiles)" "alpha.py,beta.py"
 check "the open-files list is on screen" "$(field of-state hidden)" "false"
 dbg "editor-goto 400" >/dev/null; sleep 0.8
 MID=$(field editor-scrollpos y)
 [ "${MID:-0}" -gt 100 ] && ok "beta.py is scrolled down to line 400 (y=$MID)" || bad "could not scroll beta.py: y=${MID:-none}"
 dbg "of-click alpha.py name" >/dev/null; sleep 1.2
 check "alpha.py is the one in view after the click" "$(field screen-state current)" "alpha.py"
+check "selecting alpha.py leaves both cards in the same positions" "$(field p4-state openFiles)" "alpha.py,beta.py"
 dbg "of-click beta.py name" >/dev/null; sleep 1.2
 check "beta.py is back in view" "$(field screen-state current)" "beta.py"
 near "beta.py still stands where it was left" "$(field editor-scrollpos y)" "$MID" 4
@@ -124,18 +126,37 @@ for _ in 1 2 3 4; do
 done
 check "each notch back up moves the text by one notch ($STEPS)" "$UNEVEN" "0"
 
-echo "== 2c with many files open, clicking a card that is already on screen must not move the list"
+echo "== 2c switching pages and opening from Finder keeps the previously open files"
+dbg 'page sessions' >/dev/null
+check "the Sessions page is active" "$(field screens rail)" "Sessions"
+check "both files stay open behind Sessions" "$(field p4-state openFiles)" "alpha.py,beta.py"
+dbg "finder-open $A" >/dev/null
+check "Finder selects the already-open document" "$(field screen-state current)" "alpha.py"
+check "Finder reopening a file keeps the same order" "$(field p4-state openFiles)" "alpha.py,beta.py"
+dbg 'page sessions' >/dev/null
+EXTRA=$FAKE/work/finder-extra.py
+printf '%s\n' 'from_finder = True' > "$EXTRA"
+dbg "finder-open $EXTRA" >/dev/null
+check "opening a third file from Finder preserves both existing files" "$(field p4-state openFiles)" "alpha.py,beta.py,finder-extra.py"
+check "the new Finder file is selected" "$(field screen-state current)" "finder-extra.py"
+dbg "of-click finder-extra.py x" >/dev/null
+
+echo "== 2d with many files open, clicking a card that is already on screen must not move the list"
 for i in $(seq 3 12); do python3 -I -c 'import sys;open(sys.argv[1],"w").write("file %s\n" % sys.argv[2])' "$FAKE/work/f$i.py" "$i"; dbg "finder-open $FAKE/work/f$i.py" >/dev/null; done
 sleep 1.5
 dbg show-files >/dev/null; sleep 0.5
 check "twelve files are open" "$(field of-state count)" "12"
-echo "    (list scrolls=$(field of-state scrolls) — depends on the window's height, not asserted)"
-VIS=$(field of-state visible); OFF0=$(field of-state offset)
+dbg 'window 1120 640' >/dev/null
+sleep 0.5
+check "the open-files list can scroll in the smaller window" "$(field of-state scrolls)" "true"
+dbg 'of-scroll 104' >/dev/null
+VIS=$(field of-state visible); OFF0=$(field of-state offset); ORDER0=$(field p4-state openFiles)
 FIRST=$(dbg of-state | sed -n 's/.*visible=\([0-9]*\)\.\..*/\1/p')
-NAME=$(dbg of-state >/dev/null; echo "f$((FIRST + 4)).py")   # a card in the middle of what is on screen
+NAME=$(printf '%s\n' "$ORDER0" | awk -F, -v col="$((FIRST + 2))" '{print $col}')   # a fully visible card
 dbg "of-click $NAME name" >/dev/null; sleep 1.0
 near "the list did not scroll when a visible card was clicked" "$(field of-state offset)" "$OFF0" 2
 check "the clicked file is the one in view" "$(field screen-state current)" "$NAME"
+check "the clicked card keeps its position among all twelve files" "$(field p4-state openFiles)" "$ORDER0"
 check "the window still shows the FILES screen" "$(field screen-state filesMode)" "true"
 echo "    (visible=$VIS offset=$OFF0 clicked=$NAME)"
 

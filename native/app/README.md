@@ -29,3 +29,5 @@ The text viewer is an interim read-only NSTextView until the editor component de
 
 Faz 4a debug commands: `page sessions|schedules|none`, `sessions-view|-reload|-search <q>|-cancel|-select <id>|-resume <id>|-export <id> <dest>`, `sched-view|-new|-edit <name>|-set <field> <value>|-save|-editor|-cancel|-run <name>|-toggle <name> on|off|-delete <name>|-history <name>|-history-view|-history-close`, `settings-open|-get <id>|-set <id> <value>|-rows|-visible|-close`, `palette-open|-query <q>|-state|-run [id]|-close|-shortcut`, `menu-item <title>`, `press <tab|shift-tab|return|esc|down|up|space|cmd-k|cmd-comma>`, `focus`, `ax-audit [settings]`, `appearance-name`.
 The views talk to muyad through protocol minor 2 (`Rpc` / `RpcReply` / `RpcCancel`): `sessions.history|search|export`, `schedules.list|save|validate|set_enabled|delete|runs|run_now`, `prefs.get|set`, `debug_log.get|set`.
+
+Codex checks: `./verify-codex.sh` exercises launch, Sessions, resume and scheduled runs with a fixture CLI; `./verify-codex-ux.sh` also captures the New Agent sheet in dark and light appearances and checks accessibility names and text layout.

@@ -11,6 +11,14 @@ enum ResourcesPageFactory {
                 c.showPage(nil)
                 c.store.openShell(cwd: c.store.home, name: name, typing: command)
             }
+            page.openCodex = { [unowned c] name, prompt in
+                c.store.call("agents.codex_bin") { [weak c] result in
+                    guard let c, case let .success(value) = result, let bin = value as? String else { return }
+                    c.showPage(nil)
+                    let base = NewAgentCommand.codexBase(path: bin, mode: c.store.prefs.string("codexPermissionMode"))
+                    c.store.openShell(cwd: c.store.home, name: name, typing: "\(base) -- \(NewAgentCommand.singleQuote(prompt))", agent: "codex")
+                }
+            }
             page.permissionMode = { [unowned c] in c.store.permissionMode }
             page.report = { [unowned c] text in
                 // Today's page shows an alert; a sheet-less line in the log keeps the debug runs unblocked.
@@ -35,9 +43,10 @@ extension MainController {
     @objc func toggleSlash() {
         MainActor.assumeIsolated {
             if slashPopover.isOpen { slashPopover.close(); return }
-            closeViewer()
-            let agent = "claude"
-            slashPopover.open(agent: agent, loading: true)
+            hideViewer()
+            let agent = store.selected?.agentKind ?? "claude"
+            slashPopover.open(agent: agent, loading: agent != "codex")
+            guard agent != "codex" else { return }
             resourcesService.slashDisk(agent: agent, cwd: store.selected?.cwd) { [weak self] disk in
                 guard let self, self.slashPopover.isOpen else { return }
                 self.slashPopover.update(agent: agent, disk: disk)

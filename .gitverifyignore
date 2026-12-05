@@ -1,0 +1,8 @@
+# git-verify exceptions. One line per rule: <path-glob> or <path-glob>::<regex>.
+# Keep it small and explain every entry — an exception you cannot justify is a leak waiting to happen.
+
+# The native-rewrite progress log recorded, in an old commit of the private wip branch, a check that
+# quoted an absolute home path. The working copy no longer has it, the branch is never pushed, and
+# the public history is squashed from release branches — but the old commit still trips the scan on
+# every write in this checkout.
+docs/prd-native-rewrite.progress.md::/Users/[A-Za-z0-9._-]+

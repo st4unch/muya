@@ -1401,12 +1401,20 @@ fn parse_glama_mcp_json(json: &serde_json::Value) -> Vec<MarketMcp> {
 
 /// Clone a skill from GitHub into ~/.claude/skills/<name>/.
 pub fn install_skill(name: String, github_url: String) -> Result<(), String> {
+    install_skill_for(name, github_url, ".claude/skills")
+}
+
+pub fn install_codex_skill(name: String, github_url: String) -> Result<(), String> {
+    install_skill_for(name, github_url, ".agents/skills")
+}
+
+fn install_skill_for(name: String, github_url: String, directory: &str) -> Result<(), String> {
     let name = crate::validate::valid_name(&name, "name")?;
     let github_url = crate::validate::valid_git_url(&github_url)?;
     let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-    let dest = Path::new(&home).join(".claude").join("skills").join(&name);
+    let dest = Path::new(&home).join(directory).join(&name);
     if dest.exists() {
-        return Err(format!("~/.claude/skills/{name} already exists"));
+        return Err(format!("~/{directory}/{name} already exists"));
     }
     // `--` ends option parsing so the URL/dest can never be read as a git flag.
     let out = Command::new("git")
