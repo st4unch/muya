@@ -373,6 +373,10 @@ pub fn open_with(
                 shown(&tail)
             ));
         }
+        if let (true, true, Some(who)) = (was_injected, is_psmp, crate::inject::psmp_target_refusal(&tail)) {
+            let _ = kill_child(child);
+            return fail("target refused", crate::inject::psmp_target_refusal_message(&who));
+        }
         if was_injected && is_psmp && crate::inject::looks_like_challenge_prompt(&tail) {
             let _ = kill_child(child);
             return fail(
@@ -385,6 +389,9 @@ pub fn open_with(
         if let Ok(Some(status)) = child.try_wait() {
             std::thread::sleep(Duration::from_millis(300)); // let the reader drain ssh's last words
             let tail = buffer.lock().map(|b| b.clone()).unwrap_or_default();
+            if let (true, Some(who)) = (is_psmp, crate::inject::psmp_target_refusal(&tail)) {
+                return fail("target refused", crate::inject::psmp_target_refusal_message(&who));
+            }
             return fail("ssh exited", format!("ssh exited (code {}) before the shell was ready: {}", status.exit_code(), shown(&tail)));
         }
         if Instant::now() > deadline {
@@ -870,13 +877,13 @@ mod tests {
                       while read -r B; do :; done"
             .to_string();
         let store = AgentSshStore::default();
-        OPEN_LABEL.with(|l| *l.borrow_mut() = "k3s_test".into());
+        OPEN_LABEL.with(|l| *l.borrow_mut() = "srv_test".into());
         let r = open_with(&store, "/bin/sh", &["-c".into(), script], secret("Tr4ce-Pw-8"), true, Duration::from_secs(6));
         OPEN_LABEL.with(|l| l.borrow_mut().clear());
         crate::debuglog::set(false, path.to_str().unwrap());
         assert!(r.is_err());
         let log = std::fs::read_to_string(&path).unwrap();
-        let mine: Vec<&str> = log.lines().filter(|l| l.contains("[ssh-session k3s_test]")).collect();
+        let mine: Vec<&str> = log.lines().filter(|l| l.contains("[ssh-session srv_test]")).collect();
         let has = |s: &str| mine.iter().any(|l| l.contains(s));
         assert!(has("open: /bin/sh") && has("psmp=true"), "start line: {log}");
         assert!(has("password prompt, sending the stored password") && has("u@psmp password:"), "injection: {log}");
@@ -901,6 +908,18 @@ mod tests {
         let err = open_with(&store, "/bin/sh", &["-c".into(), script], secret("Pw-Wrong-5"), false, Duration::from_secs(20)).unwrap_err();
         assert!(err.contains("rejected") && t.elapsed() < Duration::from_secs(5), "{err} after {:?}", t.elapsed());
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1, "one attempt only");
+    }
+
+    /// PSMP takes the vault password, then the TARGET refuses PSMP's login: the error names that, not a raw tail.
+    #[test]
+    fn a_target_refusing_psmp_is_named_in_the_error() {
+        let store = AgentSshStore::default();
+        let script = "printf '(v@u@t@p) Vault Password: '; read -r PW; printf '\\r\\nThis session is being recorded\\r\\n\
+                      Authorized uses only.ops@t.corp: Permission denied (publickey,password).\\r\\n'; exit 255"
+            .to_string();
+        let t = Instant::now();
+        let err = open_with(&store, "/bin/sh", &["-c".into(), script], secret("Pw-7"), true, Duration::from_secs(20)).unwrap_err();
+        assert!(err.contains("target server t.corp refused") && t.elapsed() < Duration::from_secs(5), "{err}");
     }
 
     /// ssh that dies before a shell (refused, host key) is reported with its own words, not after the full timeout.

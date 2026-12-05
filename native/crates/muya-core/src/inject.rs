@@ -18,6 +18,29 @@ pub fn looks_like_password_prompt(tail: &str) -> bool {
     t.ends_with("password:") || t.ends_with("passcode:")
 }
 
+/// PSMP took the vault password but the TARGET refused PSMP's own login: returns the target host it named.
+/// Our ssh's own denial is for `vault@user@host@psmp` (3+ `@`); the target's is `user@host` (one `@`), often glued to
+/// the banner (`reported.user@host`), so only the host after the `@` is trusted.
+pub fn psmp_target_refusal(output: &str) -> Option<String> {
+    output.lines().find_map(|l| {
+        let (who, _) = l.trim().split_once(": Permission denied (")?;
+        let who = who.rsplit(|c: char| c.is_whitespace()).next().unwrap_or(who);
+        if who.matches('@').count() != 1 {
+            return None;
+        }
+        who.rsplit_once('@').map(|(_, host)| host.to_string()).filter(|h| !h.is_empty())
+    })
+}
+
+/// What to tell the operator when `psmp_target_refusal` found one; Muya never retries it.
+pub fn psmp_target_refusal_message(host: &str) -> String {
+    format!(
+        "PSMP accepted the vault password, but the target server {host} refused PSMP's login (Permission denied). \
+         Muya did not retry. This is the target account, not Muya's stored password: it is usually locked in AD, or its \
+         password in the vault is out of date. Do not retry until it is unlocked; each attempt adds a failed login."
+    )
+}
+
 /// True when the output tail ends in a 2FA/OTP/RADIUS-passcode CHALLENGE — the
 /// PSMP-only gate (PRD `ssh-run-psmp-hardening` AC2). This must NEVER be answered
 /// by injecting the stored password: a password typed into an OTP/passcode field
@@ -274,4 +297,20 @@ pub fn run_with_injection(
         injected,
         stderr: String::new(), // PTY merges stderr into stdout; kept for API parity.
     })
+}
+
+#[cfg(test)]
+mod psmp_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn the_target_refusing_psmp_is_told_apart_from_our_own_login_failing() {
+        let target = "\r\nThis session is being recorded\r\nAuthorized uses only.ops@target.corp: Permission denied (publickey,gssapi-keyex,gssapi-with-mic,password).\r\n";
+        assert_eq!(psmp_target_refusal(target).as_deref(), Some("target.corp"));
+        let ours = "alice@ops#corp.local@target.corp@10.0.0.9: Permission denied (publickey,keyboard-interactive).\r\n";
+        assert_eq!(psmp_target_refusal(ours), None, "our own PSMP login failing is not the target");
+        assert_eq!(psmp_target_refusal("Permission denied, please try again.\r\n"), None);
+        assert_eq!(psmp_target_refusal("ok\n"), None);
+        assert!(psmp_target_refusal_message("target.corp").contains("target server target.corp refused"));
+    }
 }

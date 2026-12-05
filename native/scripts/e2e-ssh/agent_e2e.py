@@ -56,6 +56,13 @@ for alias, tag in [("E2E Direct", "AGDIRECT"), ("E2E Key", "AGKEY"), ("E2E PSMP"
             d = tempfile.mkdtemp(prefix="sc", dir=os.environ["E2E_ROOT"]); src = os.path.join(d, "up.txt"); open(src, "w").write(f"payload-{tag}\n")
             t, err = call("ssh_scp", alias=alias, direction="upload", localPath=src, remotePath=f"/tmp/up-{tag}.txt")
             ok("Host key verification failed" in t, f"agent[{alias}] ssh_scp enforces host-key checking: {t[-120:]!r}")
+        else:
+            t, err = call("ssh_run", alias=alias, command="printf 'AGPSMP-DOWNLOAD\\n' > /tmp/psmp-download.txt")
+            ok("exit code: 0" in t and not err, f"agent[{alias}] prepared AD-style remote file: {t[-100:]!r}")
+            dst = os.path.join(os.environ["E2E_ROOT"], "psmp-download.txt")
+            t, err = call("ssh_scp", alias=alias, direction="download", localPath=dst, remotePath="/tmp/psmp-download.txt")
+            got = open(dst).read() if os.path.isfile(dst) else ""
+            ok(not err and got == "AGPSMP-DOWNLOAD\n", f"agent[{alias}] ssh_scp downloads through PSMP with # in target username: {t[-160:]!r} content={got!r}")
         call("ssh_session_close", sessionId=s2)
     t, err = call("ssh_run", alias=alias, command=f"echo {tag}-$(whoami)")
     ok(f"{tag}-" in t and not err, f"agent[{alias}] ssh_run logged in: {t[:120]!r}")

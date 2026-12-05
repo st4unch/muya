@@ -54,8 +54,8 @@ cat > "$H/.claude/muya-ssh-config.json" <<JSON
  "servers":[
   {"id":"s-direct","label":"E2E Direct","host":"127.0.0.1","port":2201,"username":"dba","connectionType":"direct","credentialSource":{"kind":"local","localCredId":"$TID"},"agentAccess":true,"sshOptions":"$HOSTKEY $CM"},
   {"id":"s-key","label":"E2E Key","host":"127.0.0.1","port":2202,"username":"keyuser","connectionType":"direct","credentialSource":{"kind":"local","localCredId":"$TID"},"agentAccess":true,"sshOptions":"-i $KEYDIR/id -o IdentitiesOnly=yes -o BatchMode=yes $HOSTKEY $CM"},
-  {"id":"s-psmp","label":"E2E PSMP","host":"ssh-pw","port":22,"username":"dba","connectionType":"psmp","psmpProfileId":"p1","credentialSource":{"kind":"local","localCredId":"$VID"},"agentAccess":true,"sshOptions":"-p 2203 $HOSTKEY"}],
- "psmpProfiles":[{"id":"p1","label":"Sim PSMP","psmpAddress":"127.0.0.1","vaultUser":"vaultuser"}]}
+  {"id":"s-psmp","label":"E2E PSMP","host":"ssh-pw","port":22,"username":"dba#corp.local","connectionType":"psmp","psmpProfileId":"p1","credentialSource":{"kind":"local","localCredId":"$VID"},"agentAccess":true,"sshOptions":"-p 2203 $HOSTKEY"}],
+ "psmpProfiles":[{"id":"p1","label":"Sim PSMP","psmpAddress":"127.0.0.1","vaultUser":"vaultuser","scpOptions":"-P 2203 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$H/.ssh/known_hosts"}]}
 JSON
 sleep 3; for _ in 1 2 3 4 5; do [[ "$(dbg "rail SSH")" == ok* ]] && break; sleep 1; done; sleep 1
 dbg "ssh-section vault" >/dev/null; sleep 1
@@ -111,7 +111,7 @@ if [[ $WHAT == agent || $WHAT == all ]]; then
   export HOME=$H
   # scp gets no -o from the agent (hard rule), so it needs a known_hosts entry and a default identity in the (fake) HOME.
   mkdir -p "$H/.ssh"; chmod 700 "$H/.ssh"; cp "$KEYDIR/id" "$H/.ssh/id_ed25519"; chmod 600 "$H/.ssh/id_ed25519"
-  for p in 2201 2202; do ssh-keyscan -p $p 127.0.0.1 2>/dev/null >> "$H/.ssh/known_hosts"; done
+  for p in 2201 2202 2203; do ssh-keyscan -p $p 127.0.0.1 2>/dev/null >> "$H/.ssh/known_hosts"; done
   echo "known_hosts lines: $(wc -l < "$H/.ssh/known_hosts") ($(cut -d" " -f1 "$H/.ssh/known_hosts" | sort -u | tr "\n" " "))"
   ROOT_DIR=$TMPDIR/ws; mkdir -p "$ROOT_DIR"
   # Make this directory a real app workspace. The app republishes its workspace menu roots when sessions change,

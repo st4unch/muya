@@ -995,9 +995,9 @@ pub struct ScpCommand {
 ///
 /// PSMP destination (verified against `docs.cyberark.com`, PRD AC5): SCP has no
 /// `#`-delimited "extra params" syntax the way an interactive `ssh` PSMP session
-/// does (`#` is not a valid SCP host-spec separator), so the destination is ONLY
-/// `vaultUser@targetUser@targetAddress@psmpAddress` — a single `@`-delimited
-/// chain — and a non-default port is passed via `-P`, never embedded in the dest.
+/// does, so the login is ONLY `vaultUser@targetUser@targetAddress` (an `@` chain),
+/// passed as `-o User=` with `psmpAddress` as the host operand, and a non-default
+/// port is passed via `-P`, never embedded in the dest.
 pub fn build_scp_command(
     server: &Server,
     psmp: Option<&PsmpProfile>,
@@ -1033,12 +1033,18 @@ pub fn build_scp_command(
         // (the same one ssh_run uses — which is why ssh_run works) but not the SFTP
         // subsystem, so a default scp fails through PSMP (exit 255 / SFTP-negotiation
         // timeout / exit 1). `-O` restores the exec-based protocol PSMP understands.
-        // Operator-diagnosed against a real PSMP (k3s_master), 2026-08-06. (L35)
+        // Operator-diagnosed against a real PSMP, 2026-08-06. (L35)
         args.push("-O".to_string());
         if server.port != DEFAULT_PORT {
             args.push("-P".to_string());
             args.push(server.port.to_string());
         }
+        // The PSMP user goes in `-o User=`, not the operand: scp's legacy download path rejects a source user
+        // containing `#` (AD `user#domain`) with "invalid user name"; ssh takes it as is. First -o wins, so before scpOptions.
+        args.push("-o".to_string());
+        // ssh %-expands a User option (an operand is not): double any `%` so the login is sent as written.
+        let login = format!("{}@{}@{}", p.vault_user, server.username, server.host).replace('%', "%%");
+        args.push(format!("User={login}"));
         // Operator-authored `-o KEY=VAL …` for this PSMP profile ONLY — the agent
         // never supplies `-o` (hard-denied in enforce_scp_arg_policy).
         if let Some(opts) = p.scp_options.as_deref() {
@@ -1046,13 +1052,7 @@ pub fn build_scp_command(
                 args.push(tok.to_string());
             }
         }
-        format!(
-            "{vu}@{tu}@{ta}@{px}",
-            vu = p.vault_user,
-            tu = server.username,
-            ta = server.host,
-            px = p.psmp_address
-        )
+        p.psmp_address.clone()
     } else {
         if server.port != DEFAULT_PORT {
             args.push("-P".to_string());
@@ -1483,7 +1483,7 @@ mod tests {
         let old = r##"{
           "version": 1,
           "servers": [
-            {"id":"s1","label":"k3s_master","host":"10.0.0.5","port":22,"username":"murat",
+            {"id":"s1","label":"cluster_a","host":"10.0.0.5","port":22,"username":"alice",
              "connectionType":"psmp","psmpProfileId":"p1",
              "credentialSource":{"kind":"local","localCredId":"c1"},
              "agentAccess":true,"sshOptions":"-o PubkeyAuthentication=no",
@@ -1495,7 +1495,7 @@ mod tests {
         let cfg: SshConfig = serde_json::from_str(old).expect("old config must still parse");
         assert_eq!(cfg.servers.len(), 1, "no server may be lost");
         let s = &cfg.servers[0];
-        assert_eq!(s.label, "k3s_master");
+        assert_eq!(s.label, "cluster_a");
         assert_eq!(
             s.group, "",
             "missing group loads as empty (shown as Ungrouped)"
@@ -1657,7 +1657,7 @@ mod tests {
     fn profile(vault_user: &str, psmp_address: &str, user_delim: &str) -> PsmpProfile {
         PsmpProfile {
             id: "p1".into(),
-            label: "murat".into(),
+            label: "ops".into(),
             psmp_address: psmp_address.into(),
             vault_user: vault_user.into(),
             user_delim: user_delim.into(),
@@ -1922,7 +1922,7 @@ mod tests {
         agent_add_server_in(
             &mut cfg,
             "a",
-            "svmsecsfwprd001",
+            "fwd01",
             "svc#corp.local",
             None,
             None,
@@ -2128,12 +2128,14 @@ mod tests {
                 "LogLevel=ERROR",
                 "-O",
                 "-o",
+                "User=alice@oracle@10.0.0.5",
+                "-o",
                 "ProxyCommand=none",
                 "-o",
                 "ServerAliveInterval=30",
                 "--",
                 "/local/file.txt",
-                "alice@oracle@10.0.0.5@bastion.corp:/remote/file.txt",
+                "bastion.corp:/remote/file.txt",
             ]
         );
         // Never a `#` delimiter (illegal as an SCP host-spec separator).
@@ -2166,8 +2168,28 @@ mod tests {
             .iter()
             .find(|a| a.contains("bastion.corp"))
             .unwrap();
-        assert_eq!(dest, "alice@oracle@10.0.0.5@bastion.corp:/remote/in.txt");
+        assert_eq!(dest, "bastion.corp:/remote/in.txt");
         assert!(!dest.contains('#'), "no #port embed: {dest}");
+    }
+
+    // A download's remote operand must carry no user: scp rejects a source user with `#` ("invalid user name"),
+    // which every AD `user#domain` PSMP target has. The login rides in `-o User=` (ssh accepts it).
+    #[test]
+    fn psmp_scp_download_keeps_an_ad_user_out_of_the_operand() {
+        let mut s = srv("target.corp", 22, "ops#corp.local");
+        s.connection_type = "psmp".into();
+        s.psmp_profile_id = Some("p1".into());
+        for dir in [ScpDirection::Download, ScpDirection::Upload] {
+            let cmd = build_scp_command(&s, Some(&psmp()), dir, "/local/f", "/tmp/f", false, &[]).unwrap();
+            let n = cmd.args.len();
+            let operands = &cmd.args[n - 2..];
+            assert!(operands.contains(&"bastion.corp:/tmp/f".to_string()), "{operands:?}");
+            assert!(operands.iter().all(|a| !a.contains('@') && !a.contains('#')), "{operands:?}");
+            assert!(cmd.args.windows(2).any(|w| w == ["-o", "User=alice@ops#corp.local@target.corp"]), "{:?}", cmd.args);
+        }
+        s.username = "o%hps".into();
+        let cmd = build_scp_command(&s, Some(&psmp()), ScpDirection::Download, "/l", "/r", false, &[]).unwrap();
+        assert!(cmd.args.contains(&"User=alice@o%%hps@target.corp".to_string()), "% escaped: {:?}", cmd.args);
     }
 
     // Direct (non-PSMP) upload/download dest shapes.
