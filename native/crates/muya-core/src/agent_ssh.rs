@@ -870,13 +870,13 @@ mod tests {
                       while read -r B; do :; done"
             .to_string();
         let store = AgentSshStore::default();
-        OPEN_LABEL.with(|l| *l.borrow_mut() = "k3s_test".into());
+        OPEN_LABEL.with(|l| *l.borrow_mut() = "srv_test".into());
         let r = open_with(&store, "/bin/sh", &["-c".into(), script], secret("Tr4ce-Pw-8"), true, Duration::from_secs(6));
         OPEN_LABEL.with(|l| l.borrow_mut().clear());
         crate::debuglog::set(false, path.to_str().unwrap());
         assert!(r.is_err());
         let log = std::fs::read_to_string(&path).unwrap();
-        let mine: Vec<&str> = log.lines().filter(|l| l.contains("[ssh-session k3s_test]")).collect();
+        let mine: Vec<&str> = log.lines().filter(|l| l.contains("[ssh-session srv_test]")).collect();
         let has = |s: &str| mine.iter().any(|l| l.contains(s));
         assert!(has("open: /bin/sh") && has("psmp=true"), "start line: {log}");
         assert!(has("password prompt, sending the stored password") && has("u@psmp password:"), "injection: {log}");
