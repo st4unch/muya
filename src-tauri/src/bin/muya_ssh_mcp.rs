@@ -87,6 +87,77 @@ fn tool_ok(text: String, structured: Option<Value>) -> Value {
     v
 }
 
+fn tool_result(text: String, structured: Option<Value>, is_error: bool) -> Value {
+    let mut v = json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": is_error
+    });
+    if let Some(s) = structured {
+        v["structuredContent"] = s;
+    }
+    v
+}
+
+fn ssh_scp_tool_response(
+    alias: &str,
+    direction: &str,
+    local_path: &str,
+    remote_path: &str,
+    resp: &Value,
+) -> Value {
+    let resolved_local = resp
+        .get("localPath")
+        .and_then(Value::as_str)
+        .unwrap_or(local_path);
+    let stderr = resp.get("stderr").and_then(Value::as_str).unwrap_or("");
+    let exit_code = resp.get("exitCode").and_then(Value::as_i64);
+    let timed_out = resp.get("timedOut").and_then(Value::as_bool).unwrap_or(false);
+    let message = resp.get("message").and_then(Value::as_str);
+    let error = resp.get("error").and_then(Value::as_str);
+    let transfer_ok =
+        resp.get("ok").and_then(Value::as_bool) == Some(true) && exit_code == Some(0) && !timed_out;
+
+    let mut text = format!(
+        "{direction} '{resolved_local}' <-> '{remote_path}' on '{alias}' {}.\n",
+        if transfer_ok { "complete" } else { "failed" }
+    );
+    if timed_out {
+        text.push_str("[transfer timed out and was terminated]\n");
+    }
+    if let Some(message) = message {
+        text.push_str(message);
+        text.push('\n');
+    }
+    if let Some(error) = error {
+        text.push_str(error);
+        text.push('\n');
+    }
+    if !stderr.trim().is_empty() {
+        text.push_str(&format!("[stderr]\n{}\n", stderr.trim_end()));
+    }
+    text.push_str(&match exit_code {
+        Some(code) => format!("[exit code: {code}]"),
+        None => "[exit code: unknown]".to_string(),
+    });
+
+    let mut structured = json!({
+        "ok": transfer_ok,
+        "direction": direction,
+        "localPath": resolved_local,
+        "remotePath": remote_path,
+        "stderr": stderr,
+        "exitCode": resp.get("exitCode").cloned().unwrap_or(Value::Null),
+        "timedOut": timed_out,
+    });
+    if let Some(message) = message {
+        structured["message"] = json!(message);
+    }
+    if let Some(error) = error {
+        structured["error"] = json!(error);
+    }
+    tool_result(text, Some(structured), !transfer_ok)
+}
+
 /// The calling agent's OWN Claude Code session id, inherited from the environment when
 /// Claude Code spawns this MCP server. Lets Muya mark "this is you" in the session list
 /// and stamp the sender on a message without the agent having to know its own id.
@@ -1552,41 +1623,13 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
                 "extraArgs": extra_args,
             }))
             .map_err(|e| (-32000, e))?;
-            if resp.get("ok").and_then(Value::as_bool) == Some(true) {
-                let resolved_local = resp
-                    .get("localPath")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&local_path);
-                let stderr = resp.get("stderr").and_then(Value::as_str).unwrap_or("");
-                let timed_out = resp.get("timedOut").and_then(Value::as_bool) == Some(true);
-                let exit_note = match resp.get("exitCode").and_then(Value::as_i64) {
-                    Some(code) => format!("[exit code: {code}]"),
-                    None => "[exit code: unknown]".to_string(),
-                };
-                let mut text = format!(
-                    "{direction} '{resolved_local}' <-> '{remote_path}' on '{alias}' complete.\n"
-                );
-                if timed_out {
-                    text.push_str("[transfer timed out and was terminated]\n");
-                }
-                if let Some(msg) = resp.get("message").and_then(Value::as_str) {
-                    text.push_str(msg);
-                    text.push('\n');
-                }
-                if !stderr.trim().is_empty() {
-                    text.push_str(&format!("[stderr]\n{}\n", stderr.trim_end()));
-                }
-                text.push_str(&exit_note);
-                Ok(tool_ok(
-                    text,
-                    Some(json!({
-                        "direction": direction,
-                        "localPath": resolved_local,
-                        "remotePath": remote_path,
-                        "stderr": stderr,
-                        "exitCode": resp.get("exitCode").cloned().unwrap_or(Value::Null),
-                        "timedOut": timed_out,
-                    })),
+            if resp.get("localPath").is_some() || resp.get("exitCode").is_some() {
+                Ok(ssh_scp_tool_response(
+                    &alias,
+                    &direction,
+                    &local_path,
+                    &remote_path,
+                    &resp,
                 ))
             } else {
                 Ok(tool_error(
@@ -2223,7 +2266,7 @@ fn write_line<W: Write>(out: &mut W, value: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::{channel_enabled_in, negotiate_protocol, slugify};
+    use super::{channel_enabled_in, negotiate_protocol, slugify, ssh_scp_tool_response};
 
     #[test]
     fn channel_flag_detected_only_for_our_entry() {
@@ -2256,5 +2299,51 @@ mod tests {
         assert_eq!(slugify("weird!!!chars@@@here"), "weird-chars-here");
         assert_eq!(slugify("--leading-trailing--"), "leading-trailing");
         assert_eq!(slugify("!!!"), ""); // no usable chars → caller rejects
+    }
+
+    #[test]
+    fn scp_failure_is_not_reported_complete_and_keeps_diagnostics() {
+        let response = ssh_scp_tool_response(
+            "test-server",
+            "upload",
+            "/workspace/file.txt",
+            "/tmp/file.txt",
+            &serde_json::json!({
+                "ok": false,
+                "localPath": "/workspace/file.txt",
+                "exitCode": 255,
+                "timedOut": false,
+                "stderr": "connection refused",
+                "error": "scp exited unsuccessfully",
+                "message": "check the remote host"
+            }),
+        );
+        assert_eq!(response["isError"], true);
+        let text = response["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("failed") && !text.contains("complete."), "{text}");
+        assert!(text.contains("connection refused") && text.contains("check the remote host"));
+        assert_eq!(response["structuredContent"]["exitCode"], 255);
+        assert_eq!(response["structuredContent"]["message"], "check the remote host");
+    }
+
+    #[test]
+    fn scp_success_requires_zero_exit_and_no_timeout() {
+        let response = ssh_scp_tool_response(
+            "test-server",
+            "download",
+            "/workspace/file.txt",
+            "/tmp/file.txt",
+            &serde_json::json!({
+                "ok": true,
+                "localPath": "/workspace/file.txt",
+                "exitCode": 0,
+                "timedOut": false,
+                "stderr": ""
+            }),
+        );
+        assert_eq!(response["isError"], false);
+        assert_eq!(response["structuredContent"]["ok"], true);
+        let text = response["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("complete.") && !text.contains("failed."), "{text}");
     }
 }

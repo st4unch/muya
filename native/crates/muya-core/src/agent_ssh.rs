@@ -85,6 +85,40 @@ fn extract_framed(text: &str, nonce: &str) -> Option<(String, i32)> {
     Some((out.trim_matches(['\r', '\n']).to_string(), rc))
 }
 
+/// Per-session trace into the Settings debug log (`[ssh-session <label>] +<ms> …`); free while it is off.
+#[derive(Clone)]
+struct Trace {
+    label: String,
+    t0: Instant,
+}
+
+impl Trace {
+    fn log(&self, msg: impl FnOnce() -> String) {
+        if crate::debuglog::enabled() {
+            crate::debuglog::log(&format!("[ssh-session {}] +{}ms {}", self.label, self.t0.elapsed().as_millis(), msg()));
+        }
+    }
+}
+
+thread_local! {
+    /// The label `open_labeled` gives the next `open_with` on this thread (the server alias).
+    static OPEN_LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// One line, escaped, capped and with the stored password masked: terminal output fit for the log.
+fn printable(s: &str, secret: Option<&str>, max: usize) -> String {
+    let masked = match secret.filter(|x| !x.is_empty()) {
+        Some(sec) => s.replace(sec, "[redacted]"),
+        None => s.to_string(),
+    };
+    let shown: String = masked.chars().take(max).collect();
+    let more = if masked.chars().count() > max { "…" } else { "" };
+    format!("{shown:?}{more}")
+}
+
+/// Pre-login output logged per session; enough for every banner and prompt, bounded for a chatty login.
+const TRACE_OUTPUT_BUDGET: usize = 32 * 1024;
+
 fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
     buffer: Arc<Mutex<String>>,
@@ -93,16 +127,23 @@ fn spawn_reader(
     is_psmp: bool,
     injected: Arc<AtomicBool>,
     challenge: Arc<AtomicBool>,
+    trace: Trace,
 ) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         let mut done_inject = false;
         let mut tail = String::new();
+        let mut traced = 0usize;
+        let sec_str = secret.as_ref().map(|s| s.to_string());
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     let chunk = String::from_utf8_lossy(&buf[..n]);
+                    if traced < TRACE_OUTPUT_BUDGET {
+                        traced += n;
+                        trace.log(|| format!("out {n}B {}", printable(&chunk, sec_str.as_deref(), 600)));
+                    }
                     // Password injection (same policy as pty::run_with_injection): a PSMP
                     // typed-challenge is withheld; an ordinary password prompt is answered.
                     if let (false, Some(sec)) = (done_inject, secret.as_ref()) {
@@ -111,7 +152,9 @@ fn spawn_reader(
                         if is_psmp && crate::inject::looks_like_challenge_prompt(&tail) {
                             done_inject = true;
                             challenge.store(true, Ordering::Relaxed);
+                            trace.log(|| format!("challenge prompt, password withheld: {}", printable(&tail_end(&tail), None, 120)));
                         } else if crate::inject::looks_like_password_prompt(&tail) {
+                            trace.log(|| format!("password prompt, sending the stored password: {}", printable(&tail_end(&tail), None, 120)));
                             if let Ok(mut w) = writer.lock() {
                                 let _ = w.write_all(sec.as_bytes());
                                 let _ = w.write_all(b"\n");
@@ -127,10 +170,35 @@ fn spawn_reader(
                     crate::inject::trim_prompt_tail(&mut b, BUFFER_CAP);
                     drop(b);
                 }
-                Err(_) => break,
+                Err(e) => {
+                    trace.log(|| format!("reader stopped: {e}"));
+                    break;
+                }
             }
         }
+        trace.log(|| "ssh output closed".to_string());
     });
+}
+
+/// The last line of `s`, for naming the prompt in a log line.
+fn tail_end(s: &str) -> String {
+    let t = s.trim_end();
+    t.rsplit(['\n', '\r']).next().unwrap_or(t).to_string()
+}
+
+/// `open`, with every step of the login written to the debug log under `label` (the server alias).
+pub fn open_labeled(
+    store: &AgentSshStore,
+    program: &str,
+    args: &[String],
+    secret: Option<Zeroizing<String>>,
+    is_psmp: bool,
+    label: &str,
+) -> Result<String, String> {
+    OPEN_LABEL.with(|l| *l.borrow_mut() = label.to_string());
+    let r = open(store, program, args, secret, is_psmp);
+    OPEN_LABEL.with(|l| l.borrow_mut().clear());
+    r
 }
 
 /// Open a persistent session: spawn the ssh PTY, inject the password on prompt, and wait
@@ -154,13 +222,46 @@ const QUIET_BEFORE_PROBE: Duration = Duration::from_millis(2500);
 /// `QUIET_BEFORE_PROBE` is already past authentication (key login, multiplexed connection), so the probe may go. Nothing the
 /// probe does can send the password: injection only ever happens on a seen prompt (see `spawn_reader`).
 fn may_probe(need_inject: bool, injected: bool, tail: &str, quiet_for: Duration) -> bool {
-    if !need_inject || injected {
+    if !need_inject {
         return true;
     }
-    !tail.is_empty()
-        && quiet_for >= QUIET_BEFORE_PROBE
-        && !crate::inject::looks_like_password_prompt(tail)
-        && !crate::inject::looks_like_challenge_prompt(tail)
+    // After the injection too: a probe typed at a prompt is an answer to it, and at a password prompt a failed login.
+    // The quiet wait keeps it out of the gap before a prompt that is still on its way.
+    if injected {
+        return quiet_for >= QUIET_BEFORE_PROBE && !at_input_prompt(tail);
+    }
+    !tail.is_empty() && quiet_for >= QUIET_BEFORE_PROBE && !at_input_prompt(tail)
+}
+
+/// The output ends waiting for typed input: a password/challenge prompt, or any line ending in `:` / `?` (a second login,
+/// a PSMP reason or ticket question). Nothing of ours may be typed there.
+fn at_input_prompt(tail: &str) -> bool {
+    let t = tail.trim_end();
+    crate::inject::looks_like_password_prompt(tail)
+        || crate::inject::looks_like_challenge_prompt(tail)
+        || t.ends_with(':')
+        || t.ends_with('?')
+}
+
+/// ssh's own line when the password it sent was refused; it is about to ask again.
+const RETRY_LINE: &str = "Permission denied, please try again";
+
+/// Output since `mark` other than our own echoed probe: only fresh output from the far side earns another probe, so a
+/// silent prompt we did not recognise gets one line from us, never one every two seconds.
+fn new_output_since(buf: &str, mark: usize, probe_echo: &str) -> bool {
+    let Some(new) = buf.get(mark..) else { return true };
+    new.lines().any(|l| !l.contains(probe_echo) && !l.trim().is_empty())
+}
+
+/// The end of what ssh printed, for an error the operator can act on; the stored password is never in it.
+fn last_output(buf: &str, secret: Option<&str>) -> String {
+    let shown = match secret.filter(|s| !s.is_empty()) {
+        Some(sec) => buf.replace(sec, "[redacted]"),
+        None => buf.to_string(),
+    };
+    let t = shown.trim();
+    let start = t.char_indices().rev().nth(299).map(|(i, _)| i).unwrap_or(0);
+    t[start..].to_string()
 }
 
 pub fn open_with(
@@ -191,7 +292,7 @@ pub fn open_with(
         }
     }
 
-    let child = pair
+    let mut child = pair
         .slave
         .spawn_command(cmd)
         .map_err(|e| format!("spawn failed: {e}"))?;
@@ -210,6 +311,12 @@ pub fn open_with(
     let injected = Arc::new(AtomicBool::new(false));
     let challenge = Arc::new(AtomicBool::new(false));
     let need_inject = secret.is_some();
+    let redact = secret.clone();
+    let trace = Trace {
+        label: OPEN_LABEL.with(|l| l.borrow().clone()),
+        t0: Instant::now(),
+    };
+    trace.log(|| format!("open: {program} {} (psmp={is_psmp}, password armed={need_inject})", args.join(" ")));
 
     spawn_reader(
         reader,
@@ -219,6 +326,7 @@ pub fn open_with(
         is_psmp,
         Arc::clone(&injected),
         Arc::clone(&challenge),
+        trace.clone(),
     );
 
     // Wait for the shell to become interactive. A typed challenge (OTP) means we can't
@@ -233,6 +341,15 @@ pub fn open_with(
     let rn = nonce();
     let probe = format!("__MUYAREADY{rn}__");
     let mut probed_at: Option<Instant> = None;
+    let mut probe_mark = 0usize;
+    let probe_echo = format!("R=__MUYAREADY{rn};");
+    let shown = |b: &str| last_output(b, redact.as_deref().map(String::as_str));
+    let mut probes = 0u32;
+    let mut held: Option<&'static str> = None;
+    let fail = |why: &str, msg: String| {
+        trace.log(|| format!("FAILED ({why}): {msg}"));
+        Err(msg)
+    };
     loop {
         if challenge.load(Ordering::Relaxed) {
             let _ = kill_child(child);
@@ -242,31 +359,73 @@ pub fn open_with(
                     .into(),
             );
         }
-        if Instant::now() > deadline {
+        let (blen, tail) = buffer.lock().map(|b| (b.len(), b.clone())).unwrap_or_default();
+        if tail.contains(&probe) {
+            trace.log(|| format!("shell ready after {probes} probe(s)"));
+            break;
+        }
+        let was_injected = injected.load(Ordering::Relaxed);
+        if was_injected && tail.contains(RETRY_LINE) {
             let _ = kill_child(child);
-            return Err(
-                "timed out waiting for the remote shell (is a login push awaiting approval?)"
+            return fail("rejected", format!(
+                "the password was rejected; the connection was closed and NOT retried (check the stored password and \
+                 whether the account is locked). Last output: {}",
+                shown(&tail)
+            ));
+        }
+        if was_injected && is_psmp && crate::inject::looks_like_challenge_prompt(&tail) {
+            let _ = kill_child(child);
+            return fail(
+                "challenge after password",
+                "PSMP asked for a 2FA/OTP challenge after the password — a persistent session can't answer it \
+                 non-interactively; the connection was closed."
                     .into(),
             );
         }
-        let ready = buffer.lock().map(|b| b.contains(&probe)).unwrap_or(false);
-        if ready {
-            break;
+        if let Ok(Some(status)) = child.try_wait() {
+            std::thread::sleep(Duration::from_millis(300)); // let the reader drain ssh's last words
+            let tail = buffer.lock().map(|b| b.clone()).unwrap_or_default();
+            return fail("ssh exited", format!("ssh exited (code {}) before the shell was ready: {}", status.exit_code(), shown(&tail)));
+        }
+        if Instant::now() > deadline {
+            let _ = kill_child(child);
+            return fail("timeout", format!(
+                "timed out waiting for the remote shell (a login push awaiting approval, or a prompt Muya does not \
+                 answer). Last output: {}",
+                shown(&tail)
+            ));
         }
         // Only start probing once the password is in (writing during the password prompt
         // would feed the probe into the password field). Re-probe periodically so a probe
         // that lands mid-push still gets retried.
-        let (blen, tail) = buffer.lock().map(|b| (b.len(), b.clone())).unwrap_or_default();
         if blen != seen_len {
             seen_len = blen;
             changed_at = Instant::now();
         }
         let can_probe = may_probe(need_inject, injected.load(Ordering::Relaxed), &tail, changed_at.elapsed());
-        if can_probe
-            && probed_at
-                .map(|t| t.elapsed() > Duration::from_secs(2))
-                .unwrap_or(true)
-        {
+        let again = probed_at.map_or(true, |t| t.elapsed() > Duration::from_secs(2) && new_output_since(&tail, probe_mark, &probe_echo));
+        let why_held = if !can_probe {
+            Some(if need_inject && !injected.load(Ordering::Relaxed) {
+                "waiting for the password prompt"
+            } else if at_input_prompt(&tail) {
+                "output ends at a prompt; typing nothing there"
+            } else {
+                "waiting for the output to go quiet"
+            })
+        } else if !again {
+            Some("waiting for new output before probing again")
+        } else {
+            None
+        };
+        if why_held != held {
+            if let Some(w) = why_held {
+                trace.log(|| format!("probe held: {w} (screen ends {})", printable(&tail_end(&tail), redact.as_deref().map(String::as_str), 120)));
+            }
+            held = why_held;
+        }
+        if can_probe && again {
+            probes += 1;
+            trace.log(|| format!("probe #{probes} sent"));
             if let Ok(mut w) = writer.lock() {
                 // Build the token from $R so the echoed command doesn't contain the full
                 // `probe` (echo shows `%s__`, output shows `__MUYAREADY<rn>__`).
@@ -276,6 +435,7 @@ pub fn open_with(
                 let _ = w.flush();
             }
             probed_at = Some(Instant::now());
+            probe_mark = blen;
         }
         std::thread::sleep(POLL);
     }
@@ -290,6 +450,7 @@ pub fn open_with(
     }
 
     let session_id = format!("agentssh:{}", nonce());
+    trace.log(|| format!("opened as {session_id}"));
     store.0.lock().unwrap().insert(
         session_id.clone(),
         Session {
@@ -338,6 +499,13 @@ pub fn set_last_used_ago(store: &AgentSshStore, id: &str, age: Duration) {
     }
 }
 
+/// The command's first word for the log, or `<cmd>`: a leading `VAR=value` or any odd word may be a substituted secret.
+fn program_word(command: &str) -> &str {
+    let w = command.split_whitespace().next().unwrap_or("");
+    let plain = !w.is_empty() && w.len() <= 64 && w.chars().all(|c| c.is_ascii_alphanumeric() || "_./-".contains(c));
+    if plain { w } else { "<cmd>" }
+}
+
 /// Run one command inside an open session, framed by begin/end sentinels, and return its
 /// output + exit code. Preserves shell state between calls.
 pub fn exec(
@@ -347,14 +515,34 @@ pub fn exec(
     timeout: Option<Duration>,
 ) -> Result<ExecOutput, String> {
     let timeout = timeout.unwrap_or(DEFAULT_EXEC_TIMEOUT);
+    let t0 = Instant::now();
+    // The command text may carry a token: log its program word and length only.
+    let what = format!("{} ({} chars)", program_word(command), command.len());
+    let done = |rc: i32, bytes: usize, timed_out: bool| {
+        if crate::debuglog::enabled() {
+            crate::debuglog::log(&format!(
+                "[ssh-session {session_id}] exec {what} -> rc={rc} out={bytes}B timedOut={timed_out} in {}ms",
+                t0.elapsed().as_millis()
+            ));
+        }
+    };
     // Clone the Arc'd handles out and drop the map lock immediately — a command can run
     // for up to `timeout` (minutes), and holding the STORE-WIDE lock for that whole span
     // would block every other session's open/exec/close and the idle reaper behind it.
     let (writer, buffer) = {
-        let sessions = store.0.lock().unwrap();
+        let mut sessions = store.0.lock().unwrap();
         let s = sessions
-            .get(session_id)
+            .get_mut(session_id)
             .ok_or_else(|| format!("no open session '{session_id}'"))?;
+        if let Some(status) = s
+            .child
+            .try_wait()
+            .map_err(|e| format!("could not check SSH session: {e}"))?
+        {
+            let code = status.exit_code();
+            sessions.remove(session_id);
+            return Err(format!("SSH session exited with code {code}; open a new session"));
+        }
         *s.last_used.lock().unwrap() = Instant::now();
         (Arc::clone(&s.writer), Arc::clone(&s.buffer))
     };
@@ -368,9 +556,11 @@ pub fn exec(
     );
     {
         let mut w = writer.lock().map_err(|_| "writer poisoned".to_string())?;
-        w.write_all(line.as_bytes())
-            .map_err(|e| format!("write failed: {e}"))?;
-        w.flush().map_err(|e| format!("flush failed: {e}"))?;
+        if let Err(e) = w.write_all(line.as_bytes()).and_then(|_| w.flush()) {
+            drop(w);
+            let _ = close(store, session_id);
+            return Err(format!("SSH session closed while sending command: {e}"));
+        }
     }
     let end_prefix = format!("__MUYA{n}E:");
     let deadline = Instant::now() + timeout;
@@ -380,6 +570,7 @@ pub fn exec(
             let region = &b[mark.min(b.len())..];
             if region.contains(&end_prefix) {
                 if let Some((out, rc)) = extract_framed(region, &n) {
+                    done(rc, out.len(), false);
                     return Ok(ExecOutput {
                         stdout: out,
                         exit_code: rc,
@@ -405,6 +596,7 @@ pub fn exec(
                     }
                 })
                 .unwrap_or_default();
+            done(-1, partial.len(), true);
             return Ok(ExecOutput {
                 stdout: partial,
                 exit_code: -1,
@@ -420,6 +612,7 @@ pub fn close(store: &AgentSshStore, session_id: &str) -> Result<(), String> {
     match sessions.remove(session_id) {
         Some(s) => {
             let _ = kill_child(s.child);
+            crate::debuglog::log(&format!("[ssh-session {session_id}] closed"));
             Ok(())
         }
         None => Err(format!("no open session '{session_id}'")),
@@ -577,6 +770,29 @@ mod tests {
         assert_eq!(IDLE_TIMEOUT, Duration::from_secs(30 * 60));
     }
 
+    #[test]
+    fn exec_detects_and_removes_a_session_whose_ssh_process_exited() {
+        let store = AgentSshStore::default();
+        let (id, _) = spawn_unprobed(&store, "/bin/sh", &["-c".into(), "exit 7".into()]).unwrap();
+        let status = store
+            .0
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .child
+            .wait()
+            .unwrap();
+        assert_eq!(status.exit_code(), 7);
+
+        let err = match exec(&store, &id, "echo must-not-run", Some(Duration::from_secs(1))) {
+            Err(err) => err,
+            Ok(_) => panic!("an exited SSH session must not accept another command"),
+        };
+        assert!(err.contains("SSH session exited with code 7"), "{err}");
+        assert_eq!(session_count(&store), 0, "dead sessions leave the store immediately");
+    }
+
     fn secret(s: &str) -> Option<Zeroizing<String>> {
         Some(Zeroizing::new(s.to_string()))
     }
@@ -588,14 +804,126 @@ mod tests {
         assert!(!may_probe(true, false, "u@h's password: ", q));
         assert!(!may_probe(true, false, "", q), "no output at all: nothing to go on, nothing is written");
         assert!(!may_probe(true, false, "Last login\n$ ", Duration::from_millis(100)), "not quiet long enough");
-        assert!(may_probe(true, true, "anything", Duration::ZERO), "after the injection the probe goes at once, as before");
+        assert!(may_probe(true, true, "anything", q), "after the injection the probe goes once the output is quiet");
+        assert!(!may_probe(true, true, "anything", Duration::ZERO), "but not while output may still be coming");
         assert!(may_probe(false, false, "", Duration::ZERO), "no secret: as before");
         // the addition: a quiet shell with output and no prompt (key login, reused connection)
         assert!(may_probe(true, false, "Last login: today\n$ ", q));
         assert!(!may_probe(true, false, "Enter your RADIUS passcode: ", q), "a challenge is never probed over");
     }
 
+    #[test]
+    fn nothing_is_typed_at_a_prompt_even_after_the_injection() {
+        assert!(!may_probe(true, true, "u@h's password: ", Duration::ZERO), "a second password prompt");
+        assert!(!may_probe(true, true, "Reason for access: ", Duration::ZERO), "an unknown question");
+        assert!(!may_probe(true, true, "Continue? ", Duration::ZERO));
+        assert!(may_probe(true, true, "Authorized uses only.\r\n$ ", Duration::from_secs(3)), "a quiet shell");
+        assert!(!new_output_since("abc\nR=__MUYAREADYx; printf\n", 4, "R=__MUYAREADYx;"), "our own echo is not new output");
+        assert!(new_output_since("abc\nR=__MUYAREADYx; printf\n$ ", 4, "R=__MUYAREADYx;"), "a prompt after it is");
+        let shown = last_output(&format!("{}Password: S3cret-Pw\r\nPermission denied", "ş".repeat(400)), Some("S3cret-Pw"));
+        assert!(!shown.contains("S3cret-Pw") && shown.ends_with("Permission denied") && shown.chars().count() == 300, "{shown}");
+    }
+
+    /// The lockout seen on PSMP: after the password, a second password prompt. Nothing more may reach it, and the open
+    /// must stop with what was on screen. The child logs every line it reads.
+    #[test]
+    fn a_second_password_prompt_gets_nothing_and_the_error_shows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("read.txt");
+        let script = format!(
+            "printf 'u@psmp password: '; read -r A; echo \"$A\" >> '{l}'; echo 'Authorized uses only.'; printf 'Password: '; \
+             while read -r B; do echo \"$B\" >> '{l}'; done",
+            l = log.display()
+        );
+        let store = AgentSshStore::default();
+        let err = open_with(&store, "/bin/sh", &["-c".into(), script], secret("Pw-Once-4"), true, Duration::from_secs(6)).unwrap_err();
+        let lines = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(lines.lines().collect::<Vec<_>>(), vec!["Pw-Once-4"], "only the password, typed once: {lines:?}");
+        assert!(err.contains("Last output") && err.contains("Password:") && !err.contains("Pw-Once-4"), "{err}");
+    }
+
+    /// Same, with a pause between the banner and the second prompt: no probe may slip in during the gap.
+    #[test]
+    fn a_late_second_prompt_still_gets_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("read.txt");
+        let script = format!(
+            "printf 'u@psmp password: '; read -r A; echo \"$A\" >> '{l}'; echo 'Authorized uses only.'; sleep 1; \
+             printf 'Password: '; while read -r B; do echo \"$B\" >> '{l}'; done",
+            l = log.display()
+        );
+        let store = AgentSshStore::default();
+        let _ = open_with(&store, "/bin/sh", &["-c".into(), script], secret("Pw-Late-7"), true, Duration::from_secs(6)).unwrap_err();
+        let lines = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(lines.lines().collect::<Vec<_>>(), vec!["Pw-Late-7"], "a probe slipped into the gap: {lines:?}");
+    }
+
+    /// The debug log must tell the whole login story (prompt seen, password sent, why nothing more was typed, how it
+    /// ended, what was on screen) and never the password.
+    #[test]
+    fn the_login_trace_explains_a_failed_open_without_the_password() {
+        let _g = crate::debuglog::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dbg.log");
+        crate::debuglog::set(true, path.to_str().unwrap());
+        let script = "printf 'u@psmp password: '; read -r A; echo 'Authorized uses only.'; printf 'Password: '; \
+                      while read -r B; do :; done"
+            .to_string();
+        let store = AgentSshStore::default();
+        OPEN_LABEL.with(|l| *l.borrow_mut() = "k3s_test".into());
+        let r = open_with(&store, "/bin/sh", &["-c".into(), script], secret("Tr4ce-Pw-8"), true, Duration::from_secs(6));
+        OPEN_LABEL.with(|l| l.borrow_mut().clear());
+        crate::debuglog::set(false, path.to_str().unwrap());
+        assert!(r.is_err());
+        let log = std::fs::read_to_string(&path).unwrap();
+        let mine: Vec<&str> = log.lines().filter(|l| l.contains("[ssh-session k3s_test]")).collect();
+        let has = |s: &str| mine.iter().any(|l| l.contains(s));
+        assert!(has("open: /bin/sh") && has("psmp=true"), "start line: {log}");
+        assert!(has("password prompt, sending the stored password") && has("u@psmp password:"), "injection: {log}");
+        assert!(has("Authorized uses only."), "the banner as output: {log}");
+        assert!(has("probe held: output ends at a prompt") && has("Password:"), "why nothing was typed: {log}");
+        assert!(has("FAILED (timeout)"), "the outcome: {log}");
+        assert!(!log.contains("Tr4ce-Pw-8"), "the password reached the log: {log}");
+    }
+
+    /// ssh's own rejection: stop at once, never answer its second prompt.
+    #[test]
+    fn a_rejected_password_stops_the_open_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("read.txt");
+        let script = format!(
+            "printf 'u@h password: '; read -r A; echo \"$A\" >> '{l}'; echo 'Permission denied, please try again.'; \
+             printf 'u@h password: '; while read -r B; do echo \"$B\" >> '{l}'; done",
+            l = log.display()
+        );
+        let store = AgentSshStore::default();
+        let t = Instant::now();
+        let err = open_with(&store, "/bin/sh", &["-c".into(), script], secret("Pw-Wrong-5"), false, Duration::from_secs(20)).unwrap_err();
+        assert!(err.contains("rejected") && t.elapsed() < Duration::from_secs(5), "{err} after {:?}", t.elapsed());
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1, "one attempt only");
+    }
+
+    /// ssh that dies before a shell (refused, host key) is reported with its own words, not after the full timeout.
+    #[test]
+    fn an_early_ssh_exit_is_reported_with_its_output() {
+        let store = AgentSshStore::default();
+        let t = Instant::now();
+        let script = "echo 'ssh: connect to host x port 22: Connection refused'; exit 255".to_string();
+        let err = open_with(&store, "/bin/sh", &["-c".into(), script], secret("Pw-6"), true, Duration::from_secs(20)).unwrap_err();
+        assert!(err.contains("Connection refused") && t.elapsed() < Duration::from_secs(5), "{err}");
+    }
+
     /// A password server still injects and opens (a child that asks for the password and logs what it reads).
+    #[test]
+    fn the_exec_log_never_names_an_env_assignment_or_odd_word() {
+        assert_eq!(program_word("kubectl get pods"), "kubectl");
+        assert_eq!(program_word("/usr/bin/env ls"), "/usr/bin/env");
+        assert_eq!(program_word("API_KEY=s3cr3t curl https://x"), "<cmd>");
+        assert_eq!(program_word("echo"), "echo");
+        assert_eq!(program_word("'s3cr3t'|base64"), "<cmd>");
+        assert_eq!(program_word(""), "<cmd>");
+    }
+
     #[test]
     fn a_password_prompt_is_answered_once_and_the_session_opens() {
         let dir = tempfile::tempdir().unwrap();

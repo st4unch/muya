@@ -10,6 +10,12 @@ func runUiFixesTests() {
         check(r[2].title == "/", "root keeps a title")
         check(WorkspaceMenuLogic.rows(cwds: []).isEmpty, "empty")
     }
+    test("workspace roots for muyad: menu folders, absolute, no `/`, sorted, the kept scope included") {
+        let r = WorkspaceRootsLogic.roots(cwds: ["/b/other", "/a/proj", "/a/proj", "", "/", "rel/dir"], keep: "/c/kept")
+        check(r == ["/a/proj", "/b/other", "/c/kept"], "roots: \(r)")
+        check(WorkspaceRootsLogic.roots(cwds: [], keep: nil).isEmpty, "no sessions = no roots (muyad stays fail-closed)")
+        check(WorkspaceRootsLogic.roots(cwds: ["/a", "/b"], keep: nil) == WorkspaceRootsLogic.roots(cwds: ["/b", "/a"], keep: nil), "order-free, so an unchanged set is not re-sent")
+    }
     test("files height: parse clamps to 120...2000, junk = fill") {
         check(FilesHeightLogic.parse("300") == 300 && FilesHeightLogic.parse("5") == 120 && FilesHeightLogic.parse("99999") == 2000, "clamped")
         check(FilesHeightLogic.parse(nil) == nil && FilesHeightLogic.parse("abc") == nil && FilesHeightLogic.parse("nan") == nil, "fill")

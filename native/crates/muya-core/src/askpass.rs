@@ -39,7 +39,7 @@ const CAPTURE_CAP: usize = 256 * 1024;
 /// ONE line from the FIFO (so a redundant write can't concatenate/corrupt it) and
 /// prints it WITHOUT a trailing newline (ssh strips one trailing newline anyway).
 const HELPER_SCRIPT: &str = r#"#!/bin/sh
-: > "$MUYA_ASKPASS_CALLED"
+printf '%s\n' "$1" | tr -d '\000-\010\013-\037' | head -c 300 >> "$MUYA_ASKPASS_CALLED"; echo >> "$MUYA_ASKPASS_CALLED"
 if [ "${MUYA_ASKPASS_PSMP:-0}" = "1" ]; then
   case "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" in
     *passcode*|*one-time*|*one\ time*|*otp*|*verification\ code*)
@@ -126,6 +126,20 @@ pub fn run_with_askpass(
     timeout: Duration,
     is_psmp: bool,
 ) -> Result<CommandOutput, String> {
+    run_with_askpass_labeled(program, args, secret, timeout, is_psmp, "")
+}
+
+/// `run_with_askpass`, ending with one `[askpass <label>]` debug-log line: every prompt ssh asked (its text,
+/// never the answer), whether a challenge was withheld, exit, timeout, duration and the end of stderr.
+pub fn run_with_askpass_labeled(
+    program: &str,
+    args: &[String],
+    secret: Option<Zeroizing<String>>,
+    timeout: Duration,
+    is_psmp: bool,
+    label: &str,
+) -> Result<CommandOutput, String> {
+    let t0 = Instant::now();
     let ap = match secret {
         Some(_) => Some(setup_askpass()?),
         None => None,
@@ -277,6 +291,26 @@ pub fn run_with_askpass(
         .map(|c| String::from_utf8_lossy(&c).into_owned())
         .unwrap_or_default();
 
+    if crate::debuglog::enabled() {
+        let prompts: Vec<String> = ap
+            .as_ref()
+            .and_then(|a| std::fs::read_to_string(&a.called).ok())
+            .map(|t| t.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect())
+            .unwrap_or_default();
+        let err_end: String = {
+            let flat = stderr.replace(['\r', '\n'], " ");
+            let n = flat.chars().count();
+            flat.chars().skip(n.saturating_sub(300)).collect()
+        };
+        crate::debuglog::log(&format!(
+            "[askpass {label}] {} prompt(s) {prompts:?} challenge_withheld={challenge_detected} exit={exit_code:?} \
+             timedOut={timed_out} in {}ms stdout={}B stderr_end={err_end:?}",
+            prompts.len(),
+            t0.elapsed().as_millis(),
+            stdout.len()
+        ));
+    }
+
     // `ap` (the TempDir, incl. the FIFO node) is unlinked here on Drop.
     Ok(CommandOutput {
         stdout,
@@ -296,6 +330,29 @@ mod tests {
     // trivial child (`true`) to exercise setup/writer/cleanup, and a live ssh test for
     // real auth. Challenge refusal is verified at the helper-script level (it exits
     // before ever touching the FIFO).
+    /// The helper keeps every prompt ssh asked, one per line (control bytes dropped), so the debug log can name them.
+    #[test]
+    fn helper_records_each_prompt_it_was_asked() {
+        let d = tempfile::tempdir().unwrap();
+        let script = d.path().join("askpass");
+        std::fs::write(&script, HELPER_SCRIPT).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let called = d.path().join("called");
+        for prompt in ["u@h's password: ", "Enter OTP:\x1b[0m"] {
+            let _ = Command::new(&script)
+                .arg(prompt)
+                .env("MUYA_ASKPASS_FIFO", d.path().join("none"))
+                .env("MUYA_ASKPASS_CALLED", &called)
+                .env("MUYA_ASKPASS_CHALLENGE", d.path().join("chal"))
+                .env("MUYA_ASKPASS_PSMP", "1")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+        }
+        let lines: Vec<String> = std::fs::read_to_string(&called).unwrap().lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+        assert_eq!(lines, vec!["u@h's password: ".to_string(), "Enter OTP:[0m".to_string()]);
+    }
+
     fn run_helper(prompt: &str, psmp: &str) -> (bool, String, bool) {
         let d = tempfile::tempdir().unwrap();
         let script = d.path().join("askpass");

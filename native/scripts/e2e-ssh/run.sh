@@ -114,6 +114,12 @@ if [[ $WHAT == agent || $WHAT == all ]]; then
   for p in 2201 2202; do ssh-keyscan -p $p 127.0.0.1 2>/dev/null >> "$H/.ssh/known_hosts"; done
   echo "known_hosts lines: $(wc -l < "$H/.ssh/known_hosts") ($(cut -d" " -f1 "$H/.ssh/known_hosts" | sort -u | tr "\n" " "))"
   ROOT_DIR=$TMPDIR/ws; mkdir -p "$ROOT_DIR"
+  # Make this directory a real app workspace. The app republishes its workspace menu roots when sessions change,
+  # so a direct RPC write alone would be replaced by the app's authoritative list before the second scp case.
+  root_session=$(dbg "new $ROOT_DIR")
+  [[ "$root_session" == ok* ]] || fail "workspace shell opened for scp: $root_session"
+  for _ in $(seq 20); do [[ "$(dbg sessions)" == *"$ROOT_DIR"* ]] && break; sleep 0.1; done
+  [[ "$(dbg sessions)" == *"$ROOT_DIR"* ]] && pass "scp fixture is a tracked workspace" || fail "scp fixture did not appear in the workspace list"
   python3 "$HERE/rpc_call.py" "$DEV/muyad.sock" workspace.set_roots "{\"roots\":[\"$ROOT_DIR\"]}" >/dev/null
   out=$(E2E_ROOT="$ROOT_DIR" E2E_SECRETS="$E2E_TARGET_PW"$'\x1f'"$E2E_VAULT_PW"$'\x1f'"$MUYA_TEST_MASTER" python3 "$HERE/agent_e2e.py" "$SIDECAR" 2>&1 | grep -v "no secret"); echo "$out"
   FAILS=$((FAILS + $(echo "$out" | grep -c '^FAIL')))
