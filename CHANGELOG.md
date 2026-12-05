@@ -6,6 +6,8 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.0.11] - 2026-12-05
+
 ### Added
 
 - **SSH logins can be followed in the debug log.** With Settings › Debug log on, `ssh_session_open` writes
@@ -25,6 +27,8 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`ssh_scp` accepts files in your workspaces again.** The native app never told the background
   service which folders are workspaces, so every local path was refused with "no workspace roots are
   configured". It now sends the folders from the Workspace menu on connect and whenever they change.
+- **Failed SCP transfers now report a failure.** An unsuccessful or timed-out `ssh_scp` call includes its exit code and diagnostic text in the agent response.
+- **Closed SSH sessions are cleaned up on use.** The next command reports that the connection ended and removes the stale session instead of keeping it until idle cleanup.
 
 ## [5.0.10] - 2026-12-05
 

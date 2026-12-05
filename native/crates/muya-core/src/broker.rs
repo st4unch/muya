@@ -4383,8 +4383,9 @@ async fn handle_scp<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
              session instead.",
         ),
         Ok(Ok(out)) => {
+            let transfer_ok = out.exit_code == Some(0) && !out.timed_out;
             let mut resp = json!({
-                "ok": true,
+                "ok": transfer_ok,
                 "direction": direction_str,
                 "localPath": resolved_local_str,
                 "remotePath": remote_path,
@@ -4392,6 +4393,13 @@ async fn handle_scp<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
                 "exitCode": out.exit_code,
                 "timedOut": out.timed_out,
             });
+            if !transfer_ok {
+                resp["error"] = json!(if out.timed_out {
+                    "scp timed out before the transfer completed"
+                } else {
+                    "scp exited unsuccessfully; see exitCode and stderr"
+                });
+            }
             if is_psmp && out.timed_out && !out.injected {
                 resp["message"] = json!(
                     "Timed out with no password/2FA prompt seen — this may be a PSMP RADIUS \

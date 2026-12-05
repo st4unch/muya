@@ -530,10 +530,19 @@ pub fn exec(
     // for up to `timeout` (minutes), and holding the STORE-WIDE lock for that whole span
     // would block every other session's open/exec/close and the idle reaper behind it.
     let (writer, buffer) = {
-        let sessions = store.0.lock().unwrap();
+        let mut sessions = store.0.lock().unwrap();
         let s = sessions
-            .get(session_id)
+            .get_mut(session_id)
             .ok_or_else(|| format!("no open session '{session_id}'"))?;
+        if let Some(status) = s
+            .child
+            .try_wait()
+            .map_err(|e| format!("could not check SSH session: {e}"))?
+        {
+            let code = status.exit_code();
+            sessions.remove(session_id);
+            return Err(format!("SSH session exited with code {code}; open a new session"));
+        }
         *s.last_used.lock().unwrap() = Instant::now();
         (Arc::clone(&s.writer), Arc::clone(&s.buffer))
     };
@@ -547,9 +556,11 @@ pub fn exec(
     );
     {
         let mut w = writer.lock().map_err(|_| "writer poisoned".to_string())?;
-        w.write_all(line.as_bytes())
-            .map_err(|e| format!("write failed: {e}"))?;
-        w.flush().map_err(|e| format!("flush failed: {e}"))?;
+        if let Err(e) = w.write_all(line.as_bytes()).and_then(|_| w.flush()) {
+            drop(w);
+            let _ = close(store, session_id);
+            return Err(format!("SSH session closed while sending command: {e}"));
+        }
     }
     let end_prefix = format!("__MUYA{n}E:");
     let deadline = Instant::now() + timeout;
@@ -757,6 +768,29 @@ mod tests {
     fn buffer_cap_is_512k_and_idle_timeout_30_minutes() {
         assert_eq!(BUFFER_CAP, 512 * 1024);
         assert_eq!(IDLE_TIMEOUT, Duration::from_secs(30 * 60));
+    }
+
+    #[test]
+    fn exec_detects_and_removes_a_session_whose_ssh_process_exited() {
+        let store = AgentSshStore::default();
+        let (id, _) = spawn_unprobed(&store, "/bin/sh", &["-c".into(), "exit 7".into()]).unwrap();
+        let status = store
+            .0
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .child
+            .wait()
+            .unwrap();
+        assert_eq!(status.exit_code(), 7);
+
+        let err = match exec(&store, &id, "echo must-not-run", Some(Duration::from_secs(1))) {
+            Err(err) => err,
+            Ok(_) => panic!("an exited SSH session must not accept another command"),
+        };
+        assert!(err.contains("SSH session exited with code 7"), "{err}");
+        assert_eq!(session_count(&store), 0, "dead sessions leave the store immediately");
     }
 
     fn secret(s: &str) -> Option<Zeroizing<String>> {
