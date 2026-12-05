@@ -6,6 +6,12 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Connecting to a server from the SSH page now takes you to the new terminal.** The tab used to open in the
+  background while the SSH page stayed in front, so it looked as if nothing had happened. Connect now switches
+  to the Control page with the new session selected, as classic Muya did.
+
 ## [5.0.12] - 2026-12-05
 
 ### Fixed

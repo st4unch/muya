@@ -296,7 +296,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     let sessionsPage: SessionsPage
     let schedulesPage: SchedulesPage
     let queuePage = QueuePage()
-    lazy var sshPage: SSHHubPage = SSHPageFactory.make(store: store)
+    lazy var sshPage: SSHHubPage = SSHPageFactory.make(store: store, showTerminal: { [weak self] in self?.showControl() })
     lazy var resourcesService: ResourcesService = MainActor.assumeIsolated { ResourcesService(rpc: StoreSSHRpc(store: store)) }
     lazy var resourcesPage: ResourcesPage = ResourcesPageFactory.make(controller: self)
     let slashPopover: SlashPopover = MainActor.assumeIsolated { SlashPopover(frame: .zero) }

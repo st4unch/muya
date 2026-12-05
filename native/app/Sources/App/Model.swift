@@ -640,6 +640,7 @@ final class Store: @unchecked Sendable {
 
     /// The SSH page's Connect: bring session `id` forward now, or as soon as its `terminal-opened` event adopts it.
     func selectWhenAdopted(_ id: UInt64) {
+        guard id != 0 else { return }   // 0 = a reply that did not parse; it would never match and swallow the next focus
         if let s = sessions.first(where: { $0.id == id }) { select(s) } else { wantFocus = id }
     }
     private var wantFocus: UInt64?
