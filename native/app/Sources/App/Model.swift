@@ -61,6 +61,8 @@ final class SessionModel {
     let pid: Int32
     var name: String
     var cwd: String
+    /// The folder the session started in. `cwd` follows `cd`; this does not, so a session can't move muyad's scp roots.
+    let startCwd: String
     var exited: Int32?
     /// Set for a tab Muya started with a Claude command (resume, New agent): what it ran, so its exit can be explained.
     var claudeLaunch: ClaudeLaunch?
@@ -76,7 +78,7 @@ final class SessionModel {
     let replica: Replica
 
     init(id: UInt64, pid: Int32, name: String, cwd: String, replica: Replica) {
-        self.id = id; self.pid = pid; self.name = name; self.cwd = cwd; self.replica = replica
+        self.id = id; self.pid = pid; self.name = name; self.cwd = cwd; self.startCwd = cwd; self.replica = replica
     }
 
     var agentKind: String? {
@@ -135,11 +137,13 @@ protocol StoreDelegate: AnyObject {
 
 final class Store: @unchecked Sendable {
     weak var delegate: StoreDelegate?
-    private(set) var sessions: [SessionModel] = []
+    private(set) var sessions: [SessionModel] = [] { didSet { pushWorkspaceRoots() } }
     private(set) var selected: SessionModel?
     /// The workspace scope (docs/prd-workspace-scope-native.md): the folder whose sessions the lists show; nil = all workspaces.
     /// A view filter only: out-of-scope sessions keep running.
-    var selectedRoot: String?
+    var selectedRoot: String? { didSet { pushWorkspaceRoots() } }
+    /// The roots last sent with `workspace.set_roots`; nil = not yet sent on this link.
+    private var pushedRoots: [String]?
     /// The sessions the lists show under the current scope.
     var scopedSessions: [SessionModel] {
         guard let root = selectedRoot else { return sessions }
@@ -220,6 +224,7 @@ final class Store: @unchecked Sendable {
             conn.onClose = { [weak self] in DispatchQueue.main.async { self?.connectionLost() } }
             conn.start()
             connection = conn
+            pushedRoots = nil
             guard case let .sessions(list) = try conn.request(.list) else { throw ClientError.handshake("bad list reply") }
             sessions = []
             attached = []
@@ -227,6 +232,7 @@ final class Store: @unchecked Sendable {
             for info in list.sorted(by: { $0.id < $1.id }) { try adopt(info) }
             applySavedOrder()
             connected = true
+            pushWorkspaceRoots()
             delegate?.store(self, connectionChanged: true, message: "")
             delegate?.storeDidChangeSessions(self)
             // An EMPTY list right after connecting is usually a daemon that is still finding its
@@ -669,6 +675,18 @@ final class Store: @unchecked Sendable {
     func refreshDirectories() {
         for s in sessions where s.exited == nil {
             if let d = SessionModel.currentDirectory(of: s.pid), d != s.cwd { s.cwd = d; delegate?.store(self, didUpdate: s) }
+        }
+    }
+
+    /// muyad keeps the roots in memory and never reads the app's state (muyad lib.rs `spawn_cwds`), so without this
+    /// push ssh_scp refused every path and a restarted daemon lost its git roots. Start folders only: `cd` moves nothing.
+    func pushWorkspaceRoots() {
+        guard connected, !mockMode, connection != nil else { return }
+        let roots = WorkspaceRootsLogic.roots(cwds: sessions.map(\.startCwd), keep: selectedRoot)
+        guard roots != pushedRoots else { return }
+        pushedRoots = roots
+        call("workspace.set_roots", ["roots": roots]) { [weak self] r in
+            if case .failure = r, self?.pushedRoots == roots { self?.pushedRoots = nil }
         }
     }
 

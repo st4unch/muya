@@ -24,6 +24,15 @@ public enum WorkspaceMenuLogic {
     }
 }
 
+/// The folders the app sends muyad with `workspace.set_roots`, the roots its ssh_scp and git guards accept: the
+/// Workspace menu's folders, absolute and never `/`, sorted so an unchanged set compares equal. muyad takes at most 512.
+public enum WorkspaceRootsLogic {
+    public static func roots(cwds: [String], keep: String?) -> [String] {
+        let paths = WorkspaceMenuLogic.rows(cwds: cwds, keep: keep).map(\.path).filter { $0.hasPrefix("/") && $0 != "/" }
+        return Array(Set(paths).sorted().prefix(512))
+    }
+}
+
 /// The height of the FILES section (classic usePanelLayout: muya.panels.filesHeight, 120...2000, nil = fill).
 public enum FilesHeightLogic {
     public static let minHeight: CGFloat = 120

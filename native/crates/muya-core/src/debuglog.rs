@@ -85,6 +85,15 @@ fn rfc3339_now() -> String {
 /// Append `[<timestamp>] <msg>\n` to the configured file, iff logging is enabled
 /// and a path is set. Best-effort: any error (no path, open/write failure) is
 /// silently ignored so a logging problem never breaks the traced operation.
+/// Tests that switch the global log on hold this, so they never write into each other's file.
+#[cfg(test)]
+pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether the Settings debug toggle is on; check it before work done only for a log line.
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 pub fn log(msg: &str) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
@@ -208,6 +217,7 @@ mod tests {
     // secret string is never present because it is never passed to `log`.
     #[test]
     fn enabled_writes_timestamped_line_disabled_writes_nothing() {
+        let _g = super::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _sink = SINK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dbg.log");

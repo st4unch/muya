@@ -3958,8 +3958,9 @@ async fn handle_session_open<H: BrokerHost>(
     let args = base.args.clone();
     let is_psmp = server.connection_type == "psmp";
     let store = host.agent_ssh().clone();
+    let label = alias.to_string();
     let result = tokio::task::spawn_blocking(move || {
-        crate::agent_ssh::open(&store, &program, &args, secret, is_psmp)
+        crate::agent_ssh::open_labeled(&store, &program, &args, secret, is_psmp, &label)
     })
     .await;
     match result {
@@ -4126,27 +4127,33 @@ async fn handle_run<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
     // Use the SAME debug logger as the `ssh connect:` / `ssh_scp:` audit lines
     // (~/.claude/muya-debug.log, gated by the Settings debug toggle) so all SSH
     // diagnostics land in one file the operator is already watching.
-    crate::debuglog::log(&format!(
-        "[ssh-cm] run server={} host={} psmp={} master_before={}",
-        server.id,
-        server.host,
-        is_psmp,
-        master_state(&connect_args)
-    ));
+    // `master_state` spawns `ssh -O check`: only when the log will keep its answer.
+    let cm_log = crate::debuglog::enabled();
+    if cm_log {
+        crate::debuglog::log(&format!(
+            "[ssh-cm] run server={} host={} psmp={} master_before={}",
+            server.id,
+            server.host,
+            is_psmp,
+            master_state(&connect_args)
+        ));
+    }
 
     // AC8 — run the blocking PTY capture off the async runtime.
+    let ap_label = format!("ssh_run {alias}");
     let started = std::time::Instant::now();
     let result = tokio::task::spawn_blocking(move || {
-        crate::askpass::run_with_askpass(&program, &args, secret, RUN_TIMEOUT, is_psmp)
+        crate::askpass::run_with_askpass_labeled(&program, &args, secret, RUN_TIMEOUT, is_psmp, &ap_label)
     })
     .await;
     let dur_ms = started.elapsed().as_millis();
     match &result {
-        Ok(Ok(out)) => crate::debuglog::log(&format!(
+        Ok(Ok(out)) if cm_log => crate::debuglog::log(&format!(
             "[ssh-cm] done server={} exit={:?} dur={}ms timedOut={} injected={} stale={} master_after={} stderr_tail={:?}",
             server.id, out.exit_code, dur_ms, out.timed_out, out.injected,
             is_stale_master(&out.stderr), master_state(&connect_args), stderr_tail(&out.stderr)
         )),
+        Ok(Ok(_)) => {}
         Ok(Err(e)) => crate::debuglog::log(&format!("[ssh-cm] run-err server={} dur={}ms err={}", server.id, dur_ms, e)),
         Err(e) => crate::debuglog::log(&format!("[ssh-cm] join-err server={} err={}", server.id, e)),
     }
@@ -4362,8 +4369,9 @@ async fn handle_scp<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
 
     // AC7/AC8 — same bounded PTY capture + timeout as ssh_run; the secret is only
     // ever written into the PTY, never into argv/stdout/logs.
+    let ap_label = format!("ssh_scp {alias} {direction_str}");
     let result = tokio::task::spawn_blocking(move || {
-        crate::askpass::run_with_askpass(&program, &args, secret, RUN_TIMEOUT, is_psmp)
+        crate::askpass::run_with_askpass_labeled(&program, &args, secret, RUN_TIMEOUT, is_psmp, &ap_label)
     })
     .await;
 
