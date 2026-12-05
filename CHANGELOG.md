@@ -6,6 +6,8 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.0.12] - 2026-12-05
+
 ### Fixed
 
 - **`ssh_scp` downloads work through PSMP again.** A download from a PSMP server failed with "invalid user

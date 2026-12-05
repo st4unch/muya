@@ -9,6 +9,9 @@ CONF
 case "$MODE" in
   password)
     useradd -m -s /bin/bash "$SSH_USER"; echo "$SSH_USER:$SSH_PASS" | chpasswd
+    # AD-style PSMP target name: scp's source parser rejected `#` when it appeared
+    # in the remote operand, so the regression must use a real account with `#`.
+    useradd --badname -m -s /bin/bash 'dba#corp.local'; echo "dba#corp.local:$SSH_PASS" | chpasswd
     echo "PasswordAuthentication yes" >> /etc/ssh/sshd_config.d/e2e.conf ;;
   key)
     useradd -m -s /bin/bash "$SSH_USER"; passwd -u -d "$SSH_USER" >/dev/null 2>&1 || true; usermod -p '*' "$SSH_USER"

@@ -2905,7 +2905,7 @@ dependencies = [
 
 [[package]]
 name = "muya"
-version = "5.0.11"
+version = "5.0.12"
 dependencies = [
  "chrono",
  "libc",
