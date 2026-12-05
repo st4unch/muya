@@ -4203,6 +4203,9 @@ async fn handle_run<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
                      interactive session instead of retrying ssh_run."
                 );
             }
+            if let (true, Some(who)) = (is_psmp && out.exit_code != Some(0), crate::inject::psmp_target_refusal(&out.stderr)) {
+                resp["message"] = json!(crate::inject::psmp_target_refusal_message(&who));
+            }
             resp.to_string()
         }
         Ok(Err(e)) => err_resp(e),
@@ -4399,6 +4402,9 @@ async fn handle_scp<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
                 } else {
                     "scp exited unsuccessfully; see exitCode and stderr"
                 });
+            }
+            if let (true, Some(who)) = (is_psmp && !transfer_ok, crate::inject::psmp_target_refusal(&out.stderr)) {
+                resp["error"] = json!(crate::inject::psmp_target_refusal_message(&who));
             }
             if is_psmp && out.timed_out && !out.injected {
                 resp["message"] = json!(

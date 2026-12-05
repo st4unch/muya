@@ -6,6 +6,17 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`ssh_scp` downloads work through PSMP again.** A download from a PSMP server failed with "invalid user
+  name" whenever the target account was an AD name such as `user#domain`, because scp refuses a `#` in the
+  user of a remote source. Muya now passes the PSMP login to ssh as an option, so downloads and uploads use
+  the same path.
+- **A target server refusing PSMP's login is now named in the error.** When PSMP accepts the vault password
+  but the server behind it refuses the login, `ssh_session_open`, `ssh_run` and `ssh_scp` now say so: the
+  target account is usually locked or its vault password is out of date. Before, this looked like a Muya
+  failure with only the raw end of ssh's output.
+
 ## [5.0.11] - 2026-12-05
 
 ### Added
