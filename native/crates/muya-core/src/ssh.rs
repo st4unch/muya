@@ -1033,7 +1033,7 @@ pub fn build_scp_command(
         // (the same one ssh_run uses — which is why ssh_run works) but not the SFTP
         // subsystem, so a default scp fails through PSMP (exit 255 / SFTP-negotiation
         // timeout / exit 1). `-O` restores the exec-based protocol PSMP understands.
-        // Operator-diagnosed against a real PSMP (k3s_master), 2026-08-06. (L35)
+        // Operator-diagnosed against a real PSMP, 2026-08-06. (L35)
         args.push("-O".to_string());
         if server.port != DEFAULT_PORT {
             args.push("-P".to_string());
@@ -1483,7 +1483,7 @@ mod tests {
         let old = r##"{
           "version": 1,
           "servers": [
-            {"id":"s1","label":"k3s_master","host":"10.0.0.5","port":22,"username":"murat",
+            {"id":"s1","label":"cluster_a","host":"10.0.0.5","port":22,"username":"alice",
              "connectionType":"psmp","psmpProfileId":"p1",
              "credentialSource":{"kind":"local","localCredId":"c1"},
              "agentAccess":true,"sshOptions":"-o PubkeyAuthentication=no",
@@ -1495,7 +1495,7 @@ mod tests {
         let cfg: SshConfig = serde_json::from_str(old).expect("old config must still parse");
         assert_eq!(cfg.servers.len(), 1, "no server may be lost");
         let s = &cfg.servers[0];
-        assert_eq!(s.label, "k3s_master");
+        assert_eq!(s.label, "cluster_a");
         assert_eq!(
             s.group, "",
             "missing group loads as empty (shown as Ungrouped)"
@@ -1657,7 +1657,7 @@ mod tests {
     fn profile(vault_user: &str, psmp_address: &str, user_delim: &str) -> PsmpProfile {
         PsmpProfile {
             id: "p1".into(),
-            label: "murat".into(),
+            label: "ops".into(),
             psmp_address: psmp_address.into(),
             vault_user: vault_user.into(),
             user_delim: user_delim.into(),
@@ -1922,7 +1922,7 @@ mod tests {
         agent_add_server_in(
             &mut cfg,
             "a",
-            "svmsecsfwprd001",
+            "fwd01",
             "svc#corp.local",
             None,
             None,
