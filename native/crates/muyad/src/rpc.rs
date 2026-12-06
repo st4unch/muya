@@ -528,11 +528,36 @@ impl Rpc {
                 // Also the app's probe for AC21: trying the link here is what makes an approved ptyd get adopted while
                 // the onboarding screen polls, and `ptyd_linked` is how the app learns that it is still not approved.
                 let m = self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?;
-                let linked = m.ensure_link().is_ok();
+                // A handoff holds the link for up to 15 s: report it instead of waiting for it.
+                let linked = if m.phase() == crate::Phase::Normal { m.ensure_link().is_ok() } else { m.is_linked() };
                 let mut v = m.upgrade_status();
                 v["ptyd_linked"] = json!(linked);
                 Ok(v)
             }
+            "upgrade.begin" => self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.upgrade_begin(),
+            "ptyd.job_replaced" => self.on_muyad(|m| m.job_replaced().map(|()| json!({ "ok": true }))),
+            "ptyd.request_replace" => {
+                let p: Value = parse_or_default(params)?;
+                if p.get("reason").and_then(Value::as_str) != Some("job_stale") {
+                    return Err("reason must be \"job_stale\"".into());
+                }
+                self.on_muyad(|m| m.request_replace().map(|started| json!({ "started": started })))
+            }
+            #[cfg(feature = "test-hooks")]
+            "debug.history" => {
+                let p: Value = parse_or_default(params)?;
+                let id = p.get("id").and_then(Value::as_u64).ok_or("id is required")?;
+                let text = self.muyad.upgrade().and_then(|m| m.screen_text(id)).ok_or("no such session")?;
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&text, &mut h);
+                let tail = p.get("tail").and_then(Value::as_u64).map(|n| {
+                    let all: Vec<&str> = text.lines().collect();
+                    all[all.len().saturating_sub(n as usize)..].join("\n")
+                });
+                Ok(json!({ "lines": text.lines().count(), "hash": format!("{:016x}", std::hash::Hasher::finish(&h)), "tail": tail }))
+            }
+            #[cfg(feature = "test-hooks")]
+            "debug.updater_exit" => self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.planned_exit(),
             "upgrade.resume_plan" => self.on_muyad(|m| Ok(m.resume_plan())),
             "upgrade.resume_done" => self.on_muyad(|m| m.resume_done().map(|()| json!({ "ok": true })).map_err(|e| format!("could not forget the plan: {e}"))),
             // The operator's "Command" dialog: the broker's tracked delivery for several terminals at once.

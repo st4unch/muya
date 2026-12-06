@@ -70,6 +70,7 @@ fn spawn_req() -> Control {
         env: vec![],
         cols: 80,
         rows: 24,
+        uuid: None,
     }
 }
 

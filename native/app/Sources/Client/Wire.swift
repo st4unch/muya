@@ -4,13 +4,15 @@
 import Foundation
 
 public let protoMajor: UInt16 = 1
-public let protoMinor: UInt16 = 3
+public let protoMinor: UInt16 = 4
 /// First server minor that understands `detach`.
 public let minorDetach: UInt16 = 1
 /// First server minor that understands `rpc` / `rpc_cancel`.
 public let minorRpc: UInt16 = 2
 /// First server minor that understands `upgrade` / `upgrading` and reports `cwd` in its session list (AC19).
 public let minorUpgrade: UInt16 = 3
+/// First minor with the live update (PRD update-keeps-sessions): `upgrade.begin`, `ptyd.replace_job`, the `busy` error.
+public let minorHandoff: UInt16 = 4
 public let maxFrame = 16 << 20
 
 public let modShift: UInt16 = 1

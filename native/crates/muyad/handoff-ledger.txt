@@ -1,0 +1,17 @@
+# Released muya-ptyd builds, by the cdhash of their signed binary (PRD update-keeps-sessions D25, AC55 g).
+# One line per published Muya 5 release: <version> <cdhash, 40 lowercase hex>. Taken from the release artifact
+# (`codesign -dvvv <app>/Contents/MacOS/muya-ptyd`, line CDHash=). Add the line when a release is published; never
+# remove one: a ptyd of that build may still be running from a deleted bundle.
+5.0.0 57d40723593087a375d3377c4d04212533d18539
+5.0.1 1c92a9649aef36b62a50076da4d7515d1e696a7b
+5.0.2 4c28f4746c1b3f9030037f67f4f2fc7adf060ebb
+5.0.3 f7b2ed25cff82326ae35a3aa9635db3871ae894b
+5.0.4 6a65db77d1fcb204716c74990bfed9b1222cb5e2
+5.0.5 f73900550085b91166a1304697b6723216b5b0d4
+5.0.6 fccaee6f850ebe8f99b97b23b81b0706e468f877
+5.0.7 01966f7281bbeaa94b97cb38dee82d7818715813
+5.0.8 e31ac3ccf3fdc85f4f31d4ca571526b37f8e95a7
+5.0.9 8cf1861ff9b83a1f7feaac6b06bb9de8b6ee2a88
+5.0.10 a4e2f358760de024be1c47eb9559f3969ccdbe0a
+5.0.11 f7cf86441d12659912f0f9f67100d1358983dbf7
+5.0.12 2e10614ba0648979b8445ed90f9b39dca73aedf1

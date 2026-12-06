@@ -33,6 +33,16 @@ pub enum Cmd {
         modes: String,
     },
     Exited(i32),
+    /// P1.7: the full VT snapshot with the sequence number it reflects, taken in one step so no output falls between.
+    /// `None` on the alternate screen: the snapshot holds only the active screen, the raw ring holds both.
+    Park {
+        reply: Sender<Option<(u64, Vec<u8>)>>,
+    },
+    /// P1.7: a parked snapshot rebuilds the terminal; live output continues after `seq`.
+    Restore {
+        seq: u64,
+        data: Vec<u8>,
+    },
     /// Sends `Attached` and a snapshot through the sink, then live output: all from this thread,
     /// so nothing overtakes the snapshot.
     Subscribe {
@@ -170,6 +180,15 @@ pub fn run(
                     data,
                 };
                 sinks.retain(|s| !s.2 || (s.1)(&frame));
+            }
+            Cmd::Park { reply } => {
+                let primary = term.active_screen().is_ok_and(|s| s == libghostty_vt::screen::Screen::Primary);
+                let _ = reply.send(primary.then(|| (end_seq, snapshot(&term))));
+            }
+            Cmd::Restore { seq, data } => {
+                term.vt_write(&data);
+                end_seq = seq;
+                screen_dirty = true;
             }
             Cmd::Replayed { modes } => {
                 term.vt_write(modes.as_bytes());

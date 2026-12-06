@@ -23,7 +23,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const PROTO_MAJOR: u16 = 1;
-pub const PROTO_MINOR: u16 = 3;
+pub const PROTO_MINOR: u16 = 4;
 /// Oldest minor of the same major a server still serves. A hello below it is `Incompatible`.
 pub const MINOR_FLOOR: u16 = 0;
 /// First minor that understands [`Control::Detach`].
@@ -32,6 +32,10 @@ pub const MINOR_DETACH: u16 = 1;
 pub const MINOR_RPC: u16 = 2;
 /// First minor that understands [`Control::Upgrade`] / [`Control::Upgrading`] and `SessionInfo::cwd`.
 pub const MINOR_UPGRADE: u16 = 3;
+/// Handoff, Park, Unpark and the uuid fields (PRD update-keeps-sessions §2.1).
+pub const MINOR_HANDOFF: u16 = 4;
+/// Bound of one parked VT snapshot (D14): muyad's 5.5 MB scrollback plus encoding overhead; larger -> `TooLarge`.
+pub const PARK_MAX_BYTES: usize = 8 << 20;
 
 pub const MOD_SHIFT: u16 = 1;
 pub const MOD_ALT: u16 = 2;
@@ -69,6 +73,31 @@ pub enum ErrorCode {
     /// ptyd/muyad not approved in Login Items (PRD AC21).
     NotApproved,
     Internal,
+    /// (minor >= 4) A payload above its bound (a parked snapshot over `PARK_MAX_BYTES`).
+    TooLarge,
+    /// (minor >= 4) Input held during a ptyd handoff is above `HELD_INPUT_MAX` for that session: the frame was not
+    /// taken (never cut). Sent only to a peer that announced minor >= 4; older ones get `Internal`.
+    Busy,
+}
+
+/// Why ptyd refused a [`Control::Handoff`]. Every refusal leaves every session untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffRefusal {
+    /// The target file is not signed by this build's team with the ptyd identifier.
+    NotSigned,
+    /// The target's cdhash differs from the one muyad pinned, or the verify child reported another.
+    CdhashMismatch,
+    /// The target reads no schema this writer can write.
+    SchemaMismatch,
+    /// `--handoff-probe` failed, answered garbage or did not answer within 2 s.
+    ProbeFailed,
+    /// `--handoff-verify` refused the blob or did not answer within 5 s.
+    VerifyFailed,
+    /// The in-place exec failed after its retries (sent after `HandoffStarting`).
+    ExecFailed,
+    /// Another handoff or upgrade is under way, or the process is not in a state to hand off.
+    Busy,
 }
 
 /// Information about one PTY session owned by ptyd.
@@ -84,6 +113,9 @@ pub struct SessionInfo {
     /// (minor >= 3) The folder the session was started in; empty when the daemon does not know.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cwd: String,
+    /// (minor >= 4) The session's stable id, minted by muyad (see [`is_uuid`]); `None` from an older ptyd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
 }
 
 /// A protocol version as a daemon or client reports it.
@@ -138,7 +170,16 @@ pub enum Control {
     },
 
     // Requests to ptyd (from muyad).
-    Spawn { argv: Vec<String>, cwd: String, env: Vec<(String, String)>, cols: u16, rows: u16 },
+    /// `uuid` (minor >= 4) is optional so a 1.3 peer, which ignores unknown fields, keeps working.
+    Spawn {
+        argv: Vec<String>,
+        cwd: String,
+        env: Vec<(String, String)>,
+        cols: u16,
+        rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uuid: Option<String>,
+    },
     Spawned { id: u64, pid: i32 },
     List,
     Sessions { sessions: Vec<SessionInfo> },
@@ -201,6 +242,26 @@ pub enum Control {
     /// Reply to [`Control::Upgrade`]: the plan, and whether ptyd is restarting too (false: the ptyd is
     /// too old to be told, the app restarts it through launchd).
     Upgrading { plan: Vec<LiveSession>, ptyd_restarting: bool },
+
+    /// (minor >= 4, muyad -> ptyd) `cdhash`: 40 hex. Replies: `HandoffRefused`, or `HandoffStarting` then either the
+    /// link closing (new image runs) or a second message `HandoffRefused { ExecFailed }` (the exec can fail after it).
+    Handoff {
+        exe: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cdhash: Option<String>,
+    },
+    HandoffStarting { sessions: u32, schema: u16 },
+    HandoffRefused {
+        reason: HandoffRefusal,
+        /// Free text for logs and `upgrade.status.last_handoff_refused`; never terminal content.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
+    /// (minor >= 4) `snapshot` is base64 ([`b64_encode`]): JSON number arrays would not fit [`MAX_FRAME`].
+    Park { uuid: String, seq: u64, snapshot: String },
+    Unpark { uuid: String },
+    Parked { seq: u64, snapshot: String },
+    NotParked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,6 +386,13 @@ pub fn min_minor(c: &Control) -> u16 {
         Control::Detach { .. } => MINOR_DETACH,
         Control::Rpc { .. } | Control::RpcReply { .. } | Control::RpcCancel { .. } => MINOR_RPC,
         Control::Upgrade | Control::Upgrading { .. } => MINOR_UPGRADE,
+        Control::Handoff { .. }
+        | Control::HandoffStarting { .. }
+        | Control::HandoffRefused { .. }
+        | Control::Park { .. }
+        | Control::Unpark { .. }
+        | Control::Parked { .. }
+        | Control::NotParked => MINOR_HANDOFF,
         _ => 0,
     }
 }
@@ -396,6 +464,74 @@ pub fn build_id(pkg: &str, product: Option<&str>) -> String {
     }
 }
 
+/// PRD §2.1 binds one textual form, so a uuid compares equal across app, muyad, ptyd and the registry.
+pub fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            14 => *c == b'4',
+            19 => matches!(c, b'8' | b'9' | b'a' | b'b'),
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(c),
+        })
+}
+
+/// No uuid crate (PRD §2.1): the caller supplies the random bytes.
+pub fn uuid_v4_from(mut r: [u8; 16]) -> String {
+    r[6] = (r[6] & 0x0f) | 0x40;
+    r[8] = (r[8] & 0x3f) | 0x80;
+    let h = hex(&r);
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// A parked snapshot is up to 8 MiB; as a JSON number array it would not fit [`MAX_FRAME`].
+pub fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { B64[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.len() % 4 != 0 {
+        return None;
+    }
+    let val = |c: u8| B64.iter().position(|&x| x == c).map(|v| v as u32);
+    let mut out = Vec::with_capacity(b.len() / 4 * 3);
+    for (k, q) in b.chunks(4).enumerate() {
+        let last = k == b.len() / 4 - 1;
+        let pad = q.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &q[..4 - pad] {
+            n = n << 6 | val(c)?;
+        }
+        n <<= 6 * pad as u32;
+        out.extend_from_slice(&n.to_be_bytes()[1..4 - pad]);
+    }
+    Some(out)
+}
+
 pub fn hello(role: Role, build: &str) -> Control {
     Control::Hello { major: PROTO_MAJOR, minor: PROTO_MINOR, role, build: build.to_owned() }
 }
@@ -422,7 +558,7 @@ mod tests {
     fn frames_roundtrip() {
         roundtrip(Frame::Control(hello(Role::Muyad, "test")));
         roundtrip(Frame::Control(Control::Sessions {
-            sessions: vec![SessionInfo { id: 3, pid: 42, cols: 80, rows: 24, end_seq: 9, exited: Some(0), cwd: "/w".into() }],
+            sessions: vec![SessionInfo { id: 3, pid: 42, cols: 80, rows: 24, end_seq: 9, exited: Some(0), cwd: "/w".into(), uuid: None }],
         }));
         roundtrip(Frame::Output { session: 7, seq: u64::MAX - 5, data: "\x1b[31mş\0".as_bytes().to_vec() });
         roundtrip(Frame::Input { session: 1, data: vec![] });
@@ -489,7 +625,7 @@ mod tests {
     #[test]
     fn hello_wire_format_is_stable() {
         let json = serde_json::to_string(&hello(Role::Muyad, "b")).unwrap();
-        assert_eq!(json, r#"{"type":"hello","major":1,"minor":3,"role":"muyad","build":"b"}"#);
+        assert_eq!(json, r#"{"type":"hello","major":1,"minor":4,"role":"muyad","build":"b"}"#);
     }
 
     /// `Detach` is a minor-1 addition: it round-trips, and a minor-0 hello still negotiates.
@@ -603,6 +739,119 @@ mod tests {
         assert_eq!(hello_minor(&Control::List), 0);
     }
 
+    /// AC10: 1.4 wire shapes (PRD update-keeps-sessions §2.1). These are frozen once released.
+    #[test]
+    fn handoff_messages_have_stable_wire_shapes() {
+        let cases: Vec<(Control, &str)> = vec![
+            (
+                Control::Handoff { exe: "/A/muya-ptyd".into(), cdhash: Some("00ff".repeat(10)) },
+                r#"{"type":"handoff","exe":"/A/muya-ptyd","cdhash":"00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff"}"#,
+            ),
+            (Control::Handoff { exe: "/A/muya-ptyd".into(), cdhash: None }, r#"{"type":"handoff","exe":"/A/muya-ptyd"}"#),
+            (Control::HandoffStarting { sessions: 3, schema: 1 }, r#"{"type":"handoff_starting","sessions":3,"schema":1}"#),
+            (
+                Control::HandoffRefused { reason: HandoffRefusal::VerifyFailed, detail: "schema 9".into() },
+                r#"{"type":"handoff_refused","reason":"verify_failed","detail":"schema 9"}"#,
+            ),
+            (Control::HandoffRefused { reason: HandoffRefusal::Busy, detail: String::new() }, r#"{"type":"handoff_refused","reason":"busy"}"#),
+            (Control::Park { uuid: "u".into(), seq: 7, snapshot: "AAE=".into() }, r#"{"type":"park","uuid":"u","seq":7,"snapshot":"AAE="}"#),
+            (Control::Unpark { uuid: "u".into() }, r#"{"type":"unpark","uuid":"u"}"#),
+            (Control::Parked { seq: 7, snapshot: "AAE=".into() }, r#"{"type":"parked","seq":7,"snapshot":"AAE="}"#),
+            (Control::NotParked, r#"{"type":"not_parked"}"#),
+        ];
+        for (c, json) in cases {
+            assert_eq!(serde_json::to_string(&c).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Control>(json).unwrap(), c);
+            roundtrip(Frame::Control(c.clone()));
+            assert_eq!(min_minor(&c), MINOR_HANDOFF, "{c:?}");
+            assert!(matches!(needs_minor(&c, MINOR_UPGRADE), Some(Control::Error { code: ErrorCode::BadRequest, .. })));
+            assert!(needs_minor(&c, MINOR_HANDOFF).is_none());
+        }
+        let reasons = [
+            (HandoffRefusal::NotSigned, "not_signed"),
+            (HandoffRefusal::CdhashMismatch, "cdhash_mismatch"),
+            (HandoffRefusal::SchemaMismatch, "schema_mismatch"),
+            (HandoffRefusal::ProbeFailed, "probe_failed"),
+            (HandoffRefusal::VerifyFailed, "verify_failed"),
+            (HandoffRefusal::ExecFailed, "exec_failed"),
+            (HandoffRefusal::Busy, "busy"),
+        ];
+        for (r, name) in reasons {
+            assert_eq!(serde_json::to_string(&r).unwrap(), format!("\"{name}\""));
+        }
+        assert_eq!(serde_json::to_string(&ErrorCode::TooLarge).unwrap(), r#""too_large""#);
+        assert_eq!(serde_json::to_string(&ErrorCode::Busy).unwrap(), r#""busy""#);
+        assert_eq!(serde_json::from_str::<ErrorCode>(r#""busy""#).unwrap(), ErrorCode::Busy);
+        assert_eq!(PROTO_MINOR, MINOR_HANDOFF);
+    }
+
+    /// AC10: without a uuid a message keeps the 1.3 shape byte for byte, so N-1 peers are unaffected.
+    #[test]
+    fn spawn_and_session_info_uuid_are_optional_and_back_compatible() {
+        let u = uuid_v4_from([0xab; 16]);
+        let with = Control::Spawn { argv: vec!["/bin/sh".into()], cwd: "/w".into(), env: vec![], cols: 80, rows: 24, uuid: Some(u.clone()) };
+        assert_eq!(
+            serde_json::to_string(&with).unwrap(),
+            format!(r#"{{"type":"spawn","argv":["/bin/sh"],"cwd":"/w","env":[],"cols":80,"rows":24,"uuid":"{u}"}}"#)
+        );
+        let old = r#"{"type":"spawn","argv":["/bin/sh"],"cwd":"/w","env":[],"cols":80,"rows":24}"#;
+        let parsed: Control = serde_json::from_str(old).unwrap();
+        assert!(matches!(&parsed, Control::Spawn { uuid: None, .. }));
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), old);
+        assert_eq!(min_minor(&with), 0);
+        roundtrip(Frame::Control(with));
+
+        let info = SessionInfo { id: 1, pid: 2, cols: 80, rows: 24, end_seq: 5, exited: None, cwd: "/w".into(), uuid: Some(u.clone()) };
+        assert_eq!(
+            serde_json::to_string(&info).unwrap(),
+            format!(r#"{{"id":1,"pid":2,"cols":80,"rows":24,"end_seq":5,"exited":null,"cwd":"/w","uuid":"{u}"}}"#)
+        );
+        let old_info: SessionInfo = serde_json::from_str(r#"{"id":1,"pid":2,"cols":80,"rows":24,"end_seq":5,"exited":null,"cwd":"/w"}"#).unwrap();
+        assert_eq!(old_info.uuid, None);
+        // A 1.4 message read by a 1.3 build: serde ignores the unknown field (simulated with a struct of the old shape).
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldInfo {
+            id: u64,
+            pid: i32,
+            cols: u16,
+            rows: u16,
+            end_seq: u64,
+            exited: Option<i32>,
+            #[serde(default)]
+            cwd: String,
+        }
+        assert!(serde_json::from_str::<OldInfo>(&serde_json::to_string(&info).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn uuid_v4_format_is_the_bound_representation() {
+        let u = uuid_v4_from([0u8; 16]);
+        assert_eq!(u, "00000000-0000-4000-8000-000000000000");
+        assert!(is_uuid(&u));
+        assert!(is_uuid(&uuid_v4_from([0xff; 16])));
+        for bad in ["", "00000000-0000-4000-8000-00000000000", "00000000-0000-3000-8000-000000000000", "00000000-0000-4000-c000-000000000000", "ABCDEF00-0000-4000-8000-000000000000", "00000000x0000-4000-8000-000000000000"] {
+            assert!(!is_uuid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hex_and_base64_round_trip() {
+        assert_eq!(hex(&[0, 0xab, 0x10]), "00ab10");
+        assert_eq!(unhex("00ab10"), Some(vec![0, 0xab, 0x10]));
+        assert_eq!(unhex("0"), None);
+        assert_eq!(unhex("zz"), None);
+        for (raw, enc) in [(&b""[..], ""), (b"f", "Zg=="), (b"fo", "Zm8="), (b"foo", "Zm9v"), (b"foob", "Zm9vYg=="), (b"fooba", "Zm9vYmE="), (b"foobar", "Zm9vYmFy")] {
+            assert_eq!(b64_encode(raw), enc);
+            assert_eq!(b64_decode(enc).as_deref(), Some(raw));
+        }
+        let all: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        assert_eq!(b64_decode(&b64_encode(&all)), Some(all));
+        for bad in ["Zg=", "Z===", "Zg==Zg==", "Zm9!"] {
+            assert_eq!(b64_decode(bad), None, "{bad}");
+        }
+    }
+
     /// AC5 fuzz: arbitrary bytes, fed in arbitrary splits, never panic. The default run is short;
     /// `MUYA_FUZZ_SECS=600 cargo test -p muya-proto fuzz -- --ignored` runs the 10-minute target.
     #[test]
@@ -624,6 +873,8 @@ mod tests {
             Frame::Control(Control::Attached { id: 1, start_seq: 0, end_seq: 9, modes: "2004=1".into() }).encode(),
             Frame::Control(Control::Detach { id: 1 }).encode(),
             Frame::Control(Control::Upgrade).encode(),
+            Frame::Control(Control::Handoff { exe: "/x".into(), cdhash: Some("ab".into()) }).encode(),
+            Frame::Control(Control::HandoffRefused { reason: HandoffRefusal::ExecFailed, detail: "d".into() }).encode(),
             Frame::Control(Control::Upgrading { plan: vec![live(1, Some("abc"))], ptyd_restarting: true }).encode(),
             Frame::Control(negotiate(&Control::Hello { major: 9, minor: 0, role: Role::App, build: "x".into() }, "s")).encode(),
         ];

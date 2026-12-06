@@ -8,6 +8,8 @@
 pub mod actor;
 pub mod bridge_host;
 pub mod broker_host;
+pub mod handoff;
+pub mod handoff_policy;
 pub mod prompt_watch;
 pub mod rpc;
 pub mod rpc_agents;
@@ -27,15 +29,85 @@ use muya_proto::{Control, Decoder, ErrorCode, Frame, Incompat, LiveSession, Role
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 struct Entry {
     tx: Sender<Cmd>,
     info: SessionInfo,
     /// Set while the ring is being replayed: (end_seq of the ring, modes to apply after it).
     replay: Option<(u64, String)>,
+    /// One past the last output byte handed to the actor: a re-link applies only what lies beyond it.
+    applied: u64,
+    /// Kept across a re-link to the same ptyd process (handoff): no replay, no mode re-apply, no repaint jiggle.
+    kept: bool,
+    /// P1.7: a snapshot taken back from ptyd, used at `Attached` when the ring continues it.
+    park: Option<(u64, Vec<u8>)>,
+}
+
+/// What the ptyd link is doing; decides whether its loss ends this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Normal,
+    Handoff,
+    Replacing,
+}
+
+#[derive(Debug)]
+enum HandoffMsg {
+    Starting,
+    Refused(muya_proto::HandoffRefusal, String),
+    Eof,
+}
+
+/// One item for a client's ordered-reply worker.
+enum Ordered {
+    Frame(Frame),
+    Reply(Control),
+}
+
+/// Input frames held from the `Handoff` write until the re-link, in arrival order (§2.1 input in flight).
+#[derive(Default)]
+struct Held {
+    frames: Vec<(u64, Vec<u8>)>,
+    per_session: std::collections::HashMap<u64, usize>,
+}
+
+/// The idle-replacement spawn gate (§2.1): closed spawns wait; a gate that timed out answers them `PtydUnavailable`.
+#[derive(Default)]
+struct Gate {
+    closed: bool,
+    round: u64,
+    timed_out_round: u64,
+    in_flight: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HandoffStatus {
+    deferred: Option<&'static str>,
+    replace_required: bool,
+    last_refused: Option<String>,
+    in_progress: Option<&'static str>,
+}
+
+/// Compile-time only (D11): a run-time kill switch in a shipped daemon could make an update end sessions again.
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone, Default)]
+pub struct TestHooks {
+    /// `MUYA_TEST_DISABLE_HANDOFF` (AC7 negative control).
+    pub disable_handoff: bool,
+    /// `MUYA_TEST_DISABLE_PARK` (AC42 negative control): neither park nor unpark.
+    pub disable_park: bool,
+    /// `MUYA_TEST_IDLE_GATE_PAUSE_MS`: between the idle decision and closing the gate (AC12 "exchange abandoned").
+    pub idle_gate_pause: Duration,
+    /// `MUYA_TEST_NO_SELF_STALE` (D26 negative control): a stale muyad judges and hands off as before.
+    pub no_self_stale: bool,
+    /// `MUYA_TEST_BEGIN_SKIPS_SUPERVISE` (D27 negative control): `upgrade.begin` does not wait for the supervisor.
+    pub begin_skips_supervise: bool,
+    /// `MUYA_TEST_BEGIN_EXIT_DELAY_MS`: keeps the old muyad answering after `upgrade.begin` (D28 window).
+    pub begin_exit_delay: Duration,
 }
 
 /// ptyd cannot be reached (nothing listens on its socket): in practice its LaunchAgent is not
@@ -51,6 +123,20 @@ impl std::fmt::Display for PtydUnavailable {
 }
 
 impl std::error::Error for PtydUnavailable {}
+
+/// Distinct from [`PtydUnavailable`]: an impostor on the socket must not be reported as "approve the Login Item".
+#[derive(Debug)]
+pub struct PtydUnverified(pub String);
+
+impl std::fmt::Display for PtydUnverified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the process on the muya-ptyd socket is not a verified muya-ptyd ({})", self.0)
+    }
+}
+
+impl std::error::Error for PtydUnverified {}
+
+pub type PtydVerifier = Box<dyn Fn(&UnixStream) -> Result<muya_peer::Peer, String> + Send + Sync>;
 
 /// True when `e` is a [`PtydUnavailable`].
 pub fn is_ptyd_unavailable(e: &io::Error) -> bool {
@@ -98,10 +184,39 @@ pub struct Muyad {
     on_upgrade: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// An upgrade is under way: a second one is refused, ptyd going away is expected.
     upgrading: std::sync::atomic::AtomicBool,
+    /// The first planned exit's reply, handed to a second caller (D27).
+    begin_result: Mutex<Option<serde_json::Value>>,
+    /// Random, fixed for the life of this process: the app tells an old muyad from its successor by it (D28).
+    instance: String,
     /// Permission prompts while no app is attached (AC12); unset = off.
     prompt_watch: std::sync::OnceLock<Arc<prompt_watch::PromptWatch>>,
     /// Names of the terminals the MCP broker opened (`open_terminal`), by session id.
     term_names: Mutex<std::collections::HashMap<u64, String>>,
+    ptyd_verifier: std::sync::OnceLock<PtydVerifier>,
+    ptyd_unverified: std::sync::atomic::AtomicBool,
+    /// Bumped per link attempt; only the established link's reader may act on its end.
+    link_gen: AtomicU64,
+    established_gen: AtomicU64,
+    ptyd_facts: Mutex<Option<handoff::PtydFacts>>,
+    phase: Mutex<Phase>,
+    handoff_tx: Mutex<Option<Sender<HandoffMsg>>>,
+    held: Mutex<Option<Held>>,
+    /// Runs when the ptyd link ends outside a handoff (default: exit with the code, launchd restarts muyad).
+    on_link_lost: std::sync::OnceLock<Box<dyn Fn(i32) + Send + Sync>>,
+    sibling_path: Mutex<Option<std::path::PathBuf>>,
+    sibling_cache: Mutex<Option<handoff::Sibling>>,
+    policy: Mutex<handoff_policy::Policy>,
+    status: Mutex<HandoffStatus>,
+    handoffs_sent: AtomicU64,
+    replace_jobs_sent: AtomicU64,
+    supervise_lock: Mutex<()>,
+    kick: (Mutex<bool>, Condvar),
+    gate: (Mutex<Gate>, Condvar),
+    replace_requested: AtomicBool,
+    replace_acked: AtomicBool,
+    app_minors: Mutex<std::collections::HashMap<u64, u16>>,
+    #[cfg(feature = "test-hooks")]
+    hooks: Mutex<TestHooks>,
 }
 
 /// Maps a session id to the Claude session id running inside it.
@@ -143,9 +258,42 @@ impl Muyad {
             claude_ids: std::sync::OnceLock::new(),
             on_upgrade: std::sync::OnceLock::new(),
             upgrading: std::sync::atomic::AtomicBool::new(false),
+            begin_result: Mutex::new(None),
+            instance: random_instance(),
             prompt_watch: std::sync::OnceLock::new(),
             term_names: Mutex::new(Default::default()),
+            ptyd_verifier: std::sync::OnceLock::new(),
+            ptyd_unverified: std::sync::atomic::AtomicBool::new(false),
+            link_gen: AtomicU64::new(0),
+            established_gen: AtomicU64::new(0),
+            ptyd_facts: Mutex::new(None),
+            phase: Mutex::new(Phase::Normal),
+            handoff_tx: Mutex::new(None),
+            held: Mutex::new(None),
+            on_link_lost: std::sync::OnceLock::new(),
+            sibling_path: Mutex::new(None),
+            sibling_cache: Mutex::new(None),
+            policy: Mutex::new(handoff_policy::Policy::compiled()),
+            status: Mutex::new(HandoffStatus::default()),
+            handoffs_sent: AtomicU64::new(0),
+            replace_jobs_sent: AtomicU64::new(0),
+            supervise_lock: Mutex::new(()),
+            kick: (Mutex::new(false), Condvar::new()),
+            gate: (Mutex::new(Gate::default()), Condvar::new()),
+            replace_requested: AtomicBool::new(false),
+            replace_acked: AtomicBool::new(false),
+            app_minors: Mutex::new(Default::default()),
+            #[cfg(feature = "test-hooks")]
+            hooks: Mutex::new(TestHooks::default()),
         })
+    }
+
+    pub fn set_ptyd_verifier(&self, v: PtydVerifier) {
+        let _ = self.ptyd_verifier.set(v);
+    }
+
+    pub fn ptyd_unverified(&self) -> bool {
+        self.ptyd_unverified.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether the ptyd link is up.
@@ -160,22 +308,43 @@ impl Muyad {
         if self.is_linked() {
             return Ok(());
         }
+        let req = self.request_lock.lock().unwrap();
+        self.link_held(&req)
+    }
+
+    /// The link itself; the caller holds `link_lock` and `request_lock` (a handoff re-links while holding both).
+    fn link_held(self: &Arc<Self>, req: &MutexGuard<'_, ()>) -> io::Result<()> {
         let started = std::time::Instant::now();
+        let prev_pid = self.ptyd_facts.lock().unwrap().as_ref().map(|f| f.pid);
         // First with our own version; when ptyd's major differs it answers a typed error that names the
         // hello it still understands, and we link in compatibility mode with that ("later", AC19). The
         // link only ever carries the messages every minor knows (spawn/list/attach/resize/resync/
         // signal/close + raw input), so it is safe by construction.
         let mut hello = muya_proto::hello(Role::Muyad, &self.build);
+        let mut peer = None;
         for attempt in 0..2 {
             let mut stream = UnixStream::connect(&self.ptyd_path).map_err(|e| unavailable(e))?;
+            // Verified before the first byte is written: an unverified peer is sent neither hello nor Upgrade/Close.
+            let verdict = match self.ptyd_verifier.get() {
+                Some(v) => v(&stream),
+                None => handoff_policy::verify_ptyd_peer(&stream),
+            };
+            if let Err(why) = verdict {
+                self.ptyd_unverified.store(true, std::sync::atomic::Ordering::SeqCst);
+                eprintln!("muyad: not linking to ptyd: {why}");
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, PtydUnverified(why)));
+            }
+            self.ptyd_unverified.store(false, std::sync::atomic::Ordering::SeqCst);
+            peer = handoff::PtydFacts::read(&stream);
             muya_proto::tune_link(std::os::fd::AsRawFd::as_raw_fd(&stream));
             stream.write_all(&Frame::Control(hello.clone()).encode())?;
             let reader = stream.try_clone()?;
             let (reply_tx, reply_rx) = channel();
+            let generation = self.link_gen.fetch_add(1, Ordering::SeqCst) + 1;
             *self.replies.lock().unwrap() = Some(reply_rx);
             *self.to_ptyd.lock().unwrap() = Some(stream);
             let weak = Arc::downgrade(self);
-            std::thread::Builder::new().name("ptyd-reader".into()).spawn(move || read_ptyd(reader, weak, reply_tx))?;
+            std::thread::Builder::new().name("ptyd-reader".into()).spawn(move || read_ptyd(reader, weak, reply_tx, generation))?;
             let welcome = self.replies.lock().unwrap().as_ref().map(|r| r.recv_timeout(Duration::from_secs(5)));
             // Not linked after all: forget the half-open link.
             let forget = || {
@@ -188,6 +357,7 @@ impl Muyad {
                     if attempt == 0 {
                         *self.ptyd_incompat.lock().unwrap() = None;
                     }
+                    self.established_gen.store(generation, Ordering::SeqCst);
                     break;
                 }
                 Some(Ok(Control::Error { code: ErrorCode::Incompatible, detail: Some(d), .. })) if attempt == 0 => {
@@ -205,17 +375,77 @@ impl Muyad {
                 }
             }
         }
-        let Control::Sessions { sessions } = self.request_linked(Control::List)? else { return Err(io::Error::other("bad list reply")) };
-        // Pipelined: start every actor, send every Attach in one write, then collect the
-        // replies. One round trip per session made re-adopting 100 sessions take ~4 s
-        // under load (muya-load).
-        let ids: Vec<u64> = sessions.iter().map(|s| s.id).collect();
-        for info in sessions {
-            self.start_actor(info, true)?;
-        }
-        self.attach_all(&ids)?;
+        let (minor, build) = {
+            let v = self.ptyd_version.lock().unwrap();
+            let v = v.as_ref();
+            let compat = self.ptyd_incompat.lock().unwrap().is_some();
+            (v.map_or(0, |v| if compat { 0 } else { v.minor }), v.map_or_else(String::new, |v| v.build.clone()))
+        };
+        let facts = peer.map(|(pid, cdhash)| {
+            let path = handoff::pid_path(pid);
+            let image = path.as_deref().and_then(handoff::file_id);
+            handoff::PtydFacts { pid, path, image, cdhash, minor, build }
+        });
+        let same_process = prev_pid.is_some() && prev_pid == facts.as_ref().map(|f| f.pid);
+        *self.ptyd_facts.lock().unwrap() = facts;
+        let Control::Sessions { sessions } = self.request_held(req, Control::List)? else { return Err(io::Error::other("bad list reply")) };
+        let ids = self.reconcile(req, sessions, same_process, minor)?;
+        self.attach_all_held(req, &ids)?;
         *self.readopt_ms.lock().unwrap() = started.elapsed().as_millis();
+        self.kick();
         Ok(())
+    }
+
+    /// Terminals of the same ptyd process are kept (a handoff); others are re-adopted, from a parked snapshot when ptyd
+    /// holds one. Exited terminals ptyd no longer lists keep showing their last output (D18) until an id is reused.
+    fn reconcile(self: &Arc<Self>, req: &MutexGuard<'_, ()>, listed: Vec<SessionInfo>, same_process: bool, minor: u16) -> io::Result<Vec<u64>> {
+        let mut ids = Vec::new();
+        let mut fresh = Vec::new();
+        {
+            let mut table = self.sessions.lock().unwrap();
+            let listed_ids: std::collections::BTreeSet<u64> = listed.iter().map(|s| s.id).collect();
+            table.retain(|id, e| {
+                let keep = listed_ids.contains(id) || e.info.exited.is_some();
+                if !keep {
+                    let _ = e.tx.send(Cmd::Stop);
+                }
+                keep
+            });
+            for info in listed {
+                match table.get_mut(&info.id) {
+                    Some(e) if same_process && e.info.pid == info.pid => {
+                        e.kept = true;
+                        e.replay = None;
+                        if e.info.uuid.is_none() {
+                            e.info.uuid = info.uuid.clone();
+                        }
+                        ids.push(info.id);
+                    }
+                    _ => fresh.push(info),
+                }
+            }
+        }
+        let park_on = minor >= muya_proto::MINOR_HANDOFF && !self.hook_disable_park();
+        for info in fresh {
+            let park = match (&info.uuid, park_on) {
+                (Some(uuid), true) => match self.request_held(req, Control::Unpark { uuid: uuid.clone() }) {
+                    Ok(Control::Parked { seq, snapshot }) => muya_proto::b64_decode(&snapshot).map(|d| (seq, d)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            ids.push(info.id);
+            self.start_actor(info, true)?;
+            if park.is_some() {
+                eprintln!("muyad: session {}: took back its parked snapshot", ids[ids.len() - 1]);
+            }
+            if let Some(p) = park
+                && let Some(e) = self.sessions.lock().unwrap().get_mut(&ids[ids.len() - 1])
+            {
+                e.park = Some(p);
+            }
+        }
+        Ok(ids)
     }
 
     /// Installs the handler of `Control::Rpc` (once).
@@ -229,9 +459,13 @@ impl Muyad {
         self.request_linked(c)
     }
 
-    /// [`Muyad::request`] on an established link (also used while linking, which holds `link_lock`).
+    /// [`Muyad::request`] on an established link.
     fn request_linked(&self, c: Control) -> io::Result<Control> {
-        let _g = self.request_lock.lock().unwrap();
+        let g = self.request_lock.lock().unwrap();
+        self.request_held(&g, c)
+    }
+
+    fn request_held(&self, _req: &MutexGuard<'_, ()>, c: Control) -> io::Result<Control> {
         self.write_ptyd(&Frame::Control(c).encode())?;
         let replies = self.replies.lock().unwrap();
         let replies = replies.as_ref().ok_or_else(|| unavailable("link lost"))?;
@@ -242,9 +476,36 @@ impl Muyad {
         self.to_ptyd.lock().unwrap().as_mut().ok_or_else(|| unavailable("not linked"))?.write_all(bytes)
     }
 
-    fn send_input(&self, session: u64, data: Vec<u8>) {
-        if !data.is_empty() {
-            let _ = self.write_ptyd(&Frame::Input { session, data }.encode());
+    /// `false` = refused (`Busy`): held input for this session would exceed `HELD_INPUT_MAX`; nothing was taken.
+    fn send_input(&self, session: u64, data: Vec<u8>) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        let mut held = self.held.lock().unwrap();
+        if let Some(h) = held.as_mut() {
+            let n = h.per_session.entry(session).or_default();
+            if *n + data.len() > handoff::HELD_INPUT_MAX {
+                return false;
+            }
+            *n += data.len();
+            h.frames.push((session, data));
+            return true;
+        }
+        let _ = self.write_ptyd(&Frame::Input { session, data }.encode());
+        true
+    }
+
+    /// Ends holding; `deliver` writes what was held, in order, before any later input can pass.
+    fn release_held(&self, deliver: bool) {
+        let mut held = self.held.lock().unwrap();
+        if let Some(h) = held.take() {
+            let n = h.frames.len();
+            if deliver {
+                for (session, data) in h.frames {
+                    let _ = self.write_ptyd(&Frame::Input { session, data }.encode());
+                }
+            }
+            eprintln!("muyad: {} {n} held input frames", if deliver { "delivered" } else { "dropped" });
         }
     }
 
@@ -258,7 +519,11 @@ impl Muyad {
 
     /// Attaches to many sessions with one write; ptyd answers in order.
     fn attach_all(&self, ids: &[u64]) -> io::Result<()> {
-        let _g = self.request_lock.lock().unwrap();
+        let g = self.request_lock.lock().unwrap();
+        self.attach_all_held(&g, ids)
+    }
+
+    fn attach_all_held(&self, _req: &MutexGuard<'_, ()>, ids: &[u64]) -> io::Result<()> {
         let mut batch = Vec::new();
         for id in ids {
             batch.extend(Frame::Control(Control::Attach { id: *id }).encode());
@@ -293,7 +558,7 @@ impl Muyad {
             let _ = tx.send(Cmd::Exited(status));
         }
         self.watch_prompts(&tx);
-        self.sessions.lock().unwrap().insert(id, Entry { tx, info, replay: None });
+        self.sessions.lock().unwrap().insert(id, Entry { tx, info, replay: None, applied: 0, kept: false, park: None });
         Ok(())
     }
 
@@ -395,12 +660,16 @@ impl Muyad {
         if let Some(f) = &tapped {
             env.push(("MUYA_STATUS_FILE".into(), f.to_string_lossy().into_owned()));
         }
-        match self.request(Control::Spawn { argv, cwd: cwd.clone(), env, cols, rows })? {
+        self.enter_gate()?;
+        let _in_flight = GateTicket(self);
+        // D4: minted here; ptyd stores it opaquely and returns it after a handoff or a muyad restart.
+        let uuid = muya_proto::uuid_v4_from(rand::random::<[u8; 16]>());
+        match self.request(Control::Spawn { argv, cwd: cwd.clone(), env, cols, rows, uuid: Some(uuid.clone()) })? {
             Control::Spawned { id, pid } => {
                 if tapped.is_some() {
                     self.status_tokens.lock().unwrap().insert(id, token);
                 }
-                self.adopt(SessionInfo { id, pid, cols, rows, end_seq: 0, exited: None, cwd: cwd.clone() }, false)?;
+                self.adopt(SessionInfo { id, pid, cols, rows, end_seq: 0, exited: None, cwd: cwd.clone(), uuid: Some(uuid) }, false)?;
                 {
                     let mut cwds = self.spawn_cwds.lock().unwrap();
                     if !cwds.contains(&cwd) && cwds.len() < 256 {
@@ -429,6 +698,7 @@ impl Muyad {
         self.serve_inner(stream, &mut registered);
         if let Some(cid) = registered {
             self.apps.lock().unwrap().retain(|(id, _)| *id != cid);
+            self.app_minors.lock().unwrap().remove(&cid);
         }
     }
 
@@ -444,6 +714,7 @@ impl Muyad {
         let mut announced = 0u16;
         // Running rpc calls of this connection, so `RpcCancel` can stop one.
         let cancels: Arc<Mutex<std::collections::HashMap<u64, Arc<std::sync::atomic::AtomicBool>>>> = Arc::default();
+        let mut worker: Option<std::sync::mpsc::SyncSender<Ordered>> = None;
         loop {
             let n = match reader.read(&mut buf) {
                 Ok(0) | Err(_) => return,
@@ -457,7 +728,12 @@ impl Muyad {
                     // A message this build does not know (a peer of another major, AC19): the frame was
                     // consumed whole, so the stream is still in step. Answer and carry on.
                     Err(muya_proto::DecodeError::Json(why)) if role.is_some() => {
-                        if !send(&Frame::Control(Control::Error { code: ErrorCode::BadRequest, message: format!("unknown message: {why}"), detail: None })) {
+                        let e = Control::Error { code: ErrorCode::BadRequest, message: format!("unknown message: {why}"), detail: None };
+                        let sent = match &worker {
+                            Some(w) => w.send(Ordered::Reply(e)).is_ok(),
+                            None => send(&Frame::Control(e)),
+                        };
+                        if !sent {
                             return;
                         }
                         continue;
@@ -469,6 +745,16 @@ impl Muyad {
                     let reply = muya_proto::negotiate_with(hello, &self.build, || self.live_sessions());
                     let allowed = matches!(hello, Control::Hello { role: Role::App | Role::Muyactl, .. });
                     let welcome = matches!(reply, Control::Welcome { .. });
+                    // Registered before Welcome so an event emitted once the app holds Welcome reaches it; the events
+                    // queue until Welcome is written, so Welcome stays the first frame.
+                    let events = (welcome && matches!(hello, Control::Hello { role: Role::App, .. })).then(|| {
+                        let cid = self.next_client.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let rx = out.open_events();
+                        self.apps.lock().unwrap().push((cid, out.clone()));
+                        self.app_minors.lock().unwrap().insert(cid, muya_proto::hello_minor(hello));
+                        *registered = Some(cid);
+                        rx
+                    });
                     send(&Frame::Control(if welcome && !allowed {
                         Control::Error { code: ErrorCode::Refused, message: "this socket serves the app and muyactl".into(), detail: None }
                     } else {
@@ -480,77 +766,117 @@ impl Muyad {
                     announced = muya_proto::hello_minor(hello);
                     if let Control::Hello { role: r, .. } = hello {
                         role = Some(*r);
-                        if *r == Role::App {
-                            let cid = self.next_client.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            out.start_event_writer();
-                            self.apps.lock().unwrap().push((cid, out.clone()));
-                            *registered = Some(cid);
-                        }
+                    }
+                    if let Some(rx) = events {
+                        out.run_event_writer(rx);
+                        self.kick();
                     }
                     continue;
                 };
+                let w = worker.get_or_insert_with(|| self.start_ordered(r, announced, out.clone()));
                 // A connection that announced an older minor never gets a newer message (AC19 "later").
                 if let Frame::Control(c) = &frame
                     && let Some(refusal) = muya_proto::needs_minor(c, announced)
                 {
-                    if !send(&Frame::Control(refusal)) {
+                    if w.send(Ordered::Reply(refusal)).is_err() {
                         return;
                     }
                     continue;
                 }
-                let reply = match (r, frame) {
-                    (_, Frame::Control(Control::Upgrade)) if r != Role::App => Some(Control::Error {
-                        code: ErrorCode::BadRequest,
-                        message: "only the app restarts the sessions".into(),
-                        detail: None,
-                    }),
-                    (_, Frame::Control(Control::Upgrade)) => Some(self.upgrade()),
-                    (_, Frame::Control(Control::List)) => {
-                        // The list is how an app finds the terminals again after an update. muyad may have
-                        // come up before ptyd was listening (launchd starts both), served UNLINKED — no
-                        // sessions — and be waiting for something that needs ptyd before it links. Link
-                        // here, so the answer is ptyd's truth instead of an empty list the app would hold
-                        // on to for ever (operator after 5.0.9: "sessions did not load after the update";
-                        // quitting and reopening Muya was the only way back). Linking is idempotent and
-                        // fails fast when ptyd really is not there.
-                        if !self.is_linked() {
-                            let _ = self.ensure_link();
-                        }
-                        Some(Control::Sessions { sessions: self.sessions() })
-                    }
-                    #[cfg(debug_assertions)]
-                    (_, Frame::Control(Control::Inspect { id })) => match (
-                        self.ask(id, |reply| Cmd::Modes { reply }),
-                        self.ask(id, |reply| Cmd::Fingerprint { reply }),
-                        self.ask(id, |reply| Cmd::Screen { reply }),
-                    ) {
-                        (Some(modes), Some(fingerprint), Some(screen)) => Some(Control::Inspected { modes, fingerprint, screen }),
-                        _ => Some(no_session()),
-                    },
-                    (Role::Muyactl, _) => Some(Control::Error { code: ErrorCode::BadRequest, message: "muyactl is read-only".into(), detail: None }),
-                    (_, Frame::Input { session, data }) => {
-                        self.send_input(session, data);
-                        None
-                    }
-                    (_, Frame::Control(Control::Rpc { req, method, params })) => {
+                let item = match (r, frame) {
+                    // Rpc replies carry their id, so calls start at once: a spawn waiting at the idle-replacement gate
+                    // must not keep `ptyd.job_replaced` from being read on the same connection (§2.1).
+                    (Role::App, Frame::Control(Control::Rpc { req, method, params })) => {
                         self.start_rpc(req, method, params, &out, &cancels);
-                        None
+                        continue;
                     }
-                    (_, Frame::Control(Control::RpcCancel { req })) => {
+                    (Role::App, Frame::Control(Control::RpcCancel { req })) => {
                         if let Some(flag) = cancels.lock().unwrap().get(&req) {
                             flag.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
-                        Some(Control::Ok)
+                        Ordered::Reply(Control::Ok)
                     }
-                    (_, Frame::Control(c)) => Some(self.handle(c, &out)),
-                    (_, Frame::Output { .. }) => Some(Control::Error { code: ErrorCode::BadRequest, message: "clients do not send output".into(), detail: None }),
+                    (_, frame) => Ordered::Frame(frame),
                 };
+                if w.send(item).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Requests with ordered replies run here, one at a time and in arrival order, as they did on the reader.
+    fn start_ordered(self: &Arc<Self>, r: Role, announced: u16, out: Arc<ClientOut>) -> std::sync::mpsc::SyncSender<Ordered> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Ordered>(256);
+        let me = self.clone();
+        let _ = std::thread::Builder::new().name("client-ordered".into()).spawn(move || {
+            while let Ok(item) = rx.recv() {
+                let reply = match item {
+                    Ordered::Reply(c) => Some(c),
+                    Ordered::Frame(f) => me.ordered(r, f, &out),
+                };
+                let reply = reply.map(|c| match c {
+                    Control::Error { code: ErrorCode::Busy | ErrorCode::TooLarge, message, detail } if announced < muya_proto::MINOR_HANDOFF => {
+                        Control::Error { code: ErrorCode::Internal, message, detail }
+                    }
+                    c => c,
+                });
                 if let Some(c) = reply
-                    && !send(&Frame::Control(c))
+                    && !out.write(&Frame::Control(c).encode())
                 {
                     return;
                 }
             }
+        });
+        tx
+    }
+
+    fn ordered(self: &Arc<Self>, r: Role, frame: Frame, out: &Arc<ClientOut>) -> Option<Control> {
+        match (r, frame) {
+            (_, Frame::Control(Control::Upgrade)) if r != Role::App => Some(Control::Error {
+                code: ErrorCode::BadRequest,
+                message: "only the app restarts the sessions".into(),
+                detail: None,
+            }),
+            (_, Frame::Control(Control::Upgrade)) => Some(self.upgrade()),
+            (_, Frame::Control(Control::List)) => {
+                // The list is how an app finds the terminals again after an update. muyad may have
+                // come up before ptyd was listening (launchd starts both), served UNLINKED — no
+                // sessions — and be waiting for something that needs ptyd before it links. Link
+                // here, so the answer is ptyd's truth instead of an empty list the app would hold
+                // on to for ever (operator after 5.0.9: "sessions did not load after the update";
+                // quitting and reopening Muya was the only way back). Linking is idempotent and
+                // fails fast when ptyd really is not there.
+
+                // During a handoff the terminals are kept: answer them instead of waiting for the re-link (AC5).
+                if !self.is_linked() && self.phase() == Phase::Normal {
+                    let _ = self.ensure_link();
+                }
+                Some(Control::Sessions { sessions: self.sessions() })
+            }
+            #[cfg(debug_assertions)]
+            (_, Frame::Control(Control::Inspect { id })) => match (
+                self.ask(id, |reply| Cmd::Modes { reply }),
+                self.ask(id, |reply| Cmd::Fingerprint { reply }),
+                self.ask(id, |reply| Cmd::Screen { reply }),
+            ) {
+                (Some(modes), Some(fingerprint), Some(screen)) => Some(Control::Inspected { modes, fingerprint, screen }),
+                _ => Some(no_session()),
+            },
+            (Role::Muyactl, _) => Some(Control::Error { code: ErrorCode::BadRequest, message: "muyactl is read-only".into(), detail: None }),
+            (_, Frame::Input { session, data }) => {
+                let bytes = data.len();
+                // Raw input has no reply; a refused frame is reported as an event to this client (P1.6 seam).
+                if !self.send_input(session, data) {
+                    let ev = serde_json::json!({ "session": session, "bytes": bytes, "limit": handoff::HELD_INPUT_MAX });
+                    if let Ok(b) = Frame::Control(Control::Event { name: "input.busy".into(), payload: ev.to_string() }).try_encode() {
+                        out.enqueue(&b);
+                    }
+                }
+                None
+            }
+            (_, Frame::Control(c)) => Some(self.handle(c, out)),
+            (_, Frame::Output { .. }) => Some(Control::Error { code: ErrorCode::BadRequest, message: "clients do not send output".into(), detail: None }),
         }
     }
 
@@ -592,7 +918,7 @@ impl Muyad {
 
     fn handle(self: &Arc<Self>, c: Control, out: &Arc<ClientOut>) -> Control {
         match c {
-            Control::Spawn { argv, cwd, env, cols, rows } => match self.spawn(argv, cwd, env, cols, rows) {
+            Control::Spawn { argv, cwd, env, cols, rows, .. } => match self.spawn(argv, cwd, env, cols, rows) {
                 Ok((id, pid)) => Control::Spawned { id, pid },
                 Err(e) => internal(e),
             },
@@ -629,23 +955,551 @@ impl Muyad {
                 self.request(Control::Resize { id, cols, rows }).unwrap_or_else(|e| internal(e))
             }
             Control::Close { id } => {
-                if let Some(e) = self.sessions.lock().unwrap().remove(&id) {
-                    let _ = e.tx.send(Cmd::Stop);
-                }
-                self.request(Control::Close { id }).unwrap_or_else(|e| internal(e))
+                let known = self.sessions.lock().unwrap().remove(&id).map(|e| e.tx.send(Cmd::Stop)).is_some();
+                let reply = match self.request(Control::Close { id }) {
+                    // An exited terminal muyad kept after ptyd was replaced is closed here alone.
+                    Ok(Control::Error { code: ErrorCode::NoSuchSession, .. }) if known => Control::Ok,
+                    Ok(c) => c,
+                    Err(e) => internal(e),
+                };
+                self.kick();
+                reply
             }
             _ => Control::Error { code: ErrorCode::BadRequest, message: "unexpected message".into(), detail: None },
         }
     }
 
     fn encode_and_send(&self, id: u64, make: impl FnOnce(Sender<Vec<u8>>) -> Cmd) -> Control {
-        match self.ask(id, make) {
-            Some(bytes) => {
-                self.send_input(id, bytes);
-                Control::Ok
-            }
+        match self.ask(id, make).map(|bytes| self.send_input(id, bytes)) {
+            Some(true) => Control::Ok,
+            Some(false) => Control::Error {
+                code: ErrorCode::Busy,
+                message: format!("not delivered: input held during the ptyd handoff is limited to {} bytes per session", handoff::HELD_INPUT_MAX),
+                detail: None,
+            },
             None => no_session(),
         }
+    }
+}
+
+// ---- Live ptyd handoff and idle replacement (PRD update-keeps-sessions P1.5, D7, D15, D19, D23) ------------------
+
+/// Counts a spawn as a live session while it is in flight, so the idle replacement never ends one being created.
+struct GateTicket<'a>(&'a Muyad);
+
+impl Drop for GateTicket<'_> {
+    fn drop(&mut self) {
+        let (g, cv) = &self.0.gate;
+        g.lock().unwrap().in_flight -= 1;
+        cv.notify_all();
+    }
+}
+
+impl Muyad {
+    pub fn phase(&self) -> Phase {
+        *self.phase.lock().unwrap()
+    }
+
+    pub fn set_on_link_lost(&self, f: impl Fn(i32) + Send + Sync + 'static) {
+        let _ = self.on_link_lost.set(Box::new(f));
+    }
+
+    /// The ptyd binary next to this muyad (D15); tests running muyad in-process name it.
+    pub fn set_sibling_ptyd(&self, path: &std::path::Path) {
+        *self.sibling_path.lock().unwrap() = Some(path.to_owned());
+        *self.sibling_cache.lock().unwrap() = None;
+    }
+
+    pub fn set_handoff_policy(&self, p: handoff_policy::Policy) {
+        *self.policy.lock().unwrap() = p;
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn set_test_hooks(&self, h: TestHooks) {
+        *self.hooks.lock().unwrap() = h;
+    }
+
+    fn hook_disable_park(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        return self.hooks.lock().unwrap().disable_park;
+        #[cfg(not(feature = "test-hooks"))]
+        false
+    }
+
+    fn hook_no_self_stale(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        return self.hooks.lock().unwrap().no_self_stale;
+        #[cfg(not(feature = "test-hooks"))]
+        false
+    }
+
+    fn hook_begin_skips_supervise(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        return self.hooks.lock().unwrap().begin_skips_supervise;
+        #[cfg(not(feature = "test-hooks"))]
+        false
+    }
+
+    fn hook_begin_exit_delay(&self) -> Duration {
+        #[cfg(feature = "test-hooks")]
+        return self.hooks.lock().unwrap().begin_exit_delay;
+        #[cfg(not(feature = "test-hooks"))]
+        Duration::ZERO
+    }
+
+    fn hook_disable_handoff(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        return self.hooks.lock().unwrap().disable_handoff;
+        #[cfg(not(feature = "test-hooks"))]
+        false
+    }
+
+    /// `Handoff` frames this muyad has sent (AC48 counts them across restarts with the log line).
+    pub fn handoffs_sent(&self) -> u64 {
+        self.handoffs_sent.load(Ordering::SeqCst)
+    }
+
+    pub fn replace_jobs_sent(&self) -> u64 {
+        self.replace_jobs_sent.load(Ordering::SeqCst)
+    }
+
+    /// The D19 latch key of the linked ptyd and the sibling; `None` without a link or sibling.
+    pub fn handoff_pair(&self) -> Option<String> {
+        let facts = self.ptyd_facts.lock().unwrap().clone()?;
+        Some(self.sibling()?.pair(&facts))
+    }
+
+    pub fn ptyd_pid(&self) -> Option<i32> {
+        self.ptyd_facts.lock().unwrap().as_ref().map(|f| f.pid)
+    }
+
+    fn kick(&self) {
+        *self.kick.0.lock().unwrap() = true;
+        self.kick.1.notify_all();
+    }
+
+    fn handoff_msg(&self, m: HandoffMsg) {
+        match self.handoff_tx.lock().unwrap().as_ref() {
+            Some(tx) => {
+                let _ = tx.send(m);
+            }
+            None => eprintln!("muyad: unexpected handoff message from ptyd: {m:?}"),
+        }
+    }
+
+    fn link_lost(&self, code: i32) {
+        match self.on_link_lost.get() {
+            Some(f) => f(code),
+            None => std::process::exit(code),
+        }
+    }
+
+    /// Only the established link's end counts; outside a handoff or replacement it ends this process as before.
+    fn on_ptyd_eof(&self, generation: u64) {
+        if generation != self.established_gen.load(Ordering::SeqCst) || generation != self.link_gen.load(Ordering::SeqCst) {
+            return;
+        }
+        *self.to_ptyd.lock().unwrap() = None;
+        eprintln!("muyad: ptyd connection closed");
+        match self.phase() {
+            Phase::Handoff => self.handoff_msg(HandoffMsg::Eof),
+            Phase::Replacing => eprintln!("muyad: the idle ptyd exited for its replacement"),
+            Phase::Normal if self.upgrading.load(Ordering::SeqCst) => self.link_lost(0),
+            Phase::Normal => self.link_lost(2),
+        }
+    }
+
+    fn latch(&self) -> Option<handoff::Latch> {
+        self.state_dir.lock().unwrap().as_deref().map(handoff::Latch::in_dir)
+    }
+
+    fn sibling(&self) -> Option<handoff::Sibling> {
+        let path = self.sibling_path.lock().unwrap().clone().or_else(handoff_policy::sibling_ptyd)?;
+        let id = handoff::file_id(&path)?;
+        let mut cache = self.sibling_cache.lock().unwrap();
+        if let Some(c) = cache.as_ref().filter(|c| c.path == path && c.image == id) {
+            return Some(c.clone());
+        }
+        *cache = handoff::Sibling::read(&path);
+        cache.clone()
+    }
+
+    /// Sessions whose program still runs, plus spawns in flight; exited ones never block a replacement (D18).
+    fn live_count(&self) -> usize {
+        let running = self.sessions.lock().unwrap().values().filter(|e| e.info.exited.is_none()).count();
+        running + self.gate.0.lock().unwrap().in_flight
+    }
+
+    fn app_ge14(&self) -> bool {
+        self.app_minors.lock().unwrap().values().any(|m| *m >= muya_proto::MINOR_HANDOFF)
+    }
+
+    fn enter_gate(&self) -> io::Result<()> {
+        let (g, cv) = &self.gate;
+        let mut st = g.lock().unwrap();
+        if st.closed {
+            let mine = st.round;
+            let end = Instant::now() + handoff::IDLE_GATE_WINDOW + Duration::from_secs(1);
+            while st.closed && st.round == mine && Instant::now() < end {
+                st = cv.wait_timeout(st, Duration::from_millis(100)).unwrap().0;
+            }
+            if st.timed_out_round == mine || (st.closed && st.round == mine) {
+                return Err(unavailable("the ptyd replacement did not finish within 10 s"));
+            }
+        }
+        st.in_flight += 1;
+        Ok(())
+    }
+
+    fn open_gate(&self, timed_out: bool) {
+        let (g, cv) = &self.gate;
+        let mut st = g.lock().unwrap();
+        st.closed = false;
+        if timed_out {
+            st.timed_out_round = st.round;
+        }
+        cv.notify_all();
+    }
+
+    fn defer(&self, reason: &'static str, detail: Option<String>) -> Option<&'static str> {
+        let mut st = self.status.lock().unwrap();
+        if st.deferred != Some(reason) {
+            eprintln!("muyad: ptyd deferred ({reason}){}", detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default());
+        }
+        st.deferred = Some(reason);
+        if detail.is_some() {
+            st.last_refused = detail;
+        }
+        Some(reason)
+    }
+
+    /// Re-evaluates the handoff trigger every 2 s and whenever sessions, apps or the link change.
+    pub fn start_supervisor(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("ptyd-supervisor".into()).spawn(move || loop {
+            {
+                let Some(m) = weak.upgrade() else { return };
+                let (flag, cv) = &m.kick;
+                let mut k = flag.lock().unwrap();
+                if !*k {
+                    k = cv.wait_timeout(k, Duration::from_secs(2)).unwrap().0;
+                }
+                *k = false;
+            }
+            let Some(m) = weak.upgrade() else { return };
+            m.evaluate();
+        });
+    }
+
+    /// D26: the file at this process's launch path is not the image it runs (or either is unreadable).
+    fn is_self_stale(&self) -> bool {
+        if self.hook_no_self_stale() {
+            return false;
+        }
+        let launched = std::env::current_exe().ok().and_then(|p| handoff::file_id(&p));
+        let running = handoff::pid_path(std::process::id() as i32).and_then(|p| handoff::file_id(&p));
+        launched.is_none() || launched != running
+    }
+
+    /// One pass of the D15 trigger: the outcome as a short word, for logs and tests.
+    pub fn evaluate(self: &Arc<Self>) -> Option<&'static str> {
+        let _one = self.supervise_lock.lock().unwrap();
+        if self.upgrading.load(Ordering::SeqCst) || !self.is_linked() || self.phase() != Phase::Normal {
+            return None;
+        }
+        if self.is_self_stale() {
+            return Some("self_stale");
+        }
+        let facts = self.ptyd_facts.lock().unwrap().clone()?;
+        let Some(sib) = self.sibling() else {
+            self.status.lock().unwrap().deferred = None;
+            return Some("no_sibling");
+        };
+        let current = sib.runs_in(&facts);
+        let requested = self.replace_requested.swap(false, Ordering::SeqCst);
+        let verdict = self.policy.lock().unwrap().verdict(&facts.build);
+        self.status.lock().unwrap().replace_required = verdict == handoff_policy::WriterVerdict::MustReplace;
+        if current && !requested {
+            self.status.lock().unwrap().deferred = None;
+            return Some("current");
+        }
+        let pair = sib.pair(&facts);
+        let latch = self.latch();
+        if self.live_count() == 0 && self.app_ge14() {
+            let replaced = latch.as_ref().map(|l| l.state(&pair, "idle"));
+            match replaced {
+                Some(Ok(None)) => return self.idle_replace(&facts, &sib, &pair, if requested { "job_stale" } else { "idle" }),
+                Some(Ok(Some(_))) => {}
+                Some(Err(e)) => eprintln!("muyad: no idle replacement: {e}"),
+                None => eprintln!("muyad: no idle replacement without a state dir"),
+            }
+        }
+        if current {
+            return Some("current");
+        }
+        if facts.minor < muya_proto::MINOR_HANDOFF {
+            return self.defer("legacy", None);
+        }
+        if verdict != handoff_policy::WriterVerdict::Allowed {
+            return self.defer("writer_denied", Some(format!("ptyd build {} is declined by this release's handoff policy", facts.build)));
+        }
+        if self.hook_disable_handoff() {
+            return self.defer("disabled", None);
+        }
+        let Some(latch) = latch else { return Some("no_state_dir") };
+        match latch.state(&pair, "handoff") {
+            Err(e) => return self.defer("handoff_failed", Some(format!("attempt latch unreadable: {e}"))),
+            Ok(Some(r)) if r.state == "refused" && !r.retry_due() => return self.defer("handoff_retrying", Some(r.detail)),
+            Ok(Some(r)) if r.state != "ok" && r.state != "refused" => return self.defer("handoff_failed", (!r.detail.is_empty()).then_some(r.detail)),
+            _ => {}
+        }
+        self.run_handoff(&facts, &sib, &pair, &latch)
+    }
+
+    /// D19 latch around the §2.1 exchange; every outcome but "re-linked to the sibling under the same pid" is `failed`.
+    fn run_handoff(self: &Arc<Self>, facts: &handoff::PtydFacts, sib: &handoff::Sibling, pair: &str, latch: &handoff::Latch) -> Option<&'static str> {
+        let _link = self.link_lock.lock().unwrap();
+        let req = self.request_lock.lock().unwrap();
+        if !self.is_linked() || self.ptyd_facts.lock().unwrap().as_ref() != Some(facts) {
+            return None;
+        }
+        if let Err(e) = latch.record(pair, "handoff", "started", facts.pid, "") {
+            return self.defer("handoff_failed", Some(format!("attempt latch not writable: {e}")));
+        }
+        let (tx, rx) = channel();
+        *self.handoff_tx.lock().unwrap() = Some(tx);
+        *self.phase.lock().unwrap() = Phase::Handoff;
+        self.status.lock().unwrap().in_progress = Some("handoff");
+        let exe = sib.path.to_string_lossy().into_owned();
+        let cdhash = sib.cdhash.map(|h| muya_proto::hex(&h));
+        let sent = {
+            // Held from this write: ptyd stops reading its link at `Handoff`, so later input would die with the old image.
+            let mut held = self.held.lock().unwrap();
+            *held = Some(Held::default());
+            self.write_ptyd(&Frame::Control(Control::Handoff { exe: exe.clone(), cdhash }).encode())
+        };
+        let outcome = match sent {
+            Err(e) => Err((format!("Handoff not sent: {e}"), true, false)),
+            Ok(()) => {
+                self.handoffs_sent.fetch_add(1, Ordering::SeqCst);
+                eprintln!("muyad: sending Handoff to {exe} (ptyd pid {}, pair {pair})", facts.pid);
+                self.await_handoff(&rx, facts, sib, &req)
+            }
+        };
+        *self.handoff_tx.lock().unwrap() = None;
+        *self.phase.lock().unwrap() = Phase::Normal;
+        self.status.lock().unwrap().in_progress = None;
+        match outcome {
+            Ok(()) => {
+                if let Err(e) = latch.record(pair, "handoff", "ok", facts.pid, "") {
+                    eprintln!("muyad: handoff succeeded but was not recorded: {e}");
+                }
+                self.release_held(true);
+                let mut st = self.status.lock().unwrap();
+                st.deferred = None;
+                eprintln!("muyad: handoff done: ptyd pid {} runs {exe}", facts.pid);
+                Some("handoff_ok")
+            }
+            Err((why, link_up, transient)) => {
+                let recorded = if transient { latch.refuse(pair, facts.pid, &why) } else { latch.record(pair, "handoff", "failed", facts.pid, &why).map(|()| true) };
+                // An unrecorded transient refusal counts as failed: retrying without a durable count could loop.
+                let failed = recorded.unwrap_or_else(|e| {
+                    eprintln!("muyad: handoff failure not recorded: {e}");
+                    true
+                });
+                let reason = if failed { "handoff_failed" } else { "handoff_retrying" };
+                eprintln!("muyad: handoff {}: {why}", if failed { "failed" } else { "refused, will retry" });
+                let linked = self.is_linked();
+                self.release_held(link_up && linked);
+                self.defer(reason, Some(why));
+                if !linked {
+                    drop(req);
+                    self.link_lost(2);
+                }
+                Some(reason)
+            }
+        }
+    }
+
+    /// `Err((why, the old link still serves, transient refusal before HandoffStarting))`.
+    fn await_handoff(self: &Arc<Self>, rx: &Receiver<HandoffMsg>, facts: &handoff::PtydFacts, sib: &handoff::Sibling, req: &MutexGuard<'_, ()>) -> Result<(), (String, bool, bool)> {
+        use muya_proto::HandoffRefusal::{Busy, ProbeFailed};
+        match rx.recv_timeout(handoff::HANDOFF_REPLY_WINDOW) {
+            Ok(HandoffMsg::Starting) => {}
+            Ok(HandoffMsg::Refused(r, why)) => return Err((format!("refused: {why}"), true, matches!(r, ProbeFailed | Busy))),
+            Ok(HandoffMsg::Eof) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(("ptyd went away before answering".into(), false, false)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err((format!("no answer within {:?}", handoff::HANDOFF_REPLY_WINDOW), false, false)),
+        }
+        let deadline = Instant::now() + handoff::RELINK_WINDOW;
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(HandoffMsg::Eof) => break,
+                Ok(HandoffMsg::Refused(_, why)) => return Err((format!("after starting: {why}"), true, false)),
+                Ok(HandoffMsg::Starting) => {}
+                Err(_) => return Err((format!("the old image neither exec'd nor failed within {:?}", handoff::RELINK_WINDOW), false, false)),
+            }
+        }
+        while Instant::now() < deadline {
+            match self.link_held(req) {
+                Ok(()) => {
+                    let now = self.ptyd_facts.lock().unwrap().clone();
+                    return match now {
+                        Some(f) if f.pid == facts.pid && sib.runs_in(&f) => Ok(()),
+                        Some(f) => Err((format!("re-linked to pid {} running {:?}, not the sibling under pid {}", f.pid, f.path, facts.pid), true, false)),
+                        None => Err(("re-linked to a ptyd whose pid is unreadable".into(), true, false)),
+                    };
+                }
+                Err(e) if matches!(e.kind(), io::ErrorKind::PermissionDenied) => return Err((format!("re-link refused: {e}"), false, false)),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+        Err((format!("not re-linked within {:?}", handoff::RELINK_WINDOW), false, false))
+    }
+
+    /// §2.1 idle replacement (D7): ends nothing, so `Upgrade` serves 1.3 and 1.4 alike; the app re-registers the job.
+    fn idle_replace(self: &Arc<Self>, facts: &handoff::PtydFacts, sib: &handoff::Sibling, pair: &str, reason: &'static str) -> Option<&'static str> {
+        #[cfg(feature = "test-hooks")]
+        {
+            let pause = self.hooks.lock().unwrap().idle_gate_pause;
+            if !pause.is_zero() {
+                eprintln!("muyad: test hook: idle gate pause {} ms", pause.as_millis());
+            }
+            std::thread::sleep(pause);
+        }
+        {
+            let mut g = self.gate.0.lock().unwrap();
+            g.closed = true;
+            g.round += 1;
+        }
+        if self.live_count() > 0 {
+            self.open_gate(false);
+            eprintln!("muyad: idle replacement abandoned: a session appeared");
+            return Some("abandoned");
+        }
+        let Some(latch) = self.latch() else {
+            self.open_gate(false);
+            return None;
+        };
+        if let Err(e) = latch.record(pair, "idle", "started", facts.pid, reason) {
+            self.open_gate(false);
+            eprintln!("muyad: idle replacement not recorded, not started: {e}");
+            return None;
+        }
+        let since = Instant::now();
+        *self.phase.lock().unwrap() = Phase::Replacing;
+        self.status.lock().unwrap().in_progress = Some("replace");
+        self.replace_acked.store(false, Ordering::SeqCst);
+        eprintln!("muyad: replacing idle ptyd pid {} ({reason})", facts.pid);
+        let up = self.request_linked(Control::Upgrade);
+        let ok = if matches!(up, Ok(Control::Upgrading { .. })) {
+            self.replace_jobs_sent.fetch_add(1, Ordering::SeqCst);
+            if let Err(e) = self.emit_event("ptyd.replace_job", &serde_json::json!({ "reason": reason })) {
+                eprintln!("muyad: ptyd.replace_job not delivered: {e}");
+            }
+            let deadline = since + handoff::IDLE_GATE_WINDOW;
+            let mut done = false;
+            while Instant::now() < deadline {
+                if !self.is_linked() {
+                    let _ = self.ensure_link();
+                }
+                let on_sibling = self.is_linked() && self.ptyd_facts.lock().unwrap().as_ref().is_some_and(|f| sib.runs_in(f));
+                if on_sibling && self.replace_acked.load(Ordering::SeqCst) {
+                    done = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done
+        } else {
+            eprintln!("muyad: ptyd did not accept Upgrade: {up:?}");
+            false
+        };
+        *self.phase.lock().unwrap() = Phase::Normal;
+        self.status.lock().unwrap().in_progress = None;
+        let _ = latch.record(pair, "idle", if ok { "ok" } else { "failed" }, facts.pid, reason);
+        self.open_gate(!ok);
+        eprintln!("muyad: idle replacement {}", if ok { "done" } else { "did not finish within 10 s" });
+        Some(if ok { "replaced" } else { "replace_timed_out" })
+    }
+
+    /// `ptyd.job_replaced`: the app re-registered the ptyd job.
+    pub fn job_replaced(&self) -> Result<(), String> {
+        if self.phase() != Phase::Replacing {
+            return Err("no ptyd replacement is under way".into());
+        }
+        self.replace_acked.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// `ptyd.request_replace`: the app saw the ptyd job point outside its bundle; only with zero sessions.
+    pub fn request_replace(&self) -> Result<bool, String> {
+        if self.phase() != Phase::Normal {
+            return Err("a ptyd exchange is already under way".into());
+        }
+        let started = self.is_linked() && self.live_count() == 0 && self.app_ge14();
+        if started {
+            self.replace_requested.store(true, Ordering::SeqCst);
+            self.kick();
+        }
+        Ok(started)
+    }
+
+    /// `upgrade.begin` (§2.1, P1.7): park every terminal in ptyd and exit so launchd starts the new muyad.
+    pub fn upgrade_begin(self: &Arc<Self>) -> Result<serde_json::Value, String> {
+        self.planned_exit()
+    }
+
+    /// The one planned-exit path (D27): `upgrade.begin` and the installer's restart. Waits for a running handoff or idle
+    /// exchange, parks, then exits after the reply; a second caller gets the first call's result.
+    pub fn planned_exit(self: &Arc<Self>) -> Result<serde_json::Value, String> {
+        let _one = (!self.hook_begin_skips_supervise()).then(|| self.supervise_lock.lock().unwrap());
+        if let Some(done) = self.begin_result.lock().unwrap().clone() {
+            return Ok(done);
+        }
+        if self.upgrading.load(Ordering::SeqCst) {
+            return Err("an upgrade is already under way".into());
+        }
+        let live = self.sessions.lock().unwrap().values().filter(|e| e.info.exited.is_none()).count();
+        let linked = self.is_linked() || (self.phase() == Phase::Normal && self.ensure_link().is_ok());
+        let (mode, reason, parked) = if linked { ("live", None, self.park_all()) } else { ("restore", Some("ptyd_unavailable"), 0) };
+        self.upgrading.store(true, Ordering::SeqCst);
+        eprintln!("muyad: upgrade.begin: {mode}, {live} sessions, {parked} parked");
+        let result = serde_json::json!({ "mode": mode, "sessions": live, "reason": reason, "parked": parked, "instance": self.instance });
+        *self.begin_result.lock().unwrap() = Some(result.clone());
+        let this = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200) + this.hook_begin_exit_delay()); // the reply goes out first
+            if let Some(f) = this.on_upgrade.get() {
+                f();
+            }
+        });
+        Ok(result)
+    }
+
+    /// Hands each terminal's full VT snapshot to ptyd; a refused or oversized one falls back to the ring (D14).
+    pub fn park_all(self: &Arc<Self>) -> usize {
+        let minor = self.ptyd_facts.lock().unwrap().as_ref().map_or(0, |f| f.minor);
+        if minor < muya_proto::MINOR_HANDOFF || self.hook_disable_park() {
+            return 0;
+        }
+        let targets: Vec<(u64, String)> = self.sessions.lock().unwrap().iter().filter_map(|(id, e)| Some((*id, e.info.uuid.clone()?))).collect();
+        let mut parked = 0;
+        for (id, uuid) in targets {
+            let Some(answer) = self.ask(id, |reply| Cmd::Park { reply }) else { continue };
+            let Some((seq, snap)) = answer else {
+                eprintln!("muyad: session {id}: on the alternate screen; not parked, the ring comes back");
+                continue;
+            };
+            if snap.len() > muya_proto::PARK_MAX_BYTES {
+                eprintln!("muyad: session {id}: snapshot of {} bytes is over the park bound; the ring alone comes back", snap.len());
+                continue;
+            }
+            match self.request(Control::Park { uuid, seq, snapshot: muya_proto::b64_encode(&snap) }) {
+                Ok(Control::Ok) => parked += 1,
+                other => eprintln!("muyad: session {id}: not parked: {other:?}"),
+            }
+        }
+        parked
     }
 }
 
@@ -655,6 +1509,12 @@ impl Muyad {
     /// Where the resume plan survives the restart (a private folder; the file holds folders and ids).
     pub fn set_state_dir(&self, dir: &std::path::Path) {
         *self.state_dir.lock().unwrap() = Some(dir.to_owned());
+        // D19: an attempt still `started` means the muyad that made it died during it.
+        match handoff::Latch::in_dir(dir).fail_started() {
+            Ok(0) => {}
+            Ok(n) => eprintln!("muyad: {n} handoff attempt(s) of a previous muyad never finished: marked failed"),
+            Err(e) => eprintln!("muyad: handoff attempts unreadable: {e}"),
+        }
     }
 
     /// Replaces how Claude session ids are found (once). Tests; the default asks `claude agents --json`.
@@ -766,6 +1626,7 @@ impl Muyad {
 
     /// The `upgrade.status` rpc: is a restart needed, and what would it end.
     pub fn upgrade_status(&self) -> serde_json::Value {
+        let st = self.status.lock().unwrap().clone();
         let ptyd = self.ptyd_version.lock().unwrap().clone();
         let incompat = self.ptyd_incompat.lock().unwrap().clone();
         serde_json::json!({
@@ -774,6 +1635,16 @@ impl Muyad {
             "ptyd_compat": incompat.is_some(),
             "ptyd_required": incompat.as_ref().map(|d| d.client.clone()),
             "restart_needed": incompat.is_some(),
+            "instance": self.instance,
+            "ptyd_unverified": self.ptyd_unverified(),
+            "ptyd_deferred": st.deferred.is_some(),
+            "ptyd_deferred_reason": st.deferred,
+            "ptyd_replace_required": st.replace_required,
+            "last_handoff_refused": st.last_refused,
+            "handoff_in_progress": st.in_progress,
+            // Phase 2 (session registry) fills these; false until then.
+            "registry_unreadable": false,
+            "registry_stale": false,
             "sessions": self.live_sessions(),
         })
     }
@@ -812,17 +1683,17 @@ fn internal(e: io::Error) -> Control {
 }
 
 /// Demultiplexes ptyd's stream: output to actors, Attached headers handled here (so the ring
-/// that follows is recognised in order), other control messages to the waiting requester.
-fn read_ptyd(mut stream: UnixStream, me: std::sync::Weak<Muyad>, replies: Sender<Control>) {
+/// that follows is recognised in order), handoff answers to the handoff, other control messages to the waiting requester.
+fn read_ptyd(mut stream: UnixStream, me: std::sync::Weak<Muyad>, replies: Sender<Control>, generation: u64) {
     let mut dec = Decoder::default();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
         let n = match stream.read(&mut buf) {
             Ok(0) | Err(_) => {
-                let upgrading = me.upgrade().is_some_and(|m| m.upgrading.load(std::sync::atomic::Ordering::Relaxed));
-                eprintln!("muyad: ptyd connection closed");
-                // launchd restarts muyad, which re-adopts (after an upgrade: with the new build).
-                std::process::exit(if upgrading { 0 } else { 2 });
+                if let Some(m) = me.upgrade() {
+                    m.on_ptyd_eof(generation);
+                }
+                return;
             }
             Ok(n) => n,
         };
@@ -830,10 +1701,21 @@ fn read_ptyd(mut stream: UnixStream, me: std::sync::Weak<Muyad>, replies: Sender
         while let Ok(Some(frame)) = dec.next_frame() {
             let Some(me) = me.upgrade() else { return };
             match frame {
-                Frame::Output { session, seq, data } => {
+                Frame::Output { session, seq, mut data } => {
                     let mut sessions = me.sessions.lock().unwrap();
                     let Some(e) = sessions.get_mut(&session) else { continue };
                     let end = seq + data.len() as u64;
+                    // After a re-link the ring repeats what this terminal already has: apply only what lies beyond it.
+                    if end <= e.applied {
+                        continue;
+                    }
+                    let seq = if seq < e.applied {
+                        data.drain(..((e.applied - seq) as usize).min(data.len()));
+                        e.applied
+                    } else {
+                        seq
+                    };
+                    e.applied = end;
                     let _ = e.tx.send(Cmd::Output { seq, data });
                     e.info.end_seq = end;
                     if let Some((ring_end, _)) = &e.replay
@@ -845,19 +1727,44 @@ fn read_ptyd(mut stream: UnixStream, me: std::sync::Weak<Muyad>, replies: Sender
                 }
                 Frame::Control(Control::Attached { id, start_seq, end_seq, modes }) => {
                     if let Some(e) = me.sessions.lock().unwrap().get_mut(&id) {
-                        if start_seq == end_seq {
-                            finish_replay(&me, id, &e.tx, modes.clone());
+                        if std::mem::take(&mut e.kept) {
+                            if start_seq > e.applied {
+                                eprintln!("muyad: session {id}: ring starts at {start_seq}, after {}: output in between is lost", e.applied);
+                            }
                         } else {
-                            e.replay = Some((end_seq, modes.clone()));
+                            // D14: a parked snapshot is used only when the ring continues it without a gap.
+                            if let Some((seq, snap)) = e.park.take() {
+                                if start_seq <= seq && seq <= end_seq {
+                                    let _ = e.tx.send(Cmd::Restore { seq, data: snap });
+                                    e.applied = seq;
+                                } else {
+                                    eprintln!("muyad: session {id}: parked snapshot at {seq} does not meet the ring {start_seq}..{end_seq}; ring only");
+                                }
+                            }
+                            if e.applied >= end_seq || start_seq == end_seq {
+                                finish_replay(&me, id, &e.tx, modes.clone());
+                            } else {
+                                e.replay = Some((end_seq, modes.clone()));
+                            }
                         }
                     }
                     let _ = replies.send(Control::Attached { id, start_seq, end_seq, modes });
                 }
                 Frame::Control(Control::Exited { id, status }) => {
-                    if let Some(e) = me.sessions.lock().unwrap().get_mut(&id) {
+                    if let Some(e) = me.sessions.lock().unwrap().get_mut(&id)
+                        && e.info.exited.is_none()
+                    {
                         e.info.exited = Some(status);
                         let _ = e.tx.send(Cmd::Exited(status));
                     }
+                    me.kick();
+                }
+                Frame::Control(Control::HandoffStarting { sessions, schema }) => {
+                    eprintln!("muyad: ptyd hands off {sessions} sessions (schema {schema})");
+                    me.handoff_msg(HandoffMsg::Starting);
+                }
+                Frame::Control(Control::HandoffRefused { reason, detail }) => {
+                    me.handoff_msg(HandoffMsg::Refused(reason, format!("{reason:?}: {detail}")));
                 }
                 Frame::Control(c) => {
                     let _ = replies.send(c);
@@ -944,6 +1851,25 @@ mod tests {
         let lang = get("LANG").unwrap();
         assert!(std::path::Path::new("/usr/share/locale").join(&lang).exists(), "{lang}");
     }
+
+    /// D27: `upgrading` must not turn a handoff's own EOF into a muyad exit (F1).
+    #[test]
+    fn eof_during_handoff_with_upgrading_set_goes_to_the_handoff() {
+        let m = Muyad::offline(std::path::Path::new("/nonexistent/ptyd.sock"), "t");
+        let lost = Arc::new(Mutex::new(Vec::new()));
+        let l = lost.clone();
+        m.set_on_link_lost(move |c| l.lock().unwrap().push(c));
+        let (tx, rx) = channel();
+        *m.handoff_tx.lock().unwrap() = Some(tx);
+        *m.phase.lock().unwrap() = Phase::Handoff;
+        m.upgrading.store(true, Ordering::SeqCst);
+        m.on_ptyd_eof(0);
+        assert!(matches!(rx.try_recv(), Ok(HandoffMsg::Eof)));
+        assert!(lost.lock().unwrap().is_empty());
+        *m.phase.lock().unwrap() = Phase::Normal;
+        m.on_ptyd_eof(0);
+        assert_eq!(*lost.lock().unwrap(), vec![0]);
+    }
 }
 
 /// How many events may wait for one slow app client before it is dropped.
@@ -984,9 +1910,20 @@ impl ClientOut {
     }
 
     /// Events leave through their own thread and a bounded queue, so a client that stops reading delays only itself.
+    #[cfg(test)]
     fn start_event_writer(self: &Arc<Self>) {
+        let rx = self.open_events();
+        self.run_event_writer(rx);
+    }
+
+    /// Events queue from here; nothing is written until [`Self::run_event_writer`].
+    fn open_events(&self) -> std::sync::mpsc::Receiver<Vec<u8>> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(EVENT_QUEUE);
         *self.events.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    fn run_event_writer(self: &Arc<Self>, rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         let me = Arc::downgrade(self);
         let _ = std::thread::Builder::new().name("client-events".into()).spawn(move || {
             while let Ok(bytes) = rx.recv() {
@@ -1118,4 +2055,11 @@ mod tail_tests {
         assert_eq!(tail_lines(s(&["", ""]), 5), Vec::<String>::new());
         assert_eq!(tail_lines(s(&["x", "", "y"]), 5), s(&["x", "", "y"]), "blank rows between output stay");
     }
+}
+
+/// 128 random bits as hex; the OS source cannot fail on the supported systems, a zero id would only mean "unknown".
+fn random_instance() -> String {
+    let mut b = [0u8; 16];
+    let _ = unsafe { libc::getentropy(b.as_mut_ptr().cast(), b.len()) };
+    muya_proto::hex(&b)
 }

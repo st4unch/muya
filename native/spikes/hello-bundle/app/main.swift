@@ -44,6 +44,24 @@ func unregister() -> String {
     }.joined(separator: "\n")
 }
 
+/// AC46: re-registers only the muyad agent (unregister, then register), like `Onboarding.reregister(only:)`.
+func reregisterMuyad() -> String {
+    let name = "com.staunch.muya.spike.muyad.plist"
+    let svc = SMAppService.agent(plistName: name)
+    var out = [String]()
+    do { try svc.unregister(); out.append("\(name): unregistered") } catch { out.append("\(name): unregister failed: \(error)") }
+    do { try svc.register(); out.append("\(name): registered") } catch { out.append("\(name): register failed: \(error)") }
+    out.append("\(name): \(statusName(svc.status))")
+    return out.joined(separator: "\n")
+}
+
+/// Kernel's executable path of `pid` (proc_pidpath), independent of what the process reports.
+func pidPath(_ pid: Int32) -> String {
+    var buf = [UInt8](repeating: 0, count: 4096)
+    let n = proc_pidpath(pid, &buf, UInt32(buf.count))
+    return n > 0 ? String(decoding: buf[0..<Int(n)], as: UTF8.self) : "error: proc_pidpath \(pid): errno \(errno)"
+}
+
 /// One request line to `<name>.sock`, one reply line back.
 func request(_ name: String, _ line: String) -> String {
     let path = NSHomeDirectory() + "/Library/Application Support/MuyaSpike/\(name).sock"
@@ -144,8 +162,11 @@ if args.count > 1 {
         let n = Int(arg(after: "--bench") ?? "2000") ?? 2000
         print(bench(n))
         print("muyad->ptyd " + request("muyad", "bench \(n)"))
+    case "--reregister-muyad": print(reregisterMuyad())
+    case "--pidpath": print(pidPath(Int32(arg(after: "--pidpath") ?? "") ?? -1))
+    case "--ptyd": print(request("ptyd", arg(after: "--ptyd") ?? "hello"))
     case "--direct": print(request(arg(after: "--direct") ?? "ptyd", "hello"))
-    default: print("usage: --status | --register | --unregister | --hello [--wait s] | --probe ptyd|muyad | --direct ptyd|muyad")
+    default: print("usage: --status | --register | --unregister | --hello [--wait s] | --probe ptyd|muyad | --direct ptyd|muyad | --ptyd <request> | --pidpath <pid> | --reregister-muyad")
     }
     exit(0)
 }

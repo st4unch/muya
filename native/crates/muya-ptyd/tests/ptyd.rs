@@ -134,6 +134,7 @@ impl Conn {
             env,
             cols: 80,
             rows: 24,
+            uuid: None,
         }) {
             Control::Spawned { id, .. } => id,
             other => panic!("{other:?}"),
@@ -382,6 +383,7 @@ fn a_resize_delivers_sigwinch_and_the_session_has_a_controlling_terminal() {
         env: vec![("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()), ("HOME".into(), "/tmp".into())],
         cols: 80,
         rows: 24,
+        uuid: None,
     }) {
         Control::Spawned { id, .. } => id,
         other => panic!("{other:?}"),
@@ -559,6 +561,7 @@ fn a_session_starts_with_only_stdio_open() {
         env: vec![],
         cols: 80,
         rows: 24,
+        uuid: None,
     }) else {
         panic!()
     };

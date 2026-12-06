@@ -170,7 +170,7 @@ fn main() {
     let echo_script = "stty raw -echo; exec cat";
     let mut ids = Vec::new();
     let spawn = |app: &mut Client, script: Vec<String>| -> u64 {
-        match app.request(Control::Spawn { argv: script, cwd: "/tmp".into(), env: vec![], cols: 120, rows: 40 }) {
+        match app.request(Control::Spawn { argv: script, cwd: "/tmp".into(), env: vec![], cols: 120, rows: 40, uuid: None }) {
             Some(Control::Spawned { id, .. }) => id,
             other => panic!("spawn: {other:?}"),
         }

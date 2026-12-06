@@ -163,6 +163,16 @@ final class Store: @unchecked Sendable {
     var cell = (w: 8, h: 16)
 
     var connection: MuyadConnection? // AC19/AC21 (ServiceGate) reads it
+    /// Input typed while muyad restarts (RestartDialog.swift `holdOrSend`), main thread only.
+    var inputHold = InputHold()
+    /// Test hook (D28 negative control): the pre-fix behaviour, no proof of a new service before the hold ends.
+    static var noInstanceGuard: Bool {
+        #if MUYA_TEST_HOOKS
+        return ProcessInfo.processInfo.environment["MUYA_TEST_NO_INSTANCE_GUARD"] != nil
+        #else
+        return false
+        #endif
+    }
     /// The app's own preferences (theme, flags); the ones muya-core owns go through `call`.
     let prefs: UIPrefs
     /// P4: today's localStorage keys (ui-prefs.json); `bridge` keeps the settings above in step with them.
@@ -225,7 +235,10 @@ final class Store: @unchecked Sendable {
             conn.start()
             connection = conn
             pushedRoots = nil
+            // Right after `upgrade.begin` the old muyad still listens for a moment: it is not the restarted service.
+            if service.restarting, let old = service.oldPeer, conn.peerPID == old, !Self.noInstanceGuard { throw ClientError.socket("the previous background service is still shutting down") }
             guard case let .sessions(list) = try conn.request(.list) else { throw ClientError.handshake("bad list reply") }
+            let keepSelected = selected?.id
             sessions = []
             attached = []
             publishSnapshot()
@@ -242,7 +255,8 @@ final class Store: @unchecked Sendable {
             if list.isEmpty { settleAfterEmptyList() }
             if sessionsShownAt == nil { sessionsShownAt = Date() }
             readKeepRunning()
-            select(sessions.first(where: { $0.exited == nil }) ?? sessions.first)
+            // A reconnect (a muyad restart keeps the sessions) stays on the tab the user was in.
+            select(sessions.first(where: { $0.id == keepSelected && $0.exited == nil }) ?? sessions.first(where: { $0.exited == nil }) ?? sessions.first)
             serviceConnected()
         } catch {
             connected = false
@@ -263,6 +277,15 @@ final class Store: @unchecked Sendable {
         publishSnapshot()
         delegate?.storeDidChangeSessions(self)
         select(nil)
+    }
+
+    /// Lets go of the old muyad without forgetting the sessions: they still run in ptyd and come back with the new muyad.
+    func detachForRestart() {
+        connected = false
+        if let c = connection { c.onFrame = nil; c.onClose = nil; c.close() }
+        connection = nil
+        delegate?.store(self, connectionChanged: false, message: RestartPhase.restarting.text)
+        scheduleReconnect()
     }
 
     /// Connected, but the daemon had nothing yet: ask again a few times while it settles. Each try is the
@@ -443,6 +466,7 @@ final class Store: @unchecked Sendable {
                 guard let self else { return }
                 self.eventsSeen += 1
                 self.adoptStartedTerminal(name, payload)
+                self.daemonEvent(name, payload)
                 NotificationCenter.default.post(name: Store.eventNotification, object: self, userInfo: ["name": name, "payload": payload])
             }
         default: break
@@ -466,9 +490,12 @@ final class Store: @unchecked Sendable {
         delegate?.store(self, selectionChanged: s)
     }
 
+    /// Set while a copy started by an update is still hidden (SwitchTakeover.pushesViewSizes); `showAfterTakeover` clears it.
+    var viewSizesHeld = false
+
     /// Sessions keep the size muyad has until a view shows them; then they take that view's grid.
     func ensureSize(_ s: SessionModel, cols: Int, rows: Int) {
-        guard s.exited == nil, s.replica.cols != cols || s.replica.rows != rows else { return }
+        guard !viewSizesHeld, s.exited == nil, s.replica.cols != cols || s.replica.rows != rows else { return }
         resize(s, cols: cols, rows: rows)
     }
 
@@ -541,8 +568,8 @@ final class Store: @unchecked Sendable {
     /// separate key press: sent as one chunk, the TUI would take the Enter for part of a paste.
     func submitText(_ text: String, to id: UInt64) {
         guard let s = sessions.first(where: { $0.id == id }), s.exited == nil else { return }
-        connection?.sendInput(session: id, Data(text.utf8))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.connection?.sendInput(session: id, Data("\r".utf8)) }
+        holdOrSend(id, .raw(Data(text.utf8)))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.holdOrSend(id, .raw(Data("\r".utf8))) }
     }
 
     /// The Inspector's NEEDS APPROVAL card: Allow sends the key the daemon's prompt parser named, Deny sends Esc.
@@ -576,7 +603,7 @@ final class Store: @unchecked Sendable {
             var at: TimeInterval = 0
             for w in writes {
                 at += w.delay
-                DispatchQueue.main.asyncAfter(deadline: .now() + at) { [weak self] in self?.connection?.sendInput(session: id, Data(w.bytes)) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) { [weak self] in self?.holdOrSend(id, .raw(Data(w.bytes))) }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + at + PromptAnswer.verifyDelay) { [weak self] in
                 self?.answerVerified(session: id, promptKey: promptKey, choice: choice, attempt: attempt + 1)
@@ -702,14 +729,14 @@ final class Store: @unchecked Sendable {
         guard let s = selected, s.exited == nil, !text.isEmpty else { return }
         s.replica.scrollToBottom()
         s.replica.clearSelection() // typing replaces the selection, as in Ghostty
-        connection?.sendInput(session: s.id, Data(text.utf8))
+        holdOrSend(s.id, .raw(Data(text.utf8)))
     }
 
     func sendKey(_ key: String, mods: UInt16, text: String? = nil) {
         guard let s = selected, s.exited == nil else { return }
         s.replica.scrollToBottom()
         s.replica.clearSelection()
-        connection?.send(.key(id: s.id, key: key, mods: mods, text: text))
+        holdOrSend(s.id, .key(key: key, mods: mods, text: text))
     }
 
     /// Both preference files, written now (quit, focus lost, signals).
@@ -719,12 +746,12 @@ final class Store: @unchecked Sendable {
         guard let s = selected, s.exited == nil, allowEmpty || !text.isEmpty else { return }
         s.replica.scrollToBottom()
         s.replica.clearSelection()
-        connection?.send(.paste(id: s.id, text: text))
+        holdOrSend(s.id, .paste(text))
     }
 
     func sendMouse(session: SessionModel? = nil, col: Int, row: Int, button: String, action: String, mods: UInt16) {
         guard let s = session ?? selected, s.exited == nil else { return }
-        connection?.send(.mouse(id: s.id, col: UInt16(max(0, col)), row: UInt16(max(0, row)), button: button, action: action, mods: mods))
+        holdOrSend(s.id, .mouse(col: UInt16(max(0, col)), row: UInt16(max(0, row)), button: button, action: action, mods: mods))
     }
 
     private func sessionKey(_ s: SessionModel) -> String { "\(s.id):\(s.pid)" }

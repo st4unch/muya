@@ -491,6 +491,10 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func showAfterTakeover() {
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(terminal)
+        store.viewSizesHeld = !SwitchTakeover.pushesViewSizes(startedHidden: true, tookOver: true)
+        for t in tileView.tiles where !t.isHidden {
+            if let s = t.terminal.session, t.terminal.lastGrid.cols > 0 { store.ensureSize(s, cols: t.terminal.lastGrid.cols, rows: t.terminal.lastGrid.rows) }
+        }
         // The copy an update started connects while the old one is still alive and the daemon is being
         // replaced under it, so what it listed then may be stale or empty. Ask once more now that it is
         // the visible Muya: the re-sync keeps the sessions it has and adopts the ones it missed.

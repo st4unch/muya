@@ -57,6 +57,10 @@ impl Stack {
         std::fs::write(&shim, "#!/bin/sh\ncase \"$1\" in agents) cat \"$FAKE_AGENTS_FILE\" ;; *) echo fake ;; esac\n").unwrap();
         std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         std::fs::write(dir.join("agents.json"), "[]").unwrap();
+        // The host's own opencode can hang on `session list`; muyad finds this one first on PATH.
+        let oc = dir.join("bin/opencode");
+        std::fs::write(&oc, "#!/bin/sh\ncase \"$1\" in --version) echo 0.0.0-test ;; session) echo '[]' ;; esac\n").unwrap();
+        std::fs::set_permissions(&oc, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         Self { dir, children: Vec::new() }
     }
     fn ptyd_sock(&self) -> PathBuf {
@@ -185,7 +189,7 @@ impl Client {
         serde_json::from_str(&result).unwrap()
     }
     fn spawn(&mut self, argv: &[&str], cwd: &Path) -> (u64, i32) {
-        self.send(Control::Spawn { argv: argv.iter().map(|a| a.to_string()).collect(), cwd: cwd.display().to_string(), env: vec![], cols: 80, rows: 24 });
+        self.send(Control::Spawn { argv: argv.iter().map(|a| a.to_string()).collect(), cwd: cwd.display().to_string(), env: vec![], cols: 80, rows: 24, uuid: None });
         self.control(|c| match c {
             Control::Spawned { id, pid } => Some((*id, *pid)),
             _ => None,
@@ -360,6 +364,38 @@ fn now_keeps_a_resume_plan_ends_the_sessions_and_the_new_daemons_serve_it() {
     assert_eq!(status["ptyd"]["major"], muya_proto::PROTO_MAJOR);
 }
 
+/// §4.1 / AC38a: the default path of a 1.4 app, `upgrade.begin`, ends nothing and writes no resume plan; ptyd and the sessions stay.
+/// The explicit legacy `Upgrade` stays covered by `now_keeps_a_resume_plan_…` above.
+#[test]
+fn upgrade_begin_default_path_keeps_the_sessions_and_writes_no_resume_plan() {
+    let mut st = Stack::new("begin");
+    let p = st.ptyd_sock();
+    let ptyd1 = st.start_ptyd();
+    let muyad1 = st.start_muyad(&p);
+    let (old_ptyd_pid, old_muyad_pid) = (st.children[ptyd1].id(), st.children[muyad1].id());
+    let mut app = Client::welcomed(&st.muyad_sock(), muya_proto::PROTO_MAJOR, muya_proto::PROTO_MINOR);
+    let (id_a, pid_a) = app.spawn(&["/bin/sh", "-c", "sleep 600"], &st.dir.join("work-a"));
+    let (id_b, pid_b) = app.spawn(&["/bin/sh", "-c", "sleep 600"], &st.dir.join("work-b"));
+
+    let begin = app.rpc(1, "upgrade.begin", "{}");
+    assert_eq!(begin["mode"], "live");
+    assert_eq!(begin["sessions"], 2);
+    let status = st.exited(muyad1, Duration::from_secs(10)).expect("the old muyad exits after upgrade.begin");
+    assert!(status.success(), "{status:?}");
+    assert!(st.exited(ptyd1, Duration::from_millis(500)).is_none(), "ptyd must keep running");
+    assert!(alive(pid_a) && alive(pid_b), "the session processes must keep running");
+    assert!(!st.dir.join(muyad::RESUME_PLAN_FILE).exists(), "the default path writes no resume plan");
+
+    let muyad2 = st.start_muyad(&p);
+    assert_ne!(st.children[muyad2].id(), old_muyad_pid);
+    assert_eq!(st.children[ptyd1].id(), old_ptyd_pid);
+    let mut app = Client::welcomed(&st.muyad_sock(), muya_proto::PROTO_MAJOR, muya_proto::PROTO_MINOR);
+    let mut got: Vec<(u64, i32)> = app.sessions().iter().map(|s| (s.id, s.pid)).collect();
+    got.sort();
+    assert_eq!(got, vec![(id_a, pid_a), (id_b, pid_b)]);
+    assert_eq!(app.rpc(2, "upgrade.resume_plan", "{}")["pending"], false);
+}
+
 trait ModeBits {
     fn mode_bits(&self) -> u32;
 }
@@ -413,7 +449,7 @@ fn muyad_links_a_ptyd_of_another_major_and_upgrade_ends_its_sessions_one_by_one(
                                     say(&mut w, Control::Error { code: ErrorCode::Incompatible, message: "no".into(), detail: Some(Box::new(detail)) });
                                 }
                             }
-                            Control::List => say(&mut w, Control::Sessions { sessions: vec![muya_proto::SessionInfo { id: 5, pid: 4242, cols: 80, rows: 24, end_seq: 0, exited: None, cwd: String::new() }] }),
+                            Control::List => say(&mut w, Control::Sessions { sessions: vec![muya_proto::SessionInfo { id: 5, pid: 4242, cols: 80, rows: 24, end_seq: 0, exited: None, cwd: String::new(), uuid: None }] }),
                             Control::Attach { id } => say(&mut w, Control::Attached { id, start_seq: 0, end_seq: 0, modes: String::new() }),
                             Control::Close { id } => {
                                 log.lock().unwrap().push(id);

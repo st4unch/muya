@@ -54,6 +54,23 @@ fn main() {
     // serves, answers every request that needs ptyd with a typed `NotApproved` error and links as
     // soon as ptyd appears (no restart).
     let muyad = muyad::Muyad::offline(&ptyd, &muya_proto::build_id(env!("CARGO_PKG_VERSION"), option_env!("MUYA_PRODUCT_VERSION")));
+    // Before the first link: the handoff attempt latch lives here and a `started` attempt must be failed first (D19).
+    let state_dir = arg(&args, "--state-dir").or_else(|| socket.parent().map(std::path::Path::to_path_buf));
+    if let Some(dir) = &state_dir {
+        muyad.set_state_dir(dir);
+    }
+    #[cfg(feature = "test-hooks")]
+    {
+        let ms = |k: &str| std::time::Duration::from_millis(std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        muyad.set_test_hooks(muyad::TestHooks {
+            disable_handoff: std::env::var_os("MUYA_TEST_DISABLE_HANDOFF").is_some(),
+            disable_park: std::env::var_os("MUYA_TEST_DISABLE_PARK").is_some(),
+            idle_gate_pause: ms("MUYA_TEST_IDLE_GATE_PAUSE_MS"),
+            no_self_stale: std::env::var_os("MUYA_TEST_NO_SELF_STALE").is_some(),
+            begin_skips_supervise: std::env::var_os("MUYA_TEST_BEGIN_SKIPS_SUPERVISE").is_some(),
+            begin_exit_delay: ms("MUYA_TEST_BEGIN_EXIT_DELAY_MS"),
+        });
+    }
     let deadline = Instant::now() + PTYD_WAIT;
     loop {
         match muyad.ensure_link() {
@@ -90,11 +107,6 @@ fn main() {
         muya_core::schedules::ScheduleState::client()
     };
 
-    // The resume plan of "restart sessions now" (AC19) lives next to the socket unless told otherwise.
-    let state_dir = arg(&args, "--state-dir").or_else(|| socket.parent().map(std::path::Path::to_path_buf));
-    if let Some(dir) = &state_dir {
-        muyad.set_state_dir(dir);
-    }
     // After an `Upgrade`: exit so launchd starts the new build (ptyd was told the same).
     muyad.set_on_upgrade(|| std::process::exit(0));
 
@@ -113,6 +125,9 @@ fn main() {
     let idle = muyad::vault_idle::IdleClock::new();
     muyad::vault_idle::spawn(vault.clone(), idle.clone(), muyad::vault_idle::configured_idle(), std::sync::Arc::downgrade(&muyad));
     muyad.set_rpc(muyad::rpc::Rpc::new(schedules.clone()).with_muyad(std::sync::Arc::downgrade(&muyad)).with_bridge(bridge.clone()).with_vault(vault.clone()).with_cyberark(cyberark.clone()).with_idle(idle));
+
+    // D15 trigger: hands ptyd off to the sibling binary, or replaces it when idle; after the rpc handler exists.
+    muyad.start_supervisor();
 
     // Native beta self-update: only says "an update is available" (never installs by itself).
     muyad::switchover_host::spawn_poller(std::sync::Arc::downgrade(&muyad));

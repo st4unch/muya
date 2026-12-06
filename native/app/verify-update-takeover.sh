@@ -9,7 +9,8 @@
 #   3 once the old copy quits, it becomes the visible Muya by itself (Dock tile + window), within a couple of seconds
 #   4 a copy whose predecessor never quits still shows itself (the wait has a limit) — asserted by the unit tests
 #   5 the sessions survive it: the terminals opened before the update are still there, with their output, after the
-#     new copy took over AND the daemon restarted the way launchd restarts it (operator: "oturumlar kopuyor")
+#     new copy took over AND the daemon restarted through the app's own takeover branch (MUYA_TEST_EXPECT_*, PRD
+#     update-keeps-sessions §4.1): upgrade.begin, muyad re-registered alone (operator: "oturumlar kopuyor")
 #
 #   native/app/verify-update-takeover.sh
 set -uo pipefail
@@ -20,6 +21,7 @@ bad() { echo "FAIL $1"; fails=$((fails + 1)); }
 WORK=$(mktemp -d /tmp/muya-takeover.XXXXXX)
 cleanup() {
   [ -n "${BPID:-}" ] && kill "$BPID" 2>/dev/null
+  [ -n "${LAUNCHD:-}" ] && kill "$LAUNCHD" 2>/dev/null
   ./run-dev.sh stop >/dev/null 2>&1
   rm -rf "$WORK"
 }
@@ -61,9 +63,21 @@ dbg "$DEV/app-debug.sock" "type \"echo $MARK\\n\"" >/dev/null   # a JSON string;
 sleep 2
 case "$(dbg "$DEV/app-debug.sock" text)" in *"$MARK"*) : ;; *) bad "the test terminal never showed its own output; the session checks below mean nothing"; esac
 
+# B names the new daemons as its own, so it takes the running muyad over; the stand-in launchd starts the new muyad once B
+# re-registered it and the old one left. It stays our child: ptyd refuses a launchd-parented (orphaned) muyad.
+BIN=${MUYA_BIN_DIR:-$(cd .. && pwd)/target/debug}
+mkdir -p "$WORK/new"; cp "$BIN/muyad" "$BIN/muya-ptyd" "$WORK/new/"
+PTYD_BEFORE=$PTYD_PID
+SESSION_PIDS_BEFORE=$(dbg "$DEV/app-debug.sock" ac-sessions | awk -F'\t' '{print $2}' | sort | tr '\n' ' ')
+( while [ ! -f "$WORK/reregistered" ] || kill -0 "$MUYAD_PID" 2>/dev/null; do sleep 0.1; done
+  HOME=$DEV/home exec "$WORK/new/muyad" --socket "$DEV/muyad.sock" --ptyd "$DEV/ptyd.sock" --broker >>"$DEV/muyad2.log" 2>&1 ) &
+LAUNCHD=$!
+
 # The second copy, exactly as the updater starts it.
 rm -f "$DEV/b.pid"
 HOME=$DEV/home MUYA_SOCKET=$DEV/muyad.sock MUYA_DEBUG_SOCKET=$DEV/b-debug.sock DEVDIR=$DEV \
+  MUYA_TEST_EXPECT_MUYAD="$WORK/new/muyad" MUYA_TEST_EXPECT_PTYD="$WORK/new/muya-ptyd" MUYA_TEST_AUTOTAKEOVER=1 MUYA_TEST_EXPECT_PRODUCT="" \
+  MUYA_TEST_REREGISTER="echo \"\$MUYA_TEST_AGENTS\" >> '$WORK/agents.log'; touch '$WORK/reregistered'" \
   nohup bash -c '"$0" --switched-from=update >"$DEVDIR/b.log" 2>&1 & echo $! > "$DEVDIR/b.pid"; wait' \
   "$PWD/build/MuyaNative.app/Contents/MacOS/MuyaNative" >/dev/null 2>&1 &
 for _ in $(seq 100); do [ -S "$DEV/b-debug.sock" ] && [ -n "$(dbg "$DEV/b-debug.sock" takeover-state 2>/dev/null)" ] && break; sleep 0.1; done
@@ -94,14 +108,14 @@ done
 N=$(visible_count)
 [ "$N" = 1 ] && ok "and there is still exactly one visible Muya" || bad "$N visible copies after the takeover"
 
-# An in-place update also restarts the daemon: muyad exits so launchd can start the one inside the new bundle.
-# ptyd is NOT restarted — it holds the terminals. The new copy must find them again on its own.
-BIN=${MUYA_BIN_DIR:-$(cd .. && pwd)/target/debug}
-kill "$MUYAD_PID" 2>/dev/null
-for _ in $(seq 40); do kill -0 "$MUYAD_PID" 2>/dev/null || break; sleep 0.1; done
-HOME=$DEV/home nohup "$BIN/muyad" --socket "$DEV/muyad.sock" --ptyd "$DEV/ptyd.sock" --broker >>"$DEV/muyad2.log" 2>&1 &
-MUYAD2=$!
-for _ in $(seq 100); do [ -S "$DEV/muyad.sock" ] && break; sleep 0.1; done
+# An in-place update also restarts the daemon: the new copy's takeover asks muyad to leave (upgrade.begin) and registers the
+# muyad agent again; ptyd is NOT restarted — it holds the terminals. The new copy must find them again on its own.
+for _ in $(seq 100); do kill -0 "$MUYAD_PID" 2>/dev/null || break; sleep 0.2; done
+kill -0 "$MUYAD_PID" 2>/dev/null && bad "the takeover did not end the old muyad (pid $MUYAD_PID)" || ok "the takeover ended the old muyad"
+for _ in $(seq 100); do [ -S "$DEV/muyad.sock" ] && kill -0 "$LAUNCHD" 2>/dev/null && break; sleep 0.1; done
+[ "$(sort -u "$WORK/agents.log" 2>/dev/null | tr '\n' ' ')" = "com.staunch.muya.muyad.plist " ] && ok "only the muyad agent was registered again" \
+  || bad "agents registered again: [$(tr '\n' ' ' < "$WORK/agents.log" 2>/dev/null)]"
+[ "$(kill -0 "$PTYD_BEFORE" 2>/dev/null && echo alive)" = alive ] && ok "ptyd kept its process (pid $PTYD_BEFORE)" || bad "ptyd pid $PTYD_BEFORE is gone"
 IDS_AFTER=""
 for _ in $(seq 60); do
   IDS_AFTER=$(dbg "$DEV/b-debug.sock" sessions 2>/dev/null | awk '{print $1}' | sort | tr '\n' ' ')
@@ -110,6 +124,10 @@ for _ in $(seq 60); do
 done
 [ "$IDS_AFTER" = "$IDS_BEFORE" ] && ok "the terminals came through the update: same sessions ($IDS_BEFORE)" \
                                  || bad "sessions lost or renumbered: before [$IDS_BEFORE] after [$IDS_AFTER]"
+SESSION_PIDS_AFTER=$(dbg "$DEV/b-debug.sock" ac-sessions | awk -F'\t' '{print $2}' | sort | tr '\n' ' ')
+[ "$SESSION_PIDS_AFTER" = "$SESSION_PIDS_BEFORE" ] && ok "and they are the same processes ($SESSION_PIDS_BEFORE)" \
+                                                 || bad "session processes changed: before [$SESSION_PIDS_BEFORE] after [$SESSION_PIDS_AFTER]"
+echo "   $(dbg "$DEV/b-debug.sock" ac-takeover)"
 dbg "$DEV/b-debug.sock" "select $FIRST" >/dev/null
 GOT=""
 for _ in $(seq 30); do
@@ -122,7 +140,6 @@ if [ -n "$GOT" ]; then
 else
   bad "the terminal came back empty after the update (bytes: $(dbg "$DEV/b-debug.sock" bytes | tr '\n' ' '); last text: $(dbg "$DEV/b-debug.sock" text | tr '\n' '|' | tail -c 120))"
 fi
-kill "$MUYAD2" 2>/dev/null
 
 echo "RESULT: $([ $fails = 0 ] && echo PASS || echo "FAIL ($fails)")"
 exit $fails

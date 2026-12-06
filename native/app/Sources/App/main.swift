@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let socket = fixedSocket
         #endif
         let store = Store(socketPath: socket, home: home)
+        store.viewSizesHeld = !SwitchTakeover.pushesViewSizes(startedHidden: hiddenStart, tookOver: false)
         V5Startup.cleanUpClassicScheduler(home: home) // a leftover classic scheduler job would retry a missing program for ever
         V5Startup.migrateLegacyDomain(home: home) // the .native beta id's preferences
         ServiceApproval.ensureRegistered(home: home) // first launch: the system must know the two background agents before anything can connect

@@ -2,15 +2,18 @@
 # Stale background services: the app (bundle B) is attached to a muyad / muya-ptyd that run from ANOTHER copy (bundle A, the old
 # one, started without --broker). Same protocol, so the handshake sees nothing. Fake HOME, own sockets, a tiny "launchd" loop per
 # daemon that restarts whatever `target` names (kills only what it started):
-#   1 the app notices: the dialog names the other copy, lists the running sessions; Later keeps everything, the menu entry brings it back
-#   2 Restart service: the daemons come back from B (path + the broker socket B serves and A did not), sessions open again, no dialog
+#   1 the app notices: the dialog names the other copy, lists the running sessions and says Restarting keeps them (a 1.4 muyad restarts
+#     alone); Later keeps everything, the menu entry brings it back
+#   2 Restart service: muyad comes back from B (path + the broker socket B serves and A did not); ptyd keeps its process and its
+#     sessions and switches to B's program in place (handoff, PRD update-keeps-sessions §4.1); no dialog
 #   3 a restart that does NOT change the job (launchd still points at A): the dialog says so, with the exact steps, instead of looping
 #   4 a matching service: no dialog at all
-#   5 automatic takeover: no dialog, the daemons come back from this copy and the sessions are opened again
+#   5 automatic takeover: no dialog, muyad comes back from this copy, ptyd and the sessions keep their processes
 #   7 two bundles with the app's identifier, job in spawn failed, no service running: the app fixes it by itself (no dialog, services from this copy)
 #   8 the same, but the automatic fix does not hold: the dialog lists both copies; its button fixes it
 #   6 automatic takeover that fails (launchd still starts the other copy): the dialog names both copies and offers "Use this copy's service"
-# Screenshots dark + light in screenshots/stale-*.png. Exit 1 on any FAIL.
+# Screenshots dark + light in screenshots/stale-*.png. After the last scenario no process of any throwaway HOME may remain (asserted).
+# Exit 1 on any FAIL.
 set -uo pipefail
 cd "$(dirname "$0")"
 NATIVE=$(cd .. && pwd)
@@ -19,13 +22,19 @@ APP=${MUYA_APP_BIN:-$PWD/build/MuyaNative.app/Contents/MacOS/MuyaNative}
 [ -x "$BIN/muyad" ] && [ -x "$APP" ] || { echo "build first: (cd native && cargo build -p muya-ptyd -p muyad) && native/app/build.sh"; exit 1; }
 mkdir -p screenshots
 fails=0
+ORIG_HOME=$HOME   # stack() points HOME at a throwaway for the processes it starts, then gives it back, so this script's own env stays clean
+ALLW=""
+# The host's own opencode can hang on `session list` (muyad's upgrade.status then never answers); a stand-in answers at once.
+SHIM=$(mktemp -d /tmp/muya-stl-shim.XXXXXX)
+printf '#!/bin/sh\ncase "$1" in --version) echo 0.0.0-test ;; session) echo "[]" ;; esac\nexit 0\n' > "$SHIM/opencode"; chmod +x "$SHIM/opencode"
+export PATH="$SHIM:$PATH"
 ok() { echo "PASS $1"; }
 bad() { echo "FAIL $1"; fails=$((fails + 1)); }
 check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: got [$2] want [$3]"; fi; }
 has() { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1: [$2] lacks [$3]" ;; esac; }
 
 stack() { # $1 = scenario dir name, $2 = the command the app's "register this copy" runs ("switch" = point the job at B)
-  W=$(mktemp -d /tmp/muya-stl.XXXXXX); W=$(cd "$W" && pwd -P)
+  W=$(mktemp -d /tmp/muya-stl.XXXXXX); W=$(cd "$W" && pwd -P); ALLW="$ALLW $W"
   mkdir -p "$W/A/Muya Old.app/Contents/MacOS" "$W/B/Muya New.app/Contents/MacOS" "$W/home/.claude" "$W/home/w1" "$W/home/w2"
   cp "$BIN/muyad" "$BIN/muya-ptyd" "$W/A/Muya Old.app/Contents/MacOS/"; cp "$BIN/muyad" "$BIN/muya-ptyd" "$W/B/Muya New.app/Contents/MacOS/"
   OLD="$W/A/Muya Old.app/Contents/MacOS"; NEW="$W/B/Muya New.app/Contents/MacOS"
@@ -53,15 +62,26 @@ EOS
   env ${EXP[@]+"${EXP[@]}"} MUYA_SOCKET=$W/muyad.sock MUYA_DEBUG_SOCKET=$W/app.sock MUYA_TEST_REREGISTER="$REREG" MUYA_TEST_AUTOTAKEOVER="${AUTO:-0}" MUYA_TEST_EXPECT_PRODUCT="${PRODUCT:-}" \
     nohup "$APP" >"$W/app.log" 2>&1 & APPID=$!
   for _ in $(seq 80); do [ -S "$W/app.sock" ] && [ -n "$(dbg windowid 2>/dev/null)" ] && break; sleep 0.1; done
+  export HOME=$ORIG_HOME
 }
 dbg() { printf '%s\n' "$1" | nc -U -w 8 "$W/app.sock"; }
+# Every process of the stacks this run made: the path of a throwaway dir is in its command line or (session shells) its environment.
+leftovers() { [ -n "$ALLW" ] && ps -axEww -o pid=,command= | awk -v w="$ALLW" -v me="$$" 'BEGIN { n = split(w, a, " ") } $1 != me && $2 !~ /(^|\/)(ps|awk)$/ { for (i = 1; i <= n; i++) if (index($0, a[i])) { print $1; break } }'; }
 down() {
-  # the jobs first (so nothing restarts), then exactly the daemons they started and the app
-  kill "$JM" "$JP" "$APPID" 2>/dev/null; sleep 0.3
-  for pid in $(ps -axo pid=,command= | awk -v w="$W" 'index($0, w) {print $1}'); do [ "$pid" != "$$" ] && kill "$pid" 2>/dev/null; done
-  sleep 0.5; rm -rf "$W"
+  # nothing may start anything again: no start.sh action, then the app (it re-runs start.sh), then the job loops, then what is left
+  rm -f "$W/allow"
+  apps=$(ps -axEww -o pid=,command= | awk -v w="$W" 'index($0, w) && $2 ~ /MuyaNative$/ {print $1}')
+  for pid in $apps; do kill "$pid" 2>/dev/null; done
+  for _ in $(seq 20); do alive=""; for pid in $apps; do kill -0 "$pid" 2>/dev/null && alive=1; done; [ -z "$alive" ] && break; sleep 0.1; done
+  for pid in $(ps -axo pid=,command= | awk -v w="$W/job.sh" 'index($0, w) {print $1}'); do kill "$pid" 2>/dev/null; done
+  for round in $(seq 40); do
+    left=$(leftovers | tr '\n' ' '); [ -z "${left// }" ] && break
+    for pid in $left; do if [ "$round" -lt 20 ]; then kill "$pid" 2>/dev/null; else kill -9 "$pid" 2>/dev/null; fi; done
+    sleep 0.2
+  done
+  rm -rf "$W" 2>/dev/null; [ -e "$W" ] && { sleep 0.5; rm -rf "$W"; }
 }
-trap 'down' EXIT
+trap 'down; rm -rf "$SHIM"' EXIT
 trap 'exit 130' INT TERM
 state() { dbg ac-state | tr ' ' '\n' | sed -n "s/^$1=//p"; }
 progp() { ps -o command= -p "$1" 2>/dev/null | awk '{print $1}'; }
@@ -75,6 +95,8 @@ sleep 1.5
 for _ in $(seq 40); do case "$(dbg "new $W/home/w1")" in ok*) break ;; esac; sleep 0.25; done
 dbg "new $W/home/w2" >/dev/null; sleep 1
 oldpid=$(daemon_pid "Muya Old.app/Contents/MacOS/muyad"); oldptyd=$(daemon_pid "Muya Old.app/Contents/MacOS/muya-ptyd")
+spids() { dbg ac-sessions | awk -F'\t' '{print $2}' | sort | tr '\n' ' '; }
+pids_before=$(spids)
 [ -n "$oldpid" ] && ok "muyad runs from the old copy (pid $oldpid)" || bad "no old muyad"
 check "the old muyad has no broker socket" "$([ -S "$W/home/.claude/muya-ssh-broker.sock" ] && echo yes || echo no)" "no"
 # the dialog opens when the next connect proves the service (the app connected before the sessions existed: ask again)
@@ -85,7 +107,8 @@ check "the restart dialog is shown" "$(state restart)" "shown"
 d=$(dbg ac-dialog)
 has "the dialog names the old copy" "$d" "Muya Old.app"
 has "the dialog says the fixes are not active" "$d" "latest fixes"
-has "the dialog lists the sessions that restart ends" "$d" "ends the 2 running sessions"
+has "the dialog says restarting keeps the sessions (1.4 keep path)" "$d" "Restarting keeps your 2 running sessions"
+case "$d" in *"ends the 2 running sessions"*) bad "the dialog still says restarting ends the sessions" ;; *) ok "...and no longer says it ends them" ;; esac
 shot 1-dialog
 dbg 'ac-click later' >/dev/null; sleep 0.8
 check "Later closes the dialog" "$(state restart)" "hidden"
@@ -104,9 +127,12 @@ newpid=$(daemon_pid "Muya New.app/Contents/MacOS/muyad")
 [ -n "$newpid" ] && ok "muyad now runs from the new copy (pid $newpid)" || bad "no muyad from the new copy"
 [ "$newpid" != "$oldpid" ] && ok "it is a different process" || bad "same pid"
 check "the old copy's muyad is gone" "$(daemon_pid "Muya Old.app/Contents/MacOS/muyad")" ""
-check "ptyd runs from the new copy too" "$([ -n "$(daemon_pid "Muya New.app/Contents/MacOS/muya-ptyd")" ] && [ -z "$(daemon_pid "Muya Old.app/Contents/MacOS/muya-ptyd")" ] && echo yes)" "yes"
+# §4.1 flip: with live sessions ptyd is never restarted; the new muyad hands it off in place (same pid, B's program).
+for _ in $(seq 40); do [ "$(daemon_pid "Muya New.app/Contents/MacOS/muya-ptyd")" = "$oldptyd" ] && break; sleep 0.5; done
+check "ptyd kept its process" "$(kill -0 "$oldptyd" 2>/dev/null && echo "$oldptyd")" "$oldptyd"
+check "ptyd now runs this copy's program in that same process (handoff)" "$(daemon_pid "Muya New.app/Contents/MacOS/muya-ptyd")" "$oldptyd"
 check "the new muyad serves the MCP broker the old one did not" "$([ -S "$W/home/.claude/muya-ssh-broker.sock" ] && echo yes || echo no)" "yes"
-check "the sessions were opened again" "$(state sessions)" "2"
+check "the sessions are the same processes" "$(spids)" "$pids_before"
 check "the folders are the same" "$(dbg sessions | awk '{print $3}' | sort | tr '\n' ' ')" "~/w1 ~/w2 "
 shot 2-restarted
 dbg 'ac-click restart' >/dev/null; sleep 0.8   # "Done"
@@ -135,20 +161,26 @@ sleep 1.5
 dbg 'ac-skew off' >/dev/null; sleep 3
 check "services from the same copy: no problem" "$(state problem)" "none"
 check "...and no dialog" "$(state restart)" "hidden"
+down
 echo "== 5 automatic takeover"
 AUTO=1 stack five switch
 sleep 1.5
 for _ in $(seq 40); do case "$(dbg "new $W/home/w1")" in ok*) break ;; esac; sleep 0.25; done
 dbg "new $W/home/w2" >/dev/null; sleep 1
 oldpid=$(daemon_pid "Muya Old.app/Contents/MacOS/muyad")
+# the ptyd that holds the sessions (here the takeover may already have run while nothing was open: ptyd then was idle and replaced)
+oldptyd=$(ps -o ppid= -p "$(spids | awk '{print $1}')" | tr -d ' ')
+pids_before=$(spids)
 dbg 'ac-skew off' >/dev/null
 for _ in $(seq 60); do [ -n "$(daemon_pid "Muya New.app/Contents/MacOS/muyad")" ] && break; sleep 0.5; done
 sleep 4
 check "muyad now runs from this copy without any click" "$([ -n "$(daemon_pid "Muya New.app/Contents/MacOS/muyad")" ] && [ -z "$(daemon_pid "Muya Old.app/Contents/MacOS/muyad")" ] && echo yes)" "yes"
-check "ptyd too" "$([ -n "$(daemon_pid "Muya New.app/Contents/MacOS/muya-ptyd")" ] && [ -z "$(daemon_pid "Muya Old.app/Contents/MacOS/muya-ptyd")" ] && echo yes)" "yes"
+for _ in $(seq 40); do [ "$(daemon_pid "Muya New.app/Contents/MacOS/muya-ptyd")" = "$oldptyd" ] && break; sleep 0.5; done
+check "ptyd runs this copy's program; the one holding the sessions kept its process" "$(daemon_pid "Muya New.app/Contents/MacOS/muya-ptyd")" "$oldptyd"
+echo "   $(dbg ac-takeover)"
 check "no dialog" "$(state restart)" "hidden"
 check "no stale problem" "$(state problem)" "none"
-check "the sessions were opened again" "$(state sessions)" "2"
+check "the sessions are the same processes" "$(spids)" "$pids_before"
 down
 
 echo "== 6 automatic takeover that fails: the dialog with the one-click fix"
@@ -167,7 +199,7 @@ shot 6-takeover-failed
 down
 
 bstack() { # $1 = "fixfail" (the automatic fix does nothing until the button) or "ok"; services are DOWN, "register this copy" starts them from B
-  W=$(mktemp -d /tmp/muya-stl.XXXXXX); W=$(cd "$W" && pwd -P)
+  W=$(mktemp -d /tmp/muya-stl.XXXXXX); W=$(cd "$W" && pwd -P); ALLW="$ALLW $W"
   mkdir -p "$W/A/Muya Old.app/Contents/MacOS" "$W/B/Muya New.app/Contents/MacOS" "$W/home/.claude"
   cp "$BIN/muyad" "$BIN/muya-ptyd" "$W/B/Muya New.app/Contents/MacOS/"; NEW="$W/B/Muya New.app/Contents/MacOS"
   export HOME=$W/home
@@ -192,11 +224,9 @@ EOS
     nohup "$APP" >"$W/app.log" 2>&1 & APPID=$!
   JM=$APPID; JP=$APPID
   for _ in $(seq 80); do [ -S "$W/app.sock" ] && [ -n "$(dbg windowid 2>/dev/null)" ] && break; sleep 0.1; done
+  export HOME=$ORIG_HOME
 }
-bdown() {
-  for pid in $(ps -axo pid=,command= | awk -v w="$W" 'index($0, w) && $0 ~ /job.sh/ {print $1}'); do kill "$pid" 2>/dev/null; done
-  down
-}
+bdown() { down; }
 
 echo "== 7 two bundles with the app's identifier, job cannot spawn: fixed by itself"
 bstack ok
@@ -251,5 +281,10 @@ sleep 12
 check "it does not come back in a loop" "$(state restart)" "hidden"
 bdown
 
+echo "== end: nothing of the throwaway HOMEs may be left running"
+down
+sleep 1.2   # a job loop's last `sleep 1`
+check "no process of any throwaway HOME remains" "$(leftovers | tr '\n' ' ')" ""
+check "every throwaway dir is removed" "$(for w in $ALLW; do [ -e "$w" ] && echo "$w"; done | tr '\n' ' ')" ""
 echo "failures=$fails"
 [ "$fails" = 0 ]

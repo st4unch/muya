@@ -5,10 +5,13 @@
 #   ./build.sh                 build + sign -> build/out/MuyaSpike.app
 #   ./build.sh --notarize      ... + notarize, staple, Gatekeeper assessment
 #   ./build.sh --verify        two clean builds; executables and CDHashes must be identical
+#   ./build.sh --out DIR       build + sign -> DIR/MuyaSpike.app (used by run-launchd-spike.sh)
+# Env: SPIKE_BUILD_MARKER (compiled into the daemons, default "dev"), SPIKE_SIGN_IDENTITY (default
+# "Developer ID Application"; pass a SHA-1 when the keychain holds more than one such identity).
 set -euo pipefail
 cd "$(dirname "$0")"
 HERE=$PWD
-IDENTITY="Developer ID Application"
+IDENTITY="${SPIKE_SIGN_IDENTITY:-Developer ID Application}"
 PROFILE="apex-notary" # xcrun notarytool store-credentials apex-notary
 APP_ID=com.staunch.muya.spike
 
@@ -18,7 +21,8 @@ build() { # $1 = output dir
   local out=$1 target="$1/target"
   rm -rf "$out" && mkdir -p "$out"
   # Keep source, cargo registry and target paths out of the binaries.
-  RUSTFLAGS="--remap-path-prefix=$HERE=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$target=/target" \
+  local crates; crates=$(cd "$HERE/../../crates" && pwd)
+  RUSTFLAGS="--remap-path-prefix=$crates=/crates --remap-path-prefix=$HERE=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$target=/target" \
     cargo build --quiet --release --locked --manifest-path daemons/Cargo.toml --target-dir "$target"
   swiftc -O -swift-version 6 -target arm64-apple-macos26.0 -file-prefix-map "$HERE=/src" \
     app/main.swift -o "$out/MuyaSpike"
@@ -55,6 +59,10 @@ case "${1:-}" in
     diff build/a/cdhash.txt build/b/cdhash.txt >&2 || true
     log "NOT reproducible"; exit 1
   fi
+  ;;
+--out)
+  build "$2"
+  cat "$2/cdhash.txt"
   ;;
 *)
   build build/out

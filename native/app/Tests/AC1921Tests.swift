@@ -107,7 +107,7 @@ func runAC1921Tests() {
         let without = try? Control.parse(Data(#"{"type":"sessions","sessions":[{"id":1,"pid":2,"cols":80,"rows":24,"end_seq":0,"exited":null}]}"#.utf8))
         check(withCwd == .sessions([SessionInfo(id: 1, pid: 2, cols: 80, rows: 24, endSeq: 0, exited: nil, cwd: "/p")]), "cwd parsed")
         check(without == .sessions([SessionInfo(id: 1, pid: 2, cols: 80, rows: 24, endSeq: 0, exited: nil)]), "cwd optional")
-        check(protoMinor == minorUpgrade, "the app announces the minor that has Upgrade")
+        check(protoMinor >= minorUpgrade, "the app announces a minor that has Upgrade")
     }
 
     test("a failed connection is classified: needs approval / version skew / unreachable") {

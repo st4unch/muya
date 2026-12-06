@@ -66,6 +66,17 @@ impl Ring {
         out
     }
 
+    /// Keeps `start`, so sequence numbers continue across a handoff and muyad applies only output it has not applied.
+    pub fn restore(start: u64, data: &[u8]) -> Option<Self> {
+        if data.len() > RING_BYTES {
+            return None;
+        }
+        let mut r = Self::default();
+        r.push(data);
+        r.start = start;
+        Some(r)
+    }
+
     /// Overwrites the kept bytes with zeros (session end: no terminal content lingers in memory).
     pub fn wipe(&mut self) {
         self.buf.fill(0);
@@ -105,5 +116,15 @@ mod tests {
         r.wipe();
         assert!(r.contents().is_empty());
         assert_eq!(r.end(), r.start);
+    }
+
+    #[test]
+    fn restore_keeps_contents_and_sequence_numbers() {
+        let r = Ring::restore(5000, b"abc").unwrap();
+        assert_eq!((r.start, r.end(), r.contents()), (5000, 5003, b"abc".to_vec()));
+        let mut r = Ring::restore(7, &vec![1u8; RING_BYTES]).unwrap();
+        r.push(b"z");
+        assert_eq!((r.start, r.end()), (8, 7 + RING_BYTES as u64 + 1));
+        assert!(Ring::restore(0, &vec![0u8; RING_BYTES + 1]).is_none());
     }
 }

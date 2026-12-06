@@ -10,7 +10,13 @@ libc.workspace = true
 muya-peer = { path = "../muya-peer" }
 muya-proto = { path = "../muya-proto" }
 
+[features]
+# Compile-time test switches (D11). Only the self dev-dependency enables it, and cargo applies dev-dependency
+# features to test builds only, so a release build carries none (AC58).
+test-hooks = []
+
 [dev-dependencies]
+muya-ptyd = { path = ".", features = ["test-hooks"] }
 libghostty-vt = "0.2.2"
 # Link the pinned, reproducible build from native/scripts/ghostty-env.sh via pkg-config.
 libghostty-vt-sys = { version = "0.2.2", features = ["pkg-config"] }

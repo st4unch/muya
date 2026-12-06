@@ -48,9 +48,24 @@ public struct StaleService: Equatable, Sendable {
     /// For the message: this copy's bundle path and release, the release the running service announced, and why an automatic
     /// takeover did not work (nil = not tried / not applicable).
     public var appPath: String?, appVersion: String?, daemonVersion: String?, takeoverFailure: String?
-    public init(verdict: ServiceIdentity.Verdict, program: String, sessions: [LiveSession], appPath: String? = nil, appVersion: String? = nil, daemonVersion: String? = nil, takeoverFailure: String? = nil) {
+    /// muyad's policy requires this ptyd build to be replaced (`ptyd_replace_required`): the dialog's Restart ends the sessions.
+    public var replaceRequired = false
+    /// The protocol minor the running muyad announced; nil = unknown (the dialog then says the conservative "ends").
+    public var daemonMinor: UInt16?
+    /// A version-skew restart is in play (the app speaks another major): the button then takes the legacy `Upgrade` path.
+    public var skewActive = false
+    public init(verdict: ServiceIdentity.Verdict, program: String, sessions: [LiveSession], appPath: String? = nil, appVersion: String? = nil, daemonVersion: String? = nil, takeoverFailure: String? = nil, replaceRequired: Bool = false, daemonMinor: UInt16? = nil, skewActive: Bool = false) {
         self.verdict = verdict; self.program = program; self.sessions = sessions
         self.appPath = appPath; self.appVersion = appVersion; self.daemonVersion = daemonVersion; self.takeoverFailure = takeoverFailure
+        self.replaceRequired = replaceRequired; self.daemonMinor = daemonMinor; self.skewActive = skewActive
+    }
+
+    /// Does the button of this dialog keep the running sessions? Read from the plan the button runs, never a second predicate.
+    public var restartKeepsSessions: Bool {
+        guard !replaceRequired, !skewActive, let m = daemonMinor else { return false }
+        let live = sessions.filter { $0.exited == nil }.count
+        let plan = ServiceTakeover.plan(program: program, daemonMinor: m, liveSessions: live)
+        return plan == .liveMuyad || plan == .muyadOnlyNoUpgrade
     }
 }
 
@@ -90,8 +105,9 @@ public enum ServiceCopy {
             names += s.daemonVersion.map { " (\($0))." } ?? "."
         }
         let failed = s.takeoverFailure.map { " Muya tried to switch to this copy's service by itself and could not (\($0))." } ?? ""
-        let tail = kept == 0 ? "No sessions are open, so nothing is lost." :
-            "Restarting ends the \(kept) running session\(kept == 1 ? "" : "s") below and opens each again in the same folder, resuming the Claude conversation where there is one; anything running in a plain shell stops. “Later” keeps everything running as it is."
+        let n = "\(kept) running session\(kept == 1 ? "" : "s")"
+        let tail = kept == 0 ? "No sessions are open, so nothing is lost." : s.restartKeepsSessions ? "Restarting keeps your \(n). “Later” keeps everything running as it is." :
+            "Restarting ends the \(n) below and opens each again in the same folder, resuming the Claude conversation where there is one; anything running in a plain shell stops. “Later” keeps everything running as it is."
         return why + names + failed + " " + tail
     }
 

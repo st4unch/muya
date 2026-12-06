@@ -16,6 +16,10 @@ public enum SwitchTakeover {
     /// `--switched-from=…`: this launch is the second half of an update or a switch.
     public static func startsHidden(args: [String]) -> Bool { LaunchHandshake.isSwitchLaunch(args) }
 
+    /// A copy that started hidden lays its views out before its window has its real frame (a 1-row grid was seen): sizing the
+    /// sessions from that would scroll the user's screens into scrollback. It sends no view size until it took over.
+    public static func pushesViewSizes(startedHidden: Bool, tookOver: Bool) -> Bool { !startedHidden || tookOver }
+
     public static let waitLimit: TimeInterval = 20
     public static let pollEvery: TimeInterval = 0.25
 
