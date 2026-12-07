@@ -490,6 +490,9 @@ scenario_from_5012() {
   check "deferred reported" "$(echo "$st" | jget ptyd_deferred):$(echo "$st" | jget ptyd_deferred_reason)" "true:legacy"
   local ns; ns=$(new_session); [ -n "$ns" ] && check "new session under deferred ptyd" "$(ps -o ppid= -p "$(dbg ac-sessions | awk -F'\t' -v i="$ns" '$1 == i {print $2}')" | tr -d ' ')" "$ptyd_before"
   check "no dialog" "$(state restart)" "hidden"
+  # P3.5 + P3.3: muyad gives the 1.3 sessions a uuid, and the app copies the 5.0.12 names, pins and splits forward onto it.
+  for _ in $(seq 60); do case "$(dbg ui-migration)" in state=done*) break ;; esac; sleep 0.25; done
+  check "uuid for every 1.3 session, UI state migrated" "$(dbg ui-sessions | awk -F'\t' '$1 <= 3 && $2 ~ /^[0-9a-f-]{36}$/ && $3 == $2' | wc -l | tr -d ' '):$(dbg ui-migration | cut -d' ' -f1)" "3:state=done"
   check "names kept" "$(dbg sessions | awk -F'\t' '$1 <= 3 {print $1 "=" $2}' | tr '\n' ';')" "$names_b"
   check "pins kept" "$(dbg ac-pins)" "$pins_b"
   check "split kept" "$(dbg split-state | sed -n 's/.*groups=\[\([^]]*\)\].*/\1/p')" "$split_b"

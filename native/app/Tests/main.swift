@@ -479,6 +479,7 @@ runTerminalTests()
 runTerminalPathLinksTests()
 runExitDiagTests()
 runRestoreTests()
+runSessionUIStoreTests()
 runPromptAnswerTests()
 
 print("\(ran) tests, \(failures) failures")

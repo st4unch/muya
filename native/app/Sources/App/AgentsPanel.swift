@@ -169,7 +169,7 @@ final class AgentsPanel: FillView {
     var onNew: (() -> Void)?
     var onRename: ((SessionModel) -> Void)?
     /// Builds the context menu of a session (shared with the header's "…" button); nil = the built-in Rename / Close pair.
-    var pinned: () -> Set<String> = { [] }
+    var isPinned: (SessionModel) -> Bool = { _ in false }
     var menuFor: ((SessionModel) -> NSMenu)?
     /// Split Control: the groups, the collapsed ones, and the actions on them.
     var splitGroups: () -> [SplitGroup] = { [] }
@@ -270,10 +270,9 @@ final class AgentsPanel: FillView {
         let opts = ["All", "Waiting \(nWait)", "Working \(nWork)", "Recent \(recent.count)"]
         if segmented.options != opts { segmented.options = opts }
         if segmented.selected != filter.rawValue { segmented.selected = filter.rawValue }
-        let pins = pinned()
         // Selection is not part of the structure: a switch only repaints the old and the new card.
         let held = placeholders(), line = restoreLine(), offered = restoreOffered()
-        let sig = all.enumerated().map { i, s in "\(s.id)|\(s.name)|\(s.cwd)|\(s.state.text)|\(groups[i])|\(pins.contains(s.name))|\(recent.contains(i))" }.joined(separator: "\n")
+        let sig = all.enumerated().map { i, s in "\(s.id)|\(s.name)|\(s.cwd)|\(s.state.text)|\(groups[i])|\(isPinned(s))|\(recent.contains(i))" }.joined(separator: "\n")
             + "|r:\(line ?? "-")|\(offered)|" + held.map { "\($0.uuid)|\($0.state)" }.joined(separator: ",") + "|\(filter)|\(Int(bounds.width))|" + splitGroups().map { "\($0.id):\($0.keys.joined(separator: ","))" }.joined(separator: ";") + "|\(splitCollapsed().sorted())"
         guard sig != signature else {
             if selectedID != sel?.id {
@@ -299,7 +298,7 @@ final class AgentsPanel: FillView {
         let compactAll = all.count > AgentCard.compactAfter
         func card(_ s: SessionModel, _ g: AgentCard.Group, x: CGFloat, w: CGFloat) -> AgentCard {
             let c = AgentCard(session: s, group: g, selected: s === sel, home: home, oneLine: compactAll || g == .idle)
-            c.pinned = pins.contains(s.name)
+            c.pinned = isPinned(s)
             c.frame = NSRect(x: x, y: y, width: w, height: AgentCard.height(g, compact: compactAll))
             c.onSelect = { [weak self] in self?.onSelect?(s) }
             c.onClose = { [weak self] in self?.onClose?(s) }
@@ -379,9 +378,9 @@ final class AgentsPanel: FillView {
             }
         }
         // PINNED first, then the status sections (AgentList.tsx sections).
-        let pinnedItems = items.filter { pins.contains($0.0.name) }
+        let pinnedItems = items.filter { isPinned($0.0) }
         section("Pinned", .textStrong, pinnedItems)
-        let rest = items.filter { !pins.contains($0.0.name) }
+        let rest = items.filter { !isPinned($0.0) }
         if filter != .working { section("Waiting for you", .warningLabel, rest.filter { $0.1 == .waiting }) }
         if filter != .waiting { section("Working", .success, rest.filter { $0.1 == .working }) }
         if filter == .all || filter == .recent { section("Idle", .textFaint, rest.filter { $0.1 == .idle }) }

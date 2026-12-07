@@ -423,6 +423,7 @@ extension DebugServer {
         case "rail-state", "rail-flip", "rail-key", "rail-pick", "sidebar-set", "mock-many": return runRail(cmd, arg)
         default:
             if let r = runRestore(cmd, arg) { return r }
+            if let r = runIdentity(cmd, arg) { return r }
             return runFaz4(cmd, arg) ?? runQueue(cmd, arg) ?? runP6(cmd, arg) ?? runP3(cmd, arg) ?? runSplit(cmd, arg) ?? runP4(cmd, arg) ?? runP7(cmd, arg) ?? runP12(cmd, arg) ?? runAC1921(cmd, arg) ?? runUiFixes(cmd, arg)
         }
     }

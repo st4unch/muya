@@ -180,11 +180,12 @@ public enum RestoreLogic {
     }
 
     // A live entry not adopted yet keeps its row while restoring, so a session never disappears between its placeholder and its real row.
-    public static func placeholders(_ entries: [RegistryEntry], liveUUIDs: Set<String>, restoring: Bool, home: String) -> [RestorePlaceholder] {
+    // `names`: the session's own name from session-ui.json (P3.1), so a placeholder reads like the row it stands for.
+    public static func placeholders(_ entries: [RegistryEntry], liveUUIDs: Set<String>, restoring: Bool, home: String, names: [String: String] = [:]) -> [RestorePlaceholder] {
         entries.compactMap { e in
             guard !liveUUIDs.contains(e.uuid) else { return nil }
             guard e.state == "pending_restore" || e.state == "spawning" || (restoring && e.state == "live") else { return nil }
-            let name = e.cwd.isEmpty || e.cwd == home ? "Shell" : (e.cwd as NSString).lastPathComponent
+            let name = names[e.uuid] ?? (e.cwd.isEmpty || e.cwd == home ? "Shell" : (e.cwd as NSString).lastPathComponent)
             return RestorePlaceholder(uuid: e.uuid, name: name, cwd: e.cwd.isEmpty ? home : e.cwd, kind: e.kind, state: e.state)
         }
     }

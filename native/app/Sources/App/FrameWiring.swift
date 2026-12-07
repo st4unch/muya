@@ -63,7 +63,7 @@ extension MainController {
             if m.items.isEmpty { let none = NSMenuItem(title: "No other sessions", action: nil, keyEquivalent: ""); none.isEnabled = false; m.addItem(none) }
             m.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 4), in: anchor)
         }
-        agentsPanel.pinned = { [unowned self] in Set(pinnedNames()) }
+        agentsPanel.isPinned = { [unowned self] s in store.isPinned(s) }
         Tile.sessionMenuProvider = { [weak self] s in self?.sessionMenu(for: s) ?? NSMenu() }
         f.footer.onAppearance = { [weak self] rect in self?.appearancePopover(rect) }
         f.footer.onComposer = { [weak self] in guard let self else { return }; self.store.prefs.set("muya.composerOpen", !(((self.store.prefs.get("muya.composerOpen") as? Bool) ?? true))); self.refreshFrame(); self.refreshTiles() }
@@ -303,7 +303,7 @@ extension MainController {
             if red { i.attributedTitle = NSAttributedString(string: title, attributes: [.foregroundColor: Theme.dynamic(.dangerText)]) }
             m.addItem(i)
         }
-        let pinnedNow = pinnedNames().contains(s.name)
+        let pinnedNow = store.isPinned(s)
         item(pinnedNow ? "Unpin" : "Pin") { [weak self] in self?.togglePin(s) }
         item("Rename…") { [weak self] in self?.renameDialog(s) }
         item("Duplicate") { [weak self] in self?.store.spawn(cwd: s.cwd, name: "\(s.name) (copy)") }
@@ -339,12 +339,9 @@ final class BlockMenuItem: NSMenuItem {
 enum Toasts { nonisolated(unsafe) static var center: ToastCenter! }
 
 extension MainController {
-    func pinnedNames() -> [String] { (store.prefs.get("pinnedAgents") as? [String]) ?? [] }
-    func togglePin(_ s: SessionModel) {
-        var p = pinnedNames()
-        if let i = p.firstIndex(of: s.name) { p.remove(at: i) } else { p.append(s.name) }
-        store.prefs.set("pinnedAgents", p); refreshFrame()
-    }
+    func pinnedNames() -> [String] { store.pinnedNames() }
+    // A pin belongs to the session (uuid), so a rename keeps it and a twin of the same name is not pinned with it (AC33).
+    func togglePin(_ s: SessionModel) { store.togglePin(s); refreshFrame() }
 
     /// The pinned footer fields as ids (today's muya.footer.statusFields); labels from the first native build are mapped.
     func chosenFields() -> [String] { StatusFieldCatalog.normalize((store.prefs.get("statusFields") as? [String]) ?? []) }

@@ -1,0 +1,131 @@
+// Session UI state keyed by uuid (Sources/Logic/SessionUIStore.swift, AC35): the schema-1 file round trip, a newer schema
+// left untouched, the copy-forward of the 5.0.12 keys, pins by name and the guarded GC.
+
+import Foundation
+
+func runSessionUIStoreTests() {
+    let u1 = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0", u2 = "11111111-2222-4333-8444-555555555555", u3 = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    func tmp() -> URL {
+        let d = FileManager.default.temporaryDirectory.appendingPathComponent("sui-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d.appendingPathComponent("session-ui.json")
+    }
+    func reply(_ extra: [String: Any] = [:], sessions: [[String: Any]] = []) -> [String: Any] {
+        var d: [String: Any] = ["schema": 1, "sessions": sessions, "unreadable": false, "stale": false, "ptyd_linked": true, "unadopted": 0]
+        for (k, v) in extra { d[k] = v }
+        return d
+    }
+
+    test("session ui: schema 1 round-trips every field, and an unchanged state is not written again (AC35)") {
+        var s = SessionUIState()
+        s.migrated = SessionUIState.marker
+        s.names = [u1: "alpha", u2: "beta"]; s.order = [u2, u1]; s.pins = [u1]; s.openers = [u2: "boss"]; s.selected = u2
+        s.groups = [SplitGroup(id: "g", keys: [u1, u2])]
+        let url = tmp()
+        let f = SessionUIFile(url: url)
+        check(f.save(s), "first save writes")
+        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        check(text.contains("\"schema\" : 1"), "schema 1 on disk: \(text)")
+        let g = SessionUIFile(url: url)
+        check(g.load() == s, "read back equal")
+        check(!g.save(s), "the same state is not rewritten (a second launch keeps the shasum)")
+        check(((try? FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions]) as? NSNumber)?.intValue == 0o600, "0600 like every other state file")
+    }
+
+    test("session ui: a newer schema is never overwritten, and nothing unmigrated is ever written (AC35)") {
+        let url = tmp()
+        let newer = Data("{\"schema\": 2, \"names\": {\"x\": \"y\"}, \"future\": true}".utf8)
+        try? newer.write(to: url)
+        let f = SessionUIFile(url: url)
+        check(f.load() == nil, "a schema-2 file gives no state")
+        check(f.readOnly && f.newerSchema == 2, "reported as newer")
+        var s = SessionUIState(); s.migrated = SessionUIState.marker; s.names = [u1: "a"]
+        check(!f.save(s), "save refused")
+        check((try? Data(contentsOf: url)) == newer, "the file is byte-identical")
+        let url2 = tmp()
+        check(!SessionUIFile(url: url2).save(SessionUIState()), "a state without the migrated marker is never written")
+        check(!FileManager.default.fileExists(atPath: url2.path), "...no file appears")
+    }
+
+    test("session ui: an id:pid key never reaches the file") {
+        var s = SessionUIState(); s.migrated = SessionUIState.marker
+        s.names = [u1: "a", "3:4242": "b"]; s.order = ["3:4242", u1]; s.pins = ["3:4242"]; s.selected = "3:4242"
+        s.groups = [SplitGroup(id: "g", keys: [u1, "3:4242"]), SplitGroup(id: "h", keys: [u1, u2])]
+        let text = String(decoding: s.encoded(), as: UTF8.self)
+        check(!text.contains(":4242"), "no legacy key: \(text)")
+        guard case let .ok(back) = SessionUIState.decode(s.encoded()) else { check(false, "decodes"); return }
+        check(back.groups == [SplitGroup(id: "h", keys: [u1, u2])], "a group left with one durable member is not written")
+    }
+
+    test("session ui: migration maps names, order, openers and split keys; stale keys go (AC30, AC35)") {
+        var l = LegacySessionUI()
+        l.names = ["1:100": "alpha", "2:200": "beta", "9:900": "stale"]
+        for i in 0 ..< 138 { l.names["\(500 + i):\(99000 + i)"] = "old \(i)" }
+        l.order = ["2:200", "9:900", "1:100"]
+        l.openers = ["2:200": "boss", "9:900": "gone"]
+        l.groups = [SplitGroup(id: "g", keys: ["1:100", "2:200"]), SplitGroup(id: "old", keys: ["1", "2"]), SplitGroup(id: "half", keys: ["1:100", "9:900"])]
+        let entries = [RegistryEntry(uuid: u1, id: 1, pid: 100, cwd: "/w", state: "live"), RegistryEntry(uuid: u3, id: nil, pid: nil, cwd: "/p", state: "pending_restore")]
+        let map = SessionUIMigration.mapping(entries: entries, live: [(key: "2:200", uuid: u2)])
+        check(map == ["1:100": u1, "2:200": u2], "mapped from the registry's id/pid and the live sessions: \(map)")
+        let s = SessionUIMigration.migrate(l, map: map)
+        check(s.migrated == SessionUIState.marker, "marked")
+        check(s.names == [u1: "alpha", u2: "beta"], "only mapped names: \(s.names)")
+        check(s.order == [u2, u1], "order kept: \(s.order)")
+        check(s.openers == [u2: "boss"], "openers")
+        check(s.groups == [SplitGroup(id: "g", keys: [u1, u2])], "split keys mapped; bare-id and half-stale groups dissolve: \(s.groups)")
+        check(!String(decoding: s.encoded(), as: UTF8.self).contains("\":"), "no key with a colon")
+    }
+
+    test("session ui: a pinned name shared by two live sessions pins both; a session showing another name stays unpinned (AC35)") {
+        var l = LegacySessionUI()
+        l.names = ["1:100": "twin", "2:200": "twin", "3:300": "solo"]
+        l.pinNames = ["twin", "w4"]
+        let map = ["1:100": u1, "2:200": u2, "3:300": u3, "4:400": "44444444-4444-4444-8444-444444444444"]
+        let s = SessionUIMigration.migrate(l, map: map, fallbackNames: ["4:400": "w4"])
+        check(Set(s.pins) == [u1, u2, "44444444-4444-4444-8444-444444444444"], "both twins and the one whose folder name is pinned: \(s.pins)")
+        check(!s.pins.contains(u3), "solo is not pinned")
+    }
+
+    test("session ui: a pin follows the session through a rename; forgetting a uuid clears it everywhere") {
+        var s = SessionUIState(); s.migrated = SessionUIState.marker
+        s.names = [u1: "a", u2: "b", u3: "c"]; s.pins = [u1]; s.order = [u1, u2, u3]; s.selected = u1; s.openers = [u1: "x"]
+        s.groups = [SplitGroup(id: "g", keys: [u1, u2]), SplitGroup(id: "h", keys: [u2, u3])]
+        s.names[u1] = "renamed"
+        check(s.pins == [u1], "a rename leaves the pin")
+        check(s.forget(u1), "changed")
+        check(s.names[u1] == nil && s.pins.isEmpty && s.order == [u2, u3] && s.selected == nil && s.openers.isEmpty, "gone from every map")
+        check(s.groups == [SplitGroup(id: "h", keys: [u2, u3])], "its group dissolves, the other stays")
+    }
+
+    test("session ui: rekey moves a late uuid's state off the id:pid key") {
+        var s = SessionUIState(); s.migrated = SessionUIState.marker
+        s.names = ["5:500": "late"]; s.order = [u1, "5:500"]; s.groups = [SplitGroup(id: "g", keys: [u1, "5:500"])]; s.pins = ["5:500"]
+        s.rekey("5:500", to: u2)
+        check(s.names == [u2: "late"] && s.order == [u1, u2] && s.pins == [u2] && s.groups == [SplitGroup(id: "g", keys: [u1, u2])], "all moved")
+    }
+
+    test("session ui: migration and GC wait for a readable, same-schema registry with ptyd linked and every session adopted (AC30, AC32)") {
+        check(SessionUIMigration.readiness(reply()).ready, "ready")
+        check(SessionUIMigration.readiness(reply(["unreadable": true])).reason == "registry unreadable", "unreadable")
+        check(!SessionUIMigration.readiness(reply(["schema": 2])).ready, "another schema")
+        check(SessionUIMigration.readiness(reply(["ptyd_linked": false])).reason == "ptyd not linked", "not linked")
+        check(!SessionUIMigration.readiness(reply(["unadopted": 2])).ready, "unadopted")
+        var old = reply(); old["ptyd_linked"] = nil; old["unadopted"] = nil
+        check(!SessionUIMigration.readiness(old).ready, "an older muyad without the fields is not ready")
+        check(!SessionUIMigration.readiness(nil).ready, "no answer")
+    }
+
+    test("session ui: GC removes what nothing knows and never an id:pid key (AC32)") {
+        var s = SessionUIState(); s.migrated = SessionUIState.marker
+        s.names = [u1: "live", u2: "pending", u3: "gone", "7:70": "legacy"]; s.pins = [u3]; s.groups = [SplitGroup(id: "g", keys: [u1, u3])]
+        let gone = SessionUIMigration.collect(&s, keep: [u1, u2])
+        check(gone == [u3], "only the unknown uuid: \(gone)")
+        check(s.names == [u1: "live", u2: "pending", "7:70": "legacy"] && s.pins.isEmpty && s.groups.isEmpty, "removed everywhere")
+    }
+
+    test("restore: a placeholder shows the session's own name when one is saved (P3.1)") {
+        let e = [RegistryEntry(uuid: u1, cwd: "/w/proj", state: "pending_restore"), RegistryEntry(uuid: u2, cwd: "/w/other", state: "pending_restore")]
+        let rows = RestoreLogic.placeholders(e, liveUUIDs: [], restoring: true, home: "/h", names: [u1: "my build"])
+        check(rows.map(\.name) == ["my build", "other"], "custom name, else the folder: \(rows.map(\.name))")
+    }
+}

@@ -121,7 +121,7 @@ extension MainController {
     /// Rebuilds what the rail shows from the Agents list (same order, same split groups).
     func syncRail() {
         guard let f = frameView else { return }
-        let groups = splitModel.groups
+        let groups = splitModel.live(store.sessions)
         let items = agentsPanel.onScreenSessions.map { s -> RailSession in
             let (icon, color) = s.kindIconChoice
             let status = s.statusLine ?? (s.exited != nil || s.screen == nil ? (s.state.text == "Shell" ? "Idle" : s.state.text) : s.state.text)

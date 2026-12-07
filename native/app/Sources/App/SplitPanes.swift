@@ -17,24 +17,26 @@ final class SplitModel {
     var pendingAnchor: String?
     var pendingKnownIds: Set<UInt64> = []
 
-    /// A terminal's key in a group: the session id AND the process, like the saved order and the saved names
-    /// (Store.sessionKey). The id alone is not enough — muya-ptyd starts counting from 1 again (SplitLogic.dropLegacyKeys).
-    nonisolated static func key(_ s: SessionModel) -> String { "\(s.id):\(s.pid)" }
+    /// A terminal's key in a group: its uuid once the UI state is migrated, else `id:pid` (Store.refreshKey). The id alone is
+    /// never enough: muya-ptyd starts counting from 1 again.
+    nonisolated static func key(_ s: SessionModel) -> String { s.uiKey }
 
     func group(of s: SessionModel?) -> SplitGroup? { s.flatMap { SplitLogic.groupOf(groups, Self.key($0)) } }
 
-    func load(_ l: LegacyStore) {
-        let saved = (l.get(PrefKeys.splitGroups)).flatMap { $0.data(using: .utf8) }.flatMap { try? JSONSerialization.jsonObject(with: $0) }.flatMap(SplitLogic.decode) ?? []
-        groups = SplitLogic.dropLegacyKeys(saved)
-        collapsed = Set(PrefCodec.stringList(l.get(PrefKeys.splitCollapsed)) ?? [])
-        if groups != saved { save(l) }   // the old form is gone for good, not read again on the next launch
+    // The store decides where groups live (session-ui.json, or the 5.0.12 pref while the daemon gives no uuid).
+    func load(_ store: Store) {
+        groups = store.loadGroups()
+        collapsed = Set(PrefCodec.stringList(store.legacy.get(PrefKeys.splitCollapsed)) ?? [])
     }
 
-    func save(_ l: LegacyStore) {
-        let data = try? JSONSerialization.data(withJSONObject: SplitLogic.encode(groups))
-        l.set(PrefKeys.splitGroups, data.flatMap { String(data: $0, encoding: .utf8) })
-        l.set(PrefKeys.splitCollapsed, PrefCodec.encode(list: collapsed.sorted()))
+    func save(_ store: Store) {
+        store.saveGroups(groups)
+        let c = PrefCodec.encode(list: collapsed.sorted())
+        if store.legacy.get(PrefKeys.splitCollapsed) != c { store.legacy.set(PrefKeys.splitCollapsed, c) }
     }
+
+    /// Only the members that run now: a session being restored keeps its place in the saved group but draws no pane.
+    func live(_ sessions: [SessionModel]) -> [SplitGroup] { SplitLogic.resolve(groups, existing: Set(sessions.map(Self.key))) }
 
     /// Drops closed sessions from the groups (a group left with one dissolves). True when something changed.
     @discardableResult

@@ -1037,9 +1037,10 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     func storeDidChangeSessions(_ store: Store) {
         splitAdoptPending()
-        // The daemon's list is the truth about what is open: a group whose terminals are gone (the daemons were
-        // restarted, a tab was closed elsewhere) leaves the saved groups instead of waiting for a key to be reused.
-        if store.connected, splitModel.resolve(existing: Set(store.sessions.map(SplitModel.key))) { splitModel.save(store.legacy) }
+        // An `id:pid` key whose terminal is gone leaves its group (ptyd ids are reused); a uuid key leaves only through GC
+        // (Close, or a registry that no longer knows it), so a session being restored keeps its group.
+        let kept = store.uiMigrated ? Set(splitModel.groups.flatMap(\.keys).filter { !$0.contains(":") }) : []
+        if store.connected, splitModel.resolve(existing: Set(store.sessions.map(SplitModel.key)).union(kept)) { splitModel.save(store) }
         table.reloadData()
         syncSelection()
         refreshTiles()

@@ -98,7 +98,8 @@ extension Store {
         if restoring || entries.contains(where: { e in e.state == "live" && !sessions.contains { $0.uuid == e.uuid } }) { syncWithDaemonList() }
         fillUUIDs(entries)
         let live = Set(sessions.compactMap(\.uuid))
-        let rows = RestoreLogic.placeholders(entries, liveUUIDs: live, restoring: restoring, home: home)
+        let rows = RestoreLogic.placeholders(entries, liveUUIDs: live, restoring: restoring, home: home, names: placeholderNames)
+        if case let .success(v) = registry { uiRegistryAnswer(v, restoring: restoring, placeholders: Set(rows.map(\.uuid))) }
         let changed = rows != restore.placeholders || RestoreLogic.stateLine(st) != restore.line
         restore.placeholders = rows
         restore.status = st
@@ -133,6 +134,7 @@ extension Store {
             switch r {
             case .success:
                 self.restore.placeholders.removeAll { $0.uuid == uuid }
+                self.forgetUI(uuid)
                 self.delegate?.storeDidChangeSessions(self)
             case let .failure(e):
                 Toasts.center?.show(title: "Could not close the session", message: describe(e), seconds: 8)
@@ -179,7 +181,7 @@ extension Store {
 
     private func fillUUIDs(_ entries: [RegistryEntry]) {
         for s in sessions where s.uuid == nil {
-            s.uuid = entries.first { $0.id == s.id && $0.pid == s.pid }?.uuid
+            if let u = entries.first(where: { $0.id == s.id && $0.pid == s.pid })?.uuid { learnedUUID(s, u) }
         }
     }
 
