@@ -478,6 +478,7 @@ runP3Tests()
 runTerminalTests()
 runTerminalPathLinksTests()
 runExitDiagTests()
+runRestoreTests()
 runPromptAnswerTests()
 
 print("\(ran) tests, \(failures) failures")

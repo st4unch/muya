@@ -526,7 +526,9 @@ for part D. Built on parts A and B, which are uncommitted. Nothing committed.
 | `restore-close <uuid>` | presses × on that placeholder row; `error: no placeholder <uuid>` otherwise |
 | `restore-state` | `known= unsupported= pending= done= total= offered= suspended= running= inFlight= cause= output= failed= placeholders= begins= nows= ticks= annotations= lastError=` |
 | `restore-open <cwd> <command>` | opens a tab through `openShell` (a Claude command goes through `launchClaude`, so it is annotated); `ok <id>` |
-| `restore-annotations` | one line per session: `id \t uuid \t launch kind/mode/agentId \t annotated kind/mode/agentId` |
+| `restore-open-codex <cwd> <command>` | as `restore-open`, with `agent: "codex"` (the Codex note path); added by the Swift security fixes |
+| `restore-keylaunch` | ⌘⇧C on the selected tab, through `TerminalView.performKeyAction`; added by the Swift security fixes |
+| `restore-annotations` | one line per session: `id \t uuid \t launch kind/mode/agentId \t annotated kind/mode/agentId \t screen agentSessionId` (5th column added by the Swift security fixes) |
 
 Existing commands that part D will also use: `sessions`, `close <id>`, `ac-rpc sessions.registry`,
 `ac-rpc restore.status`, `ac-state`, `ac-takeover` (`replaceJobs` / `replaceAcks`).
@@ -677,3 +679,124 @@ Residual risks and open items:
 - The full gate was re-run after these edits: exit 0, 829 passed, 0 failed, 21 ignored. The named baseline tests
   (`a_live_broker_socket_is_not_taken_over`, `p10_*`, `p2_open_close_deliver_events`, `rpc::*`, `secrets_parity`)
   ran and passed. `check-no-test-hooks.sh` on a no-feature `muyad`: clean.
+
+## Retry 3 (part D: P2.7)
+
+**Date:** 2026-12-07 · **Agent:** qa-eval-developer (Claude Sonnet 5.5) · **Deliverable:** `native/app/verify-durable-restore.sh` (new, uncommitted). No file under `native/crates` or `native/app/Sources` was touched.
+
+### Status
+Script written; every scenario was run and green on its own against the pre-security-fix tree (daemons built from the tree at that moment, app built 18:34). **Not done:** the 3 full runs on the final tree. The coordinator asked for a hold (Swift security fix H1 in `native/app/Sources`) while the first full-run series was starting; I stopped it and left no process or temp dir behind. The first series also ran an older tree, so it would not have counted. A final full run (3x) is still open.
+
+### Use
+`SCENARIOS="ptyd-crash reboot" bash native/app/verify-durable-restore.sh`; `UKS_KEEP=<dir>` keeps each stack's logs; `MUYAD_ENV="MUYA_TEST_DISABLE_DURABLE_RESTORE=1"` is the harness-level negative control; exit code = FAIL count; prints `PASS/FAIL/SKIP`, then `SUMMARY`. Scenarios: unit, ptyd-crash, singular, at-rest, app-closes-mid-restore, second-app-completes, control-durable-off, reboot, failed-handoff, crash-after-exec, shutdown-order, no-key, suspension, reboot-optout, muyad-dies-mid-restore (about 13 min total).
+
+### AC results (single green pass per scenario, pre-fix tree)
+| AC | Result | Evidence |
+|---|---|---|
+| 15 | PASS | 12 of 12 back in 4 s, registry 12 unique, `nows=0` (no click) |
+| 16 | PASS | `Restoring 12 sessions` equals `restore.status.total` in every sample, min list count 12; singular run reads `Restoring 1 session`, never `1 sessions` |
+| 17 | PASS | both same-folder shells back; each conversation started once with exact flags (`--permission-mode plan`, `--dangerously-skip-permissions`) |
+| 18 | PASS | app killed at done=4/12, relaunch ends 12/12, no duplicate uuid or argv |
+| 19 | PASS | plan pending on disk, nothing spawns for 4 s without an app, fresh app completes it |
+| 20 | PASS | full stop of app/muyad/ptyd, 12 back, cause `ptyd_lost`, failed `[]` |
+| 21 | PASS | sibling ptyd replaced, new image crashes after exec, same muyad, `Restoring 12 sessions`, cause `handoff_failed`, each conversation once |
+| 22 | PASS | marker aged 12 s+ present in the restored session (ptyd-crash and reboot) |
+| 23 | PASS | preconditions (8 non-empty files, marker on screen, grep finds a planted marker); no plaintext in the whole stack dir; files 600, dir 700; largest 377 KB < 2.2 MB |
+| 24 | PASS | Close removes file and entry within 10 s; typed `exit` keeps `exited` + `exited_at` |
+| 25 | PASS | control: hook set, 30 s wait, 0 live, `disabled: true`, 0 claude starts; the same flow without hook (AC19) restores |
+| 26/56/57 | PASS | cargo tests, run with `--features test-hooks` and a passed-count guard (30 / 1 / 21 tests) |
+| 27 | PASS | no file under `scrollback/`, no key file, `output: unavailable`, 8 of 8 back in 4 s (bound 13 s = KEY_WAIT 5 s + restart overhead), marker nowhere on disk |
+| 43 | PASS (file half) / SKIP (keychain half) | key is a 0600 file in the state dir. The read-only `security find-generic-password` query is SKIPped unless `UKS_KEYCHAIN_QUERY=1` (hard rule: no real keychain) |
+| 47 | PASS | shape tested: all 12 leaders ignore SIGTERM (interactive zsh), so survivors get SIGKILL 0.3 s later; registry shows 13 of 13 `exited` with `exited_at` before the daemons are gone; 12 of 12 restored; the 13th (exit 30 s earlier) is not restored |
+| 48b | PASS | restored once, cause `handoff_failed`, three muyad restarts, 5 spawn lines for 5 sessions |
+| 60 | PASS (idle half real) | idle replacement through the app ack (`replaceAcks=1`) and a planned handoff with 12 sessions: deaths 0, pids kept; 2 kills not suspended; 3rd: suspended, offered, `Restore paused — 12 sessions`; 15 s with 0 spawns; `restore-now` restores 12 |
+| 61 | PASS | reboot + `false`: offered, 0 live, 12 pending, line shown, Restore now restores; key absent: auto; `ptyd_lost` + `false`: auto |
+| 63 | PASS | muyad killed at done=4/12; 12 back; max in flight exactly 4 over 16 spawn lines |
+
+Negative control: `MUYAD_ENV=MUYA_TEST_DISABLE_DURABLE_RESTORE=1 SCENARIOS=ptyd-crash` gave 8 FAIL (AC15, 16 x3, 17 x3, 22), exit 8.
+
+### Findings and notes
+- No product bug found. Restore pass drops an exited entry it does not restore, so after AC47 the 13th entry is absent, not `exited`; the check accepts both (spec says "not restored").
+- App fills a new session's UUID only on its next poll tick (reads `-` for a moment); the script polls.
+- After a handoff ptyd's command line has no `--socket`; `ptyd_pid` matches the image path.
+- Disclosure: while orienting I ran one `security find-generic-password -s com.staunch.muya.scrollback` (no `-w/-g`, attributes only, exit 44 = not found) against the real keychain, before reading the hard rule. The script never does.
+- Screenshots: the script writes no checked-in files. Operator pids 53937/53942/54230 unchanged throughout.
+- New RPC gate/MAC changes (from the coordinator) were not yet exercised.
+
+## Security fixes (Phase 2 Swift)
+
+Scope: the uncommitted app code in `native/app`, with nothing in `native/crates` touched and nothing committed. Each finding
+was verified in code first. The negative controls are manual: one fix hunk was disabled, the test went red, then the
+hunk was restored and the sha checked. `hotfix-negative-control.sh` does not apply, because the fix files are untracked
+or carry unrelated uncommitted work.
+
+| # | Root cause (verified) | Fix | Test (entry point) | Negative control |
+|---|---|---|---|---|
+| H1 | `RestoreLogic.claudeLaunch` split the typed line on spaces and stripped quotes. `ExitDiag.resumeId` took the first `--resume ` anywhere. The Codex mode was a substring match. A muya-mcp `open_session` name or message (`SplitControl.openAgentSession` → `openShell` → `launchClaude` → `noteAgentLaunch`) therefore set `bypass` and a victim id, and muyad accepted and MACed both | **Structured facts.** Every builder now hands an `AgentLaunch`, built from the same stored mode it put in the command, to `openShell`/`launchClaude`/`noteAgentLaunch`: `OpenAgentSession.launch`, `SplitClone.launch` (a fork never gets its source's id), `ResumeStep.launch`, `NewAgentSheet.agentLaunch`, the resume, Resources, key and Codex sites, and `relaunch` (via `ClaudeLaunch.agent`). Only the debug hooks and `claude attach` pass a string. For those, `ShellWords` is a POSIX tokenizer that fails closed: an operator, a substitution, a comment or an open quote gives nil, so nothing is annotated. The new `claudeLaunch`/`codexLaunch` read only bare top-level options, skip the values of known value options, stop at `--`, and drop contradictions | `restore: a prompt cannot name the mode or the resume id (H1)`: the 3 probes, plus real `OpenAgentSession(payload:)` → `command` + `launch` → `RestoreLogic.resolve` → `annotateParams`, `NewAgentCommand.build`, and the split fork. Live: `annotate-facts` (debug `split-open` → `openAgentSession`, and `restore-open`) | Unit: the old parser makes probes 1 and 2 read `bypass` and `bypass`+`0abc-victim`, and the old Codex match reads probe 3 as `bypass`. Live, with the old parser and no structured launch: app `claude/bypass/0abc-victim`, and **muyad stored `agent_session_id=0abc-victim`** |
+| M1 | `agentLaunch` was never cleared after the agent ended. ⌘⇧C re-noted the selected tab whatever was running in it | `annotatePass` steps `AgentLiveness` per tab. The signal is what holds the tab's tty: the foreground process group from `proc_pidinfo` (`pbi_pgid`/`e_tpgid`), or, when the shell's own group holds it, a child in that group (the `/bin/sh -c` launch of non-zsh/bash shells has no job control). Passes closer than 1 s count once (`annotatePass` re-enters within ms). Once a foreground job was seen on two passes, the shell holding the tty on two passes re-annotates `{uuid, kind: shell}`. A dead or zombie shell, or a revoked tty, never clears the facts (ptyd crash, failed handoff). ⌘⇧C records a launch only when the shell holds the tty | `restore: agent liveness (M1)`. Live `annotate-facts`, with `/bin/sleep 2` in the stack's `.zshrc` (a probe showed rc commands take the foreground): ⌘⇧C over a running Claude is not recorded; ⌘⇧C at a prompt is; Claude quits (exit 0) → `shell/-/-` in the app and `kind=shell` in the registry; the other tab keeps its facts | Unit: no clear, no dead-shell guard, no spacing → each red. Live: no clear plus no key guard → 4 checks red. A first version keyed on "no child processes" cleared tabs whose shell had died, and the full run caught it (AC21, AC48b, 0 resumes); that is why the dead-shell guard exists |
+| M2 | `annotatePass` copied `screen.agentSessionId`, which `muya-core/src/codex.rs` takes from the argv of any `codex resume` process whose `getsid` equals the tab leader. The id was re-read on every change | The id now comes from the launch command only (`.codex(mode:resume:)` at the resume sites). The screen-id copy and the re-annotate on id change (`Model.swift`) are removed. Departure from the brief, which said "launch id or first observed id + pid descent": muyad reports an id only for `codex resume` argv, so a fresh launch's own thread never shows up there. Any observed id for such a tab therefore belongs to another process, and the launch command already carries every legitimate one. Pid descent was not added: membership in the tab's tty session, which `setsid` cannot join from outside, is the guarantee muyad already applies | Live `annotate-facts`: a compiled fake `codex` forks `codex resume <other uuid>` in its tab. Precondition: muyad reports that id. The tab stays `codex/default/-` and the registry shows no id | Live, with the removed lines back: app `codex/default/55f0…aa`, **registry `codex:55f0…aa`** |
+| L1 | `safeId` allowed a leading `-`/`_` | Leading ASCII alphanumeric, as `registry::safe_id` requires | `restore: safeId mirrors muyad (L1)` | Leading check removed → red |
+| L2 | Confirmed, no change: `RestoreState.lookUpClaudeIds` takes only non-stopped top-level rows whose pid descends from `s.pid` (`MainController.isDescendant`) and requires exactly one | — | — | — |
+
+Candidates for H1 (the core finding), with why each was dropped:
+1. Patch the tokenizer quotes alone. Dropped: `--name '<x>'` makes an option value a top-level word.
+2. Have muyad re-derive the mode from the process argv. Dropped: crates are out of scope, and argv is as forgeable as the line.
+3. Annotate only from `claude agents` rows. Dropped: they carry no permission mode.
+4. Strip flag-like text from prompts. Dropped: it is a symptom patch and changes what the user sent.
+5. Escape the prompt with `--`. Dropped: it fixes the run, not the annotate source.
+6. **Chosen:** structured facts from the builders' stored values, with a fail-closed parser only for string-only paths.
+
+The structured approach follows the existing `NewAgentCommand.flag(for:)` rule that one stored value drives every launch.
+
+Fail-open audit:
+- `annotateParams` drops any mode outside the allow-list and any id that fails `safeId`.
+- A parse failure annotates nothing, so the tab restores as a shell.
+- A contradiction drops the mode.
+- Liveness errs toward shell, which is less privilege.
+- The only widening is the `kind: shell` annotate.
+
+Performance:
+- `RestoreState.annotatePass` makes one `proc_pidinfo` per agent tab per spaced pass (at most every 0.3 to 3 s). When the shell holds the tty it adds one `proc_listchildpids` plus up to 64 `proc_pidinfo`.
+- That is bounded by the number of tabs, a few µs each, on the main thread.
+- The removed screen-change re-annotate offsets it.
+- ⌘⇧C pays the same once per press.
+- The parser is linear in the line length.
+
+Caller classes:
+
+| Caller | Before | After |
+|---|---|---|
+| Operator UI (New agent, resume, Split, Resources, ⌘⇧C) | facts parsed from the typed line | facts from the builder's stored mode/id |
+| Agent via muya-mcp `open_session` | name/message could set `bypass` and any id | mode = Settings mode, no id |
+| Upgrade resume plan (`ResumeStep`) | parsed | structured; id must pass `safeId` |
+| A process in a Codex tab | its `codex resume` id was annotated | ignored |
+| Restored sessions the app did not launch | not annotated | unchanged |
+| Debug socket (test-hooks builds only) | parsed | strict parser, fail-closed |
+
+**Now denied:**
+- Codex screen ids.
+- A fork's source id.
+- String-only lines that do not parse.
+- ⌘⇧C when the shell does not hold the tty.
+- Facts after the agent exits.
+
+**Now allowed:** a bare `{uuid, kind: shell}` annotate, which muyad's allow-list already accepted.
+
+`verify-durable-restore.sh` now runs `annotate-facts` by default, and that scenario needs `cc` for its fake Codex.
+
+Gates (final code, after the last edit):
+- `bash app/build.sh test`: 434 tests, 0 failures.
+- `bash app/build.sh`: ok.
+- `SCENARIOS=main bash app/verify-update-keeps-sessions.sh`: PASS (20 checks).
+- `bash app/verify-durable-restore.sh` (all scenarios, including `annotate-facts`): 74 PASS, 0 FAIL, 1 SKIP (AC43 keychain, by design).
+- `SCENARIOS="failed-handoff crash-after-exec annotate-facts"` ×3: 19/0/1 each run.
+- No checked-in screenshots changed. The operator's Muya pids were unchanged throughout.
+
+Residual risks and open items:
+- **Missing smoke scripts.** The brief names two restore smoke scripts in the session scratchpad (`smoke-restore.sh` and `smoke-gotcha.sh`); neither exists there. Their coverage (annotation, per-mode resume) was run through `verify-durable-restore.sh` instead: AC17 "resume flags kept" (plan and bypass), and `annotate-facts`.
+- **Adjacent finding, pre-existing, report only (High if confirmed).** `OpenAgentSession.command` with `unattended:false` passes the message as a quoted positional with no `--`. A message that is exactly `--dangerously-skip-permissions` is then argv-identical to the flag. It has not been checked against the real Claude CLI. It does not affect the annotation, which records the Settings mode and errs toward less privilege. A possible fix is `--` (or a leading space) before the positional; that needs an operator decision.
+- M1 covers only tabs this app process launched. A restored tab, or any tab after an app relaunch, has `agentLaunch` nil, so its facts stay frozen (pre-existing).
+- An agent suspended with Ctrl-Z hands the tty back to the shell. It is cleared after two passes and never re-latched. That fails closed: the tab restores as a shell.
+- A prompt helper running in the shell's own process group would keep ⌘⇧C from recording, and keep a clear from happening. On this Mac 13 of 13 interactive shells at a prompt had no children.
+- A Split fork with a `cd` prefix is still not annotated (pre-existing).
+- `ExitDiag.resumeId` is unchanged; only `ExitDiagTests` calls it now.

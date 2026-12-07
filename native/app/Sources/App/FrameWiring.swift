@@ -85,6 +85,14 @@ extension MainController {
         f.rail.onPickSession = { [weak self] id in self?.railPick(id) }
         f.rail.onFlip = { [weak self] p in self?.railFlip(p) }
         agentsPanel.onClose = { [weak self] s in self?.store.close(s) }
+        agentsPanel.placeholders = { [unowned self] in store.restorePlaceholders.filter { p in store.selectedRoot.map { WorkspaceScope.inScope(cwd: p.cwd, scope: $0) } ?? true } }
+        agentsPanel.restoreLine = { [unowned self] in store.restore.line }
+        agentsPanel.restoreOffered = { [unowned self] in store.restore.offered }
+        agentsPanel.onRestoreNow = { [weak self] in self?.store.restoreNow() }
+        agentsPanel.onClosePlaceholder = { [weak self] uuid in self?.store.closePlaceholder(uuid) }
+        store.claudeAgentRows = { [weak self] done in
+            self?.agents.refresh { r in if case let .success(rows) = r { done(rows) } }
+        }
         agentsPanel.onNew = { [weak self] in self?.newSession() }
         agentsPanel.onRename = { [weak self] s in self?.renameDialog(s) }
         agentsPanel.menuFor = { [weak self] s in self?.sessionMenu(for: s) ?? NSMenu() }
@@ -226,7 +234,7 @@ extension MainController {
         let sessions = store.sessions
         let working = sessions.filter { $0.exited == nil && $0.screen?.working == true }.count
         let waiting = sessions.filter { $0.screen?.permission == true }.count
-        var parts = ["\(sessions.count) session\(sessions.count == 1 ? "" : "s")"]
+        var parts = [store.restore.line ?? "\(sessions.count) session\(sessions.count == 1 ? "" : "s")"]
         if working > 0 { parts.append("\(working) working") }
         if waiting > 0 { parts.append("\(waiting) waiting") }
         f.footer.left = parts.joined(separator: " · ")

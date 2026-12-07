@@ -532,7 +532,7 @@ extension Store {
             let steps = ResumeStep.steps(plan, home: self.home, mode: self.permissionMode) { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0, isDirectory: &d) && d.boolValue }
             self.progress(.resuming(done: 0, total: steps.count))
             for (i, step) in steps.enumerated() {
-                if let cmd = step.command { self.openShell(cwd: step.cwd, name: step.name, typing: cmd) } else { self.spawn(cwd: step.cwd, name: step.name) }
+                if let cmd = step.command { self.openShell(cwd: step.cwd, name: step.name, typing: cmd, launch: step.launch) } else { self.spawn(cwd: step.cwd, name: step.name) }
                 self.progress(.resuming(done: i + 1, total: steps.count))
             }
             self.call("upgrade.resume_done") { _ in }

@@ -561,21 +561,28 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         store.runMigration { [weak self] outcome in self?.migrationOutcome = outcome }
         settings.beta.acknowledgeLaunch()
         settings.beta.reload()   // an update the background check already found: the footer shows it right away
-        let plan = ResumeLogic.plan(saved: resume.saved, enabled: store.prefs.bool("resumeOnLaunch"), liveTerminals: store.sessions.filter { $0.exited == nil }.count,
+        // Sessions the durable restore brings back count as open: resuming them here as well would run each conversation twice.
+        store.whenRestoreKnown { [weak self] in self?.resumeAtLaunch() }
+    }
+
+    private func resumeAtLaunch() {
+        let open = store.sessions.filter { $0.exited == nil }.count + store.restore.owned
+        let plan = ResumeLogic.plan(saved: resume.saved, enabled: store.prefs.bool("resumeOnLaunch"), liveTerminals: open,
                                     existingFolders: { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0, isDirectory: &d) && d.boolValue })
-        let codexPlan = ResumeLogic.plan(saved: resume.savedCodex.filter { UUID(uuidString: $0.sessionId) != nil }, enabled: store.prefs.bool("resumeOnLaunch"), liveTerminals: store.sessions.filter { $0.exited == nil }.count,
+        let codexPlan = ResumeLogic.plan(saved: resume.savedCodex.filter { UUID(uuidString: $0.sessionId) != nil }, enabled: store.prefs.bool("resumeOnLaunch"), liveTerminals: open,
                                          existingFolders: { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0, isDirectory: &d) && d.boolValue })
         for e in plan {
             guard let cmd = SessionsLogic.resumeCommand(e.sessionId, mode: store.permissionMode) else { continue }
-            store.openShell(cwd: e.cwd, name: "↻ \(e.name.isEmpty ? String(e.sessionId.prefix(8)) : e.name)", typing: cmd)
+            store.openShell(cwd: e.cwd, name: "↻ \(e.name.isEmpty ? String(e.sessionId.prefix(8)) : e.name)", typing: cmd, launch: .claude(mode: store.permissionMode, resume: e.sessionId))
             resumedAtLaunch.append(e.name)
         }
         if !codexPlan.isEmpty {
             store.call("agents.codex_bin") { [weak self] result in
                 guard let self, case let .success(value) = result, let bin = value as? String else { return }
-                let base = NewAgentCommand.codexBase(path: bin, mode: self.store.prefs.string("codexPermissionMode"), subcommand: "resume")
+                let mode = self.store.prefs.string("codexPermissionMode")
+                let base = NewAgentCommand.codexBase(path: bin, mode: mode, subcommand: "resume")
                 for e in codexPlan {
-                    self.store.openShell(cwd: e.cwd, name: "↻ \(e.name)", typing: "\(base) \(NewAgentCommand.singleQuote(e.sessionId))", agent: "codex")
+                    self.store.openShell(cwd: e.cwd, name: "↻ \(e.name)", typing: "\(base) \(NewAgentCommand.singleQuote(e.sessionId))", agent: "codex", launch: .codex(mode: mode, resume: e.sessionId))
                     self.resumedAtLaunch.append(e.name)
                 }
             }
@@ -1011,8 +1018,15 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         updateChrome()
     }
 
+    // Sessions waiting for the restore are not "no sessions".
+    var emptyBanner: String {
+        guard store.sessions.isEmpty else { return "" }
+        if let line = store.restore.line { return line }
+        return store.restorePlaceholders.isEmpty ? "No sessions yet. Click + New agent, or press ⌘T for a terminal." : ""
+    }
+
     private func updateChrome() {
-        banner.stringValue = !store.connected ? banner.stringValue : (store.sessions.isEmpty ? "No sessions yet. Click + New agent, or press ⌘T for a terminal." : "")
+        banner.stringValue = !store.connected ? banner.stringValue : emptyBanner
         window.subtitle = store.selected.map { $0.name } ?? ""
         let size = gridMode ? "grid" : "\(terminal.lastGrid.cols)×\(terminal.lastGrid.rows)"
         status.stringValue = store.connected ? "\(store.sessions.count) session\(store.sessions.count == 1 ? "" : "s") · \(size)" : status.stringValue
@@ -1053,7 +1067,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         if connected {
             MainActor.assumeIsolated { sshPage.serviceCameBack() }
             runLaunchTasks()
-            banner.stringValue = store.sessions.isEmpty ? "No sessions yet. Click + New agent, or press ⌘T for a terminal." : ""
+            banner.stringValue = emptyBanner
         } else {
             banner.stringValue = ServiceApproval.registerError ?? store.service.statusText ?? "Not connected to the background service. Retrying…"
             status.stringValue = message

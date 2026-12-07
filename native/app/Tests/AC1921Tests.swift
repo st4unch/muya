@@ -140,7 +140,7 @@ func runAC1921Tests() {
                     LiveSession(id: 7, pid: 7, cwd: "/w", exited: 1)]
         let steps = ResumeStep.steps(plan, home: "/h") { $0 == "/w" }
         check(steps.count == 4, "exited one skipped")
-        check(steps[0] == ResumeStep(cwd: "/w", name: "↻ w", command: "claude --resume 'c-1' --permission-mode auto"), "claude session resumes in place \(steps[0])")
+        check(steps[0] == ResumeStep(cwd: "/w", name: "↻ w", command: "claude --resume 'c-1' --permission-mode auto", launch: AgentLaunch(kind: "claude", mode: "auto", agentId: "c-1")), "claude session resumes in place \(steps[0])")
         check(steps[1] == ResumeStep(cwd: "/w", name: "w", command: nil), "plain shell")
         check(steps[2].cwd == "/h" && steps[2].name == "↻ Shell", "missing folder -> home \(steps[2])")
         check(steps[3].command == nil, "an id that could break out of the quotes is never typed")

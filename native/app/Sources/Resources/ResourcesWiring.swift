@@ -7,16 +7,17 @@ enum ResourcesPageFactory {
     static func make(controller c: MainController) -> ResourcesPage {
         MainActor.assumeIsolated {
             let page = ResourcesPage(service: c.resourcesService)
-            page.openTerminal = { [unowned c] name, command in
+            page.openTerminal = { [unowned c] name, command, launch in
                 c.showPage(nil)
-                c.store.openShell(cwd: c.store.home, name: name, typing: command)
+                c.store.openShell(cwd: c.store.home, name: name, typing: command, launch: launch)
             }
             page.openCodex = { [unowned c] name, prompt in
                 c.store.call("agents.codex_bin") { [weak c] result in
                     guard let c, case let .success(value) = result, let bin = value as? String else { return }
                     c.showPage(nil)
-                    let base = NewAgentCommand.codexBase(path: bin, mode: c.store.prefs.string("codexPermissionMode"))
-                    c.store.openShell(cwd: c.store.home, name: name, typing: "\(base) -- \(NewAgentCommand.singleQuote(prompt))", agent: "codex")
+                    let mode = c.store.prefs.string("codexPermissionMode")
+                    let base = NewAgentCommand.codexBase(path: bin, mode: mode)
+                    c.store.openShell(cwd: c.store.home, name: name, typing: "\(base) -- \(NewAgentCommand.singleQuote(prompt))", agent: "codex", launch: .codex(mode: mode))
                 }
             }
             page.permissionMode = { [unowned c] in c.store.permissionMode }

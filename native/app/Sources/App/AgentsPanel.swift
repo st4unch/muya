@@ -180,6 +180,14 @@ final class AgentsPanel: FillView {
     var onReorder: ((UInt64, UInt64) -> Void)?   // dragged session id, target session id (top / bottom quarter)
     var onGroupInto: ((UInt64, String) -> Void)?   // dragged session id, split group id (the group's header row)
     var onUngroup: ((UInt64) -> Void)?   // a split member dropped on the list's empty space
+    var placeholders: () -> [RestorePlaceholder] = { [] }
+    var restoreLine: () -> String? = { nil }
+    var restoreOffered: () -> Bool = { false }
+    var onRestoreNow: (() -> Void)?
+    var onClosePlaceholder: ((String) -> Void)?
+    // Kept so the debug socket presses the real button, not a stand-in for it.
+    private(set) weak var restoreNowButton: ThemedButton?
+    private(set) var placeholderRows: [RestoreRow] = []
     /// The sessions as listed on screen, top to bottom (open splits first, then the sections): what ⌘1–9 pick from.
     private(set) var onScreenSessions: [SessionModel] = []
     private enum Filter: Int { case all, waiting, working, recent }
@@ -232,7 +240,7 @@ final class AgentsPanel: FillView {
         let t = ("Agents" as NSString)
         t.draw(at: NSPoint(x: 16, y: 23), withAttributes: [.font: ThemeFont.sans(14, .semibold), .foregroundColor: Theme.dynamic(.text)])
         let w = t.size(withAttributes: [.font: ThemeFont.sans(14, .semibold)]).width
-        ("\(sessions().count)" as NSString).draw(at: NSPoint(x: 16 + w + 5, y: 23), withAttributes: [.font: ThemeFont.sans(14), .foregroundColor: Theme.dynamic(.textMuted)])
+        ("\(sessions().count + placeholders().count)" as NSString).draw(at: NSPoint(x: 16 + w + 5, y: 23), withAttributes: [.font: ThemeFont.sans(14), .foregroundColor: Theme.dynamic(.textMuted)])
     }
 
     func group(of s: SessionModel) -> AgentCard.Group {
@@ -264,7 +272,9 @@ final class AgentsPanel: FillView {
         if segmented.selected != filter.rawValue { segmented.selected = filter.rawValue }
         let pins = pinned()
         // Selection is not part of the structure: a switch only repaints the old and the new card.
-        let sig = all.enumerated().map { i, s in "\(s.id)|\(s.name)|\(s.cwd)|\(s.state.text)|\(groups[i])|\(pins.contains(s.name))|\(recent.contains(i))" }.joined(separator: "\n") + "|\(filter)|\(Int(bounds.width))|" + splitGroups().map { "\($0.id):\($0.keys.joined(separator: ","))" }.joined(separator: ";") + "|\(splitCollapsed().sorted())"
+        let held = placeholders(), line = restoreLine(), offered = restoreOffered()
+        let sig = all.enumerated().map { i, s in "\(s.id)|\(s.name)|\(s.cwd)|\(s.state.text)|\(groups[i])|\(pins.contains(s.name))|\(recent.contains(i))" }.joined(separator: "\n")
+            + "|r:\(line ?? "-")|\(offered)|" + held.map { "\($0.uuid)|\($0.state)" }.joined(separator: ",") + "|\(filter)|\(Int(bounds.width))|" + splitGroups().map { "\($0.id):\($0.keys.joined(separator: ","))" }.joined(separator: ";") + "|\(splitCollapsed().sorted())"
         guard sig != signature else {
             if selectedID != sel?.id {
                 selectedID = sel?.id
@@ -306,6 +316,31 @@ final class AgentsPanel: FillView {
             for (s, g) in items {
                 doc.addSubview(card(s, g, x: 10, w: width - 21)); y += AgentCard.pitch(g, compact: compactAll)
                 onScreen.append(s)
+            }
+        }
+        placeholderRows = []
+        if line != nil || !held.isEmpty {
+            first = false
+            let l = FrameText("RESTORING", font: ThemeFont.sans(11, .semibold), color: .textStrong)
+            l.frame = NSRect(x: 16, y: y + 2, width: width - 32, height: 16); doc.addSubview(l); y += 22
+            if let line {
+                let t = FrameText(line, font: ThemeFont.sans(12), color: .textMuted)
+                t.setAccessibilityElement(true); t.setAccessibilityRole(.staticText); t.setAccessibilityLabel(line)
+                t.frame = NSRect(x: 16, y: y, width: width - 32, height: 16); doc.addSubview(t)
+                y += 22
+                if offered {
+                    let b = ThemedButton("Restore now", style: .primary)
+                    b.onClick = { [weak self] in self?.onRestoreNow?() }
+                    b.frame = NSRect(x: 16, y: y, width: max(96, b.intrinsicContentSize.width), height: 28); doc.addSubview(b)
+                    restoreNowButton = b
+                    y += 36
+                }
+            }
+            for p in held {
+                let row = RestoreRow(p, home: home, paused: offered)
+                row.frame = NSRect(x: 10, y: y, width: width - 21, height: AgentCard.line)
+                row.onClose = { [weak self] in self?.onClosePlaceholder?(p.uuid) }
+                doc.addSubview(row); placeholderRows.append(row); y += AgentCard.line + 4
             }
         }
         let groupsNow = splitGroups(), collapsedNow = splitCollapsed()

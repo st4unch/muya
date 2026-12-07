@@ -76,6 +76,11 @@ final class SessionModel {
     var openedBy: String?
     var statusLine: String?, elapsed: String?, kind: String?, progress: String?   // progress: the strip above the message box
     let replica: Replica
+    // `Spawned` carries no uuid: a fresh spawn learns it from `sessions.registry`.
+    var uuid: String?
+    var agentLaunch: AgentLaunch?
+    var annotated: AgentLaunch?
+    var agentLive = AgentLiveness()
 
     init(id: UInt64, pid: Int32, name: String, cwd: String, replica: Replica) {
         self.id = id; self.pid = pid; self.name = name; self.cwd = cwd; self.startCwd = cwd; self.replica = replica
@@ -163,6 +168,8 @@ final class Store: @unchecked Sendable {
     var cell = (w: 8, h: 16)
 
     var connection: MuyadConnection? // AC19/AC21 (ServiceGate) reads it
+    let restore = RestoreTracker()
+    var claudeAgentRows: ((@escaping @MainActor ([AgentRow]) -> Void) -> Void)?
     /// Input typed while muyad restarts (RestartDialog.swift `holdOrSend`), main thread only.
     var inputHold = InputHold()
     /// Test hook (D28 negative control): the pre-fix behaviour, no proof of a new service before the hold ends.
@@ -258,6 +265,7 @@ final class Store: @unchecked Sendable {
             // A reconnect (a muyad restart keeps the sessions) stays on the tab the user was in.
             select(sessions.first(where: { $0.id == keepSelected && $0.exited == nil }) ?? sessions.first(where: { $0.exited == nil }) ?? sessions.first)
             serviceConnected()
+            restoreKick()
         } catch {
             connected = false
             connection?.close()
@@ -321,6 +329,31 @@ final class Store: @unchecked Sendable {
         }
     }
 
+    // A failed handoff drops sessions without telling the app, and ptyd ids restart at 1: only id + pid is the same session.
+    func syncWithDaemonList() {
+        guard connected, let conn = connection else { return }
+        guard case let .sessions(listed0) = try? conn.request(.list, timeout: 3) else { return }
+        let list = listed0.filter { !userClosed.contains("\($0.id):\($0.pid)") }   // a Close muyad has not processed yet
+        let listed = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let gone = sessions.filter { s in listed[s.id].map { $0.pid != s.pid } ?? true }
+        var changed = !gone.isEmpty
+        if changed {
+            sessions.removeAll { s in gone.contains { $0 === s } }
+            for s in gone { attached.remove(s.id) }
+            publishSnapshot()
+        }
+        for info in list.sorted(by: { $0.id < $1.id }) {
+            if let s = sessions.first(where: { $0.id == info.id }) {
+                if s.uuid == nil, let u = info.uuid { s.uuid = u }
+                if s.exited != info.exited { s.exited = info.exited; delegate?.store(self, didUpdate: s) }
+            } else if (try? adopt(info)) != nil { changed = true }
+        }
+        guard changed else { return }
+        delegate?.storeDidChangeSessions(self)
+        if let sel = selected, gone.contains(where: { $0 === sel }) { select(sessions.first(where: { $0.exited == nil }) ?? sessions.first) }
+        else if selected == nil { select(sessions.first(where: { $0.exited == nil }) ?? sessions.first) }
+    }
+
     private func connectionLost2() {
         connected = false
         delegate?.store(self, connectionChanged: false, message: "muyad went away")
@@ -344,6 +377,7 @@ final class Store: @unchecked Sendable {
     }
 
     private var settleTimer: Timer?
+    private var userClosed = Set<String>()
 
     func scheduleReconnect() {
         reconnectTimer?.invalidate()
@@ -361,6 +395,7 @@ final class Store: @unchecked Sendable {
         let name = names[key] ?? (cwd == home ? "Shell" : (cwd as NSString).lastPathComponent)
         let model = SessionModel(id: info.id, pid: info.pid, name: name, cwd: cwd, replica: replica)
         model.exited = info.exited
+        model.uuid = info.uuid
         model.openedBy = openers[key]
         sessions.append(model)
         publishSnapshot() // output can arrive before the attach reply: the reader thread must find the model
@@ -673,10 +708,11 @@ final class Store: @unchecked Sendable {
     private var wantFocus: UInt64?
 
     /// Opens a shell in `cwd` and types `command` into it (resume a Claude session).
-    func openShell(cwd: String, name: String, typing command: String, agent: String? = nil) {
-        if !mockMode, ExitDiag.isClaudeCommand(command), launchClaude(cwd: cwd, name: name, command: command) != nil { return }
+    func openShell(cwd: String, name: String, typing command: String, agent: String? = nil, launch: AgentLaunch? = nil) {
+        if !mockMode, ExitDiag.isClaudeCommand(command), launchClaude(cwd: cwd, name: name, command: command, launch: launch) != nil { return }
         guard let s = spawn(cwd: cwd, name: name), let conn = connection else { return }
         if let agent { s.kind = agent; delegate?.store(self, didUpdate: s) }
+        if agent == "codex" { noteAgentLaunch(s, launch: launch, command: command, codex: true) }
         conn.send(.paste(id: s.id, text: command))
         conn.send(.key(id: s.id, key: "enter", mods: 0, text: nil))
     }
@@ -685,6 +721,7 @@ final class Store: @unchecked Sendable {
     var onUserClose: ((SessionModel) -> Void)?
 
     func close(_ s: SessionModel) {
+        userClosed.insert("\(s.id):\(s.pid)")
         onUserClose?(s)
         connection?.send(.close(id: s.id))
         sessions.removeAll { $0 === s }

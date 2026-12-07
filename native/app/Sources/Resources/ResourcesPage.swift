@@ -79,7 +79,7 @@ final class ResourceHeading: NSView {
 final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private let service: ResourcesService
     /// Opens a terminal running `command` (Create with Claude).
-    var openTerminal: (String, String) -> Void = { _, _ in }
+    var openTerminal: (String, String, AgentLaunch?) -> Void = { _, _, _ in }
     var openCodex: (String, String) -> Void = { _, _ in }
     /// Settings > Default permission mode (the stored value).
     var permissionMode: () -> String = { "" }
@@ -502,7 +502,8 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
             openCodex("Create \(kind)", ResourcesLogic.createPrompt(kind: kind, request: request, agent: agent))
             return
         }
-        openTerminal("Create \(kind)", ResourcesLogic.createCommand(prompt: ResourcesLogic.createPrompt(kind: kind, request: request), mode: permissionMode()))
+        let mode = permissionMode()
+        openTerminal("Create \(kind)", ResourcesLogic.createCommand(prompt: ResourcesLogic.createPrompt(kind: kind, request: request), mode: mode), .claude(mode: mode))
     }
 
     func showCreate() {

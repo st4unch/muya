@@ -60,7 +60,7 @@ extension MainController {
             let spec = SplitLogic.cloneSpec(name: src.name, agent: agent, sessionId: sid, sessionCwd: scwd.flatMap { $0 == cwd ? nil : $0 }, mode: self.store.permissionMode, codexPath: codexPath, codexMode: self.store.prefs.string("codexPermissionMode"))
             self.splitModel.pendingAnchor = SplitModel.key(src)
             self.splitModel.pendingKnownIds = Set(self.store.sessions.map(\.id))
-            if let c = spec.command { self.store.openShell(cwd: cwd, name: spec.name, typing: c, agent: agent == "codex" ? agent : nil) } else { self.store.spawn(cwd: cwd, name: spec.name) }
+            if let c = spec.command { self.store.openShell(cwd: cwd, name: spec.name, typing: c, agent: agent == "codex" ? agent : nil, launch: spec.launch) } else { self.store.spawn(cwd: cwd, name: spec.name) }
             if self.splitModel.pendingAnchor != nil { self.splitAdoptPending() }   // spawn failed or came back without a delegate call
             self.splitModel.pendingAnchor = nil
         }
@@ -204,7 +204,9 @@ extension MainController {
             }
             showPage(nil)
             let known = Set(store.sessions.map(\.id))
-            store.openShell(cwd: dir, name: req.name, typing: req.command(openerName: opener, mode: store.permissionMode, codexPath: codexPath, codexMode: store.prefs.string("codexPermissionMode")), agent: req.agent == "codex" ? "codex" : nil)
+            let codexMode = store.prefs.string("codexPermissionMode")
+            store.openShell(cwd: dir, name: req.name, typing: req.command(openerName: opener, mode: store.permissionMode, codexPath: codexPath, codexMode: codexMode),
+                            agent: req.agent == "codex" ? "codex" : nil, launch: req.launch(mode: store.permissionMode, codexMode: codexMode))
             if let s = store.sessions.last(where: { !known.contains($0.id) }) { store.markOpened(s, by: opener ?? "another session") }
             splitAdoptPending(); splitModel.pendingAnchor = nil
         }

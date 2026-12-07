@@ -29,6 +29,8 @@ public struct SessionInfo: Equatable, Sendable {
     public var exited: Int32?
     /// Where the session was started (minor 3; empty when the daemon does not say).
     public var cwd: String = ""
+    /// Minor 4; nil from an older daemon or ptyd.
+    public var uuid: String? = nil
 }
 
 /// A protocol version as a daemon or client reports it (muya-proto `Version`).
@@ -121,6 +123,7 @@ extension Control {
                 var d: [String: Any] = ["id": s.id, "pid": Int(s.pid), "cols": Int(s.cols), "rows": Int(s.rows), "end_seq": s.endSeq]
                 d["exited"] = s.exited.map { Int($0) } ?? NSNull()
                 if !s.cwd.isEmpty { d["cwd"] = s.cwd }
+                if let u = s.uuid { d["uuid"] = u }
                 return d
             }]
         case let .attach(id): return ["type": "attach", "id": id]
@@ -205,7 +208,8 @@ extension Control {
                     return v
                 }
                 return SessionInfo(id: try n("id"), pid: try n("pid"), cols: try n("cols"), rows: try n("rows"), endSeq: try n("end_seq"),
-                                   exited: (d["exited"] as? NSNumber).map { Int32(truncatingIfNeeded: $0.int64Value) }, cwd: (d["cwd"] as? String) ?? "")
+                                   exited: (d["exited"] as? NSNumber).map { Int32(truncatingIfNeeded: $0.int64Value) }, cwd: (d["cwd"] as? String) ?? "",
+                                   uuid: d["uuid"] as? String)
             })
         case "attach": return .attach(id: try num("id"))
         case "detach": return .detach(id: try num("id"))
