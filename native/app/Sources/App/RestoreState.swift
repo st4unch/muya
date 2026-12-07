@@ -179,12 +179,6 @@ extension Store {
         }
     }
 
-    private func fillUUIDs(_ entries: [RegistryEntry]) {
-        for s in sessions where s.uuid == nil {
-            if let u = entries.first(where: { $0.id == s.id && $0.pid == s.pid })?.uuid { learnedUUID(s, u) }
-        }
-    }
-
     // muyad overwrites every annotated field: a session this app did not start (a restored one) must keep its facts.
     private func annotatePass() {
         guard connected else { return }

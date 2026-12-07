@@ -138,7 +138,7 @@ unreleased, so no bump, and they are not part of `resume_facts`.
 |---|---|---|
 | M1 (Medium) | `gc_orphans` ran in `start_persistence`, before the first link, against the file alone | GC runs once inside the first `link_held`, after `reconcile_registry`, before any actor of that link writes (under `request_lock`). It keeps in-memory registry ∪ uuids ptyd listed ∪ table ∪ file. Skipped (`Gc::Skipped`) while the registry is unreadable, stale, or was not loaded from a same-schema file (missing/corrupt start); never runs without a link |
 | L4 (Low) | blocking `flock` at start | `muya_core::scrollback::try_lock_file` (`LOCK_NB`); busy → `Gc::Busy`, one log line, nothing deleted |
-| L1 (Low) | exited adoption matched `(id, pid)` across ptyd processes | entries carry the ptyd process (pid + start time), stamped on spawn, adopt and reconcile. Adoption matches `(id, pid)` only within the same ptyd process (ids never repeat in one), else only by `(id, pid, pid_started)`. Unknown ptyd identity never matches by instance. App: `spawnedUUID` takes the uuid muyad lists; only when `list` fails does it read the registry, and then only a unique live match (`RegistryEntry.liveUUID`) |
+| L1 (Low) | exited adoption matched `(id, pid)` across ptyd processes | entries carry the ptyd process (pid + start time), stamped on spawn, adopt and reconcile. Adoption matches `(id, pid)` only within the same ptyd process (ids never repeat in one), else only by `(id, pid, pid_started)`. Unknown ptyd identity never matches by instance. App: a spawn's uuid is resolved asynchronously (see "Follow-up" below) and taken only from a unique registry match in the session's own state (`RegistryEntry.matchUUID`) or from `list` |
 | L2 (Low) | unreadable start time minted a new uuid each start and left the old entry live without an id | same-ptyd `(id, pid)` match keeps one uuid. A superseded non-exited entry is removed. Not marked Exited: `restore_rule` restores an Exited entry with no teardown or inside the grace window, so that would still allow a ghost |
 | L3 (Low) | `Data(contentsOf:)` unbounded, followed symlinks, blocked on FIFOs; keys unvalidated | `BoundedFile.read`: `O_RDONLY\|O_NOFOLLOW\|O_NONBLOCK\|O_CLOEXEC`, `fstat` regular file, reads at most 1 MiB + 1. A refused file makes `SessionUIFile` read-only (memory only, never overwritten, `ui-migration` status names why), like a newer schema. Non-uuid keys (`muya_proto::is_uuid` form) dropped at decode. The three legacy reads in `Store.init` use the same helper |
 
@@ -154,7 +154,7 @@ unreleased, so no bump, and they are not part of `resume_facts`.
   `registry_adopts_unreadable_start_time_on_a_link_keeps_one_uuid` (pid 1, whose start time this uid cannot read).
   Updated: the three P3.5 adoption tests set the ptyd process; the superseded entry is now asserted gone.
 - `Tests/SessionUIStoreTests.swift`: >1 MiB refused and byte-identical after a save attempt; symlink and FIFO refused
-  without blocking (3 s guard); non-uuid keys dropped; `liveUUID` unique-only.
+  without blocking (3 s guard); non-uuid keys dropped; `matchUUID` unique-only, in the session's own state.
 
 ### Negative controls (manual; one mutation each → targeted tests red → file restored byte-identical → green)
 
@@ -170,7 +170,7 @@ compile error, not proof. Each control below disables one behaviour and keeps ev
 | L2: superseded entry kept | `reused_pid...` and `unreadable_start_time_keeps_one_uuid` (id-less live entry) | 2 passed |
 | L2: live match by start time only | both unreadable-start-time tests (a new uuid each start) | 2 passed |
 | L3: no size cap / no `O_NOFOLLOW\|O_NONBLOCK` / names unfiltered | 4 / 3 / 1 FAIL in `build.sh test` | 448 tests, 0 failures |
-| L1 app: first registry match | `two matches: wait for the listed uuid` FAIL | 448 tests, 0 failures |
+| L1 app: first registry match | `two matches: wait for the listed uuid` FAIL (test since replaced by the `matchUUID` test) | 448 tests, 0 failures |
 
 ### Caller classes (before → after)
 
@@ -187,9 +187,9 @@ compile error, not proof. Each control below disables one behaviour and keeps ev
 | live leader with unreadable start time, same ptyd | new uuid each start, old entry live without id | one stable uuid | yes (L2) |
 | superseded live entry (other ptyd or start time) | kept live without id (later restored as a ghost) | removed | yes (L2) |
 | exited entries written by 26eb855 dev builds (no ptyd stamp) | matched | new uuid once (unreleased schema, accepted) | accepted |
-| uuid-less session after a 1.4 handoff (ptyd pid changes) | n/a | a 1.4 ptyd lists uuids, so adoption does not apply | n/a |
+| uuid-less session after a 1.4 handoff (the new image runs under the same pid, a new start time is not recorded) | n/a | a 1.4 ptyd lists uuids, so adoption does not apply | n/a |
 | app reads `session-ui.json` / legacy files | unbounded, follows symlinks, blocks on FIFO | bounded, refused → memory only | yes (L3) |
-| app learns a spawn's uuid | first registry entry with (id, pid) | uuid from `list`; registry only if `list` fails, unique live match only | yes (L1) |
+| app learns a spawn's uuid | first registry entry with (id, pid), main thread blocked up to 3 s | asynchronous; unique match in the session's state only | yes (L1) |
 
 Nothing became more permissive. Fail-open audit: every new branch fails closed. A registry that cannot be trusted, a busy
 lock, an unknown ptyd identity, an ambiguous registry match, or a refused file each judges, matches or writes nothing.
@@ -198,9 +198,8 @@ The registry wire stays allow-listed (the new fields are not sent to the app).
 ### Performance
 
 No hot path changed. The GC runs once per process (one `read_dir` of `scrollback/`, under the link). Adoption stays
-O(unnamed × entries) as before. `BoundedFile` reads at most 1 MiB + 1 in 64 KiB chunks. Finding (Low, accepted):
-`Model.spawnedUUID` (`native/app/Sources/App/Model.swift`) can block the main thread up to 6 s instead of 3 s when `list`
-fails and the registry call is then also slow. When `list` answers, the cost is unchanged (one round trip).
+O(unnamed × entries) as before. `BoundedFile` reads at most 1 MiB + 1 in 64 KiB chunks. The earlier Low finding
+(`spawnedUUID` blocking the main thread for 3-6 s) is removed by the follow-up below: no synchronous wait is left.
 
 ### Regression
 
@@ -214,10 +213,51 @@ fails and the registry call is then also slow. When `list` answers, the cost is 
 | `SCENARIOS=main bash app/verify-update-keeps-sessions.sh` | `RESULT: PASS` |
 | Operator pids 53937 / 53942 / 54230 | alive after every run |
 
+### Follow-up: no main-thread wait for a spawn's uuid
+
+The 3-6 s synchronous `spawnedUUID` wait is removed. `Spawned` carries no uuid; `resolveUUIDs` asks `sessions.registry`
+asynchronously (up to 4 tries, 0.25-2 s backoff) and `fillUUIDs` takes only a unique `matchUUID`; `list` and
+`restoreTick` stay as further sources. Until then the session's state (name, opener, split membership, order, pin,
+selection) lives under its runtime key `id:pid` (phase-3-plan §2). `SessionUIState.adoptKey` flushes it onto the uuid.
+
+| Case | Behaviour |
+|---|---|
+| uuid arrives | every field re-keyed onto the uuid, buffer entry removed |
+| app quits first | `applicationWillTerminate` saves now; the file keeps the runtime key with the leader's start time (`pending`) |
+| next start, same leader (same id, pid, start time) | flushed onto the uuid |
+| next start, id and pid reused by another process, or start time unreadable | buffer dropped (fails closed) |
+| session closes first | `forget` clears every field and the buffer entry |
+| start time unreadable at spawn | state stays in memory only, never written under a key another process could inherit |
+| GC (`collect`) | drops a buffer no live session holds |
+
+Negative controls (one mutation each, red, restored byte-identical, green):
+
+| Control | Red | Restored |
+|---|---|---|
+| `adoptKey` does not flush onto the uuid | 3 FAIL (flush, quit) | 454 tests, 0 failures |
+| buffer not written by `encoded` | 2 FAIL (quit round trip) | 454 tests, 0 failures |
+| no same-process check | 1 FAIL (reused id and pid inherits) | 454 tests, 0 failures |
+| unreadable start time flushes | 1 FAIL (fails closed) | 454 tests, 0 failures |
+| live: `refreshKey` never passes the learned uuid (app rebuilt, `verify-session-identity.sh`) | `RESULT: FAIL (14)` | `RESULT: PASS` |
+
+The first three ran at 453 tests, before the last two unit tests were added.
+
+| Command (follow-up, final code) | Result |
+|---|---|
+| `bash app/build.sh test` | 454 tests, 0 failures |
+| `SCENARIOS=from-5.0.12 bash app/verify-update-keeps-sessions.sh` (`MUYA_OLD_BIN_DIR` = debug daemons built from tag v5.0.12; the path first given did not exist) | `RESULT: PASS`, 19 PASS (1.3 plan, uuid for every 1.3 session, names, pins, split kept, new session under the deferred ptyd) |
+| `bash app/verify-session-identity.sh` ×3 | `RESULT: PASS`, 43 PASS each, 0 FAIL |
+| `bash app/verify-durable-restore.sh` | `SUMMARY: 74 PASS, 0 FAIL, 1 SKIP` (designed AC43 keychain SKIP) |
+| `SCENARIOS=main bash app/verify-update-keeps-sessions.sh` | `RESULT: PASS`, 20 PASS |
+| `bash app/verify-newterminal-split.sh` | `RESULT: PASS`, 35 PASS |
+| Operator pids 53937 / 53942 / 54230 | alive after every run |
+
 ### Not done
 
-- L1/L2 have no live run. The three required scripts use a 1.4 ptyd, so adoption never sees a uuid-less session there.
-  `SCENARIOS=from-5.0.12` (needs `MUYA_OLD_BIN_DIR`, the v5.0.12 daemons) is the live path, and those binaries are not on
-  this host. Covered by the real-link tests above (`ListingPtyd` speaking 1.3).
+- The from-5.0.12 run covers adoption of uuid-less 1.3 sessions end to end, but not the L1 cross-ptyd case (an exited
+  session of a dead ptyd). That stays covered by the real-link tests above (`ListingPtyd` speaking 1.3).
+- No live scenario holds the uuid back long enough to rename before it arrives; the buffer window is pinned by unit
+  tests, and the live control above pins the wiring.
 
 Security-Review: done (Claude) - 5 findings, 5 fixed
+Security-Review (follow-up): done (Claude) - 2 findings, 2 fixed (main-thread wait; unreadable start time flushed a buffer)

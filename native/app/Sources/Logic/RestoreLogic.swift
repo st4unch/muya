@@ -53,10 +53,10 @@ public struct RegistryEntry: Equatable, Sendable {
         }
     }
 
-    /// The uuid of the one live entry with this ptyd id and pid; nil when none or several match (a stale entry of
-    /// another ptyd process can repeat both), so the caller waits for the uuid muyad lists.
-    public static func liveUUID(_ entries: [RegistryEntry], id: UInt64, pid: Int32) -> String? {
-        let hits = entries.filter { $0.id == id && $0.pid == pid && $0.state == "live" }
+    /// The uuid of the one entry in the session's state (live, or exited once it has exited) with this ptyd id and pid; nil
+    /// when none or several match (a stale entry of another ptyd process can repeat both), so the caller asks again later.
+    public static func matchUUID(_ entries: [RegistryEntry], id: UInt64, pid: Int32, exited: Bool = false) -> String? {
+        let hits = entries.filter { $0.id == id && $0.pid == pid && $0.state == (exited ? "exited" : "live") }
         return hits.count == 1 ? hits[0].uuid : nil
     }
 }

@@ -75,8 +75,10 @@ final class SessionModel {
     var openedBy: String?
     var statusLine: String?, elapsed: String?, kind: String?, progress: String?   // progress: the strip above the message box
     let replica: Replica
-    // `Spawned` carries no uuid: a fresh spawn learns it from `sessions.registry`.
+    // `Spawned` carries no uuid: a fresh spawn learns it later, from `sessions.registry` or `list` (Store.resolveUUIDs).
     var uuid: String?
+    /// The leader's start time when first seen running: proves a buffered runtime key is this process's.
+    var started: UInt64?
     // What names, order, pins, openers and split groups are stored under: the uuid once migrated, else `id:pid` (Store.refreshKey).
     var uiKey: String
     var agentLaunch: AgentLaunch?
@@ -424,6 +426,7 @@ final class Store: @unchecked Sendable {
         let model = SessionModel(id: info.id, pid: info.pid, name: "", cwd: cwd, replica: replica)
         model.exited = info.exited
         model.uuid = info.uuid
+        if info.exited == nil { model.started = SessionUIState.processStart(info.pid) }
         refreshKey(model)
         model.name = savedName(model) ?? defaultName(cwd)
         model.openedBy = uiMigrated ? ui.openers[model.uiKey] : legacyUI.openers[model.uiKey]
@@ -556,7 +559,7 @@ final class Store: @unchecked Sendable {
         selected = s
         if persist, let s {
             selectionIsFallback = false
-            if uiMigrated, SessionUIState.durable(s.uiKey), ui.selected != s.uiKey { ui.selected = s.uiKey; saveUISoon() }
+            if uiMigrated, ui.persistable(s.uiKey), ui.selected != s.uiKey { ui.selected = s.uiKey; saveUISoon() }
         }
         delegate?.store(self, selectionChanged: s)
     }
@@ -582,8 +585,9 @@ final class Store: @unchecked Sendable {
             let reply = try conn.request(.spawn(argv: argv, cwd: cwd, env: [], cols: UInt16(grid.cols), rows: UInt16(grid.rows)), timeout: 10)
             guard case let .spawned(id, pid) = reply else { return nil }
             let display = name ?? defaultName(cwd)
-            try adopt(SessionInfo(id: id, pid: pid, cols: UInt16(grid.cols), rows: UInt16(grid.rows), endSeq: 0, exited: nil, uuid: spawnedUUID(id: id, pid: pid)))
+            try adopt(SessionInfo(id: id, pid: pid, cols: UInt16(grid.cols), rows: UInt16(grid.rows), endSeq: 0, exited: nil, uuid: nil))
             if let s = sessions.last { setName(s, display) }
+            resolveUUIDs()
             delegate?.storeDidChangeSessions(self)
             select(sessions.last)
             return sessions.last
@@ -725,8 +729,9 @@ final class Store: @unchecked Sendable {
     /// The tab joins the list without taking the focus from what the operator is doing (unless nothing is selected).
     func adoptStartedTerminal(_ event: String, _ payload: String) {
         guard event == "muya://terminal-opened", let t = StartedTerminal(payload: payload), !sessions.contains(where: { $0.id == t.id }) else { return }
-        do { try adopt(SessionInfo(id: t.id, pid: t.pid, cols: t.cols ?? UInt16(grid.cols), rows: t.rows ?? UInt16(grid.rows), endSeq: 0, exited: nil, uuid: spawnedUUID(id: t.id, pid: t.pid))) } catch { return }
+        do { try adopt(SessionInfo(id: t.id, pid: t.pid, cols: t.cols ?? UInt16(grid.cols), rows: t.rows ?? UInt16(grid.rows), endSeq: 0, exited: nil, uuid: nil)) } catch { return }
         if let s = sessions.last { setName(s, t.name) }
+        resolveUUIDs()
         delegate?.storeDidChangeSessions(self)
         if selected == nil { select(sessions.last, persist: false) }
         if wantFocus == t.id { wantFocus = nil; select(sessions.last) }
@@ -808,7 +813,8 @@ final class Store: @unchecked Sendable {
     }
 
     /// Both preference files, written now (quit, focus lost, signals).
-    func flushPrefs() { prefs.flush(); legacy.flush() }
+    // At quit a scheduled UI save may not have run yet; the buffered runtime keys must reach the file too.
+    func flushPrefs() { prefs.flush(); legacy.flush(); if uiMigrated { saveUINow() } }
 
     func paste(_ text: String, allowEmpty: Bool = false) {
         guard let s = selected, s.exited == nil, allowEmpty || !text.isEmpty else { return }
@@ -878,7 +884,11 @@ extension Store {
     var legacyWrites: Bool { !uiMigrated && (linkMinor < minorHandoff || Self.disableUUID) }
 
     func refreshKey(_ s: SessionModel) {
-        s.uiKey = uiMigrated && !Self.disableUUID ? (s.uuid ?? "\(s.id):\(s.pid)") : "\(s.id):\(s.pid)"
+        let runtime = "\(s.id):\(s.pid)"
+        guard uiMigrated, !Self.disableUUID else { s.uiKey = runtime; return }
+        let before = ui
+        s.uiKey = ui.adoptKey(runtime: runtime, uuid: s.uuid, started: s.started)
+        if ui != before { saveUISoon() }
     }
 
     func defaultName(_ cwd: String) -> String { cwd == home || cwd.isEmpty ? "Shell" : (cwd as NSString).lastPathComponent }
@@ -893,17 +903,27 @@ extension Store {
 
     // Every session has a place in the saved order, so one restored after a crash (new ptyd id) comes back where it was.
     func noteInOrder(_ s: SessionModel) {
-        guard uiMigrated, SessionUIState.durable(s.uiKey), !ui.order.contains(s.uiKey) else { return }
-        ui.order = SessionUIState.unique(ui.order + sessions.map(\.uiKey).filter(SessionUIState.durable) + [s.uiKey])
+        guard uiMigrated, ui.persistable(s.uiKey), !ui.order.contains(s.uiKey) else { return }
+        ui.order = SessionUIState.unique(ui.order + sessions.map(\.uiKey).filter(ui.persistable) + [s.uiKey])
         saveUISoon()
     }
 
-    /// `Spawned` carries no uuid; muyad adopts the session (with its uuid) before it answers, so `list` knows it by now.
-    func spawnedUUID(id: UInt64, pid: Int32) -> String? {
-        guard linkMinor >= minorHandoff, let conn = connection, !restore.unsupported else { return nil }
-        if case let .sessions(l)? = try? conn.request(.list, timeout: 3) { return l.first { $0.id == id && $0.pid == pid }?.uuid }
-        guard case let .success(v) = Store.blockingCall(conn, "sessions.registry", timeout: 3) else { return nil }
-        return RegistryEntry.liveUUID(RegistryEntry.parseList(v) ?? [], id: id, pid: pid)
+    /// `Spawned` carries no uuid. It is asked for off the main thread's critical path; until it arrives the session's state is
+    /// buffered under its runtime key (SessionUIState.pending), and a few bounded retries cover a slow registry write.
+    func resolveUUIDs(_ attempt: Int = 0) {
+        guard linkMinor >= minorHandoff, connection != nil, !restore.unsupported, sessions.contains(where: { $0.uuid == nil }) else { return }
+        call("sessions.registry") { [weak self] r in
+            guard let self else { return }
+            if case let .success(v) = r, let entries = RegistryEntry.parseList(v) { self.fillUUIDs(entries) }
+            guard attempt < 4, self.sessions.contains(where: { $0.uuid == nil }) else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25 * Double(1 << attempt)) { [weak self] in self?.resolveUUIDs(attempt + 1) }
+        }
+    }
+
+    func fillUUIDs(_ entries: [RegistryEntry]) {
+        for s in sessions where s.uuid == nil {
+            if let u = RegistryEntry.matchUUID(entries, id: s.id, pid: s.pid, exited: s.exited != nil) { learnedUUID(s, u) }
+        }
     }
 
     /// The one place a session's uuid arrives after its adoption: its state moves from the `id:pid` key to the uuid.
@@ -913,7 +933,6 @@ extension Store {
         let old = s.uiKey
         refreshKey(s)
         guard old != s.uiKey else { return }
-        ui.rekey(old, to: s.uiKey)
         noteInOrder(s)
         saveUISoon()
         onUIGroupsChanged?()
@@ -928,7 +947,7 @@ extension Store {
     }
 
     func forgetUI(_ key: String) {
-        guard uiMigrated, SessionUIState.durable(key) else { return }
+        guard uiMigrated, ui.persistable(key) else { return }
         let groupsBefore = ui.groups
         if ui.forget(key) { saveUINow() }
         if ui.groups != groupsBefore { onUIGroupsChanged?() }

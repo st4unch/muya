@@ -177,11 +177,67 @@ func runSessionUIStoreTests() {
         check(SessionUIState.isUUID("deadbeef-0000-4000-8000-00000000c0de") && !SessionUIState.isUUID("deadbeef-0000-3000-8000-00000000c0de"), "v4 only")
     }
 
-    test("session ui: a spawn's uuid from the registry only when exactly one live entry names its id and pid (L1)") {
+    test("session ui: a spawn's uuid from the registry only when exactly one entry in its state names its id and pid (L1)") {
         let stale = RegistryEntry(uuid: u1, id: 1, pid: 100, cwd: "/w", state: "live")
         let fresh = RegistryEntry(uuid: u2, id: 1, pid: 100, cwd: "/w", state: "live")
-        check(RegistryEntry.liveUUID([fresh], id: 1, pid: 100) == u2, "one match")
-        check(RegistryEntry.liveUUID([stale, fresh], id: 1, pid: 100) == nil, "two matches: wait for the listed uuid")
-        check(RegistryEntry.liveUUID([RegistryEntry(uuid: u3, id: 1, pid: 100, cwd: "/w", state: "exited"), fresh], id: 1, pid: 100) == u2, "an exited entry does not count")
+        check(RegistryEntry.matchUUID([fresh], id: 1, pid: 100) == u2, "one match")
+        check(RegistryEntry.matchUUID([stale, fresh], id: 1, pid: 100) == nil, "two matches: ask again later")
+        let ended = RegistryEntry(uuid: u3, id: 1, pid: 100, cwd: "/w", state: "exited")
+        check(RegistryEntry.matchUUID([ended, fresh], id: 1, pid: 100) == u2, "a live session ignores an exited entry")
+        check(RegistryEntry.matchUUID([ended, fresh], id: 1, pid: 100, exited: true) == u3, "a session that exited first still learns its uuid")
+    }
+
+    // Everything the operator can set on a session before its uuid is known, under its runtime key.
+    func buffered(_ rt: String, started: UInt64) -> SessionUIState {
+        var s = SessionUIState(); s.migrated = SessionUIState.marker
+        check(s.adoptKey(runtime: rt, uuid: nil, started: started) == rt, "keyed by the runtime key until the uuid arrives")
+        s.names[rt] = "early"; s.openers[rt] = "boss"; s.pins = [rt]; s.order = [u2, rt]; s.selected = rt
+        s.groups = [SplitGroup(id: "g", keys: [u2, rt])]
+        return s
+    }
+
+    test("session ui: state set before the uuid is buffered under the runtime key and flushed onto the uuid (phase-3-plan §2)") {
+        var s = buffered("3:300", started: 42)
+        check(s.adoptKey(runtime: "3:300", uuid: u1, started: 42) == u1, "the uuid is the key once known")
+        check(s.names == [u1: "early"] && s.openers == [u1: "boss"] && s.pins == [u1] && s.order == [u2, u1] && s.selected == u1, "name, opener, pin, order, selection flushed: \(s)")
+        check(s.groups == [SplitGroup(id: "g", keys: [u2, u1])] && s.pending.isEmpty, "split membership flushed, buffer empty")
+    }
+
+    test("session ui: a buffer survives an app quit, and is flushed only onto the same process") {
+        let url = tmp()
+        check(SessionUIFile(url: url).save(buffered("3:300", started: 42)), "written with the runtime key")
+        guard let back = SessionUIFile(url: url).load() else { check(false, "reloaded"); return }
+        check(back.pending == ["3:300": 42] && back.names["3:300"] == "early" && back.groups.count == 1, "runtime key kept on disk: \(back)")
+        var same = back
+        check(same.adoptKey(runtime: "3:300", uuid: u1, started: 42) == u1 && same.names[u1] == "early" && same.pins == [u1], "same leader: flushed")
+        var reused = back
+        _ = reused.adoptKey(runtime: "3:300", uuid: u1, started: 43)
+        check(reused.names.isEmpty && reused.pins.isEmpty && reused.groups.isEmpty && reused.pending.isEmpty, "another process with the same id and pid gets nothing: \(reused)")
+        var unreadable = back
+        _ = unreadable.adoptKey(runtime: "3:300", uuid: u1, started: nil)
+        check(unreadable.names.isEmpty && unreadable.pins.isEmpty && unreadable.pending.isEmpty, "an unreadable start time fails closed: \(unreadable)")
+    }
+
+    test("session ui: re-keying a session already under its uuid changes nothing") {
+        var s = SessionUIState(); s.migrated = SessionUIState.marker
+        s.names[u1] = "kept"; s.pins = [u1]; s.order = [u1]; s.selected = u1
+        let before = s
+        check(s.adoptKey(runtime: "3:300", uuid: u1, started: 42) == u1 && s == before, "every refresh is a no-op once keyed: \(s)")
+    }
+
+    test("session ui: a session closed before its uuid leaves nothing behind; an unknown start time is not persisted") {
+        var s = buffered("3:300", started: 42)
+        s.forget("3:300")
+        check(s.pending.isEmpty && s.names.isEmpty && s.pins.isEmpty && s.selected == nil && s.groups.isEmpty, "close clears the buffer")
+        check(!String(decoding: s.encoded(), as: UTF8.self).contains("3:300"), "nothing on disk")
+        var u = SessionUIState(); u.migrated = SessionUIState.marker
+        _ = u.adoptKey(runtime: "4:400", uuid: nil, started: nil)
+        u.names["4:400"] = "x"
+        check(!String(decoding: u.encoded(), as: UTF8.self).contains("4:400"), "no start time: memory only, never a key another process could inherit")
+        var g = buffered("3:300", started: 42)
+        check(SessionUIMigration.collect(&g, keep: [u2]) == ["3:300"] && g.pending.isEmpty, "GC drops a buffer no live session holds")
+        var live = buffered("3:300", started: 42)
+        check(SessionUIMigration.collect(&live, keep: [u2, "3:300"]).isEmpty, "GC keeps a live session's buffer")
+        check(SessionUIState.processStart(getpid()) != nil && SessionUIState.processStart(0) == nil, "own start time readable")
     }
 }

@@ -13,6 +13,9 @@ public struct SessionUIState: Equatable, Sendable {
     public var openers: [String: String] = [:]
     public var selected: String?
     public var groups: [SplitGroup] = []
+    /// State buffered under a session's runtime key (`id:pid`) until its uuid is known, with the leader's start time (µs),
+    /// so it survives an app quit and is flushed only onto the same process (phase-3-plan §2).
+    public var pending: [String: UInt64] = [:]
 
     public init() {}
 
@@ -28,6 +31,7 @@ public struct SessionUIState: Equatable, Sendable {
         order.removeAll { $0 == uuid }; pins.removeAll { $0 == uuid }
         if selected == uuid { selected = nil }
         groups = SplitLogic.removeFromGroups(groups, uuid)
+        pending[uuid] = nil
         return self != before
     }
 
@@ -40,22 +44,57 @@ public struct SessionUIState: Equatable, Sendable {
         pins = Self.unique(pins.map { $0 == old ? new : $0 })
         if selected == old { selected = new }
         groups = groups.map { SplitGroup(id: $0.id, keys: Self.unique($0.keys.map { $0 == old ? new : $0 })) }.filter { $0.keys.count > 1 }
+        pending[old] = nil
+    }
+
+    /// The key a session's state lives under: its runtime key until `uuid` is known (buffered, persisted while the leader's
+    /// start time is known), then the uuid, onto which the buffer is flushed. `started` nil = not readable (exited, other uid).
+    public mutating func adoptKey(runtime: String, uuid: String?, started: UInt64?) -> String {
+        // A reused id and pid, or a start time that cannot be read: not provably the buffering process, so drop (fail closed).
+        if let t = pending[runtime], started != t { forget(runtime) }
+        guard let uuid else {
+            if let started, pending[runtime] == nil { pending[runtime] = started }
+            return runtime
+        }
+        rekey(runtime, to: uuid)
+        return uuid
+    }
+
+    /// A key that may be written: a uuid, or a buffered runtime key.
+    public func persistable(_ k: String) -> Bool { Self.durable(k) || pending[k] != nil }
+
+    static func isRuntimeKey(_ k: String) -> Bool {
+        let parts = k.split(separator: ":", omittingEmptySubsequences: false)
+        return parts.count == 2 && UInt64(parts[0]) != nil && Int32(parts[1]).map { $0 > 0 } == true
+    }
+
+    /// Start time of `pid` in µs since the epoch (the daemon's `pid_start_time`); nil when unreadable or a zombie.
+    public static func processStart(_ pid: Int32) -> UInt64? {
+        guard pid > 0 else { return nil }
+        var i = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &i, size) == size, i.pbi_status != UInt32(SZOMB) else { return nil }
+        return i.pbi_start_tvsec &* 1_000_000 &+ i.pbi_start_tvusec
     }
 
     static func unique(_ a: [String]) -> [String] { var seen = Set<String>(); return a.filter { seen.insert($0).inserted } }
-    // A ptyd id restarts at 1, so an `id:pid` key never names the same session in another run: it is never written.
+    // A ptyd id restarts at 1, so an `id:pid` key alone never names the same session in another run (see `pending`).
     static func durable(_ k: String) -> Bool { !k.isEmpty && !k.contains(":") }
 
     /// Deterministic bytes (sorted keys), so an unchanged state never rewrites the file.
     public func encoded() -> Data {
         var d: [String: Any] = ["schema": Self.schema]
         if let migrated { d["migrated"] = migrated }
-        d["names"] = names.filter { Self.durable($0.key) }
-        d["order"] = order.filter(Self.durable)
-        d["pins"] = pins.filter(Self.durable)
-        d["openers"] = openers.filter { Self.durable($0.key) }
-        if let s = selected, Self.durable(s) { d["selected"] = s }
-        d["groups"] = SplitLogic.encode(groups.map { SplitGroup(id: $0.id, keys: $0.keys.filter(Self.durable)) }.filter { $0.keys.count > 1 })
+        let used = uuids
+        let buffered = pending.filter { used.contains($0.key) }
+        let keep: (String) -> Bool = { Self.durable($0) || buffered[$0] != nil }
+        d["names"] = names.filter { keep($0.key) }
+        d["order"] = order.filter(keep)
+        d["pins"] = pins.filter(keep)
+        d["openers"] = openers.filter { keep($0.key) }
+        if let s = selected, keep(s) { d["selected"] = s }
+        d["groups"] = SplitLogic.encode(groups.map { SplitGroup(id: $0.id, keys: $0.keys.filter(keep)) }.filter { $0.keys.count > 1 })
+        if !buffered.isEmpty { d["pending"] = buffered.mapValues { NSNumber(value: $0) } }
         return (try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys, .prettyPrinted])) ?? Data()
     }
 
@@ -65,15 +104,17 @@ public struct SessionUIState: Equatable, Sendable {
         guard let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let schema = (d["schema"] as? NSNumber)?.intValue else { return .corrupt }
         if schema > Self.schema { return .newer(schema) }
         guard schema == Self.schema else { return .corrupt }
-        // Only uuids name a session here: any other key was not written by the app and is dropped.
+        // Only uuids and buffered runtime keys name a session here: any other key was not written by the app and is dropped.
         var s = SessionUIState()
         s.migrated = d["migrated"] as? String
-        s.names = ((d["names"] as? [String: String]) ?? [:]).filter { isUUID($0.key) }
-        s.order = ((d["order"] as? [String]) ?? []).filter(isUUID)
-        s.pins = ((d["pins"] as? [String]) ?? []).filter(isUUID)
-        s.openers = ((d["openers"] as? [String: String]) ?? [:]).filter { isUUID($0.key) }
-        s.selected = (d["selected"] as? String).flatMap { isUUID($0) ? $0 : nil }
-        s.groups = (SplitLogic.decode(d["groups"]) ?? []).map { SplitGroup(id: $0.id, keys: $0.keys.filter(isUUID)) }.filter { $0.keys.count > 1 }
+        for (k, v) in (d["pending"] as? [String: NSNumber]) ?? [:] where isRuntimeKey(k) { s.pending[k] = v.uint64Value }
+        let ok: (String) -> Bool = { [pending = s.pending] in isUUID($0) || pending[$0] != nil }
+        s.names = ((d["names"] as? [String: String]) ?? [:]).filter { ok($0.key) }
+        s.order = ((d["order"] as? [String]) ?? []).filter(ok)
+        s.pins = ((d["pins"] as? [String]) ?? []).filter(ok)
+        s.openers = ((d["openers"] as? [String: String]) ?? [:]).filter { ok($0.key) }
+        s.selected = (d["selected"] as? String).flatMap { ok($0) ? $0 : nil }
+        s.groups = (SplitLogic.decode(d["groups"]) ?? []).map { SplitGroup(id: $0.id, keys: $0.keys.filter(ok)) }.filter { $0.keys.count > 1 }
         return .ok(s)
     }
 
@@ -231,7 +272,8 @@ public enum SessionUIMigration {
     /// GC (P3.4): every uuid of the UI state that `keep` does not name goes. Returns what was removed.
     @discardableResult
     public static func collect(_ s: inout SessionUIState, keep: Set<String>) -> [String] {
-        let gone = s.uuids.subtracting(keep).filter(SessionUIState.durable).sorted()
+        let now = s
+        let gone = now.uuids.union(now.pending.keys).subtracting(keep).filter { now.persistable($0) }.sorted()
         for u in gone { s.forget(u) }
         return gone
     }
