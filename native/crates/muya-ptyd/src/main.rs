@@ -23,6 +23,11 @@ fn exec_with_ctty(args: &[String]) -> ! {
     std::process::exit(if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 });
 }
 
+/// Present exactly in the builds that read "no Team ID" as unsigned, so scripts/check-no-test-hooks.sh refuses to ship one.
+#[cfg(any(debug_assertions, feature = "test-hooks"))]
+#[used]
+static UNSIGNED_HANDOFF_MARKER: [u8; 26] = *b"MUYA_TEST_UNSIGNED_HANDOFF";
+
 fn handoff_probe() -> ! {
     println!("{}", muya_ptyd::handoff::probe_line());
     std::process::exit(0);
@@ -62,10 +67,17 @@ fn resume_handoff(fd: Option<&String>) -> (std::sync::Arc<muya_ptyd::Daemon>, Un
         fail(4, format!("blob written by pid {}, this is pid {}", blob.writer_pid, std::process::id()));
     }
     let own = muya_peer::own_cdhash();
-    match blob.cdhash {
-        Some(expected) if own != Some(expected) => fail(5, "this image's cdhash is not the one the old image validated".into()),
-        None if muya_peer::own_team().is_some() => fail(5, "the blob pins no cdhash".into()),
-        _ => {}
+    if blob.cdhash.is_some_and(|expected| own != Some(expected)) {
+        fail(5, "this image's cdhash is not the one the old image validated".into());
+    }
+    // D11: a missing Team ID may mean a signing-API error, so only a build that never ships resumes an unpinned blob.
+    #[cfg(not(any(debug_assertions, feature = "test-hooks")))]
+    if blob.cdhash.is_none() || muya_peer::own_team().is_none() {
+        fail(5, "a release image resumes only a pinned blob, with its own Team ID readable".into());
+    }
+    #[cfg(any(debug_assertions, feature = "test-hooks"))]
+    if blob.cdhash.is_none() && muya_peer::own_team().is_some() {
+        fail(5, "the blob pins no cdhash".into());
     }
     unsafe { libc::close(fd) };
     #[cfg(feature = "test-hooks")]

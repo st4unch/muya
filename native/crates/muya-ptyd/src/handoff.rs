@@ -272,40 +272,62 @@ pub fn decode(bytes: &[u8], mapped: usize) -> Result<Blob, String> {
 
 /// macOS shm allows one `ftruncate` and no read/write, hence sized once and written through mmap.
 pub struct ShmBlob {
+    /// Read-only: the verify child and the new image can read the blob but never rewrite what was verified.
     fd: OwnedFd,
     /// Kept so the AC14 test can prove the name is already gone.
     pub name: String,
 }
 
+/// "/muya-ho-" plus 22 hex digits is PSHMNAMLEN (31): 88 bits that an observer cannot predict.
+const SHM_NAME_RANDOM_BYTES: usize = 11;
+
 impl ShmBlob {
     pub fn create(bytes: &[u8]) -> io::Result<Self> {
-        let mut rnd = [0u8; 4];
+        let mut rnd = [0u8; SHM_NAME_RANDOM_BYTES];
         if unsafe { libc::getentropy(rnd.as_mut_ptr().cast(), rnd.len()) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // At most 31 characters (PSHMNAMLEN).
-        let name = format!("/muya-ho-{}-{}", std::process::id(), muya_proto::hex(&rnd));
+        let name = format!("/muya-ho-{}", muya_proto::hex(&rnd));
         let cname = CString::new(name.clone()).unwrap();
-        let fd = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600 as libc::c_uint) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        unsafe { libc::shm_unlink(cname.as_ptr()) };
-        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-        if unsafe { libc::ftruncate(fd.as_raw_fd(), bytes.len().max(1) as libc::off_t) } != 0 {
+        let open = |flags: libc::c_int| {
+            let fd = unsafe { libc::shm_open(cname.as_ptr(), flags, 0o600 as libc::c_uint) };
+            if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(unsafe { OwnedFd::from_raw_fd(fd) }) }
+        };
+        let rw = open(libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)?;
+        let ro = open(libc::O_RDONLY);
+        // Unlinked before anything else can fail: a name left behind would let any process of the user open the blob.
+        let unlinked = unlink_shm(&cname);
+        let ro = ro?;
+        unlinked?;
+        set_cloexec(rw.as_raw_fd())?;
+        set_cloexec(ro.as_raw_fd())?;
+        if unsafe { libc::ftruncate(rw.as_raw_fd(), bytes.len().max(1) as libc::off_t) } != 0 {
             return Err(io::Error::last_os_error());
         }
         if !bytes.is_empty() {
-            let map = Mapping::new(fd.as_raw_fd(), bytes.len(), true)?;
+            let map = Mapping::new(rw.as_raw_fd(), bytes.len(), true)?;
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), map.ptr.cast::<u8>(), bytes.len()) };
         }
-        Ok(Self { fd, name })
+        Ok(Self { fd: ro, name })
     }
 
     pub fn fd(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
+}
+
+fn unlink_shm(name: &CStr) -> io::Result<()> {
+    if unsafe { libc::shm_unlink(name.as_ptr()) } != 0 {
+        return Err(io::Error::other(format!("shm_unlink: {}", io::Error::last_os_error())));
+    }
+    Ok(())
+}
+
+fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(io::Error::other(format!("FD_CLOEXEC on fd {fd}: {}", io::Error::last_os_error())));
+    }
+    Ok(())
 }
 
 struct Mapping {
@@ -356,8 +378,42 @@ unsafe extern "C" {
     static environ: *const *mut libc::c_char;
 }
 
+#[derive(Debug)]
+pub enum ChildError {
+    Spawn(io::Error),
+    /// The kernel loaded an image other than the pinned one; it was killed before its first instruction.
+    Image(String),
+}
+
+impl std::fmt::Display for ChildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Spawn(e) => write!(f, "spawn: {e}"),
+            Self::Image(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<io::Error> for ChildError {
+    fn from(e: io::Error) -> Self {
+        Self::Spawn(e)
+    }
+}
+
+/// D15: a child's own report of its cdhash proves nothing, so the kernel's is read while the child is still suspended.
+fn admit(pid: libc::pid_t, pin: Option<&[u8; 20]>) -> Result<(), String> {
+    let Some(pin) = pin else { return Ok(()) };
+    let k = muya_peer::child_identity(pid);
+    match k.cdhash {
+        Some(h) if k.valid && &h == pin => Ok(()),
+        Some(h) => Err(format!("the kernel loaded cdhash {} (valid: {}), not the pinned {}", muya_proto::hex(&h), k.valid, muya_proto::hex(pin))),
+        None => Err("the kernel reports no cdhash for the child".into()),
+    }
+}
+
 /// posix_spawn, not fork: this process is multi-threaded and a forked child could inherit another thread's locks.
-pub fn run_child(exe: &str, args: &[&str], pass_fd: Option<RawFd>, timeout: Duration) -> io::Result<ChildRun> {
+/// With `pin`, the child runs only if the image the kernel loaded has that cdhash.
+pub fn run_child(exe: &str, args: &[&str], pass_fd: Option<RawFd>, timeout: Duration, pin: Option<&[u8; 20]>) -> Result<ChildRun, ChildError> {
     let cstr = |s: &str| CString::new(s).map_err(|_| io::Error::other("NUL in argument"));
     let exe_c = cstr(exe)?;
     let mut argv_c = vec![exe_c.clone()];
@@ -368,7 +424,7 @@ pub fn run_child(exe: &str, args: &[&str], pass_fd: Option<RawFd>, timeout: Dura
     argv.push(std::ptr::null_mut());
     let mut p = [0; 2];
     if unsafe { libc::pipe(p.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::last_os_error().into());
     }
     let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) };
     // dup2 onto the same number keeps FD_CLOEXEC, and CLOEXEC_DEFAULT would then close it: pass a copy above 3.
@@ -376,7 +432,7 @@ pub fn run_child(exe: &str, args: &[&str], pass_fd: Option<RawFd>, timeout: Dura
         Some(fd) => {
             let c = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 4) };
             if c < 0 {
-                return Err(io::Error::last_os_error());
+                return Err(io::Error::last_os_error().into());
             }
             Some(unsafe { OwnedFd::from_raw_fd(c) })
         }
@@ -391,7 +447,7 @@ pub fn run_child(exe: &str, args: &[&str], pass_fd: Option<RawFd>, timeout: Dura
         let mut acts: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
         libc::posix_spawnattr_init(&mut attr);
         libc::posix_spawn_file_actions_init(&mut acts);
-        let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT | libc::POSIX_SPAWN_SETSIGDEF | libc::POSIX_SPAWN_SETSIGMASK;
+        let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT | libc::POSIX_SPAWN_SETSIGDEF | libc::POSIX_SPAWN_SETSIGMASK | libc::POSIX_SPAWN_START_SUSPENDED;
         libc::posix_spawnattr_setflags(&mut attr, flags as libc::c_short);
         let mut all: libc::sigset_t = std::mem::zeroed();
         libc::sigfillset(&mut all);
@@ -413,8 +469,15 @@ pub fn run_child(exe: &str, args: &[&str], pass_fd: Option<RawFd>, timeout: Dura
     drop(wr);
     drop(pass);
     if rc != 0 {
-        return Err(io::Error::from_raw_os_error(rc));
+        return Err(io::Error::from_raw_os_error(rc).into());
     }
+    if let Err(why) = admit(pid, pin) {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let mut st = 0;
+        while unsafe { libc::waitpid(pid, &mut st, 0) } < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
+        return Err(ChildError::Image(why));
+    }
+    unsafe { libc::kill(pid, libc::SIGCONT) };
     let deadline = Instant::now() + timeout;
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
@@ -458,6 +521,40 @@ pub fn run_child(exe: &str, args: &[&str], pass_fd: Option<RawFd>, timeout: Dura
         std::thread::sleep(Duration::from_millis(5));
     };
     Ok(ChildRun { output: String::from_utf8_lossy(&out).into_owned(), status })
+}
+
+/// The handoff target as validated. Probe, verify and exec can only name it by path, so each first checks that the
+/// path still leads to this file; the held descriptor keeps its inode number from being reused meanwhile.
+pub struct Target {
+    path: CString,
+    _held: OwnedFd,
+    dev: libc::dev_t,
+    ino: libc::ino_t,
+}
+
+impl Target {
+    pub fn open(path: &str) -> io::Result<Self> {
+        let path = CString::new(path).map_err(|_| io::Error::other("NUL in path"))?;
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let held = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(held.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(io::Error::other("not a regular file"));
+        }
+        Ok(Self { path, _held: held, dev: st.st_dev, ino: st.st_ino })
+    }
+
+    pub fn unchanged(&self) -> bool {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::stat(self.path.as_ptr(), &mut st) };
+        rc == 0 && st.st_dev == self.dev && st.st_ino == self.ino
+    }
 }
 
 pub fn parse_probe(output: &str) -> Option<(u16, u16)> {
@@ -607,6 +704,17 @@ mod tests {
                 },
             ],
         }
+    }
+
+    /// M4: `ShmBlob::create` fails when the name cannot be removed or the descriptor cannot be kept from children.
+    #[test]
+    fn shm_unlink_and_cloexec_failures_are_errors() {
+        let gone = CString::new("/muya-ho-never-created-name").unwrap();
+        assert!(unlink_shm(&gone).is_err());
+        assert!(set_cloexec(-1).is_err());
+        let p = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        assert!(set_cloexec(p).is_ok());
+        unsafe { libc::close(p) };
     }
 
     #[test]

@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 
 use muya_proto::{Control, Decoder, Frame, Role};
+use muya_ptyd::handoff::{self, Blob};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -246,3 +248,86 @@ pub fn assert_typeable(c: &mut Conn, id: u64, token: &str) {
     c.type_in(id, &format!("{token}\n"));
     assert!(c.wait_output(id, &format!("{token}\r\n{token}"), Duration::from_secs(5)), "session {id} did not echo {token}");
 }
+
+// ---- Resume and impostor harness (shared by handoff.rs and handoff_release.rs) ----
+
+/// Starts `bin --resume-handoff 3` with the blob on fd 3, `listener` on fd 4 and `master` on fd 5. The blob is written
+/// after the process exists (its pid is the writer pid the new image checks), then the wrapper shell is released.
+pub fn resume_with(bin: &Path, listener: &UnixListener, master: RawFd, make: impl Fn(i32) -> Blob) -> (std::process::Child, OwnedFd) {
+    use std::os::unix::process::CommandExt;
+    let len = handoff::encode(&make(1), 1).len();
+    let shm = writable_shm(len);
+    let (shm_fd, l_fd) = (shm.as_raw_fd(), listener.as_raw_fd());
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args(["-c", "read go; exec \"$0\" --resume-handoff 3"]).arg(bin).stdin(std::process::Stdio::piped());
+    unsafe {
+        cmd.pre_exec(move || {
+            // Park every source above the targets first, so no dup2 overwrites a later source.
+            let mut tmp = [0; 3];
+            for (i, from) in [shm_fd, l_fd, master].into_iter().enumerate() {
+                tmp[i] = libc::fcntl(from, libc::F_DUPFD_CLOEXEC, 10);
+                if tmp[i] < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            for (from, to) in tmp.into_iter().zip(3..) {
+                if libc::dup2(from, to) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    let bytes = handoff::encode(&make(child.id() as i32), 1);
+    assert_eq!(bytes.len(), len);
+    let map = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, shm.as_raw_fd(), 0) };
+    assert_ne!(map, libc::MAP_FAILED);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), map.cast::<u8>(), len);
+        libc::munmap(map, len);
+    }
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    (child, shm)
+}
+
+/// `ShmBlob` hands out a read-only descriptor; this harness writes the blob only once the child's pid is known.
+pub fn writable_shm(len: usize) -> OwnedFd {
+    let mut rnd = [0u8; 8];
+    assert_eq!(unsafe { libc::getentropy(rnd.as_mut_ptr().cast(), rnd.len()) }, 0);
+    let name = std::ffi::CString::new(format!("/mph-{}", muya_proto::hex(&rnd))).unwrap();
+    let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600 as libc::c_uint) };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    assert_eq!(unsafe { libc::shm_unlink(name.as_ptr()) }, 0);
+    assert_eq!(unsafe { libc::ftruncate(fd, len as libc::off_t) }, 0);
+    unsafe { OwnedFd::from_raw_fd(fd) }
+}
+
+pub struct KillOnDrop(pub std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub fn wait_exit(child: &mut std::process::Child, within: Duration) -> Option<i32> {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if let Some(st) = child.try_wait().unwrap() {
+            return st.code();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+/// A stand-in for a swapped-in binary: it leaves `marker` as its first act, so its absence proves it never ran, and
+/// answers probe and verify as a real ptyd would, the verify line forging the pinned cdhash.
+pub fn impostor(dir: &Path, name: &str, marker: &Path, forged: &str) -> std::path::PathBuf {
+    let verified = format!("{} schema=1 sessions=1 cdhash={forged}", handoff::VERIFY_PREFIX);
+    script(dir, name, &format!("touch '{}'\ncase \"$1\" in --handoff-probe) echo '{}';; --handoff-verify) echo '{verified}';; esac", marker.display(), handoff::probe_line()))
+}
+

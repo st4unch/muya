@@ -7,7 +7,7 @@ use common::*;
 use muya_proto::{Control, HandoffRefusal};
 use muya_ptyd::handoff::{self, Blob, BlobSession, ShmBlob};
 use muya_ptyd::tracker::ModeTracker;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -60,7 +60,8 @@ fn sample_blob(writer_pid: i32) -> Blob {
 
 fn verify_child(bytes: &[u8]) -> handoff::ChildRun {
     let shm = ShmBlob::create(bytes).unwrap();
-    handoff::run_child(BIN, &["--handoff-verify", "3"], Some(shm.fd()), handoff::VERIFY_TIMEOUT).unwrap()
+    let pin = muya_peer::static_cdhash(Path::new(BIN), muya_peer::PTYD_ID, None).unwrap();
+    handoff::run_child(BIN, &["--handoff-verify", "3"], Some(shm.fd()), handoff::VERIFY_TIMEOUT, Some(&pin)).unwrap()
 }
 
 /// AC8 (a): schema 1 round trip, in process and through the real `--handoff-verify` child.
@@ -116,6 +117,34 @@ fn handoff_object_is_unlinked_at_once() {
     assert_eq!(fd, -1, "{} is still reachable by name", shm.name);
     assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENOENT));
     assert!(shm.name.len() <= 31);
+}
+
+/// M4: the name is 88 random bits and nothing a local process can predict (no pid), within PSHMNAMLEN.
+#[test]
+fn handoff_object_name_is_88_random_bits() {
+    let names: Vec<String> = (0..4).map(|_| ShmBlob::create(b"x").unwrap().name.clone()).collect();
+    for n in &names {
+        let rnd = n.strip_prefix("/muya-ho-").unwrap_or_else(|| panic!("{n}"));
+        assert_eq!(rnd.len(), 22, "{n}");
+        assert!(rnd.bytes().all(|b| b.is_ascii_hexdigit()), "{n}");
+        assert!(!n.contains(&std::process::id().to_string()), "{n} carries the pid");
+        assert_eq!(n.len(), 31, "{n}");
+    }
+    let unique: std::collections::BTreeSet<_> = names.iter().collect();
+    assert_eq!(unique.len(), names.len());
+}
+
+/// M1: the descriptor the verify child and the new image get cannot rewrite the blob that was verified.
+#[test]
+fn handoff_blob_descriptor_is_read_only() {
+    let shm = ShmBlob::create(b"terminal output").unwrap();
+    assert_eq!(unsafe { libc::fcntl(shm.fd(), libc::F_GETFL) } & libc::O_ACCMODE, libc::O_RDONLY);
+    let map = unsafe { libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, shm.fd(), 0) };
+    assert_eq!(map, libc::MAP_FAILED, "a writable shared mapping of the blob was granted");
+    let map = unsafe { libc::mmap(std::ptr::null_mut(), 15, libc::PROT_READ, libc::MAP_SHARED, shm.fd(), 0) };
+    assert_ne!(map, libc::MAP_FAILED);
+    assert_eq!(unsafe { std::slice::from_raw_parts(map.cast::<u8>(), 15) }, b"terminal output");
+    unsafe { libc::munmap(map, 15) };
 }
 
 /// AC52: a checked-in fixture exists and still reads for every schema this build reads; a new schema without a
@@ -256,7 +285,7 @@ fn handoff_refusals_leave_sessions_untouched() {
     ];
     for (exe, cdhash, want) in cases {
         match c.request(Control::Handoff { exe: exe.clone(), cdhash }) {
-            Control::HandoffRefused { reason, .. } => assert_eq!(reason, want, "{exe}"),
+            Control::HandoffRefused { reason, detail } => assert_eq!(reason, want, "{exe}: {detail}"),
             other => panic!("{exe}: {other:?}"),
         }
         assert_eq!(c.list(), before);
@@ -294,67 +323,6 @@ fn handoff_spawn_uuid_is_listed_and_idempotent() {
 }
 
 // ---- Resume (P1.4) ----
-
-/// Starts `bin --resume-handoff 3` with the blob on fd 3, `listener` on fd 4 and `master` on fd 5. The blob is written
-/// after the process exists (its pid is the writer pid the new image checks), then the wrapper shell is released.
-fn resume_with(bin: &Path, listener: &UnixListener, master: RawFd, make: impl Fn(i32) -> Blob) -> (std::process::Child, ShmBlob) {
-    use std::os::unix::process::CommandExt;
-    let len = handoff::encode(&make(1), 1).len();
-    let shm = ShmBlob::create(&vec![0u8; len]).unwrap();
-    let (shm_fd, l_fd) = (shm.fd(), listener.as_raw_fd());
-    let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.args(["-c", "read go; exec \"$0\" --resume-handoff 3"]).arg(bin).stdin(std::process::Stdio::piped());
-    unsafe {
-        cmd.pre_exec(move || {
-            // Park every source above the targets first, so no dup2 overwrites a later source.
-            let mut tmp = [0; 3];
-            for (i, from) in [shm_fd, l_fd, master].into_iter().enumerate() {
-                tmp[i] = libc::fcntl(from, libc::F_DUPFD_CLOEXEC, 10);
-                if tmp[i] < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            for (from, to) in tmp.into_iter().zip(3..) {
-                if libc::dup2(from, to) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn().unwrap();
-    let bytes = handoff::encode(&make(child.id() as i32), 1);
-    assert_eq!(bytes.len(), len);
-    let map = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, shm.fd(), 0) };
-    assert_ne!(map, libc::MAP_FAILED);
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), map.cast::<u8>(), len);
-        libc::munmap(map, len);
-    }
-    use std::io::Write;
-    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
-    (child, shm)
-}
-
-struct KillOnDrop(std::process::Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn wait_exit(child: &mut std::process::Child, within: Duration) -> Option<i32> {
-    let deadline = Instant::now() + within;
-    while Instant::now() < deadline {
-        if let Some(st) = child.try_wait().unwrap() {
-            return st.code();
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    None
-}
 
 /// AC8 (d), (e): a wrong writer pid or cdhash exits without accepting; with both right the image serves, and a child
 /// already reaped elsewhere (ECHILD) is reported exited with status unknown (-1) instead of hanging.
@@ -556,4 +524,62 @@ fn handoff_crash_after_exec_hook_ends_the_new_image() {
     c.spawn("exec cat", None);
     assert!(matches!(c.request(Control::Handoff { exe: new.to_string_lossy().into(), cdhash: None }), Control::HandoffStarting { .. }));
     assert_eq!(wait_exit(&mut ptyd.child, Duration::from_secs(10)), Some(70), "{}", ptyd.log());
+}
+
+// ---- Image identity (security review M1) ----
+
+// These launch only binaries that already ran: macOS serializes every first launch of a new file (~0.3 s), and a
+// queue of them stalls the other tests' probes past their 2 s timeout.
+
+/// M1: the probe and verify children run only when the image the kernel loaded has the pinned cdhash; a child's own
+/// report proves nothing. An impostor at the target path is killed before its first instruction.
+#[test]
+fn handoff_impostor_child_is_killed_before_it_runs() {
+    let dir = tmpdir("imp");
+    let old = std::fs::canonicalize(BIN).unwrap();
+    let pin = muya_proto::hex(&muya_peer::static_cdhash(&old, muya_peer::PTYD_ID, None).unwrap());
+    let marker = dir.join("impostor-ran");
+    let fake = impostor(&dir, "fake-muya-ptyd", &marker, &pin);
+    let ptyd = PtydProc::start(&dir, &old, &[]);
+    let mut c = ptyd.client();
+    let (a, _) = c.spawn("exec cat", None);
+    let before = c.list();
+    match c.request(Control::Handoff { exe: fake.to_string_lossy().into(), cdhash: Some(pin.clone()) }) {
+        Control::HandoffRefused { reason: HandoffRefusal::CdhashMismatch, detail } => assert!(detail.contains("kernel loaded"), "{detail}"),
+        other => panic!("{other:?}\n{}", ptyd.log()),
+    }
+    assert!(!marker.exists(), "the impostor ran");
+    // Not proc_pidpath: the swap test hard-links this same file, so its reported name is ambiguous.
+    assert_eq!(unsafe { libc::kill(ptyd.pid(), 0) }, 0);
+    assert_eq!(c.list(), before);
+    assert_typeable(&mut c, a, "after-impostor");
+}
+
+/// M1: the exec addresses the target by path, so it first checks the path still names the file that was validated.
+/// Here the file is replaced inside the pause between `HandoffStarting` and the exec.
+#[test]
+fn handoff_target_replaced_before_exec_is_not_execd() {
+    let dir = tmpdir("swap");
+    let old = std::fs::canonicalize(BIN).unwrap();
+    let new = dir.join("new-muya-ptyd");
+    std::fs::hard_link(&old, &new).unwrap();
+    let marker = dir.join("impostor-ran");
+    let fake = impostor(&dir, "fake", &marker, "none");
+    let ptyd = PtydProc::start(&dir, &old, &[("MUYA_TEST_HANDOFF_PAUSE_MS", "1500")]);
+    let mut c = ptyd.client();
+    let (a, _) = c.spawn("exec cat", Some(uuid(4)));
+    let before = c.list();
+    match c.request(Control::Handoff { exe: new.to_string_lossy().into(), cdhash: None }) {
+        Control::HandoffStarting { sessions: 1, .. } => {}
+        other => panic!("{other:?}\n{}", ptyd.log()),
+    }
+    std::fs::rename(&fake, &new).unwrap();
+    match c.try_control(Duration::from_secs(10)) {
+        Some(Control::HandoffRefused { reason: HandoffRefusal::ExecFailed, detail }) => assert!(detail.contains("replaced"), "{detail}"),
+        other => panic!("{other:?}\n{}", ptyd.log()),
+    }
+    assert!(!marker.exists(), "the replaced target was exec'd");
+    assert_eq!(unsafe { libc::kill(ptyd.pid(), 0) }, 0);
+    assert_eq!(c.list(), before);
+    assert_typeable(&mut c, a, "after-swap");
 }

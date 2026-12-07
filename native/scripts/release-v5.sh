@@ -47,6 +47,8 @@ if [ -x "$REPO/scripts/check-version.sh" ]; then (cd "$REPO" && bash scripts/che
 say "Muya $VERSION (release flavour, id com.staunch.muya)"
 MUYA_PRODUCT_VERSION=$VERSION MUYA_FLAVOR=release bash "$HERE/bundle.sh"
 APP=$NATIVE/target-release/bundle/release/Muya.app
+# Before signing: a signed and notarized test build would be indistinguishable from a release (D11, AC58).
+bash "$HERE/check-no-test-hooks.sh" "$APP" || die "the bundle carries test hooks"
 bash "$HERE/sign.sh" "$APP"
 bash "$HERE/notarize.sh" "$APP" "$OUT/Muya-$VERSION-$ARCH.zip"
 
@@ -90,6 +92,7 @@ if [ -z "${MUYA_SKIP_BRIDGE:-}" ]; then
   say "bridge build $BRIDGE (Muya Native.app, id com.staunch.muya.native) for the native-beta pointer"
   MUYA_PRODUCT_VERSION=$BRIDGE MUYA_FLAVOR=bridge bash "$HERE/bundle.sh"
   BAPP="$NATIVE/target-release/bundle/bridge/Muya Native.app"
+  bash "$HERE/check-no-test-hooks.sh" "$BAPP" || die "the bridge bundle carries test hooks"
   bash "$HERE/sign.sh" "$BAPP"
   bash "$HERE/notarize.sh" "$BAPP" "$OUT/Muya-Native-$BRIDGE.zip"
 fi

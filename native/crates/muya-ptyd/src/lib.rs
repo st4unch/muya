@@ -703,16 +703,21 @@ impl Daemon {
         #[cfg(feature = "test-hooks")]
         std::thread::sleep(pause);
         eprintln!("muya-ptyd: handing off {} sessions to {exe} (schema {})", prepared.sessions, prepared.schema);
-        let rc = match std::ffi::CString::new(exec_path.as_str()) {
-            Ok(exe_c) => {
-                let argv = [exe_c.clone(), c"--resume-handoff".to_owned(), std::ffi::CString::new(prepared.shm.fd().to_string()).unwrap()];
-                handoff::exec_in_place(&exe_c, &argv, &prepared.inherit)
-            }
-            Err(_) => libc::EINVAL,
+        let failure = if !prepared.target.unchanged() {
+            format!("{exe} was replaced after it was validated; not exec'd")
+        } else {
+            let rc = match std::ffi::CString::new(exec_path.as_str()) {
+                Ok(exe_c) => {
+                    let argv = [exe_c.clone(), c"--resume-handoff".to_owned(), std::ffi::CString::new(prepared.shm.fd().to_string()).unwrap()];
+                    handoff::exec_in_place(&exe_c, &argv, &prepared.inherit)
+                }
+                Err(_) => libc::EINVAL,
+            };
+            format!("exec {exec_path}: {}", io::Error::from_raw_os_error(rc))
         };
         drop(prepared);
         self.handing_off.store(false, Ordering::SeqCst);
-        refuse(HandoffRefusal::ExecFailed, format!("exec {exec_path}: {}", io::Error::from_raw_os_error(rc)));
+        refuse(HandoffRefusal::ExecFailed, failure);
     }
 
     /// Everything that can still be undone happens here, so any refusal leaves every session untouched.
@@ -723,6 +728,11 @@ impl Daemon {
         let path = std::path::Path::new(exe);
         if !path.is_absolute() {
             return Err((NotSigned, "the target is not an absolute path".into()));
+        }
+        // D11: own_team() is also None on any signing-API error, so only a build that never ships may read None as unsigned.
+        #[cfg(not(any(debug_assertions, feature = "test-hooks")))]
+        if team.is_none() {
+            return Err((NotSigned, "no Team ID could be read from this build's signature, so no target can be checked".into()));
         }
         let pinned = match cdhash {
             Some(h) => Some(muya_proto::unhex(h).and_then(|v| <[u8; 20]>::try_from(v).ok()).ok_or((CdhashMismatch, "malformed cdhash".to_owned()))?),
@@ -736,10 +746,22 @@ impl Daemon {
                 Some(h)
             }
             (Err(e), Some(_)) => return Err((NotSigned, e)),
-            // A build without a Team ID skips the signature check, as peer verification does.
+            #[cfg(any(debug_assertions, feature = "test-hooks"))]
             (Err(_), None) => pinned,
+            #[cfg(not(any(debug_assertions, feature = "test-hooks")))]
+            (Err(e), None) => return Err((NotSigned, e)),
         };
-        let probe = handoff::run_child(exe, &["--handoff-probe"], None, handoff::PROBE_TIMEOUT).map_err(|e| (ProbeFailed, format!("spawn: {e}")))?;
+        let target = handoff::Target::open(exe).map_err(|e| (ProbeFailed, format!("open: {e}")))?;
+        let unchanged = |step: &str| match target.unchanged() {
+            true => Ok(()),
+            false => Err((CdhashMismatch, format!("the target file was replaced before the {step}"))),
+        };
+        let child_error = |reason: HandoffRefusal| move |e: handoff::ChildError| match e {
+            handoff::ChildError::Image(why) => (CdhashMismatch, why),
+            e => (reason, e.to_string()),
+        };
+        unchanged("probe")?;
+        let probe = handoff::run_child(exe, &["--handoff-probe"], None, handoff::PROBE_TIMEOUT, expected.as_ref()).map_err(child_error(ProbeFailed))?;
         let range = match probe.status {
             Some(0) => handoff::parse_probe(&probe.output).ok_or((ProbeFailed, format!("unreadable answer {:?}", probe.output.lines().next())))?,
             Some(s) => return Err((ProbeFailed, format!("exit status {s}"))),
@@ -765,22 +787,21 @@ impl Daemon {
         let bytes = handoff::encode(&blob, header_schema);
         let shm = handoff::ShmBlob::create(&bytes).map_err(|e| (Busy, format!("shared memory: {e}")))?;
         drop(bytes);
-        let verify = handoff::run_child(exe, &["--handoff-verify", "3"], Some(shm.fd()), handoff::VERIFY_TIMEOUT).map_err(|e| (VerifyFailed, format!("spawn: {e}")))?;
+        unchanged("verify")?;
+        let verify = handoff::run_child(exe, &["--handoff-verify", "3"], Some(shm.fd()), handoff::VERIFY_TIMEOUT, expected.as_ref()).map_err(child_error(VerifyFailed))?;
         match verify.status {
             Some(0) => {}
             Some(s) => return Err((VerifyFailed, format!("exit status {s}: {}", verify.output.trim()))),
             None => return Err((VerifyFailed, format!("no answer within {:?}", handoff::VERIFY_TIMEOUT))),
         }
-        let (v_schema, v_sessions, v_cdhash) = handoff::parse_verify(&verify.output).ok_or((VerifyFailed, format!("unreadable answer {:?}", verify.output.trim())))?;
+        // The cdhash the child prints is its own claim; run_child already checked the kernel's.
+        let (v_schema, v_sessions, _) = handoff::parse_verify(&verify.output).ok_or((VerifyFailed, format!("unreadable answer {:?}", verify.output.trim())))?;
         if v_schema != schema || v_sessions != blob.sessions.len() {
             return Err((VerifyFailed, format!("verify read schema {v_schema} / {v_sessions} sessions")));
         }
-        if expected.is_some() && v_cdhash != expected {
-            return Err((CdhashMismatch, "the verifying binary runs with another cdhash".into()));
-        }
         let mut inherit = vec![0, 1, 2, listener_fd, shm.fd()];
         inherit.extend(blob.sessions.iter().map(|s| s.master_fd));
-        Ok(Prepared { _gate: gate, _parked: parked, shm, inherit, sessions: blob.sessions.len(), schema })
+        Ok(Prepared { _gate: gate, _parked: parked, shm, target, inherit, sessions: blob.sessions.len(), schema })
     }
 
     fn snapshot(&self, schema: u16, cdhash: Option<[u8; 20]>, listener_fd: RawFd, socket_path: &str) -> handoff::Blob {
@@ -872,6 +893,7 @@ struct Prepared<'a> {
     _gate: std::sync::RwLockWriteGuard<'a, ()>,
     _parked: Parked<'a>,
     shm: handoff::ShmBlob,
+    target: handoff::Target,
     inherit: Vec<RawFd>,
     sessions: usize,
     schema: u16,

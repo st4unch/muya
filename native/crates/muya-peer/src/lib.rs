@@ -282,6 +282,15 @@ pub fn own_cdhash() -> Option<Cdhash> {
     (unsafe { csops(libc::getpid(), CS_OPS_CDHASH, hash.as_mut_ptr().cast(), 20) } == 0).then_some(hash)
 }
 
+/// By pid, so only for a child the caller has not reaped: until then its pid cannot name another process.
+pub fn child_identity(pid: libc::pid_t) -> KernelIdentity {
+    let mut flags = 0u32;
+    let valid = unsafe { csops(pid, CS_OPS_STATUS, (&mut flags as *mut u32).cast(), 4) } == 0 && flags & CS_VALID != 0;
+    let mut hash = [0u8; 20];
+    let cdhash = (unsafe { csops(pid, CS_OPS_CDHASH, hash.as_mut_ptr().cast(), 20) } == 0).then_some(hash);
+    KernelIdentity { valid, cdhash, identifier: None }
+}
+
 /// Without a Team ID only the file's own signature is checked: a dev build's linker ad-hoc signature still yields a
 /// cdhash, which keeps the handoff's cdhash pin testable unsigned.
 pub fn static_cdhash(path: &std::path::Path, identifier: &str, team: Option<&str>) -> Result<Cdhash, String> {

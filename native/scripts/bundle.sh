@@ -127,5 +127,7 @@ if [ -z "${MUYA_E2E_ID:-}" ]; then
   [ -z "$lh" ] || { log "the shipping launcher contains test overrides:"; echo "$lh" >&2; exit 1; }
   hooks=$(strings "$APP/Contents/MacOS/muyad" | grep -E "MUYA_SWITCHOVER_E2E" | head -3 || true)
   [ -z "$hooks" ] || { log "the shipping muyad contains e2e overrides:"; echo "$hooks" >&2; exit 1; }
+  # Nor the handoff / park fault switches and debug RPCs (D11, AC58).
+  bash "$HERE/check-no-test-hooks.sh" "$APP" >&2 || { log "the shipping bundle carries test hooks"; exit 1; }
 fi
 log "assembled $APP ($BUNDLE_ID $VERSION)"
