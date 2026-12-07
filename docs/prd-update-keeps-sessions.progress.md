@@ -9,6 +9,8 @@ tier_acknowledged: config
 phases:
   phase-0: {status: done, checkpoint: "98358d39d94ea68a91a146266a75b9badb4cb554", retries: 0, subcase: "exec=ok reregister=isolated relaunch=new"}
   phase-1: {status: done, checkpoint: "98358d39d94ea68a91a146266a75b9badb4cb554", retries: 1, rulings: "D26-D30"}
+  phase-2: {status: done, checkpoint: "87b322e", commits: "72eb300 cd25a57", retries: 0}
+  phase-3: {status: in_progress, checkpoint: "cd25a57", commits: "496ccb3 (daemon half)", wall_clock_started_at: "2026-12-07", retries: 0}
 ---
 
 ## Review log
@@ -25,8 +27,8 @@ phases:
 |---|---|---|---|
 | 0 — signed spike gate | done | AC46 | `native/spikes/hello-bundle` |
 | 1 — live handoff | done (23/23 ACs; AC58 final signed run owed to Phase 4) | AC1-AC14, AC42, AC48, AC38a, AC52, AC53, AC55, AC58, AC62, AC64 | `native/app/verify-update-keeps-sessions.sh` |
-| 2 — durable restore | not started | AC15-AC27, AC43, AC47, AC48b, AC56, AC57, AC60, AC61, AC63 | `native/app/verify-durable-restore.sh` |
-| 3 — identity, migration, GC | not started | AC28-AC35 | `native/app/verify-session-identity.sh` |
+| 2 — durable restore | done (verify-durable-restore.sh 74 PASS / 0 FAIL / 1 SKIP x3 runs at 496ccb3; AC43 Keychain half owed to the Phase 4 signed run; M3 signed caller mapping owed to Phase 4) | AC15-AC27, AC43, AC47, AC48b, AC56, AC57, AC60, AC61, AC63 | `native/app/verify-durable-restore.sh` |
+| 3 — identity, migration, GC | in progress (daemon half 496ccb3) | AC28-AC35 | `native/app/verify-session-identity.sh` |
 | 4 — verification and document sync | not started | AC36-AC41, AC44, AC45, AC49, AC50, AC51, AC58 (final run), AC59, AC59b | `native/scripts/e2e-self-update.sh` (signed) |
 
 ## Changes
