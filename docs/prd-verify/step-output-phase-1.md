@@ -1107,3 +1107,502 @@ D27 caveat: skipping the supervisor lock alone is not visible at app level. `upg
 - `MUYA_TEST_BEGIN_EXIT_DELAY_MS` is set permanently in `muyad-restart`, so the F5 window is deterministic. The old 0.4 s early finish is only reproduced with the delay plus `MUYA_TEST_NO_INSTANCE_GUARD`.
 - D30 needed no change.
 - The operator's pids 53937, 53942 and 54230 were unchanged at the end. All throwaway stacks were removed (the script's own end checks).
+
+## Retry 5 (main re-attach flake)
+
+Status: done, verdict CONDITIONAL (see "Verdict" at the end). Read this section top-down as a log: sections marked
+SUPERSEDED describe intermediate states, and the end of the section is the final state. Hot-fix pass on the intermittent `SCENARIOS=main` failure (detached terminal view after the update:
+empty screen hash, no echo, no resize). Nothing committed.
+
+### Log keeping
+- `app/verify-update-keeps-sessions.sh`: `UKS_KEEP=<dir>` copies each stack's `*.log` / `*.json` into `<dir>/<stack>` in `down()`,
+  before the throwaway dir is removed, so a flaky run can be read afterwards.
+
+### Phase 1 evidence so far
+- Baseline at HEAD (app unchanged, `UKS_KEEP` only): `SCENARIOS=main` x10 gave 1 FAIL (run 4: screen hash e3b0c442..., no echo 1..4,
+  resize `[14 98] -> []`). muyad, ptyd, starts and watcher state logs of the failing run are line-for-line the same as a passing
+  run's, so the daemons and the restart state machine behave the same. The difference is inside the app.
+- With a temporary test-only probe (`ac-interest`: the Store's attach state; marked DIAG-RETRY5, to be removed), the first failing run showed:
+  `connected=true peer=<new muyad> attached=[] visible=[4] recent=[3, 2, 1] active=false`.
+  muyad's own history of session 1 ends in `% MK1`: the typed input reached ptyd and the shell echoed it.
+  So the sessions are not cut off. The app streams no output, because `Store.windowActive` is false and `recomputeInterest`
+  (`app/Sources/App/Model.swift`) detaches every session while the window is judged not visible (AC24).
+  The empty screen hash, "no echo" and "resize not seen" all follow from that one fact.
+
+### Root cause (confirmed, diag run with the window probe) -- SUPERSEDED (see "Trigger corrected" and the sections after it)
+Failing run, app log (new app, started hidden by the update):
+```
+10:49:24.032 DIAG showAfterTakeover windowVisible=true raw=8192
+10:49:24.079 DIAG occlusion visible=true  raw=8194 appActive=false
+10:49:26.329 DIAG connect #3 peer=<new muyad> restarting=true
+10:49:26.550 DIAG occlusion visible=false raw=8192 appActive=true      <- window fully covered
+10:49:55.094 DIAG occlusion visible=true  raw=8194                     <- after the probe raised it
+```
+Probe at the failure: `attached=[] active=false occl=8192 winVisible=false above=[<another app> 0,33 1728x1084]`. Another app's full-screen
+window covered the whole 1120x700 test window. muyad's history: `% MK1` (input delivered).
+After `orderFrontRegardless` (probe `ac-front`), 2 s later: `attached=[1, 2, 3, 4] active=true`, the screen text is back
+including `MK1`, and the resize arrives (`[14 98] -> [17 108]`).
+
+- Execution path: another app's window is ordered above the test window -> `NSWindow.didChangeOcclusionStateNotification`
+  -> `MainController.occlusionChanged` (`app/Sources/App/UI.swift`, "Occlusion, sleep (AC24)") -> `setWindowVisible(false)`
+  -> `Store.setActive(false)` -> `Store.recomputeInterest` (`app/Sources/App/Model.swift`) sends `Detach` for every session
+  -> no output reaches the replicas -> `dbg text` / `ac-sessions` read an empty or stale screen.
+- This is AC24 working as designed. It recovers the moment the window is visible again (shown above). The daemon-side suspects
+  are ruled out: daemon logs are the same in pass and fail, the input reached ptyd, the D28 reconnect finished
+  (`restarting=false` at the end), and the sessions re-attach on their own once visible.
+- The defect is in the verify script. It asserts on the app's replica (screen hash, echo, the SIZE repaint) while the test
+  window is a normal window on the operator's live desktop. When it is shown, the new copy is usually not the active app
+  (`appActive=false` at the show in every logged run). In the failing run, the app read `appActive=true` in the very
+  notification that reported it covered (0.2 s after connect #3), so activation does move around at that moment, and any window
+  the operator or another app raises can cover it. (Correction of an earlier draft line that said it never becomes active.) Whether that happens inside the ~10 s check window depends on the desktop, hence 1/10 to 4/10.
+- Hypothesis (being measured, see "Activation timing" below): `main` is hit most because its new copy is shown at once, while the
+  focus is still settling after the old copy quit; the other scenarios wait 7 s or keep the old app.
+
+### Candidates (refuted) -- SUPERSEDED (see "Final record" at the end)
+| # | Fix | Eliminated because |
+|---|---|---|
+| 1 | The test-hook app pins `Store.windowActive = true` (ignores occlusion) | It switches off the AC24 path the update must keep working. A stuck-visibility regression in the product would pass this script. It masks the effect instead of removing the cause |
+| 2 | Script raises the window (`orderFrontRegardless`) before the replica checks and retries once | The checks run ~10 s (4 sessions, 5 s echo wait each). A raised window can be covered again between the raise and the read. That narrows the race and does not close it. A retry also masks real failures |
+| 3 | Assert on muyad's history instead of the app replica | It no longer proves the update's user-facing promise (the app's screen, echo and resize after the update). A real re-attach bug in the app would pass |
+| 4 | Product: the update-started copy takes activation (yield from the old copy, or `NSRunningApplication.activate`) | It does not fix the reported failure. The operator, or any app, can raise a window a second later (the failing run's cover came 2.5 s after the show). The old copy is killed in the test, so it cannot yield. The activation-order theory is unproven |
+| 5 | Product: keep streaming the selected session while occluded | It breaks AC24 by design (no output work for a hidden window), and nothing about that behaviour is wrong: it recovers when the window is visible again |
+| 6 (survivor) | Test-hook `MUYA_TEST_WINDOW_ON_TOP=1`: the window of a test-hooks app sits at the floating level, so no normal app window can cover it. The script sets it for every app it starts, and checks before the replica checks that the window really is visible (a remaining cover, such as a Space switch or the screen lock, is then named as such instead of three misleading FAILs) | survives: it removes the cause (a foreign window above the test window) and keeps the real occlusion -> detach -> re-attach path in place. It mirrors the existing `MUYA_TEST_*` app hooks that the verify scripts pass through `app_start` |
+
+### Implementation -- SUPERSEDED (see the final sections below)
+- `app/Sources/App/UI.swift` (MainController init, `#if MUYA_TEST_HOOKS` only): `MUYA_TEST_WINDOW_ON_TOP=1` puts the main window
+  at `.floating`. A shipping build does not compile the line. The occlusion -> `setActive` -> detach path is unchanged.
+- `app/verify-update-keeps-sessions.sh`:
+  - `app_start` passes `MUYA_TEST_WINDOW_ON_TOP=${WINDOW_ON_TOP:-1}`. `WINDOW_ON_TOP=0` is the negative-control knob.
+  - New check in every update scenario, before the replica checks: "the test window is visible". A remaining cover (Space
+    switch, screen lock) is named as itself instead of showing up as three misleading FAILs.
+  - New scenario `main-covered` (in the default list after `main`), the deterministic reproduction: as soon as the new copy
+    is shown (`takeover-state` = `regular 1`), a helper (`$TOOLS/cover`, built from a heredoc with `swiftc`) opens an opaque,
+    normal-level, borderless window over the test window plus 150 px. It raises itself every 0.5 s with `orderFrontRegardless`
+    (no focus taken, clicks pass through), as the other app did in the failing run. It is killed in `down()`.
+  - `UKS_KEEP=<dir>` keeps logs (see above).
+
+### Deterministic reproduction (main-covered) -- SUPERSEDED (see the final sections below)
+| Run | Result |
+|---|---|
+| `WINDOW_ON_TOP=0 SCENARIOS=main-covered` | FAIL (3): `the test window is visible: got [false]`, `no echo in session 1..4`, `still typeable: got [no]`, `full-screen program size: [14 98] -> []`, `resize delivered: got []`. This is the reported signature. An earlier variant with a 20 px margin also produced `screen hash unchanged: got [e3b0c44298fc1c14]` |
+| `SCENARIOS=main-covered` (fix on) | PASS, `size [14 98] -> [17 108]` |
+
+### Negative control (hotfix-negative-control.sh, fix file `native/app/Sources/App/UI.swift`; the test command rebuilds the app, then runs `SCENARIOS=main-covered`) -- SUPERSEDED (see the final sections below)
+```
+--- RED (fix reverted), exit=1
+FAIL the test window is visible (a covered one is detached by AC24, so its screen proves nothing): got [false] want [true]
+   no echo in session 1 .. 4
+FAIL still typeable: got [no] want [yes]
+   full-screen program size: [14 98] -> []
+FAIL resize delivered: got [] want [yes]
+RESULT: FAIL (3)
+--- GREEN (fix restored), exit=0
+   full-screen program size: [14 98] -> [17 108]
+RESULT: PASS
+NEGATIVE-CONTROL: PROVEN
+```
+
+### Gate runs -- SUPERSEDED (see "Final record" at the end)
+- `SCENARIOS=main` x20 (first gate, before the failure dumps): 19 of 20. The one FAIL is a different signature:
+  `screen hash unchanged: got [8c49ad76c4d30576] want [c773ec839ab90a64]` (a non-empty hash, not the empty sha). The window was
+  visible and typeable, and the resize arrived. In the same run, `full-screen program size: [] -> [17 108]`: the BEFORE capture
+  from the old app was already incomplete. Across all 55 runs this happened once. The script now prints the before/after
+  screen text on a hash mismatch, and the visibility and text when the before-size is missing, so the next occurrence is readable.
+- `main-covered` gained an AC24 assertion after the update. With the window marked covered (`occlude on`), typed input does
+  not show on the screen ("held"). Uncovered, the screen shows it. Both pass. A stuck-attached or never-re-attached
+  regression fails one of the two.
+
+### Phase 4 (code review, from the diff) -- SUPERSEDED (see the final sections below)
+- Now allowed / now denied: none in the product. `UI.swift`'s only change is inside `#if MUYA_TEST_HOOKS` (`app/build.sh`
+  drops `-D MUYA_TEST_HOOKS` when `MUYA_RELEASE=1`), and it is gated on `MUYA_TEST_WINDOW_ON_TOP == "1"`. Without the env, a
+  test build behaves as before. Other verify scripts do not set it.
+- Other call sites: `window.level` is set nowhere else in `MainController`. `setWindowVisible`, `occlusionChanged` and
+  `recomputeInterest` are untouched. The existing `occlude on|off` debug command (`Debug.swift`) is reused, not duplicated.
+- Edge paths:
+  - If `swiftc` is missing, the cover is not built. The check "a foreign window is on screen" then FAILs (no silent pass).
+  - The cover's command line carries `$W`, so `leftovers` / `down` also find it. `COVER_PID` is reset in `down`.
+- Coincidence check: the first cover had a 0.92 alpha and did NOT occlude (with the fix off, the scenario passed). Only an
+  opaque window occludes, so the helper sets `isOpaque`. A 20 px margin let the resize check escape the cover, so the margin
+  is 150 px. Both were found by running the negative direction, not assumed.
+- Plausible wrong fix: the hook gated on the wrong value, or set after `makeKeyAndOrderFront`. The level is a window
+  property and holds whenever it is set before the checks, so ordering is not load-bearing. A missing hook is exactly what
+  the negative control removed (RED).
+
+### Phase 5 (security) -- SUPERSEDED (see "Final record" at the end)
+| Caller class | Reaches changed code? | Before | After | Intended? |
+|---|---|---|---|---|
+| Shipping app (MUYA_RELEASE=1) | No (compiled out) | normal window | normal window | yes |
+| Test-hooks app, env unset (other verify scripts, dev runs) | Yes, condition false | normal | normal | yes |
+| Test-hooks app, `MUYA_TEST_WINDOW_ON_TOP=1` (this script) | Yes | normal | floating window | yes (the fix) |
+| muyad / ptyd / rpc clients / other tenants | No | - | - | - |
+- Fail-open audit: no permission, scoping, auth or credential code is touched. The hook widens nothing and reads no secret.
+  The cover helper takes no input but its rect and a directory, writes one marker file there, and passes clicks through.
+- Remaining exposure: a floating test window cannot be covered by the operator's windows for the minutes the suite runs.
+  That is a visible but harmless change to the test run on a live desktop.
+- Findings: none Critical/High/Medium.
+
+### Phase 6 (performance)
+No perf-relevant change: the product path is unchanged (one window-level assignment at startup, in test builds only).
+The script adds one `swiftc` build of the helper (~3 s, once per script run, only when `main-covered` runs) and one
+debug round trip per update scenario.
+
+### Second failure signature: a stray byte (`% c`, `% al`), measured, not guessed
+Temporary probes (DIAG, since removed): a count of real `keyDown` events reaching `TerminalView`, a log of every terminal reply
+muyad's actor sends to a program (`to_pty`, test-hooks build), and app activation/occlusion logs.
+- probe run, fix on, `main` x10: 9 PASS, 1 FAIL `screen hash unchanged`, after-screen `... % al`.
+  `DIAG keys=3 appActive=false`, muyad terminal replies: 0 (0 in all 10 runs).
+  App log: `22.809 activated Muya (dev)` (the takeover's `NSApp.activate(ignoringOtherApps:)`, `app/Sources/App/main.swift`)
+  -> `23.305/23.344/23.469 keyDown session=1` -> `24.454 activated Muya` (the operator's own installed Muya took the focus back).
+  So three keystrokes the operator was typing landed in the test copy during the 1.6 s it held the focus. The cause is not
+  a terminal-query reply: muyad sent no reply at all, and the app's `Replica` has no reply path.
+- Not a product defect: an updated copy coming to the front is the designed takeover. In production the app it replaces is
+  the user's own Muya, so there is no second app to take keystrokes from.
+
+### Activation timing (the open hypothesis, measured)
+20 probe runs (10 with the fix on, 10 with `WINDOW_ON_TOP=0`). In every run the new copy is activated at the takeover, and its
+first occlusion report says visible. Every later change is another app's activation (the operator's installed Muya 3x, another app 2x).
+No run shows the product hiding or burying its own new copy. The fix-off batch had no natural cover (10/10 PASS: the desktop
+was quiet), so the only natural cover on record is still the one case above.
+
+### Final gates (DIAG probes stripped, `bash app/build.sh` + `cargo build --features test-hooks` rebuilt from the clean tree) -- SUPERSEDED (see the final sections below)
+- Diff: `native/app/Sources/App/UI.swift` (+4, test hook), `native/app/verify-update-keeps-sessions.sh`, this doc. No muyad,
+  ptyd or other Swift file changed (the temporary probes in `TerminalView.swift`, `DebugAC1921.swift`, `Model.swift` and
+  `crates/muyad/src/lib.rs` are back to HEAD byte for byte).
+- Script extras kept: a bounded 10 s visibility wait before the replica checks; on failure, the windows above it are named
+  (`$TOOLS/above`); on a hash mismatch, the before/after screen text is printed.
+- Negative control on the final script: PROVEN. RED shows all four reported symptoms:
+  `the test window is visible within 10 s: got [false]` (windows above it were listed),
+  `screen hash unchanged: got [e3b0c44298fc1c14]` (after-screen `[ ]`), `no echo in session 1..4`,
+  `full-screen program size: [14 98] -> []`. GREEN: PASS.
+- `SCENARIOS=main` x20 in a row: 19 of 20. The one FAIL is `screen hash unchanged` with the after-screen `... % r de`:
+  operator keystrokes (the second signature, proven above with the keyDown probe), not the detached view.
+- Tally of the detached-view signature (empty hash, no echo 1..4, size `-> []`) after the fix, over every `main` run
+  (20 + 20 + 10 + 20 = 70): 0.
+  - Stray-input signature (non-empty hash change, the window visible and typeable): 4 runs. Proven as keystrokes by the
+    keyDown counter in 1 (the probe run). Matched by screen text (`% c`, `% r de`) in 2 (gate2 run 19, final run 16).
+    Unclassified in 1 (gate1 run 3: no text dump yet, and its anomaly, an empty before-size, began in the old app before the update).
+  - One transient cover above the floating level (gate2 run 6): the window recovered and typing and resize passed. Since
+    then the check waits up to 10 s.
+- Drift check (`jev-prd-check.py drift`): 2 files, the flagged one is this doc (the report the operator asked for).
+- Full `MUYA_OLD_BIN_DIR=<v5.0.12 build> bash app/verify-update-keeps-sessions.sh` (16 scenarios incl. `main-covered`):
+  150 PASS, 1 FAIL. The FAIL is `updater-exit`: `the test window is visible within 10 s: got [false]`, with another app named among
+  the windows above. Every replica check of that scenario (screen hash, typeable, resize) passed right after, which needs live
+  streaming. So the check probably read the raw occlusion bit while the flag that gates streaming was still true. The cause
+  is NOT established: it was first written here as a Space switch, which was a guess. The check was changed to assert on the
+  flag that gates streaming (`visible=` of `visibility`, i.e. `MainController.windowVisible`), and the gates were re-run
+  (see "Gates after the check change").
+- `bash app/verify-stale-service.sh`: failures=0, 63 PASS. `bash app/verify-update-takeover.sh`: RESULT PASS (11 PASS).
+- `bash app/build.sh test`: 420 tests, 0 failures.
+- `cargo test -p muyad -p muya-ptyd --features test-hooks --no-fail-fast`: muyad has no failures this time (33 test binaries ok;
+  the listed baseline ones passed). muya-ptyd `tests/handoff.rs` had 2 FAILED (`handoff_crash_after_exec_hook_ends_the_new_image`,
+  `handoff_refusals_leave_sessions_untouched`: `ProbeFailed: no answer within 2s`).
+  - Pre-existing timing flake: `crates/` is byte-identical to HEAD.
+  - The same target run alone 3 times: ok, FAILED (a different pair: crash_after_exec + exit_during_pause), ok.
+- The operator's pids 53937, 53942 and 54230 were unchanged at the end. No throwaway process or `/tmp/muya-uks.*` dir is left.
+- Disclosure: `main-covered` (now in the default list) puts an opaque grey window of about 1420x1000 on screen for ~20 s, and
+  every app of this script now floats above normal windows while its scenario runs.
+
+
+### Execution path with line numbers (final tree, fix in place) -- SUPERSEDED (see "Final record" at the end)
+Another app's window comes over the test window -> `NSWindow.didChangeOcclusionStateNotification`
+-> `MainController.occlusionChanged` (`app/Sources/App/UI.swift:718`) -> `setWindowVisible(false)` (`UI.swift:723`)
+-> `store.setActive(visible && !sleeping)` (`UI.swift:727`) -> `Store.setActive` (`app/Sources/App/Model.swift:399`)
+-> `recomputeInterest` (`Model.swift:405`) sends `.detach` for every session (`Model.swift:412`). Visible again: `.attach`
+(`Model.swift:410`), and muyad answers with a snapshot. The test reads `store.selected?.replica.visibleText()`
+(`app/Sources/App/Debug.swift:158`) and the digest in `ac-sessions` (`app/Sources/App/DebugAC1921.swift:93`).
+Takeover activation: `NSApp.activate(ignoringOtherApps: true)` (`app/Sources/App/main.swift:66`), and `NSApp.activate()` for a
+normal start (`main.swift:50`). The hook: `UI.swift:375`.
+
+Note on the reproduction: the brief asked for "a test hook delay that forces the race". The race found is not a daemon timing
+race: a delay in muyad or in the app's reconnect cannot produce it. The deterministic reproduction is the cover window of
+`main-covered`, which forces the real trigger (a foreign window over the new copy right after the takeover).
+
+### Phase 4 and 6, re-derived from the final diff -- SUPERSEDED (see "Final record" at the end)
+- `UI.swift`: +4 lines, `#if MUYA_TEST_HOOKS` only, gated on the env. Nothing else in the product changed.
+- Script, each change read in both directions:
+  - `txt_before` now selects `S_IDLE` before the `S_FULL` capture. The old app's selection changes before it quits. The new
+    copy does not inherit a selection (it selects the first live session), and `nopark` / `rollback` compare muyad's history,
+    not the selection. No check depends on the old order.
+  - The streaming precondition now asserts `visible=` (the flag that gates `setActive`), parsed with a line-start anchor
+    (`Debug.swift:412` prints `visible=` first). It waits up to 10 s, which costs one round trip when the window is visible.
+    A never-visible window still FAILs, with the full `visibility` line, its own layer and the windows above it.
+  - The `main-covered` AC24 assertion types `HIDDEN<id>` into `S_IDLE` after the hash and scrollback checks. `main-covered`
+    has no rollback, so no later hash comparison sees it. The canary grep looks only for the canary.
+  - The plausible wrong fix (no hook) is the negative control: RED.
+- Performance: no product path changed. The script adds at most two `swiftc` builds per run (the cover, only for `main-covered`;
+  `above`, only on a failure) and one to three debug round trips per update scenario.
+
+### Reproduction, revised (the first version was not deterministic) -- SUPERSEDED (see "Trigger corrected" and the sections after it)
+- The re-run of the negative control after the check change returned INTEGRITY-ERROR. That was my own doing: I edited this
+  doc while it ran, and the tool checksums the whole tracked diff. More important, its RED run PASSED: with the fix reverted,
+  `main-covered` passed. The cover alone was not deterministic.
+- Measured why, with the fix off: the window server put the cover above the test window every time (`above` listed it).
+  But AppKit did not always report the change: `visibility` read `visible=true ... occlusion=false`. The raw bit said
+  covered, the flag that gates streaming said visible, and no occlusion notification had arrived, so the app kept streaming
+  and the replica checks passed. This also explains the earlier `updater-exit` FAIL (raw bit false, replica checks fine).
+  Two attempts to force AppKit to report were tried and dropped:
+  - `orderOut` + `orderBack` via a debug command: even with the fix on, the raw bit read false with nothing above the window.
+    AppKit's `occlusionState` is not refreshed by such synthetic ordering.
+  - The cover activating itself: 0 of 3 RED failures.
+- Observation (out of scope, not a defect of the update): AC24 does not always detach a covered window, because AppKit does
+  not always post the notification. The cost is streaming work for a hidden window, never lost content.
+- Final shape: `main-covered` asserts the cause where it is deterministic, in the window server's order:
+  "no foreign window is over the test window (window server order)", counting the cover in
+  `CGWindowListCopyWindowInfo(.optionOnScreenAboveWindow)` (the `$TOOLS/above` helper). The symptom checks stay. When AppKit
+  does report the cover, they fail with the reported signature.
+  | Run | Result |
+  |---|---|
+  | `WINDOW_ON_TOP=0 SCENARIOS=main-covered` x3 | 3 of 3 FAIL `no foreign window is over the test window: got [1] want [0]`. Two of them also fail the symptom checks (`streams its window`, `still typeable`, `resize delivered`). One of those also fails `screen hash unchanged: got [e3b0c44298fc1c14]`: the full reported signature |
+  | `SCENARIOS=main-covered` x3 (fix on) | 3 of 3 PASS |
+- The precondition in every update scenario now asserts the flag that gates streaming (`visible=` of `visibility`), not the
+  raw bit. The replica checks depend on that flag only, and it is what AC24 acts on.
+
+### Second fix: key isolation (the stray-input signature) -- SUPERSEDED (see "Final record" at the end)
+- `app/Sources/App/TerminalView.swift` (`#if MUYA_TEST_HOOKS` only): with `MUYA_TEST_IGNORE_KEYS=1`, `keyDown` returns at once.
+  The script sets it for every app it starts (`IGNORE_KEYS=0` is the negative-control knob). The script types only through
+  the debug `type` command (`Store.sendText` / `sendKey`), never through `keyDown`, and uses no `nsevent` / `nskey`, so no
+  existing check changes.
+- `main-covered` check: "a key event from this Mac's keyboard does not reach the test copy's session". The existing `nsevent`
+  command sends a real `NSEvent` through `window.sendEvent` -> `keyDown`, the path the operator's keystrokes took.
+  `IGNORE_KEYS=0`: `got [landed]`; on: `kept`.
+- The window-server check no longer passes vacuously: it requires the helper's `self layer=` line (`1:0`). A missing or
+  crashed helper yields `0:0` and FAILs.
+
+### Final negative control (final tree; fix files `UI.swift` + `TerminalView.swift`; nothing tracked touched while it ran) -- SUPERSEDED (see "Trigger corrected" and the sections after it)
+```
+--- RED (fix reverted), exit=1
+FAIL no foreign window is over the test window (window server order; the helper saw the test window): got [1:1] want [1:0]
+FAIL a key event from this Mac's keyboard does not reach the test copy's session: got [landed] want [kept]
+RESULT: FAIL (2)
+--- GREEN (fix restored), exit=0
+RESULT: PASS
+NEGATIVE-CONTROL: PROVEN
+```
+Proven at cause level. The symptom level (AppKit reports the cover and AC24 detaches) fires at a rate: in `main-covered`
+fix-off runs it fired in 3 of the first 3 (20 px and 150 px covers), then in 0 of 1, 1 of 3, 2 of 3 and 0 of 10 later batches.
+In this RED it did not fire.
+
+### Rates -- SUPERSEDED (see "Final record" at the end)
+- Fix off, `main`: 3 detached-view failures in 44 valid runs (about 7%): base1 1/10, diag1 1/4, diag2 0/12, diag3 1/8,
+  probeB 0/10.
+- Fix on, `main`, before this final tree: 0 detached-view failures in 72 runs. The stray-input signature was seen in 4 of them
+  (one proven by the keyDown counter, two matched by screen text, one unclassified).
+- Recovery after an AppKit-reported cover was measured once (diag3 run 6: raised -> flag true -> re-attached, `MK1` on
+  screen): recovered in 1 of 1. The forced fix-off batch (10 runs) never produced an AppKit report, so the recovery probe did
+  not trigger. The case "reported covered, never reported uncovered" is not excluded by measurement.
+
+### Phase 4/5/6 note for the final diff -- SUPERSEDED (see "Trigger corrected" and the sections after it)
+- Product files: `UI.swift` +4 (window level) and `TerminalView.swift` +7 (`keyDown` returns early). Both are inside
+  `#if MUYA_TEST_HOOKS` (dropped from the `MUYA_RELEASE=1` build by `app/build.sh`) and gated on an env var that only this
+  script sets.
+  - Now denied, in a test-hooks app with `MUYA_TEST_IGNORE_KEYS=1`: hardware and `NSEvent` key input to terminals.
+  - Now allowed: nothing.
+  - No other verify script sets either env var, and none of this script's checks uses `keyDown` (checked: no `nsevent` /
+    `nskey` before this change).
+- Caller classes: the shipping app does not reach either change (compiled out). A test-hooks app without the env is unchanged.
+  This script's apps float and ignore key events. No daemon, rpc, auth or data path is touched, so there is no fail-open surface.
+- Window-server check: non-vacuous (needs the helper's `self layer=` line). Its failure output includes the window's own
+  layer and on-screen flag (that is how the last full-suite FAIL below is classified).
+- Performance: unchanged product paths. The script costs as listed above.
+- Rust: no change since the earlier cargo run (`crates/` byte-identical to HEAD), so that result carries over.
+
+### Final gates on the final tree (every attempt listed) -- SUPERSEDED (see "Trigger corrected" and the sections after it)
+| Gate | Attempts and results |
+|---|---|
+| Negative control | attempt 1 (UI.swift, first cover): PROVEN. Attempt 2 (same, script with the wait loop): PROVEN. Attempt 3 (after the check change): INTEGRITY-ERROR (doc edited during the run), and RED passed, which exposed the non-deterministic reproduction. **Attempt 4 (final tree, UI.swift + TerminalView.swift): PROVEN**, RED `got [1:1]` + `got [landed]` |
+| `SCENARIOS=main` x20 in a row | attempt 1: 19/20 (stray input). Attempt 2: 18/20 (stray input; one transient cover). Attempt 3: 19/20 (stray input). Attempt 4: stopped after 2 (script change). **Attempt 5 (final tree): 20/20** |
+| Full suite (`MUYA_OLD_BIN_DIR=<v5.0.12>`, 16 scenarios) | attempt 1: 150 PASS, 1 FAIL (`updater-exit`, raw occlusion bit; the check changed since). Attempt 2: 150 PASS, 1 FAIL (stray input `% eli` in `main-covered`; key isolation added since). **Attempt 3 (final tree): 150 PASS, 3 FAIL**, all in `main-covered` (`streams its window`, `still typeable`, `resize delivered`). The failure line reads `visible=false ... self layer=3 onscreen=?`: the hook applied (floating), the cover check passed, and the window was not on screen at all (`kCGWindowIsOnscreen` absent). That is the window off the current Space (an operator Space or full-screen switch) or a locked screen, not a cover |
+| `verify-stale-service.sh` | attempt 1: failures=0, 63 PASS. **Final tree: failures=0, 63 PASS** |
+| `verify-update-takeover.sh` | attempt 1: PASS. **Final tree: PASS** |
+| `bash app/build.sh test` | attempt 1: 420 tests, 0 failures. **Final tree: 420 tests, 0 failures** |
+| `cargo test -p muyad -p muya-ptyd --features test-hooks` | one run (Rust unchanged since): muyad 0 failures (baseline ones passed). muya-ptyd `tests/handoff.rs` 2 FAILED, outside the stated baseline: a pre-existing timing flake (`ProbeFailed: no answer within 2s`). Run alone 3x: ok / FAILED (a different pair) / ok |
+- Operator pids 53937, 53942, 54230: unchanged at the end. No throwaway process or `/tmp/muya-uks.*` dir is left.
+- Disclosure: during `main-covered`, an opaque grey ~1420x1000 window sits on screen for ~20 s. Every app this script starts
+  floats above normal windows and ignores the keyboard while its scenario runs.
+
+### Verdict -- SUPERSEDED (see "Trigger corrected" and the sections after it)
+CONDITIONAL. Unmet gates, named:
+1. Full suite: 3 FAIL in `main-covered` on the final attempt. Cause: the test window was off screen (another Space,
+   full-screen or lock), which neither the floating level nor key isolation can prevent. The floating window was not covered.
+2. cargo: 2 `muya-ptyd` handoff tests outside the baseline failed. A pre-existing timing flake; Rust is identical to HEAD.
+3. The INTEGRITY-ERROR negative-control attempt (my own doc edit). The final attempt is PROVEN.
+Met: negative control PROVEN on the final tree; `main` 20/20 on the final tree; stale-service, update-takeover and app
+unit tests green.
+Root cause: not a daemon or re-attach race. AC24 detaches the sessions of a window AppKit reports as covered
+(`UI.swift:718` -> `:727` -> `Model.swift:399/405/412`). On the operator's live desktop another app covered the test window
+right after the takeover. The product recovered when the window was visible again (measured 1 of 1). Second signature: the
+operator's keystrokes reached the takeover-activated test copy (proven with a keyDown counter; muyad sent 0 terminal replies).
+Not done: no commit (per instruction). Not measured: "reported covered, never reported uncovered" (the forced batch never got
+an AppKit report). An AppKit quirk was observed: a covered window is not always reported, so AC24 sometimes keeps streaming.
+That is out of scope.
+
+### Trigger corrected: another app's full-screen Space, not a cover on the same Space -- SUPERSEDED (see "Final record" at the end)
+- The floating-level fix FAILED in the last full suite (fix on): `visible=false ... self layer=3 onscreen=?`. The floating test
+  window was not on screen. The only on-screen app window was one at `0,33 1728x1084` plus its 32 px strip.
+- On this notched 1728x1117 display, `0,33 1728x1084` is a full-screen app's window: it starts below the notch band and reaches
+  the screen bottom. A normal window stops above the Dock.
+- The natural fix-off capture (diag3 run 6) lists the same geometry as the window "above". So the captured natural trigger is
+  the display switching to another app's full-screen Space, not a window covering ours on the same Space. The earlier
+  "Root cause" section misread that listing as a cover.
+- The mechanism is unchanged and proven: AppKit reports the window not visible -> `occlusionChanged` -> `setWindowVisible(false)`
+  -> AC24 detaches -> the replica checks fail, and the window re-attaches when visible again. Only the desktop trigger was misread.
+- A floating level cannot follow a window onto another app's full-screen Space. With the fix on, streaming was also lost in the
+  `IGNORE_KEYS=0` quick run and in the final suite: about 2 in ~120 runs, against 3 in 44 with it off. So the floating fix was not
+  shown to fix the reported flake.
+
+### Remedy revised
+- `UI.swift`: the floating level is removed. Instead (`#if MUYA_TEST_HOOKS`), with `MUYA_TEST_IGNORE_OCCLUSION=1`,
+  `occlusionChanged` returns at once. The test copy does not act on AppKit's occlusion reports, so no desktop state
+  (a cover, a full-screen Space, a minimized window) detaches its sessions.
+  `setWindowVisible` / `Store.setActive` / `recomputeInterest` are untouched and still reachable. The `main-hidden` AC24
+  assertions drive them through the existing `occlude on|off`: hidden -> not streamed, shown -> re-attached with what arrived.
+  So AC24's own path stays under test. Only the 2-line AppKit read in `occlusionChanged` is bypassed in this script.
+- `TerminalView.swift` (`MUYA_TEST_IGNORE_KEYS=1`) is unchanged. Wording, narrowed: it drops `keyDown` in terminal views only.
+  Command-key shortcuts (menu key equivalents) still reach the test copy.
+- Script: the cover helper and the window-server check are removed, and `$TOOLS/above` remains for naming a failure.
+  `main-covered` becomes `main-hidden`: right after the takeover show, and again right before the checks (the takeover's
+  activation can bring the window back), `dbg minimize`, asserting it is minimized.
+  - Minimizing is the deterministic way to get the same AppKit report a full-screen Space switch gives. A Space switch
+    cannot be driven without moving the operator's display.
+  - Every update scenario prints a note when the window was hidden by the desktop during the checks. Natural Space switches
+    that the hook absorbed then show up in the logs.
+- Deterministic reproduction, measured:
+  | Run | Result |
+  |---|---|
+  | `IGNORE_OCCLUSION=0 SCENARIOS=main-hidden` x5 | 5 of 5 FAIL (4): `streams its window: got [false]`, `screen hash unchanged: got [e3b0c44298fc1c14]`, `still typeable: got [no]`, `resize delivered: got []`. This is the reported signature |
+  | `SCENARIOS=main-hidden` x3 | 3 of 3 PASS |
+  An earlier variant that minimized once only: 2 of 3 RED. The window had come back before the checks, hence the second minimize.
+
+### Final gates on the revised tree (`UI.swift` occlusion hook + `TerminalView.swift` key hook; `main-hidden`)
+| Gate | Result |
+|---|---|
+| Negative control (fix files `UI.swift` + `TerminalView.swift`; nothing tracked touched while it ran) | **PROVEN.** RED: `streams its window: got [false]`, `screen hash unchanged: got [e3b0c44298fc1c14]` (after-screen `[ ]`), `no echo in session 1..4`, `full-screen program size: [14 98] -> []`, `resize delivered: got []`, key event `landed`: FAIL (5). GREEN: PASS, with the window minimized for real (`minimized=true`, `visible=true`) |
+| `SCENARIOS=main` x20 in a row | **20 of 20 PASS.** In 12 of them the raw AppKit bit read hidden during the checks, and the hook absorbed it (the bit can be stale, see above, so this is an indication, not a count of real Space switches) |
+| Full `verify-update-keeps-sessions.sh` (`MUYA_OLD_BIN_DIR=<v5.0.12 build>`, 16 scenarios incl. `main-hidden`) | **153 PASS, 0 FAIL**, exit 0 |
+| `verify-stale-service.sh` | **failures=0, 63 PASS** |
+| `verify-update-takeover.sh` | **RESULT: PASS** (11 PASS) |
+| `bash app/build.sh test` | **420 tests, 0 failures** |
+| `cargo test -p muyad -p muya-ptyd --features test-hooks --no-fail-fast` | muyad: 0 failures (33 test binaries ok; the listed baseline failures passed this time). **muya-ptyd `tests/handoff.rs`: 3 FAILED** (`exit_during_pause`, `refusals_leave_sessions_untouched`, `crash_after_exec`; `ProbeFailed: no answer within 2s`), outside the stated baseline. `crates/` is byte-identical to HEAD, so this is HEAD's own code. Earlier: 2 FAILED in the first gate run; run alone 3x: ok / FAILED / ok. A pre-existing timing flake, not caused by this diff |
+- The operator's pids 53937, 53942 and 54230 were unchanged at the end. No throwaway process or `/tmp/muya-uks.*` dir is left. No commit.
+- Final diff: `UI.swift` +7, `TerminalView.swift` +7 (both `#if MUYA_TEST_HOOKS`, env-gated, set only by this script);
+  `verify-update-keeps-sessions.sh`; this doc.
+- Disclosure: during `main-hidden`, the test copy's window is minimized (the Dock animates). Every app this script starts
+  ignores AppKit occlusion and `keyDown` key events while it runs.
+
+### Verdict (final) -- SUPERSEDED (see "Final record" at the end)
+CONDITIONAL: one gate is outside its stated baseline. `cargo test` shows the muya-ptyd `tests/handoff.rs` timing tests
+failing intermittently (Rust is byte-identical to HEAD; 2 of 3 isolated runs pass). Every other gate is met on the final tree:
+the negative control PROVEN, `main` 20/20, the full suite 153/0, stale-service, takeover, and app unit tests.
+
+Root cause: AC24 (`UI.swift:718` `occlusionChanged` -> `setWindowVisible` -> `Store.setActive` `Model.swift:399` ->
+`recomputeInterest` `Model.swift:405`, `.detach` at `:412`) detaches every session whenever AppKit reports the window not
+visible. The verify script read the replica of a test copy on the operator's live desktop. A switch to another app's full-screen
+Space (the captured natural trigger, twice), or any desktop event AppKit reports as "not visible", detached it right after
+the takeover. The sessions, daemons and the D26/D28 restart were never at fault: input reached ptyd, and the view re-attached
+when visible again (measured 1 of 1).
+
+Second, separate cause: the operator's keystrokes reached the takeover-activated test copy (keyDown counter proof; muyad sent
+0 terminal replies).
+
+Not measured: "reported hidden, never reported visible again" in the product. An AppKit quirk was observed (a covered window
+is not always reported, so AC24 sometimes keeps streaming); it is out of scope.
+
+## Retry 5 -- Final record (this part supersedes every earlier section of Retry 5 where they differ)
+
+### Root cause
+- The defect is in the verify harness, not in the daemons, the D26/D28 restart or the app's re-attach.
+- AC24 detaches every session whenever AppKit reports the window not visible. The script read the replica of a test copy that
+  runs on the operator's live desktop. A desktop event that made AppKit report the window hidden, right after the takeover,
+  produced all three reported symptoms.
+- Desktop trigger: measured once and ambiguous once.
+  - Measured (fix-on full suite, floating variant): the test window was off screen (`kCGWindowIsOnscreen` absent), with only a
+    full-screen-shaped window of another app on screen, i.e. another app's full-screen Space.
+  - Ambiguous (the only natural fix-off capture): the same window geometry is listed above ours. That run recovered 2 s after
+    `orderFrontRegardless` with nothing above, which fits a same-Space cover as well.
+  - The final remedy holds for both.
+- Second cause, independent: the operator's keystrokes reached the takeover-activated test copy. Proven with a keyDown counter;
+  muyad sent 0 terminal replies.
+- The brief's suspects, ruled out:
+  | Suspect | Evidence against |
+  |---|---|
+  | App re-attaches before the unpark completes, or against the old muyad | Failing and passing runs have line-for-line the same muyad/ptyd logs. At failure the app is connected to the NEW muyad (`peer=<new pid>`). The sessions re-attach as soon as the window is visible (`attached=[1,2,3,4]`, `MK1` on screen) |
+  | D28 reconnect race (`finishLiveRestart` leaves `restarting` set) | The watcher's state log ends at `restarting=false phase=Done` in failing runs, the same as in passing ones |
+  | Session subscriptions not re-established after the reconnect | `attached=[]` came with `active=false`. `recomputeInterest` wants nothing while the window is judged hidden, by design, and re-attaches when shown |
+  | Parked state unparked but the attach lost | muyad's history of session 1 ends in `% MK1` (input reached ptyd and echoed). The muyad side never lost the session |
+
+### Execution path (final tree)
+AppKit reports the window hidden -> `MainController.occlusionChanged` (`app/Sources/App/UI.swift:718`; hook early return at `:720`)
+-> `setWindowVisible` (`UI.swift:726`) -> `store.setActive(visible && !sleeping)` (`UI.swift:730`) -> `Store.setActive`
+(`app/Sources/App/Model.swift:399`) -> `recomputeInterest` (`Model.swift:405`) -> `.detach` (`Model.swift:412`); shown again:
+`.attach` (`Model.swift:410`). Keys: `TerminalView.keyDown` (`app/Sources/App/TerminalView.swift:239`; hook early return at
+`:241`, flag at `:237`; occlusion flag at `UI.swift:716`).
+
+### Candidates (final)
+| # | Fix | Result |
+|---|---|---|
+| 1 | Floating window level for the test copy (tried and shipped first) | ELIMINATED: it does not fix the reported bug. A floating window does not follow onto another app's full-screen Space. With it on, streaming was still lost (`IGNORE_KEYS=0` quick run; final full suite: window off screen, `layer=3`) |
+| 2 | Script raises the window before the checks / retries | ELIMINATED: a raise cannot bring a window back from another Space, and a retry masks real failures |
+| 3 | Assert on muyad's history instead of the replica | ELIMINATED: it no longer proves the app's view after the update |
+| 4 | Product: the update-started copy takes activation differently | ELIMINATED: not the cause (the takeover activated the copy in 20 of 20 probe runs). Later activations of other apps, or a Space switch, still hide it |
+| 5 | Product: keep streaming while hidden | ELIMINATED: it breaks AC24 by design, and AC24 recovers correctly |
+| 6 (survivor) | The test copy ignores AppKit's occlusion report (`MUYA_TEST_IGNORE_OCCLUSION=1`: `occlusionChanged` returns at once) | SURVIVES: it holds for every desktop state (cover, full-screen Space, minimize) by construction. AC24's own path (`setWindowVisible` -> `setActive` -> `recomputeInterest`) stays under test through `occlude on|off` in `main-hidden` |
+| + | Key isolation (`MUYA_TEST_IGNORE_KEYS=1`: `keyDown` returns at once in terminal views) | for the second cause. It mirrors the existing `MUYA_TEST_*` hooks that `app_start` passes |
+- Named residual of #6: this script no longer exercises an AppKit-driven hide and show of the product (`occlusionChanged`'s own
+  two lines). Recovery after a real AppKit report was measured 1 of 1.
+
+### Phase 4 (code review of the final diff)
+- Now allowed (test-hooks app with `MUYA_TEST_IGNORE_OCCLUSION=1`): the app keeps streaming while AppKit reports it hidden.
+- Now denied (test-hooks app with `MUYA_TEST_IGNORE_KEYS=1`): `keyDown` in terminal views. Command-key shortcuts (menu key
+  equivalents) still reach the test copy.
+- Call sites: `occlusionChanged` is only the notification target (`UI.swift`, observer in the controller init). `keyDown` is
+  AppKit's dispatch, also reached by the debug `nsevent` / `nskey` commands. `type` uses `Store.sendText` /
+  `sendKey` and is unaffected. This script used no `nsevent` / `nskey` before the change.
+- Knob-off runs (the env-unset case) are the negative tests:
+  - `IGNORE_OCCLUSION=0`: 5 of 5 RED with the reported signature.
+  - `IGNORE_KEYS=0`: the key check `landed`, also while the window is minimized.
+- Edge: the takeover's activation can bring a minimized window back, so `main-hidden` minimizes twice and asserts
+  `minimized=true` before the checks.
+
+### Phase 5 (security, final)
+| Caller class | Reaches changed code? | Before | After | Intended? |
+|---|---|---|---|---|
+| Shipping app (`scripts/bundle.sh:62` builds with `MUYA_RELEASE=1`; `app/build.sh:21` then drops `-D MUYA_TEST_HOOKS`) | No, compiled out | AC24 on occlusion; keys typed | same | yes |
+| Test-hooks app, both env vars unset (every other verify script, dev runs) | Yes, conditions false | same as shipping | same | yes |
+| Test-hooks app, `MUYA_TEST_IGNORE_OCCLUSION=1` (this script) | Yes | detaches when hidden | keeps streaming | yes (fix) |
+| Test-hooks app, `MUYA_TEST_IGNORE_KEYS=1` (this script) | Yes | keys typed | `keyDown` ignored | yes (fix) |
+| muyad, ptyd, rpc clients, other users | No | - | - | - |
+- Fail-open audit: no auth, permission, scoping, credential or data path is touched. The "more permissive" row (streaming while
+  hidden) is a test-only efficiency change, stated as the fix's goal. No findings.
+
+### Phase 6 (performance, final)
+- No product path changed (compiled out of the release build).
+- The script adds two debug round trips per update scenario. `main-hidden` adds two minimizes.
+- `$TOOLS/above` is built with `swiftc` only when the streaming check fails.
+
+### Corrected wording
+- Cargo: the muya-ptyd `tests/handoff.rs` failures are shown to be independent of this diff (`crates/` byte-identical to HEAD;
+  failing in 3 of 5 runs I made). They are NOT shown to be pre-existing in Retry 4's sense (Retry 4's run listed the baseline
+  failures only).
+- Lessons: the repo has no `tasks/lessons.md`. Global `~/.claude/tasks/lessons.md` has no matching lesson.
+- Drift check (re-run on the final diff, updated note): 4 files, the flagged one is this doc (the report the operator asked for).
+
+### Final gates
+See "Final gates on the revised tree" above: negative control PROVEN (RED shows the full reported signature, deterministically
+5 of 5 in the knob-off runs), `main` 20/20, full suite 153 PASS / 0 FAIL, stale-service failures=0 (63 PASS), takeover PASS,
+`build.sh test` 420/0, cargo muyad 0 failures and muya-ptyd handoff timing tests failing outside the baseline.
+Operator pids unchanged. Nothing committed.
+
+### Verdict
+CONDITIONAL: `cargo test` is outside its stated baseline. The muya-ptyd `tests/handoff.rs` timing tests fail intermittently
+(3 of 5 runs). They are independent of this diff (`crates/` identical to HEAD) but not shown to predate it. Every other gate is
+met on the final tree.
+
+### Not done / left out
+- Why `main` was the most exposed scenario: unexamined. A candidate: when the old copy quits, the system activates a
+  full-screen app and moves the display while the new copy shows on the desktop Space.
+- "Reported hidden, never reported visible again" in the product: not measured (the forced batch never got an AppKit report).
+- An AppKit quirk was observed: a covered window is not always reported, so AC24 sometimes keeps streaming. Out of scope.
+- The `note:` line also prints "the test copy ignores AppKit occlusion" in knob-off (RED) runs, where that is false. Left as
+  is, to keep the gate results valid.
+- Other verify scripts that read the replica on the live desktop remain exposed to both causes. They do not set the two env vars.
+- No commit (per instruction).

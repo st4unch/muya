@@ -232,7 +232,14 @@ final class TerminalView: MTKView, NSTextInputClient {
         return true
     }
 
+    #if MUYA_TEST_HOOKS
+    // A test copy activated on an attended Mac would take the operator's keystrokes into its sessions; verify scripts type via `type`.
+    static let ignoreKeys = ProcessInfo.processInfo.environment["MUYA_TEST_IGNORE_KEYS"] == "1"
+    #endif
     override func keyDown(with event: NSEvent) {
+        #if MUYA_TEST_HOOKS
+        if Self.ignoreKeys { return }
+        #endif
         if !hasMarkedText(), performKeyAction(Self.chord(event)) { return }
         let m = Self.mods(event.modifierFlags)
         if event.modifierFlags.contains(.command) { return } // menu shortcuts are handled by performKeyEquivalent

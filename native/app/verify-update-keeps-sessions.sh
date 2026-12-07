@@ -2,13 +2,15 @@
 # PRD update-keeps-sessions Phase 1 (P1.8): each scenario (see RUN) runs the real same-path update on its own throwaway stack.
 # Needs the test-hooks daemons and the hooks app; MUYA_OLD_BIN_DIR = unsigned v5.0.12 muyad + muya-ptyd; SCENARIOS="main pause" runs a subset.
 # Negative controls: MUYAD_ENV="MUYA_TEST_NO_SELF_STALE=1 MUYA_TEST_BEGIN_SKIPS_SUPERVISE=1" (D26/D27) or APP_ENV=MUYA_TEST_NO_INSTANCE_GUARD=1 (D28) must make a scenario FAIL.
+# IGNORE_OCCLUSION=0 (the app acts on AppKit's occlusion reports) must make main-hidden FAIL: a window off screen is detached (AC24).
+# IGNORE_KEYS=0 (key events reach the test copy) must make main-hidden FAIL: keystrokes typed on this Mac would land in its sessions.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 NATIVE=$(cd .. && pwd)
 BIN=${MUYA_BIN_DIR:-$NATIVE/target/debug}
 APP=${MUYA_APP_BIN:-$PWD/build/MuyaNative.app/Contents/MacOS/MuyaNative}
 OLD_BIN=${MUYA_OLD_BIN_DIR:-}
-RUN=${SCENARIOS:-main main-late-app ptyd-only-swap updater-exit nopark nohandoff pause muyad-restart rollback crash-after-exec from-5.0.12 idle-gate idle-timeout idle-abandon idle-both}
+RUN=${SCENARIOS:-main main-hidden main-late-app ptyd-only-swap updater-exit nopark nohandoff pause muyad-restart rollback crash-after-exec from-5.0.12 idle-gate idle-timeout idle-abandon idle-both}
 [ -x "$BIN/muyad" ] && [ -x "$BIN/muya-ptyd" ] && [ -x "$APP" ] || { echo "build first: (cd native && cargo build -p muyad -p muya-ptyd --features test-hooks) && native/app/build.sh"; exit 1; }
 fails=0; ALLW=""; ORIG_HOME=$HOME
 ok() { echo "PASS $1"; }
@@ -55,6 +57,16 @@ for i in range(n // 64):
     lines.append("".join(alpha[b % 62] for b in d[:63]))
 open(out, "w").write("\n".join(lines) + "\n")
 PY
+# above <window number>: the window's own layer, then the on-screen windows above it below the menu bar layer (owner, layer, bounds).
+cat > "$TOOLS/above.swift" <<'SW'
+import CoreGraphics
+let id = CGWindowID(CommandLine.arguments[1])!
+let me = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first
+print("self layer=\(me?[kCGWindowLayer as String] ?? "?") onscreen=\(me?[kCGWindowIsOnscreen as String] ?? "?")")
+let list = (CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], id) as? [[String: Any]] ?? []).filter { ($0[kCGWindowLayer as String] as? Int ?? 0) < 24 }
+for w in list { let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
+  print("\(w[kCGWindowOwnerName as String] ?? "?") layer=\(w[kCGWindowLayer as String] ?? "?") \(b["X"] ?? "") \(b["Y"] ?? "") \(b["Width"] ?? "")x\(b["Height"] ?? "")") }
+SW
 pidpath() { python3 -I "$TOOLS/pidpath.py" "$1" 2>/dev/null; }
 jget() { python3 -I "$TOOLS/jget.py" "$1"; }
 export PATH="$TOOLS/bin:$PATH"
@@ -107,7 +119,7 @@ app_start() {
   rm -f "$W/app.sock"
   env HOME="$W/home" TMPDIR="$W/tmp" MUYA_SOCKET="$W/muyad.sock" MUYA_DEBUG_SOCKET="$W/app.sock" \
     MUYA_TEST_EXPECT_MUYAD="$B1/muyad" MUYA_TEST_EXPECT_PTYD="$B1/muya-ptyd" MUYA_TEST_AUTOTAKEOVER="$auto" MUYA_TEST_EXPECT_PRODUCT="" \
-    MUYA_TEST_REREGISTER="$W/rereg.sh" ${APP_ENV:-} nohup "$APP" "$@" >"$W/app$APPN.log" 2>&1 &
+    MUYA_TEST_REREGISTER="$W/rereg.sh" MUYA_TEST_IGNORE_OCCLUSION="${IGNORE_OCCLUSION:-1}" MUYA_TEST_IGNORE_KEYS="${IGNORE_KEYS:-1}" ${APP_ENV:-} nohup "$APP" "$@" >"$W/app$APPN.log" 2>&1 &
   for _ in $(seq 100); do [ -S "$W/app.sock" ] && [ -n "$(dbg windowid 2>/dev/null)" ] && break; sleep 0.1; done
 }
 app_stop() { for pid in $(ps -axEww -o pid=,command= | awk -v w="$W" 'index($0, w) && $2 ~ /MuyaNative$/ {print $1}'); do kill "$pid" 2>/dev/null; done
@@ -129,6 +141,8 @@ down() {
     for pid in $left; do if [ "$round" -lt 20 ]; then kill "$pid" 2>/dev/null; else kill -9 "$pid" 2>/dev/null; fi; done
     sleep 0.2
   done
+  # UKS_KEEP=<dir>: the stack's logs survive the cleanup (the dirs are removed either way), so a flaky run can be read afterwards.
+  [ -n "${UKS_KEEP:-}" ] && { local k; k="$UKS_KEEP/$(basename "$W")"; mkdir -p "$k"; cp "$W"/*.log "$W"/*.json "$k/" 2>/dev/null; echo "   logs kept in $k (fails so far: $fails)"; }
   rm -rf "$W" 2>/dev/null; [ -e "$W" ] && { sleep 0.5; rm -rf "$W"; }
   W=""
 }
@@ -216,13 +230,14 @@ run_update_scenario() {
   for s in $sessions; do "open_$s"; done
   CAN="CANARY$RANDOM$$"; A=${CAN:0:6}; Bp=${CAN:6}
   [ -n "$S_IDLE" ] && { typecmd "$S_IDLE" "A=$A; Bp=$Bp; echo \"\$A\$Bp\""; sleep 0.8; }
-  local img_moved pids_before ptyd_before img_before muyad_before scroll_before dig_before cnt_last size_before sess_n
+  local img_moved pids_before ptyd_before img_before muyad_before scroll_before dig_before txt_before cnt_last size_before sess_n
   pids_before=$(spids); ptyd_before=$(ptyd_pid); img_before=$(pidpath "$ptyd_before"); muyad_before=$(muyad_pid)
   sess_n=$(state sessions)
-  [ -n "$S_IDLE" ] && dig_before=$(digest_of "$S_IDLE")
+  [ -n "$S_IDLE" ] && { dig_before=$(digest_of "$S_IDLE"); dbg "select $S_IDLE" >/dev/null; txt_before=$(dbg text | tr -s ' \n' ' '); }
   [ -n "$S_SCROLL" ] && scroll_before=$(hist "$S_SCROLL")
   [ -n "${UKS_DUMP:-}" ] && [ -n "$S_SCROLL" ] && dbg "history-hash $S_SCROLL tail 20000" > "$UKS_DUMP/scroll-before.txt"
-  [ -n "$S_FULL" ] && { dbg "select $S_FULL" >/dev/null; sleep 0.4; size_before=$(dbg text | sed -n 's/.*SIZE=\([0-9]* [0-9]*\).*/\1/p' | head -1); }
+  [ -n "$S_FULL" ] && { dbg "select $S_FULL" >/dev/null; sleep 0.4; size_before=$(dbg text | sed -n 's/.*SIZE=\([0-9]* [0-9]*\).*/\1/p' | head -1)
+    [ -z "$size_before" ] && echo "   full-screen size not on screen before the update: $(dbg visibility) text=[$(dbg text | tr -s ' \n' ' ' | cut -c1-160)]"; }
   [ -n "$S_CNT" ] && cnt_last=$(dbg "history-hash $S_CNT tail 3" | tail -1 | sed -n 's/^CNT \([0-9]*\).*/\1/p')
   echo "   before: sessions=$sess_n pids=[$pids_before] ptyd=$ptyd_before img=${img_before##*/..} muyad=$muyad_before"
   [ "$sess_n" = "$(echo $sessions | wc -w | tr -d ' ')" ] || bad "setup: $sess_n sessions open"
@@ -237,6 +252,13 @@ run_update_scenario() {
   if [ "${UPDATER_EXIT:-0}" = 1 ]; then   # no takeover: the installer's own muyad takes its planned exit 3 s after the swap (switchover_host RestartDaemon)
     watch_start; ( sleep 3; dbg "ac-rpc debug.updater_exit" >/dev/null ) &
   else watch_start; app_start 1 --switched-from=update; fi
+  # HIDE=1: the new copy leaves the screen the moment it is shown, while it reconnects. Seen live as a switch to another app's
+  # full-screen Space; minimizing is the deterministic way to get the same AppKit report (window not visible).
+  if [ "${HIDE:-0}" = 1 ]; then
+    for _ in $(seq 100); do [ "$(dbg takeover-state)" = "regular 1" ] && break; sleep 0.1; done
+    dbg minimize >/dev/null; sleep 1
+    check "the new copy's window left the screen" "$(dbg visibility | sed -n 's/.*minimized=\([a-z]*\).*/\1/p')" "true"
+  fi
   wait_steady "$muyad_before" "$sess_n" || bad "the new muyad did not come up with $sess_n sessions: $(dbg ac-state)"
   local new_img="$B1/muya-ptyd"
   if [ "$control" = nohandoff ]; then sleep 8; else wait_img "$ptyd_before" "$new_img" 160; fi
@@ -269,7 +291,17 @@ run_update_scenario() {
   [ "$(wval "$w" seen)" = 1 ] && ok "...the list was seen non-empty ($(wval "$w" samples) samples)" || bad "the watcher never saw a session: $w"
   check "no dialog" "$(wval "$w" dialog)" "0"
   [ "$(wval "$w" dialog)" != 0 ] && { echo "   dialog text: $(cut -c1-400 "$W/dialog.txt" 2>/dev/null)"; cut -c1-330 "$W/states.log" | sed 's/^/   state: /' | head -14; grep -h 'muya:' "$W"/app2.log | tail -30 | cut -c1-220 | sed 's/^/   app2: /'; }
-  [ -n "$S_IDLE" ] && check "screen hash unchanged" "$(digest_of "$S_IDLE")" "$dig_before"
+  # The takeover's activation can bring a minimized window back; hide it again right before the checks.
+  [ "${HIDE:-0}" = 1 ] && { dbg minimize >/dev/null; sleep 1; check "...still off the screen when the checks start" "$(dbg visibility | sed -n 's/.*minimized=\([a-z]*\).*/\1/p')" "true"; }
+  # The flag that gates streaming (AC24), not the raw occlusion bit: the replica checks below depend on that flag only.
+  local vis=false; for _ in $(seq 50); do vis=$(dbg visibility | sed -n 's/^visible=\([a-z]*\).*/\1/p'); [ "$vis" = true ] && break; sleep 0.2; done
+  check "the app streams its window within 10 s (a hidden window is detached by AC24, so its screen proves nothing)" "$vis" "true"
+  case "$(dbg visibility)" in *"occlusion=true"*) ;; *) echo "   note: the window was hidden by the desktop during the checks ($(dbg visibility)); the test copy ignores AppKit occlusion" ;; esac
+  [ "$vis" = true ] || { [ -x "$TOOLS/above" ] || swiftc -O "$TOOLS/above.swift" -o "$TOOLS/above" >/dev/null 2>&1; echo "   $(dbg visibility); windows above it: $("$TOOLS/above" "$(dbg windowid)" 2>&1 | head -6 | tr '\n' ';')"; }
+  if [ -n "$S_IDLE" ]; then
+    local dig_after; dig_after=$(digest_of "$S_IDLE"); check "screen hash unchanged" "$dig_after" "$dig_before"
+    [ "$dig_after" != "$dig_before" ] && { dbg "select $S_IDLE" >/dev/null; echo "   before: [$(echo "$txt_before" | cut -c1-300)]"; echo "   after:  [$(dbg text | tr -s ' \n' ' ' | cut -c1-300)]"; }
+  fi
   if [ -n "$S_CNT" ]; then
     local tailtxt c; tailtxt=$(dbg "history-hash $S_CNT tail 1500" | tail -n +2); c=$(printf '%s\n' "$tailtxt" | python3 -I "$TOOLS/counter.py")
     case "$c" in ok*) set -- $c; [ "$cnt_last" -ge "$2" ] && [ "$cnt_last" -lt "$3" ] && ok "no output lost (counter $2..$3 contiguous across the update, boundary $cnt_last inside)" || bad "no output lost: boundary $cnt_last outside $2..$3" ;; *) bad "no output lost: $c" ;; esac
@@ -289,6 +321,18 @@ run_update_scenario() {
     local size_after; size_after=$(dbg text | sed -n 's/.*SIZE=\([0-9]* [0-9]*\).*/\1/p' | head -1)
     echo "   full-screen program size: [$size_before] -> [$size_after]"
     check "resize delivered" "$([ -n "$size_after" ] && [ "$size_after" != "$size_before" ] && echo yes)" "yes"
+  fi
+  # AC24 after the update, through the app's own path (setWindowVisible): hidden it detaches; shown, it re-attaches with what arrived.
+  if [ "${HIDE:-0}" = 1 ] && [ -n "$S_IDLE" ]; then
+    dbg "occlude on" >/dev/null; typeraw "$S_IDLE" "HIDDEN$S_IDLE"; sleep 1
+    local hid seen=held; hid=$(dbg text); dbg "occlude off" >/dev/null
+    case "$hid" in *"HIDDEN$S_IDLE"*) seen=shown ;; esac
+    check "AC24: hidden after the update, the session is not streamed (the echo is not on the screen yet)" "$seen" "held"
+    wait_text x "HIDDEN$S_IDLE" 25 && ok "AC24: shown again, the session shows the echo typed while hidden" || bad "AC24: shown again, the session did not show the echo typed while hidden"
+    # A key event as the keyboard delivers it (window.sendEvent -> keyDown); the scripted `type` input above does not take this path.
+    dbg "select $S_IDLE" >/dev/null; dbg 'nsevent "KBD"' >/dev/null; sleep 1.5
+    local kb=kept; case "$(dbg text)" in *KBD*) kb=landed ;; esac
+    check "a key event from this Mac's keyboard does not reach the test copy's session" "$kb" "kept"
   fi
   if [ -n "$S_IDLE" ]; then
     local hits; hits=$(grep -r -l -F -- "$CAN" "$W" 2>/dev/null | head -3 | tr '\n' ' ')
@@ -527,6 +571,7 @@ scenario_idle_both() {
 for sc in $RUN; do
   case "$sc" in
     main) run_update_scenario main "" ;;
+    main-hidden) HIDE=1 run_update_scenario main-hidden "" ;;
     main-late-app) LATE_APP=1 run_update_scenario main-late-app "" ;;
     ptyd-only-swap) scenario_ptyd_only_swap ;;
     updater-exit) UPDATER_EXIT=1 run_update_scenario updater-exit "" ;;

@@ -711,7 +711,14 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     // MARK: Occlusion, sleep (AC24)
 
+    #if MUYA_TEST_HOOKS
+    // Verify scripts read the replica on the operator's desktop, where a full-screen Space or another window hides the test copy.
+    static let ignoreOcclusion = ProcessInfo.processInfo.environment["MUYA_TEST_IGNORE_OCCLUSION"] == "1"
+    #endif
     @objc func occlusionChanged() {
+        #if MUYA_TEST_HOOKS
+        if Self.ignoreOcclusion { return }
+        #endif
         let visible = window.occlusionState.contains(.visible) && !window.isMiniaturized
         setWindowVisible(visible)
     }
