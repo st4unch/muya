@@ -18,7 +18,8 @@
 # Info.plist patched to an older version (only the installed copy), the app launched like Finder does, ptyd + the e2e
 # muyad started by hand, then rpc beta_update_check + beta_update_install. The script plays launchd: when muyad
 # exits it starts it again from the INSTALLED bundle (what the LaunchAgent plist's KeepAlive does). Test tool, not shipped.
-# Side effect: NSFileManager trashes into the REAL ~/.Trash even with a fake HOME (it ignores $HOME).
+# Side effect: NSFileManager trashes into the REAL ~/.Trash even with a fake HOME (it ignores $HOME). Only the copy this
+# run installed under $WORK goes there (the replaced old bundle); the run does not empty or clean the Trash.
 set -uo pipefail
 
 SCEN=${1:?scenario: happy|badsha|wrongsigner|readonly}

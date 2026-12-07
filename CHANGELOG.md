@@ -6,6 +6,13 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Updating from 5.0.12 or earlier keeps your sessions, but may trim older scrollback.** Your sessions and
+  their programs keep running through the update, along with their recent output (the last 1 MiB). Until you
+  have closed all your sessions once, older output may be cut whenever Muya's background service restarts;
+  after that, the full scrollback is kept.
+
 ### Fixed
 
 - **Connecting to a server from the SSH page now takes you to the new terminal.** The tab used to open in the

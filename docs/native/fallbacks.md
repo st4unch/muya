@@ -26,6 +26,8 @@ This file is the fallback for each. It is binding until the spike runs.
 
 ## S8 — update: Sparkle replaces the bundle while ptyd keeps sessions
 
+> Muya 5: how an update keeps running sessions (handoff, durable restore, session identity) is specified in `docs/prd-update-keeps-sessions.md`.
+
 - **Protocol rule (Faz 1, independent of Sparkle):**
   - Every socket starts with a version handshake.
   - ptyd accepts a muyad or UI one protocol version older or newer.
