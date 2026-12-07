@@ -38,7 +38,17 @@ impl Conn {
         Self { s, dec: Decoder::default(), pending: Vec::new(), output: Default::default(), closed: false }
     }
     pub fn connect(path: &Path) -> Self {
-        Self::over(UnixStream::connect(path).unwrap())
+        // The socket file can exist before the daemon accepts (macOS serializes a new binary's first launch): retry a refused connect.
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            match UnixStream::connect(path) {
+                Ok(s) => return Self::over(s),
+                Err(e) => {
+                    assert!(Instant::now() < end, "connect {}: {e}", path.display());
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
     }
     pub fn hello(mut self, role: Role) -> Self {
         self.send(Frame::Control(muya_proto::hello(role, "test")));

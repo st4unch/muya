@@ -74,12 +74,15 @@ impl Stack {
     }
     /// Starts a ptyd and returns its index in `children`.
     fn start_ptyd(&mut self) -> usize {
+        self.start_ptyd_at(&self.ptyd_sock())
+    }
+    fn start_ptyd_at(&mut self, sock: &Path) -> usize {
         let bin = Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name("muya-ptyd");
         assert!(bin.exists(), "build ptyd first: cargo build --workspace");
-        let _ = std::fs::remove_file(self.ptyd_sock());
-        let c = Command::new(bin).env("MUYA_PTYD_EXIT_WITH_PARENT", "1").arg("--socket").arg(self.ptyd_sock()).spawn().unwrap();
+        let _ = std::fs::remove_file(sock);
+        let c = Command::new(bin).env("MUYA_PTYD_EXIT_WITH_PARENT", "1").arg("--socket").arg(sock).spawn().unwrap();
         self.children.push(c);
-        self.wait_for(&self.ptyd_sock());
+        self.wait_for(sock);
         self.children.len() - 1
     }
     fn start_muyad(&mut self, ptyd_sock: &Path) -> usize {
@@ -485,6 +488,198 @@ fn muyad_links_a_ptyd_of_another_major_and_upgrade_ends_its_sessions_one_by_one(
     assert_eq!(plan.iter().map(|s| s.id).collect::<Vec<_>>(), vec![5]);
     assert_eq!(*closed.lock().unwrap(), vec![5]);
     assert!(st.exited(muyad, Duration::from_secs(10)).expect("muyad exits").success());
+}
+
+/// A ptyd of protocol 1.`cap` in front of a real ptyd: the welcome is rewritten down to `cap`, a message the older minor does
+/// not know is answered with an error and recorded (never forwarded), and `Handoff` is always refused. Real sessions, real pids.
+struct MinorProxy {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl MinorProxy {
+    fn start(listen: &Path, upstream: &Path, cap: u16) -> Self {
+        let _ = std::fs::remove_file(listen);
+        let listener = UnixListener::bind(listen).unwrap();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let (log, upstream) = (seen.clone(), upstream.to_owned());
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let Ok(up) = UnixStream::connect(&upstream) else { continue };
+                let (mut c_in, mut c_out) = (client.try_clone().unwrap(), client);
+                let (mut u_in, mut u_out) = (up.try_clone().unwrap(), up);
+                let (log, mut c_back) = (log.clone(), c_out.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let (mut dec, mut buf) = (Decoder::default(), [0u8; 65536]);
+                    loop {
+                        match c_in.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => dec.push(&buf[..n]),
+                        }
+                        while let Ok(Some(f)) = dec.next_frame() {
+                            let answer = match &f {
+                                Frame::Control(Control::Handoff { .. }) => {
+                                    log.lock().unwrap().push("Handoff".into());
+                                    Some(Control::HandoffRefused { reason: muya_proto::HandoffRefusal::Busy, detail: "proxy".into() })
+                                }
+                                Frame::Control(c) if muya_proto::min_minor(c) > cap => {
+                                    log.lock().unwrap().push(format!("{c:?}").split([' ', '{', '(']).next().unwrap().to_owned());
+                                    Some(Control::Error { code: ErrorCode::BadRequest, message: "unknown message".into(), detail: None })
+                                }
+                                _ => None,
+                            };
+                            let sent = match answer {
+                                Some(a) => c_back.write_all(&Frame::Control(a).encode()),
+                                None => u_out.write_all(&f.encode()),
+                            };
+                            if sent.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+                std::thread::spawn(move || {
+                    let (mut dec, mut buf) = (Decoder::default(), [0u8; 65536]);
+                    loop {
+                        match u_in.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => dec.push(&buf[..n]),
+                        }
+                        while let Ok(Some(f)) = dec.next_frame() {
+                            let f = match f {
+                                Frame::Control(Control::Welcome { major, minor, server_build }) => Frame::Control(Control::Welcome { major, minor: minor.min(cap), server_build }),
+                                other => other,
+                            };
+                            if c_out.write_all(&f.encode()).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Self { seen }
+    }
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+type Proxied = (Stack, MinorProxy, usize, usize, Client, [(u64, i32); 2]);
+
+/// A real ptyd behind a [`MinorProxy`] of 1.`cap`, a real muyad on it, two sessions.
+fn stack_on_proxied_ptyd(tag: &str, cap: u16) -> Proxied {
+    let mut st = Stack::new(tag);
+    let real = st.dir.join("r.sock");
+    let ptyd = st.start_ptyd_at(&real);
+    let proxy = MinorProxy::start(&st.ptyd_sock(), &real, cap);
+    let muyad = st.start_muyad(&st.ptyd_sock());
+    // The sessions pre-date the 1.4 app: with none, a 1.4 app makes muyad replace an idle legacy ptyd at once (D7).
+    let mut old_app = Client::welcomed(&st.muyad_sock(), muya_proto::PROTO_MAJOR, 3);
+    let a = old_app.spawn(&["/bin/sh", "-c", "sleep 600"], &st.dir.join("work-a"));
+    let b = old_app.spawn(&["/bin/sh", "-c", "sleep 600"], &st.dir.join("work-b"));
+    let app = Client::welcomed(&st.muyad_sock(), muya_proto::PROTO_MAJOR, muya_proto::PROTO_MINOR);
+    (st, proxy, ptyd, muyad, app, [a, b])
+}
+
+/// AC40 (a): a new muyad on a ptyd that speaks 1.3 never sends it a 1.4 message, reports it `legacy`, and `upgrade.begin` +
+/// a restarted muyad keep every session (same ids, same pids, ptyd untouched).
+#[test]
+fn new_muyad_keeps_sessions_of_a_1_3_ptyd() {
+    let (mut st, proxy, ptyd, muyad1, mut app, sessions) = stack_on_proxied_ptyd("n1three", 3);
+    let ptyd_pid = st.children[ptyd].id();
+    let status = app.rpc(1, "upgrade.status", "{}");
+    assert_eq!((status["ptyd"]["major"].clone(), status["ptyd"]["minor"].clone()), (muya_proto::PROTO_MAJOR.into(), 3.into()));
+    let mut req = 10;
+    wait_until("muyad to defer the 1.3 ptyd as legacy", || {
+        req += 1;
+        app.rpc(req, "upgrade.status", "{}")["ptyd_deferred_reason"] == "legacy"
+    });
+
+    let begin = app.rpc(3, "upgrade.begin", "{}");
+    assert_eq!((begin["mode"].clone(), begin["sessions"].clone(), begin["parked"].clone()), ("live".into(), 2.into(), 0.into()));
+    assert!(st.exited(muyad1, Duration::from_secs(10)).expect("the old muyad exits").success());
+    assert!(st.exited(ptyd, Duration::from_millis(300)).is_none(), "a 1.3 ptyd is never restarted");
+    assert!(sessions.iter().all(|(_, pid)| alive(*pid)));
+    assert!(!st.dir.join(muyad::RESUME_PLAN_FILE).exists());
+
+    let p = st.ptyd_sock();
+    st.start_muyad(&p);
+    let mut app = Client::welcomed(&st.muyad_sock(), muya_proto::PROTO_MAJOR, muya_proto::PROTO_MINOR);
+    let mut got: Vec<(u64, i32)> = app.sessions().iter().map(|s| (s.id, s.pid)).collect();
+    got.sort();
+    assert_eq!(got, sessions.to_vec());
+    assert_eq!(st.children[ptyd].id(), ptyd_pid);
+    assert_eq!(app.rpc(4, "upgrade.resume_plan", "{}")["pending"], false);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(proxy.seen(), Vec::<String>::new(), "a 1.3 ptyd was sent a message it does not know");
+}
+
+/// Negative control for AC40 (a): the same stack with a 1.4 ptyd IS sent `Handoff` (the instrument sees what it is meant to catch).
+#[test]
+fn control_a_1_4_ptyd_is_sent_a_handoff() {
+    let (_st, proxy, _ptyd, _muyad, mut app, _) = stack_on_proxied_ptyd("n1four", 4);
+    wait_until("muyad to ask the 1.4 ptyd for a handoff", || proxy.seen().iter().any(|m| m == "Handoff"));
+    assert_ne!(app.rpc(1, "upgrade.status", "{}")["ptyd_deferred_reason"], "legacy");
+}
+
+/// AC40 (b): an app that announced 1.3 and sends the legacy `Upgrade` still gets the resume plan from a new muyad: sessions end,
+/// both daemons exit, the new ones hand the plan to that same old-minor app, and a 1.4-only message is refused to it.
+#[test]
+fn old_app_gets_legacy_resume_plan_from_new_muyad() {
+    let mut st = Stack::new("oldapp");
+    let p = st.ptyd_sock();
+    let ptyd1 = st.start_ptyd();
+    let muyad1 = st.start_muyad(&p);
+    let mut app = Client::welcomed(&st.muyad_sock(), muya_proto::PROTO_MAJOR, 3);
+    let (id_a, pid_a) = app.spawn(&["/bin/sh", "-c", "sleep 600"], &st.dir.join("work-a"));
+    let (id_b, pid_b) = app.spawn(&["/bin/sh", "-c", "sleep 600"], &st.dir.join("work-b"));
+    write_agents(&st, &[(CLAUDE_A, pid_a, &st.dir.join("work-a"))]);
+    app.send(Control::Unpark { uuid: "x".into() });
+    let msg = app.control(|c| match c {
+        Control::Error { code: ErrorCode::BadRequest, message, .. } => Some(message.clone()),
+        _ => None,
+    });
+    assert!(msg.contains("needs protocol minor"), "{msg}");
+
+    app.send(Control::Upgrade);
+    let (plan, ptyd_restarting) = app.control(|c| match c {
+        Control::Upgrading { plan, ptyd_restarting } => Some((plan.clone(), *ptyd_restarting)),
+        _ => None,
+    });
+    assert!(ptyd_restarting);
+    let live = |id: u64, pid: i32, dir: &str, claude: Option<&str>| LiveSession { id, pid, cwd: st.dir.join(dir).display().to_string(), claude_session_id: claude.map(Into::into), exited: None };
+    assert_eq!(plan, vec![live(id_a, pid_a, "work-a", Some(CLAUDE_A)), live(id_b, pid_b, "work-b", None)]);
+    assert!(st.exited(muyad1, Duration::from_secs(10)).expect("old muyad exits").success());
+    assert!(st.exited(ptyd1, Duration::from_secs(10)).expect("old ptyd exits").success());
+    wait_until("old sessions to end", || !alive(pid_a) && !alive(pid_b));
+    let plan_file = st.dir.join(muyad::RESUME_PLAN_FILE);
+    assert!(plan_file.exists(), "the legacy path keeps a resume plan");
+
+    st.start_ptyd();
+    st.start_muyad(&p);
+    let mut app = Client::welcomed(&st.muyad_sock(), muya_proto::PROTO_MAJOR, 3);
+    assert!(app.sessions().is_empty());
+    let got = app.rpc(1, "upgrade.resume_plan", "{}");
+    assert_eq!(got["pending"], true);
+    assert_eq!(serde_json::from_value::<Vec<LiveSession>>(got["sessions"].clone()).unwrap(), plan);
+    assert_eq!(app.rpc(2, "upgrade.resume_done", "{}")["ok"], true);
+    assert!(!plan_file.exists());
+}
+
+/// Negative control for AC40 (b): the same 1.3 app using the 1.4 default path (`upgrade.begin`) gets no plan and loses no session,
+/// so the plan above comes from the legacy `Upgrade` and nothing else.
+#[test]
+fn control_an_old_app_using_upgrade_begin_gets_no_plan() {
+    let mut st = Stack::new("oldbegin");
+    let p = st.ptyd_sock();
+    st.start_ptyd();
+    let muyad1 = st.start_muyad(&p);
+    let mut app = Client::welcomed(&st.muyad_sock(), muya_proto::PROTO_MAJOR, 3);
+    let (_, pid_a) = app.spawn(&["/bin/sh", "-c", "sleep 600"], &st.dir.join("work-a"));
+    assert_eq!(app.rpc(1, "upgrade.begin", "{}")["mode"], "live");
+    assert!(st.exited(muyad1, Duration::from_secs(10)).expect("muyad exits").success());
+    assert!(alive(pid_a));
+    assert!(!st.dir.join(muyad::RESUME_PLAN_FILE).exists());
 }
 
 /// Connects to a daemon that was just started: the socket file can exist before the daemon accepts (a busy machine), so a refused

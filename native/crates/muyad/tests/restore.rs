@@ -673,7 +673,8 @@ fn restore_survives_muyad_death_mid_restore() {
     for tag in ["1", "2"] {
         let text = std::fs::read_to_string(b.dir.join(format!("muyad-{tag}.log"))).unwrap();
         for l in text.lines().filter(|l| l.starts_with(muyad::restore::IN_FLIGHT_LOG)) {
-            let k: usize = l.rsplit('(').next().and_then(|r| r.split_whitespace().next()).and_then(|x| x.parse().ok()).unwrap();
+            // The SIGKILLed first muyad can die between the pieces of one eprintln: such a cut line counts nothing.
+            let Some(k) = l.rsplit('(').next().and_then(|r| r.split_whitespace().next()).and_then(|x| x.parse::<usize>().ok()) else { continue };
             most = most.max(k);
         }
     }
@@ -699,7 +700,17 @@ struct RealApp {
 
 impl RealApp {
     fn connect(sock: &Path) -> Self {
-        let s = std::os::unix::net::UnixStream::connect(sock).unwrap();
+        // The socket file can exist before the daemon accepts (loaded machine): retry a refused connect.
+        let end = Instant::now() + Duration::from_secs(20);
+        let s = loop {
+            match std::os::unix::net::UnixStream::connect(sock) {
+                Ok(s) => break s,
+                Err(e) => {
+                    assert!(Instant::now() < end, "connect {}: {e}", sock.display());
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        };
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let mut a = Self { s, dec: Decoder::default(), next: 1 };
         a.send(Control::Hello { major: muya_proto::PROTO_MAJOR, minor: muya_proto::PROTO_MINOR, role: Role::App, build: "restore-test".into() });

@@ -12,6 +12,21 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// A scripted or freshly copied probe child can miss the 2 s window on a loaded machine (macOS serializes a new file's first
+/// launch); a test that needs the answer asks again, up to 4 times, on exactly that timeout. The hang test asserts the 2 s limit.
+fn handoff_when_probe_answers(c: &mut Conn, exe: &str, cdhash: Option<String>) -> (Control, Duration) {
+    for _ in 0..3 {
+        let t = Instant::now();
+        let reply = c.request(Control::Handoff { exe: exe.into(), cdhash: cdhash.clone() });
+        let slow = matches!(&reply, Control::HandoffRefused { reason: HandoffRefusal::ProbeFailed, detail } if detail.starts_with("no answer within"));
+        if !slow {
+            return (reply, t.elapsed());
+        }
+    }
+    let t = Instant::now();
+    (c.request(Control::Handoff { exe: exe.into(), cdhash }), t.elapsed())
+}
+
 fn uuid(n: u8) -> String {
     muya_proto::uuid_v4_from([n; 16])
 }
@@ -252,9 +267,12 @@ fn handoff_probe_and_verify_hangs_are_killed() {
     let line = handoff::probe_line();
     let hang_verify = script(&p.dir, "hang-verify", &format!("case \"$1\" in --handoff-probe) echo '{line}';; *) exec sleep 60;; esac"));
     for (exe, reason, limit) in [(&hang_probe, HandoffRefusal::ProbeFailed, handoff::PROBE_TIMEOUT), (&hang_verify, HandoffRefusal::VerifyFailed, handoff::VERIFY_TIMEOUT)] {
-        let t = Instant::now();
-        let reply = c.request(Control::Handoff { exe: exe.to_string_lossy().into(), cdhash: None });
-        let took = t.elapsed();
+        let (reply, took) = if reason == HandoffRefusal::VerifyFailed {
+            handoff_when_probe_answers(&mut c, &exe.to_string_lossy(), None)
+        } else {
+            let t = Instant::now();
+            (c.request(Control::Handoff { exe: exe.to_string_lossy().into(), cdhash: None }), t.elapsed())
+        };
         assert!(matches!(&reply, Control::HandoffRefused { reason: r, .. } if *r == reason), "{reply:?}");
         assert!(took >= limit && took < limit + Duration::from_secs(2), "{reason:?} after {took:?}");
         assert_eq!(ids(c.list()), before);
@@ -284,7 +302,7 @@ fn handoff_refusals_leave_sessions_untouched() {
         ("/nonexistent/muya-ptyd".into(), None, HandoffRefusal::ProbeFailed),
     ];
     for (exe, cdhash, want) in cases {
-        match c.request(Control::Handoff { exe: exe.clone(), cdhash }) {
+        match handoff_when_probe_answers(&mut c, &exe, cdhash).0 {
             Control::HandoffRefused { reason, detail } => assert_eq!(reason, want, "{exe}: {detail}"),
             other => panic!("{exe}: {other:?}"),
         }
@@ -417,7 +435,7 @@ fn handoff_end_to_end_same_pid_new_image_keeps_sessions() {
     assert!(c.wait_output(marker, "before-handoff", Duration::from_secs(5)));
     std::thread::sleep(Duration::from_millis(300));
     let before = c.list();
-    match c.request(Control::Handoff { exe: new.to_string_lossy().into(), cdhash: None }) {
+    match handoff_when_probe_answers(&mut c, &new.to_string_lossy(), None).0 {
         Control::HandoffStarting { sessions: 3, schema: 1 } => {}
         other => panic!("{other:?}\n{}", ptyd.log()),
     }
@@ -456,7 +474,7 @@ fn handoff_end_to_end_same_pid_new_image_keeps_sessions() {
     assert_typeable(&mut c, cat, "after-handoff");
     assert_eq!(unsafe { libc::kill(cat_pid, 0) }, 0);
     // The new image hands off again (a second update, here back to the first file: the rollback shape of AC64).
-    match c.request(Control::Handoff { exe: old.to_string_lossy().into(), cdhash: None }) {
+    match handoff_when_probe_answers(&mut c, &old.to_string_lossy(), None).0 {
         Control::HandoffStarting { sessions: 3, .. } => {}
         other => panic!("{other:?}\n{}", ptyd.log()),
     }
@@ -485,7 +503,7 @@ fn handoff_exit_during_pause_is_reaped_by_the_new_image() {
     // The handing-off connection is busy until the exec: type through a second one, as muyad's held input would.
     let mut typist = ptyd.client();
     std::thread::sleep(Duration::from_millis(200));
-    match c.request(Control::Handoff { exe: new.to_string_lossy().into(), cdhash: None }) {
+    match handoff_when_probe_answers(&mut c, &new.to_string_lossy(), None).0 {
         Control::HandoffStarting { .. } => {}
         other => panic!("{other:?}\n{}", ptyd.log()),
     }
@@ -522,7 +540,7 @@ fn handoff_crash_after_exec_hook_ends_the_new_image() {
     let mut ptyd = PtydProc::start(&dir, &old, &[("MUYA_TEST_HANDOFF_CRASH_AFTER_EXEC", "1")]);
     let mut c = ptyd.client();
     c.spawn("exec cat", None);
-    assert!(matches!(c.request(Control::Handoff { exe: new.to_string_lossy().into(), cdhash: None }), Control::HandoffStarting { .. }));
+    assert!(matches!(handoff_when_probe_answers(&mut c, &new.to_string_lossy(), None).0, Control::HandoffStarting { .. }));
     assert_eq!(wait_exit(&mut ptyd.child, Duration::from_secs(10)), Some(70), "{}", ptyd.log());
 }
 
@@ -569,7 +587,7 @@ fn handoff_target_replaced_before_exec_is_not_execd() {
     let mut c = ptyd.client();
     let (a, _) = c.spawn("exec cat", Some(uuid(4)));
     let before = c.list();
-    match c.request(Control::Handoff { exe: new.to_string_lossy().into(), cdhash: None }) {
+    match handoff_when_probe_answers(&mut c, &new.to_string_lossy(), None).0 {
         Control::HandoffStarting { sessions: 1, .. } => {}
         other => panic!("{other:?}\n{}", ptyd.log()),
     }
