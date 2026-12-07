@@ -66,6 +66,8 @@ check "Split adds a fifth pane to the same group" "$(npanes)" "5"
 C=$(st selected)
 
 echo "== 3 remove from a group"
+ow=$(dbg window-rect | awk '{print $3}')
+dbg "window 900 520" >/dev/null; sleep 0.8   # a short window: the five rows overflow the column on any display or default size
 dbg "split-ungroup $C" >/dev/null; sleep 1   # dragged to the empty space of the list
 check "a member dropped on empty space leaves the split" "$(gids | grep -c "[=,]$C[,;]\|[=,]$C\$\|[=,]$C\]")" "0"
 check "...the group keeps the others" "$(st groups | tr ',' '\n' | grep -c .)" "4"
@@ -77,6 +79,7 @@ read -r sy dh vh <<<"$(dbg agents-scroll)"
 [ "$dh" -gt "$vh" ] && ok "the list is longer than the column ($dh > $vh): it scrolls" || bad "list not longer than the column ($dh/$vh)"
 [ "$sy" -gt 0 ] && ok "the selected loose session was scrolled into view (offset $sy)" || bad "selected row not revealed (offset $sy)"
 shot 4-ungrouped
+dbg "window $ow 700" >/dev/null; sleep 0.8
 check "the list scrolls by hand (to the top)" "$(dbg 'agents-scroll 0' | cut -d' ' -f1)" "0"
 shot 4b-scrolled-top
 dbg "agents-scroll 9999" >/dev/null
