@@ -237,14 +237,14 @@ final class Store: @unchecked Sendable {
         selectedRoot = legacy.get(PrefKeys.selectedRoot).flatMap { $0.isEmpty ? nil : $0 }
         openersURL = dir.appendingPathComponent("openers.json")
         uiFile = SessionUIFile(url: dir.appendingPathComponent("session-ui.json"))
-        if let data = try? Data(contentsOf: namesURL), let d = try? JSONSerialization.jsonObject(with: data) as? [String: String] { legacyUI.names = d }
-        if let data = try? Data(contentsOf: openersURL), let d = try? JSONSerialization.jsonObject(with: data) as? [String: String] { legacyUI.openers = d }
-        if let data = try? Data(contentsOf: orderURL), let d = try? JSONSerialization.jsonObject(with: data) as? [String] { legacyUI.order = d }
+        if let data = BoundedFile.data(namesURL), let d = try? JSONSerialization.jsonObject(with: data) as? [String: String] { legacyUI.names = d }
+        if let data = BoundedFile.data(openersURL), let d = try? JSONSerialization.jsonObject(with: data) as? [String: String] { legacyUI.openers = d }
+        if let data = BoundedFile.data(orderURL), let d = try? JSONSerialization.jsonObject(with: data) as? [String] { legacyUI.order = d }
         legacyUI.pinNames = (prefs.get("pinnedAgents") as? [String]) ?? []
         let saved = legacy.get(PrefKeys.splitGroups).flatMap { $0.data(using: .utf8) }.flatMap { try? JSONSerialization.jsonObject(with: $0) }.flatMap(SplitLogic.decode) ?? []
         legacyUI.groups = SplitLogic.dropLegacyKeys(saved)
         if !Self.disableUUID, let s = uiFile.load(), s.migrated != nil { ui = s; uiStatus = "done (from file)" }
-        if uiFile.readOnly { uiStatus = "waiting: session-ui.json has schema \(uiFile.newerSchema ?? 0), kept in memory only" }
+        if let why = uiFile.readOnlyReason { uiStatus = "waiting: session-ui.json \(why), kept in memory only" }
     }
 
     // MARK: Connection
@@ -898,11 +898,12 @@ extension Store {
         saveUISoon()
     }
 
-    /// `Spawned` carries no uuid; muyad records the registry entry before it answers, so it is known by now.
+    /// `Spawned` carries no uuid; muyad adopts the session (with its uuid) before it answers, so `list` knows it by now.
     func spawnedUUID(id: UInt64, pid: Int32) -> String? {
         guard linkMinor >= minorHandoff, let conn = connection, !restore.unsupported else { return nil }
+        if case let .sessions(l)? = try? conn.request(.list, timeout: 3) { return l.first { $0.id == id && $0.pid == pid }?.uuid }
         guard case let .success(v) = Store.blockingCall(conn, "sessions.registry", timeout: 3) else { return nil }
-        return RegistryEntry.parseList(v)?.first { $0.id == id && $0.pid == pid }?.uuid
+        return RegistryEntry.liveUUID(RegistryEntry.parseList(v) ?? [], id: id, pid: pid)
     }
 
     /// The one place a session's uuid arrives after its adoption: its state moves from the `id:pid` key to the uuid.

@@ -557,6 +557,8 @@ mod tests {
             id: None,
             pid: None,
             pid_started: None,
+            ptyd_pid: None,
+            ptyd_started: None,
             cwd: "/w".into(),
             kind,
             agent_session_id: Some("abc-1".into()),

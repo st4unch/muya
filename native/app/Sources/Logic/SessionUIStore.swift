@@ -65,15 +65,66 @@ public struct SessionUIState: Equatable, Sendable {
         guard let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let schema = (d["schema"] as? NSNumber)?.intValue else { return .corrupt }
         if schema > Self.schema { return .newer(schema) }
         guard schema == Self.schema else { return .corrupt }
+        // Only uuids name a session here: any other key was not written by the app and is dropped.
         var s = SessionUIState()
         s.migrated = d["migrated"] as? String
-        s.names = (d["names"] as? [String: String]) ?? [:]
-        s.order = (d["order"] as? [String]) ?? []
-        s.pins = (d["pins"] as? [String]) ?? []
-        s.openers = (d["openers"] as? [String: String]) ?? [:]
-        s.selected = d["selected"] as? String
-        s.groups = SplitLogic.decode(d["groups"]) ?? []
+        s.names = ((d["names"] as? [String: String]) ?? [:]).filter { isUUID($0.key) }
+        s.order = ((d["order"] as? [String]) ?? []).filter(isUUID)
+        s.pins = ((d["pins"] as? [String]) ?? []).filter(isUUID)
+        s.openers = ((d["openers"] as? [String: String]) ?? [:]).filter { isUUID($0.key) }
+        s.selected = (d["selected"] as? String).flatMap { isUUID($0) ? $0 : nil }
+        s.groups = (SplitLogic.decode(d["groups"]) ?? []).map { SplitGroup(id: $0.id, keys: $0.keys.filter(isUUID)) }.filter { $0.keys.count > 1 }
         return .ok(s)
+    }
+
+    /// The daemon's form (`muya_proto::is_uuid`): lowercase v4, RFC 4122 variant.
+    public static func isUUID(_ s: String) -> Bool {
+        let b = Array(s.utf8)
+        guard b.count == 36 else { return false }
+        for (i, c) in b.enumerated() {
+            switch i {
+            case 8, 13, 18, 23: if c != UInt8(ascii: "-") { return false }
+            case 14: if c != UInt8(ascii: "4") { return false }
+            case 19: if !"89ab".utf8.contains(c) { return false }
+            default: if !((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66)) { return false }
+            }
+        }
+        return true
+    }
+}
+
+/// A bounded, non-blocking read of the app's own small state files (L3): never follows a symlink, never waits on a FIFO,
+/// never loads more than `cap` bytes.
+public enum BoundedFile {
+    public static let cap = 1 << 20
+
+    public enum Read: Equatable { case ok(Data), missing, refused(String) }
+
+    public static func read(_ url: URL, cap: Int = BoundedFile.cap) -> Read {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            let e = errno
+            return e == ENOENT ? .missing : .refused(e == ELOOP ? "is a symlink" : "cannot be opened (errno \(e))")
+        }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { return .refused("cannot be read (errno \(errno))") }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return .refused("is not a regular file") }
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        while out.count <= cap {
+            let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if n < 0 { if errno == EINTR { continue }; return .refused("cannot be read (errno \(errno))") }
+            if n == 0 { return .ok(out) }
+            out.append(buf, count: n)
+        }
+        return .refused("is larger than \(cap) bytes")
+    }
+
+    /// The bytes, or nil for a missing or refused file.
+    public static func data(_ url: URL) -> Data? {
+        if case let .ok(d) = read(url) { return d }
+        return nil
     }
 }
 
@@ -92,14 +143,22 @@ public struct LegacySessionUI: Equatable, Sendable {
 public final class SessionUIFile: @unchecked Sendable {
     public let url: URL
     public private(set) var newerSchema: Int?
+    /// Why the file was not read (a symlink, not a regular file, too large): like a newer schema, it is never written.
+    public private(set) var refused: String?
     private var lastBytes: Data?
-    public var readOnly: Bool { newerSchema != nil }
+    public var readOnly: Bool { newerSchema != nil || refused != nil }
+    public var readOnlyReason: String? { refused ?? newerSchema.map { "has schema \($0)" } }
 
     public init(url: URL) { self.url = url }
 
-    /// nil = no usable file (missing, unreadable or newer: the caller migrates again, in memory for a newer one).
+    /// nil = no usable file (missing, unparsable, newer or refused: the caller migrates again, in memory unless missing or unparsable).
     public func load() -> SessionUIState? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        let data: Data
+        switch BoundedFile.read(url) {
+        case let .ok(d): data = d
+        case .missing: return nil
+        case let .refused(why): refused = why; return nil
+        }
         switch SessionUIState.decode(data) {
         // Compared in its own encoding: a file equal in content but formatted otherwise is not rewritten.
         case let .ok(s): lastBytes = s.encoded(); return s

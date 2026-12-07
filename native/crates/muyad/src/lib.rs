@@ -231,6 +231,9 @@ pub struct Muyad {
     /// P2.1: loaded with the state dir; `None` without one (library tests).
     registry: Mutex<Option<Arc<registry::Registry>>>,
     scrollback: std::sync::OnceLock<Arc<scrollback_host::Hub>>,
+    /// Set by `start_persistence`; the first link runs the scrollback GC once ptyd has said what it holds (P3.4).
+    gc_pending: AtomicBool,
+    gc_result: Mutex<Option<scrollback_host::Gc>>,
     /// How the ptyd link last ended: the D18 reference while this process keeps running.
     link_end: Mutex<Option<registry::LinkEnd>>,
     /// What the last link's reconciliation left pending (the restore engine's input, P2.2).
@@ -311,6 +314,8 @@ impl Muyad {
             app_minors: Mutex::new(Default::default()),
             registry: Mutex::new(None),
             scrollback: std::sync::OnceLock::new(),
+            gc_pending: AtomicBool::new(false),
+            gc_result: Mutex::new(None),
             link_end: Mutex::new(None),
             last_reconciled: Mutex::new(None),
             restore: Mutex::new(restore::Runtime::default()),
@@ -420,9 +425,14 @@ impl Muyad {
             handoff::PtydFacts { pid, path, image, cdhash, minor, build }
         });
         let same_process = prev_pid.is_some() && prev_pid == facts.as_ref().map(|f| f.pid);
+        let ptyd_pid = facts.as_ref().map(|f| f.pid);
         *self.ptyd_facts.lock().unwrap() = facts;
+        if let Some(r) = self.registry() {
+            r.set_ptyd(ptyd_pid);
+        }
         let Control::Sessions { mut sessions } = self.request_held(req, Control::List)? else { return Err(io::Error::other("bad list reply")) };
         self.reconcile_registry(&mut sessions);
+        self.gc_after_first_link(&sessions);
         let ids = self.reconcile(req, sessions, same_process, minor)?;
         self.attach_all_held(req, &ids)?;
         self.adopted_gen.store(self.established_gen.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -1663,7 +1673,7 @@ impl Muyad {
         let team = muya_peer::own_team();
         let source = muya_core::scrollback::select_key_source(team.as_deref(), muya_peer::own_dev_signed(), self.hook_no_scrollback_key(), &dir, SCROLLBACK_SERVICE);
         if self.scrollback.get().is_none() {
-            scrollback_host::gc_orphans(&dir);
+            self.gc_pending.store(true, Ordering::SeqCst);
         }
         let _ = self.scrollback.set(scrollback_host::Hub::start(&dir, source));
         let weak = Arc::downgrade(self);
@@ -1722,6 +1732,33 @@ impl Muyad {
         }
         self.judge_loss(&r, &rec, end);
         *self.last_reconciled.lock().unwrap() = Some(rec);
+    }
+
+    /// Under `request_lock`, before any actor of this link writes: a session ptyd holds keeps its file even when a failed
+    /// write or an older registry copy left it out of the file (M1).
+    fn gc_after_first_link(&self, listed: &[SessionInfo]) {
+        if !self.gc_pending.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let Some(dir) = self.state_dir.lock().unwrap().clone() else { return };
+        let known = self.registry().and_then(|r| r.gc_known());
+        let result = match known {
+            None => {
+                eprintln!("muyad: scrollback GC skipped: the session registry is unreadable, stale or was not loaded from disk");
+                scrollback_host::Gc::Skipped
+            }
+            Some(mut known) => {
+                known.extend(listed.iter().filter_map(|s| s.uuid.clone()));
+                known.extend(self.sessions.lock().unwrap().values().filter_map(|e| e.info.uuid.clone()));
+                scrollback_host::gc_orphans(&dir, &known)
+            }
+        };
+        *self.gc_result.lock().unwrap() = Some(result);
+    }
+
+    /// What the scrollback GC of this process did; `None` until it ran.
+    pub fn scrollback_gc(&self) -> Option<scrollback_host::Gc> {
+        self.gc_result.lock().unwrap().clone()
     }
 
     /// The actor removes the file itself, so no write of its own queued earlier can recreate it.

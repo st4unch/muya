@@ -128,4 +128,60 @@ func runSessionUIStoreTests() {
         let rows = RestoreLogic.placeholders(e, liveUUIDs: [], restoring: true, home: "/h", names: [u1: "my build"])
         check(rows.map(\.name) == ["my build", "other"], "custom name, else the folder: \(rows.map(\.name))")
     }
+
+    test("session ui: a file larger than 1 MB is refused, kept in memory only and never overwritten (L3)") {
+        let url = tmp()
+        var big = Data("{\"schema\":1,\"migrated\":\"legacy-1\",\"names\":{\"\(u1)\":\"".utf8)
+        big.append(Data(repeating: 0x61, count: BoundedFile.cap))
+        big.append(Data("\"}}".utf8))
+        try big.write(to: url)
+        let f = SessionUIFile(url: url)
+        check(f.load() == nil, "not loaded")
+        check(f.readOnly && (f.readOnlyReason ?? "").contains("larger"), "refused: \(f.readOnlyReason ?? "nil")")
+        var s = SessionUIState(); s.migrated = SessionUIState.marker; s.names = [u1: "x"]
+        check(!f.save(s), "a refused file is not written")
+        check((try? Data(contentsOf: url)) == big, "byte-identical")
+        let small = tmp()
+        try Data("{\"schema\":1,\"migrated\":\"legacy-1\",\"names\":{\"\(u1)\":\"a\"}}".utf8).write(to: small)
+        check(SessionUIFile(url: small).load()?.names == [u1: "a"], "a file under the cap still loads")
+    }
+
+    test("session ui: a symlink or a FIFO is refused at once, never followed or waited on (L3)") {
+        let target = tmp()
+        try Data("{\"schema\":1,\"migrated\":\"legacy-1\",\"names\":{\"\(u1)\":\"planted\"}}".utf8).write(to: target)
+        let link = tmp()
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let f = SessionUIFile(url: link)
+        check(f.load() == nil && f.readOnly, "symlink refused: \(f.readOnlyReason ?? "nil")")
+        let fifo = tmp()
+        check(mkfifo(fifo.path, 0o600) == 0, "mkfifo")
+        let done = DispatchSemaphore(value: 0)
+        var got: BoundedFile.Read?
+        DispatchQueue.global().async { got = BoundedFile.read(fifo); done.signal() }
+        check(done.wait(timeout: .now() + 3) == .success, "a FIFO does not block the read")
+        check(got == .refused("is not a regular file"), "FIFO refused: \(String(describing: got))")
+        check(BoundedFile.read(tmp()) == .missing, "a missing file is missing, not refused")
+    }
+
+    test("session ui: keys that are not session uuids are dropped at load (L3)") {
+        let url = tmp()
+        let doc: [String: Any] = ["schema": 1, "migrated": "legacy-1",
+                                  "names": [u1: "ok", "../../x": "bad", "7:70": "legacy", u3.uppercased(): "upper"],
+                                  "order": [u1, "nope", u2], "pins": ["x", u2], "openers": ["y": "z", u1: "boss"], "selected": "not-a-uuid",
+                                  "groups": [["id": "g", "keys": [u1, "bad"]], ["id": "h", "keys": [u1, u2, "bad"]]]]
+        try JSONSerialization.data(withJSONObject: doc).write(to: url)
+        let s = SessionUIFile(url: url).load()
+        check(s?.names == [u1: "ok"], "names: \(String(describing: s?.names))")
+        check(s?.order == [u1, u2] && s?.pins == [u2] && s?.openers == [u1: "boss"] && s?.selected == nil, "lists filtered")
+        check(s?.groups == [SplitGroup(id: "h", keys: [u1, u2])], "groups filtered, a one-member group dropped: \(String(describing: s?.groups))")
+        check(SessionUIState.isUUID("deadbeef-0000-4000-8000-00000000c0de") && !SessionUIState.isUUID("deadbeef-0000-3000-8000-00000000c0de"), "v4 only")
+    }
+
+    test("session ui: a spawn's uuid from the registry only when exactly one live entry names its id and pid (L1)") {
+        let stale = RegistryEntry(uuid: u1, id: 1, pid: 100, cwd: "/w", state: "live")
+        let fresh = RegistryEntry(uuid: u2, id: 1, pid: 100, cwd: "/w", state: "live")
+        check(RegistryEntry.liveUUID([fresh], id: 1, pid: 100) == u2, "one match")
+        check(RegistryEntry.liveUUID([stale, fresh], id: 1, pid: 100) == nil, "two matches: wait for the listed uuid")
+        check(RegistryEntry.liveUUID([RegistryEntry(uuid: u3, id: 1, pid: 100, cwd: "/w", state: "exited"), fresh], id: 1, pid: 100) == u2, "an exited entry does not count")
+    }
 }

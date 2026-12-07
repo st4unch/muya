@@ -451,6 +451,9 @@ fn registry_state_dir_must_be_a_private_directory_of_this_user() {
 // ---- Phase 3: uuid adoption for a pre-1.4 ptyd (P3.5), link facts on the wire, scrollback GC (P3.4) ---------------
 
 const PRE: &str = "22222222-3333-4444-8555-666666666666";
+/// Two ptyd processes (pid, start time µs): the same ptyd ids and pids recur across them.
+const PTYD_A: (i32, u64) = (9001, 1_700_000_000_000_000);
+const PTYD_B: (i32, u64) = (9002, 1_700_000_100_000_000);
 
 fn unnamed(id: u64, pid: i32, started: Option<u64>, exited: bool) -> muyad::registry::Unnamed {
     muyad::registry::Unnamed { id, pid, pid_started: started, cwd: "/w".into(), exited }
@@ -462,12 +465,14 @@ fn unnamed(id: u64, pid: i32, started: Option<u64>, exited: bool) -> muyad::regi
 fn registry_adopts_pre_1_4_session_by_id_pid_and_start_time() {
     let d = tempfile::tempdir().unwrap();
     let r = muyad::registry::Registry::load(d.path());
+    r.set_ptyd_instance(Some(PTYD_A));
     r.on_spawn_started(PRE, 3, 4242, Some(1_700_000_000_000_001), "/w");
     drop(r);
     let r = muyad::registry::Registry::load(d.path());
     assert_eq!(r.adopt(&[unnamed(3, 4242, Some(1_700_000_000_000_001), false)], &[]), vec![Some(PRE.to_string())]);
     assert_eq!(r.entries().len(), 1, "matched, nothing minted");
     let r = muyad::registry::Registry::load(d.path());
+    r.set_ptyd_instance(Some(PTYD_A));
     assert_eq!(r.adopt(&[unnamed(3, 4242, None, true)], &[]), vec![Some(PRE.to_string())]);
     assert_eq!(r.get(PRE).unwrap().state, muyad::registry::State::Exited);
     // A uuid ptyd listed itself is never handed to an unnamed session.
@@ -499,8 +504,7 @@ fn registry_adopts_pre_1_4_reused_pid_with_a_new_start_time_gets_a_new_uuid() {
     r.on_spawn_started(PRE, 1, 4245, Some(100), "/w");
     let got = r.adopt(&[unnamed(1, 4245, Some(200), false)], &[]).remove(0).unwrap();
     assert_ne!(got, PRE);
-    let old = r.get(PRE).unwrap();
-    assert_eq!((old.id, old.pid, old.pid_started), (None, None, None));
+    assert!(r.get(PRE).is_none(), "L2: the superseded live entry does not stay behind without an id");
     assert_eq!(r.adopt(&[unnamed(1, 4245, Some(200), false)], &[]), vec![Some(got)], "the new one is stable");
 }
 
@@ -510,6 +514,7 @@ fn registry_adopts_pre_1_4_reused_pid_with_a_new_start_time_gets_a_new_uuid() {
 fn registry_adopts_pre_1_4_exited_session_is_not_restored_after_idle_replacement() {
     let d = tempfile::tempdir().unwrap();
     let r = muyad::registry::Registry::load(d.path());
+    r.set_ptyd_instance(Some(PTYD_A));
     r.on_spawn_started(PRE, 2, 4247, Some(5), "/w");
     assert_eq!(r.adopt(&[unnamed(2, 4247, None, true)], &[]), vec![Some(PRE.to_string())]);
     let rec = r.reconcile(&[], Some(muyad::registry::LinkEnd::Planned));
@@ -687,7 +692,7 @@ fn scrollback_gc_deletes_orphans_and_keeps_known() {
     let orphan = format!("{SB_ORPHAN}.bin");
     let (live, pending) = (format!("{SB_LIVE}.bin"), format!("{SB_PENDING}.bin"));
     seed_scrollback(d.path(), &[&live, &pending, &orphan, "not-a-uuid.bin", "notes.txt"]);
-    assert_eq!(muyad::scrollback_host::gc_orphans(d.path()), muyad::scrollback_host::Gc::Deleted(vec![SB_ORPHAN.to_string()]));
+    assert_eq!(muyad::scrollback_host::gc_orphans(d.path(), &Default::default()), muyad::scrollback_host::Gc::Deleted(vec![SB_ORPHAN.to_string()]));
     let mut want = vec![live, pending, "not-a-uuid.bin".to_string(), "notes.txt".to_string()];
     want.sort();
     assert_eq!(scrollback_names(d.path()), want);
@@ -710,7 +715,7 @@ fn scrollback_gc_leaves_everything_when_the_registry_is_unreadable() {
             std::fs::write(&reg, b).unwrap();
         }
         seed_scrollback(d.path(), &[&orphan]);
-        assert_eq!(muyad::scrollback_host::gc_orphans(d.path()), muyad::scrollback_host::Gc::Skipped, "{what}");
+        assert_eq!(muyad::scrollback_host::gc_orphans(d.path(), &Default::default()), muyad::scrollback_host::Gc::Skipped, "{what}");
         assert_eq!(scrollback_names(d.path()), vec![orphan.clone()], "{what}");
         assert_eq!(std::fs::read(&reg).ok().as_deref(), body, "{what}: registry untouched");
     }
@@ -741,15 +746,180 @@ fn registry_wire_is_not_linked_before_adoption_finishes() {
     assert_eq!(m.registry_wire()["ptyd_linked"], true);
 }
 
-/// P3.4 wiring: the GC runs once when persistence starts.
+/// Production order (`main.rs`) up to the first link: offline, state dir, test hooks, persistence.
+fn muyad_before_link(b: &Bundle) -> std::sync::Arc<muyad::Muyad> {
+    let m = muyad::Muyad::offline(&b.sock, "0.1.0+5.0.99");
+    m.set_state_dir(&b.state);
+    m.set_test_hooks(muyad::TestHooks { no_scrollback_key: true, ..Default::default() });
+    m.set_sibling_ptyd(&b.new);
+    m.set_claude_ids(|_| Default::default());
+    m.set_on_link_lost(|_| {});
+    m.start_persistence();
+    m
+}
+
+/// P3.4 + M1: nothing is collected before ptyd has said what it holds; a muyad that never links deletes nothing.
 #[test]
-fn scrollback_gc_runs_when_persistence_starts() {
-    let b = Bundle::new("sb-gc-start");
+fn scrollback_gc_waits_for_the_first_link() {
+    let b = Bundle::new("sb-gc-nolink");
     std::fs::write(b.state.join(muyad::registry::REGISTRY_FILE), br#"{"schema":1,"sessions":[]}"#).unwrap();
     let orphan = format!("{SB_ORPHAN}.bin");
     seed_scrollback(&b.state, &[&orphan]);
-    let m = muyad::Muyad::offline(&b.sock, "0.1.0+5.0.99");
-    m.set_state_dir(&b.state);
-    m.start_persistence();
-    assert!(!b.state.join(muya_core::scrollback::DIR_NAME).join(&orphan).exists(), "orphan removed at start");
+    let m = muyad_before_link(&b);
+    assert!(m.ensure_link().is_err(), "no ptyd listens");
+    assert_eq!(m.scrollback_gc(), None);
+    assert_eq!(scrollback_names(&b.state), vec![orphan.clone()], "no link, nothing judged");
+    let _p = Ptyd::start(&b.new, &b.sock, &[]);
+    wait_until("linked", Duration::from_secs(10), || m.ensure_link().is_ok());
+    assert_eq!(m.scrollback_gc(), Some(muyad::scrollback_host::Gc::Deleted(vec![SB_ORPHAN.to_string()])));
+    assert!(scrollback_names(&b.state).is_empty(), "a true orphan still goes after the link");
+}
+
+/// M1: ptyd still holds a session the registry file lost (a failed write before muyad exited, or an older copy put
+/// back). Its stored output survives the next start; a true orphan beside it is still collected.
+#[test]
+fn scrollback_gc_keeps_the_file_of_a_session_ptyd_holds_but_the_registry_lost() {
+    let (b, _p, m1, mut app) = start("sb-gc-held", muyad::TestHooks { no_scrollback_key: true, ..Default::default() });
+    let (id, _) = app.spawn(&["/bin/sh", "-c", "sleep 600"], &b.work());
+    let uuid = uuid_of(&m1, id);
+    drop(app);
+    drop(m1);
+    std::fs::write(b.state.join(muyad::registry::REGISTRY_FILE), br#"{"schema":1,"sessions":[]}"#).unwrap();
+    let (held, orphan) = (format!("{uuid}.bin"), format!("{SB_ORPHAN}.bin"));
+    seed_scrollback(&b.state, &[&held, &orphan]);
+
+    let m2 = muyad_before_link(&b);
+    assert_eq!(scrollback_names(&b.state).len(), 2, "persistence start judges nothing");
+    m2.ensure_link().unwrap();
+    assert_eq!(m2.scrollback_gc(), Some(muyad::scrollback_host::Gc::Deleted(vec![SB_ORPHAN.to_string()])));
+    let kept = std::fs::read(b.state.join(muya_core::scrollback::DIR_NAME).join(&held));
+    assert_eq!(kept.ok().as_deref(), Some(&b"ciphertext"[..]), "the held session keeps its stored output");
+    assert_eq!(m2.registry().unwrap().get(&uuid).unwrap().state, muyad::registry::State::Live);
+}
+
+/// M1: a registry not loaded from a same-schema file (missing, corrupt, newer) or a stale one judges nothing, even
+/// after a link.
+#[test]
+fn scrollback_gc_skips_after_a_link_without_a_trustworthy_registry() {
+    let orphan = format!("{SB_ORPHAN}.bin");
+    let cases: [(&str, Option<&[u8]>, bool); 4] = [
+        ("missing", None, false),
+        ("corrupt", Some(b"{not json"), false),
+        ("higher schema", Some(br#"{"schema":2,"sessions":[]}"#), false),
+        ("stale", Some(br#"{"schema":1,"sessions":[]}"#), true),
+    ];
+    for (what, body, stale) in cases {
+        let b = Bundle::new(&format!("sb-gc-skip-{}", what.replace(' ', "-")));
+        if let Some(body) = body {
+            std::fs::write(b.state.join(muyad::registry::REGISTRY_FILE), body).unwrap();
+        }
+        seed_scrollback(&b.state, &[&orphan]);
+        let m = muyad_before_link(&b);
+        if stale {
+            let r = m.registry().unwrap();
+            r.set_fault(Some(muyad::registry::Fault::Enospc));
+            r.on_spawn_started(SB_LIVE, 1, 1, None, "/w");
+            assert!(r.stale(), "{what}");
+        }
+        let _p = Ptyd::start(&b.new, &b.sock, &[]);
+        wait_until("linked", Duration::from_secs(10), || m.ensure_link().is_ok());
+        assert_eq!(m.scrollback_gc(), Some(muyad::scrollback_host::Gc::Skipped), "{what}");
+        assert_eq!(scrollback_names(&b.state), vec![orphan.clone()], "{what}");
+    }
+}
+
+/// L4: another process holding the registry lock does not stall the start: the GC is skipped and nothing deleted.
+#[test]
+fn scrollback_gc_does_not_wait_for_a_held_registry_lock() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join(muyad::registry::REGISTRY_FILE), br#"{"schema":1,"sessions":[]}"#).unwrap();
+    let orphan = format!("{SB_ORPHAN}.bin");
+    seed_scrollback(d.path(), &[&orphan]);
+    let lock = muya_core::scrollback::lock_file(&d.path().join(muyad::registry::REGISTRY_LOCK_FILE)).unwrap();
+    let dir = d.path().to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(muyad::scrollback_host::gc_orphans(&dir, &Default::default()));
+    });
+    let got = rx.recv_timeout(Duration::from_secs(3));
+    drop(lock);
+    assert_eq!(got.ok(), Some(muyad::scrollback_host::Gc::Busy), "returns at once instead of waiting for the lock");
+    assert_eq!(scrollback_names(d.path()), vec![orphan]);
+}
+
+/// L1: ptyd ids restart at 1 in each ptyd process and pids are reused. An exited session of a dead ptyd must not hand
+/// its uuid to a session of another ptyd with the same (id, pid); within the same ptyd it keeps it.
+#[test]
+fn registry_adopts_exited_session_only_within_the_same_ptyd() {
+    let d = tempfile::tempdir().unwrap();
+    let r = muyad::registry::Registry::load(d.path());
+    r.set_ptyd_instance(Some(PTYD_A));
+    r.on_spawn_started(PRE, 4, 4250, Some(10), "/w");
+    r.set_ptyd_instance(Some(PTYD_B));
+    let got = r.adopt(&[unnamed(4, 4250, None, true)], &[]).remove(0).unwrap();
+    assert_ne!(got, PRE, "another ptyd process: a new uuid");
+    r.set_ptyd_instance(None);
+    assert_ne!(r.adopt(&[unnamed(4, 4250, None, true)], &[]), vec![Some(got)], "unknown ptyd: never matched");
+}
+
+/// L1 on a real link: the registry names an exited session of a dead ptyd process with the same (id, pid) the linked
+/// 1.3 ptyd lists; it gets a new uuid. The control entry, stamped with the linked ptyd's own process, keeps its uuid.
+#[test]
+fn registry_adopts_exited_session_of_a_dead_ptyd_gets_a_new_uuid_on_a_link() {
+    let me = std::process::id() as i32;
+    let here = (me, muyad::registry::pid_start_time(me).expect("own start time"));
+    for (what, stamp, keeps) in [("dead ptyd", PTYD_A, false), ("same ptyd", here, true)] {
+        let b = Bundle::new(&format!("adopt-l1-{}", what.replace(' ', "-")));
+        let doc = serde_json::json!({ "schema": 1, "sessions": [
+            { "uuid": PRE, "id": 7, "pid": 4251, "ptyd_pid": stamp.0, "ptyd_started": stamp.1, "cwd": "/w", "kind": "shell", "state": "exited", "exited_at": 1 },
+        ] });
+        std::fs::write(b.state.join(muyad::registry::REGISTRY_FILE), doc.to_string()).unwrap();
+        let mut s = listed(7, 4251);
+        s.exited = Some(0);
+        let _fake = ListingPtyd::start(&b.sock, 3, vec![s]);
+        let (m, _) = b.muyad_on_fake();
+        assert_eq!(uuid_of(&m, 7) == PRE, keeps, "{what}");
+    }
+}
+
+/// L2: a live leader whose start time cannot be read (another uid, e.g. `exec sudo -s`) keeps one uuid across muyad
+/// restarts on the same ptyd, and no id-less live entry is left that a later 1.4 link would restore as a ghost.
+#[test]
+fn registry_adopts_live_session_with_unreadable_start_time_keeps_one_uuid() {
+    let d = tempfile::tempdir().unwrap();
+    let r = muyad::registry::Registry::load(d.path());
+    r.set_ptyd_instance(Some(PTYD_A));
+    let first = r.adopt(&[unnamed(6, 4252, None, false)], &[]).remove(0).unwrap();
+    drop(r);
+    for round in 0..2 {
+        let r = muyad::registry::Registry::load(d.path());
+        r.set_ptyd_instance(Some(PTYD_A));
+        assert_eq!(r.adopt(&[unnamed(6, 4252, None, false)], &[]), vec![Some(first.clone())], "round {round}");
+        assert_eq!(r.entries().len(), 1, "round {round}: nothing minted beside it");
+    }
+    // Another ptyd process: the old entry is superseded and goes, so a later loss judgement cannot restore it.
+    let r = muyad::registry::Registry::load(d.path());
+    r.set_ptyd_instance(Some(PTYD_B));
+    let second = r.adopt(&[unnamed(6, 4252, None, false)], &[]).remove(0).unwrap();
+    assert_ne!(second, first);
+    assert!(r.entries().iter().all(|e| e.state != muyad::registry::State::Live || e.id.is_some()), "no id-less live entry: {:?}", r.entries());
+    let rec = r.reconcile(&[], Some(muyad::registry::LinkEnd::Lost(u64::MAX / 2)));
+    assert!(!rec.pending.contains(&first), "the superseded session is not restored: {rec:?}");
+}
+
+/// L2 on a real link: a 1.3 ptyd lists a live session whose leader's start time is unreadable; two muyad starts give it
+/// the same uuid and leave one entry.
+#[test]
+fn registry_adopts_unreadable_start_time_on_a_link_keeps_one_uuid() {
+    let pid = 1;
+    assert_eq!(muyad::registry::pid_start_time(pid), None, "launchd's start time is not readable by this uid");
+    let b = Bundle::new("adopt-l2-link");
+    std::fs::write(b.state.join(muyad::registry::REGISTRY_FILE), br#"{"schema":1,"sessions":[]}"#).unwrap();
+    let _fake = ListingPtyd::start(&b.sock, 3, vec![listed(8, pid)]);
+    let (m, _) = b.muyad_on_fake();
+    let first = uuid_of(&m, 8);
+    drop(m);
+    let (m, _) = b.muyad_on_fake();
+    assert_eq!(uuid_of(&m, 8), first, "the same uuid after a muyad restart");
+    assert_eq!(m.registry().unwrap().entries().len(), 1, "no superseded entry left behind");
 }

@@ -38,15 +38,24 @@ pub enum Job {
 pub enum Gc {
     /// The registry is missing, unparsable or of another schema: nothing can be judged an orphan.
     Skipped,
+    /// Another process holds the registry lock: skipped rather than stall the start.
+    Busy,
     Deleted(Vec<String>),
 }
 
-/// Once at start, before the I/O thread: removes `<uuid>.bin` whose uuid no same-schema registry entry names. The
-/// registry lock is held across read and delete, so a predecessor cannot record a new session in between.
-pub fn gc_orphans(state_dir: &Path) -> Gc {
+/// Once, after the first link: removes `<uuid>.bin` named neither by `known` (the in-memory registry and what ptyd
+/// listed) nor by the same-schema registry file. The registry lock is held across read and delete.
+pub fn gc_orphans(state_dir: &Path, known: &HashSet<String>) -> Gc {
     let reg = state_dir.join(crate::registry::REGISTRY_FILE);
-    let Ok(_lock) = scrollback::lock_file(&state_dir.join(crate::registry::REGISTRY_LOCK_FILE)) else { return Gc::Skipped };
-    let Some(known) = crate::registry::known_uuids(&reg) else {
+    let _lock = match scrollback::try_lock_file(&state_dir.join(crate::registry::REGISTRY_LOCK_FILE)) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            eprintln!("muyad: scrollback GC skipped: the session registry is locked by another process");
+            return Gc::Busy;
+        }
+        Err(_) => return Gc::Skipped,
+    };
+    let Some(on_disk) = crate::registry::known_uuids(&reg) else {
         eprintln!("muyad: scrollback GC skipped: the session registry is missing, unreadable or newer");
         return Gc::Skipped;
     };
@@ -55,7 +64,7 @@ pub fn gc_orphans(state_dir: &Path) -> Gc {
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(uuid) = name.strip_suffix(".bin") else { continue };
-        if !muya_proto::is_uuid(uuid) || known.contains(uuid) || !e.file_type().is_ok_and(|t| t.is_file()) {
+        if !muya_proto::is_uuid(uuid) || known.contains(uuid) || on_disk.contains(uuid) || !e.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
         if std::fs::remove_file(e.path()).is_ok() {

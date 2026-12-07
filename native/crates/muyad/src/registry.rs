@@ -1,5 +1,6 @@
 //! The daemon-owned session registry (P2.1, P2.3, D6, D18, D22): what runs and how to resume it, so a restore needs
-//! neither the app nor ptyd. It never holds environment values; only an explicit Close removes an entry.
+//! neither the app nor ptyd. It never holds environment values; an entry goes on Close or when a pre-1.4 adoption
+//! proves the process it named is gone (L2).
 
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -45,6 +46,11 @@ pub struct Entry {
     /// Start time of `pid` (µs since the epoch): a pre-1.4 ptyd lists no uuid, so `(id, pid, pid_started)` names it (P3.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_started: Option<u64>,
+    /// The ptyd process (pid, start time µs) that listed `id`: ptyd ids are unique only within one ptyd process (L1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptyd_pid: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptyd_started: Option<u64>,
     pub cwd: String,
     #[serde(default)]
     pub kind: Kind,
@@ -386,6 +392,10 @@ struct Inner {
     doc: Doc,
     unreadable: bool,
     stale: bool,
+    /// The doc came from a same-schema file: an empty start (missing or corrupt file) never judges an orphan.
+    from_file: bool,
+    /// The ptyd instance of the current link; `None` without one or when its start time is unreadable.
+    ptyd: Option<(i32, u64)>,
     /// Read at load, before the liveness toucher starts; used once, by the first link.
     start_teardown: Option<(u64, TeardownSource)>,
     linked_once: bool,
@@ -414,14 +424,14 @@ impl Registry {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join(REGISTRY_FILE);
         let alive = dir.join(LIVENESS_FILE);
-        let (doc, unreadable) = match std::fs::read(&path) {
-            Err(_) => (Doc { schema: SCHEMA, ..Default::default() }, false),
+        let (doc, unreadable, from_file) = match std::fs::read(&path) {
+            Err(_) => (Doc { schema: SCHEMA, ..Default::default() }, false, false),
             Ok(bytes) => {
                 let schema = serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|v| v.get("schema")?.as_u64());
                 match schema {
                     Some(s) if s > SCHEMA as u64 => {
                         eprintln!("muyad: {REGISTRY_FILE} has schema {s}, newer than {SCHEMA}: left untouched, registry off");
-                        (Doc { schema: SCHEMA, ..Default::default() }, true)
+                        (Doc { schema: SCHEMA, ..Default::default() }, true, false)
                     }
                     _ => match serde_json::from_slice::<Doc>(&bytes) {
                         Ok(mut d) if d.schema == SCHEMA => {
@@ -431,13 +441,13 @@ impl Registry {
                             if d.sessions.len() != n {
                                 eprintln!("muyad: {REGISTRY_FILE}: {} entries without a session uuid dropped", n - d.sessions.len());
                             }
-                            (d, false)
+                            (d, false, true)
                         }
                         _ => {
                             let aside = path.with_extension(format!("json.corrupt-{}", now_ms()));
                             eprintln!("muyad: {REGISTRY_FILE} is unreadable; moved to {}", aside.display());
                             let _ = std::fs::rename(&path, aside);
-                            (Doc { schema: SCHEMA, ..Default::default() }, false)
+                            (Doc { schema: SCHEMA, ..Default::default() }, false, false)
                         }
                     },
                 }
@@ -449,6 +459,8 @@ impl Registry {
             doc,
             unreadable,
             stale: false,
+            from_file,
+            ptyd: None,
             start_teardown,
             linked_once: false,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -467,6 +479,23 @@ impl Registry {
 
     pub fn stale(&self) -> bool {
         self.inner.lock().unwrap().stale
+    }
+
+    /// The uuids the scrollback GC must keep; `None` (judge nothing) while the registry is unreadable, stale or was not
+    /// loaded from a same-schema file.
+    pub fn gc_known(&self) -> Option<std::collections::HashSet<String>> {
+        let inner = self.inner.lock().unwrap();
+        (!inner.unreadable && !inner.stale && inner.from_file).then(|| inner.doc.sessions.iter().map(|e| e.uuid.clone()).collect())
+    }
+
+    /// Called at each link with ptyd's pid; entries spawned, adopted or held from now on are stamped with it.
+    pub fn set_ptyd(&self, pid: Option<i32>) {
+        self.set_ptyd_instance(pid.and_then(|p| Some((p, pid_start_time(p)?))));
+    }
+
+    /// [`Registry::set_ptyd`] with the start time given (tests pin it).
+    pub fn set_ptyd_instance(&self, ptyd: Option<(i32, u64)>) {
+        self.inner.lock().unwrap().ptyd = ptyd;
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -552,16 +581,20 @@ impl Registry {
 
     /// [`Registry::on_spawn`] with the leader's start time given (tests pin it).
     pub fn on_spawn_started(&self, uuid: &str, id: u64, pid: i32, pid_started: Option<u64>, cwd: &str) {
+        let here = self.inner.lock().unwrap().ptyd;
         self.change(|d| match d.sessions.iter_mut().find(|e| e.uuid == uuid) {
             Some(e) => {
                 e.state = State::Live;
                 (e.id, e.pid, e.pid_started, e.exited_at) = (Some(id), Some(pid), pid_started, None);
+                (e.ptyd_pid, e.ptyd_started) = (here.map(|h| h.0), here.map(|h| h.1));
             }
             None => d.sessions.push(Entry {
                 uuid: uuid.to_owned(),
                 id: Some(id),
                 pid: Some(pid),
                 pid_started,
+                ptyd_pid: here.map(|h| h.0),
+                ptyd_started: here.map(|h| h.1),
                 cwd: cwd.to_owned(),
                 kind: Kind::Shell,
                 agent_session_id: None,
@@ -584,7 +617,7 @@ impl Registry {
         })
     }
 
-    /// Explicit Close: the only way an entry goes (D18).
+    /// Explicit Close (D18); [`Registry::adopt`] also drops a superseded live entry.
     pub fn remove(&self, uuid: &str) -> bool {
         self.change(|d| {
             let n = d.sessions.len();
@@ -617,14 +650,14 @@ impl Registry {
         })
     }
 
-    /// P3.5: a uuid for each session listed without one — the entry with the same `(id, pid, pid_started)`, else a new
-    /// one recorded now. A reused id/pid with another start time gets a new uuid; nothing is judged "not held" here.
-    /// `taken` are the uuids ptyd listed itself. Unreadable registry: `None` for all (an unrecorded uuid would not last).
+    /// P3.5: the uuid of the entry with the same `(id, pid)` under this ptyd process (ids never repeat in one) or the same
+    /// `(id, pid, pid_started)`, else a new one; never one of `taken`. Unreadable registry: `None` for all.
     pub fn adopt(&self, unnamed: &[Unnamed], taken: &[String]) -> Vec<Option<String>> {
         let mut inner = self.inner.lock().unwrap();
         if inner.unreadable || unnamed.is_empty() {
             return vec![None; unnamed.len()];
         }
+        let here = inner.ptyd;
         let now = now_ms();
         let mut claimed: Vec<String> = Vec::new();
         let mut changed = false;
@@ -632,27 +665,34 @@ impl Registry {
         let doc = &mut inner.doc;
         for u in unnamed {
             let same = |e: &Entry| {
+                let same_ptyd = here.is_some() && (e.ptyd_pid, e.ptyd_started) == (here.map(|h| h.0), here.map(|h| h.1));
                 e.id == Some(u.id)
                     && e.pid == Some(u.pid)
                     && !taken.contains(&e.uuid)
                     && !claimed.contains(&e.uuid)
-                    && match u.pid_started {
-                        Some(t) => e.pid_started == Some(t),
-                        None => u.exited,
-                    }
+                    && (same_ptyd || (u.pid_started.is_some() && e.pid_started == u.pid_started))
             };
             let uuid = match doc.sessions.iter_mut().find(|e| same(e)) {
                 Some(e) => {
+                    let before = e.clone();
                     if u.exited && e.state != State::Exited {
                         (e.state, e.exited_at) = (State::Exited, Some(now));
-                        changed = true;
                     }
+                    if u.pid_started.is_some() && e.pid_started.is_none() {
+                        e.pid_started = u.pid_started;
+                    }
+                    if let Some((p, t)) = here {
+                        (e.ptyd_pid, e.ptyd_started) = (Some(p), Some(t));
+                    }
+                    changed |= *e != before;
                     e.uuid.clone()
                 }
                 None => {
-                    // The process the stale entry named is gone: it must not match again.
-                    for e in doc.sessions.iter_mut().filter(|e| e.id == Some(u.id) && e.pid == Some(u.pid) && !taken.contains(&e.uuid)) {
-                        (e.id, e.pid, e.pid_started) = (None, None, None);
+                    // L2: the process a stale entry named is gone; left live without an id it would come back as a ghost.
+                    let stale = |e: &Entry| e.id == Some(u.id) && e.pid == Some(u.pid) && !taken.contains(&e.uuid) && !claimed.contains(&e.uuid);
+                    doc.sessions.retain(|e| !(stale(e) && e.state != State::Exited));
+                    for e in doc.sessions.iter_mut().filter(|e| stale(e)) {
+                        (e.id, e.pid, e.pid_started, e.ptyd_pid, e.ptyd_started) = (None, None, None, None, None);
                     }
                     let uuid = muya_proto::uuid_v4_from(rand::random::<[u8; 16]>());
                     doc.sessions.push(Entry {
@@ -660,6 +700,8 @@ impl Registry {
                         id: Some(u.id),
                         pid: Some(u.pid),
                         pid_started: u.pid_started,
+                        ptyd_pid: here.map(|h| h.0),
+                        ptyd_started: here.map(|h| h.1),
                         cwd: u.cwd.clone(),
                         kind: Kind::Shell,
                         agent_session_id: None,
@@ -742,6 +784,7 @@ impl Registry {
         let planned = link_end == Some(LinkEnd::Planned);
         let teardown = if first { inner.start_teardown } else { teardown_time(false, None, None, lost_at) };
         let now = now_ms();
+        let here = inner.ptyd;
         let mut out = Reconciled { teardown, ..Default::default() };
         let doc = &mut inner.doc;
         for h in held {
@@ -751,6 +794,7 @@ impl Registry {
                         e.pid_started = None;
                     }
                     (e.id, e.pid) = (Some(h.id), Some(h.pid));
+                    (e.ptyd_pid, e.ptyd_started) = (here.map(|h| h.0), here.map(|h| h.1));
                     if h.exited {
                         if e.state != State::Exited {
                             e.state = State::Exited;
@@ -766,6 +810,8 @@ impl Registry {
                     id: Some(h.id),
                     pid: Some(h.pid),
                     pid_started: None,
+                    ptyd_pid: here.map(|h| h.0),
+                    ptyd_started: here.map(|h| h.1),
                     cwd: h.cwd.clone(),
                     kind: Kind::Shell,
                     agent_session_id: None,
@@ -779,7 +825,7 @@ impl Registry {
         }
         let t = teardown.map(|(t, _)| t);
         for e in doc.sessions.iter_mut().filter(|e| !held.iter().any(|h| h.uuid == e.uuid)) {
-            (e.id, e.pid, e.pid_started) = (None, None, None);
+            (e.id, e.pid, e.pid_started, e.ptyd_pid, e.ptyd_started) = (None, None, None, None, None);
             if planned && e.state == State::Exited {
                 continue;
             }
@@ -1419,6 +1465,8 @@ mod tests {
             id: None,
             pid: None,
             pid_started: None,
+            ptyd_pid: None,
+            ptyd_started: None,
             cwd: "/w".into(),
             kind: Kind::Claude,
             agent_session_id: Some("c1".into()),

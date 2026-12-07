@@ -126,3 +126,98 @@ so restore, placeholders and annotation still work. Compiled only with `MUYA_TES
    The bug the script guards still does not occur: the new ⌘T terminal is never in a group, and "no split panes in view"
    passes in every phase. Proposed §4.1 flip: assert that the ⌘T terminal's own key is in no group, and read the groups
    from `session-ui.json`.
+
+## Security fixes (Phase 3)
+
+**Date:** 2026-12-08 · **Agent:** hot-fix (model claude-opus-5-5) · **Base:** 26eb855.
+Scope gate: hot-fix applies. Non-trivial defects in registry adoption, scrollback GC and state-file reads; no new
+dependency, table or capability. `Entry` gains two optional serde fields (`ptyd_pid`, `ptyd_started`): schema 1 is
+unreleased, so no bump, and they are not part of `resume_facts`.
+
+| Finding | Root cause | Fix |
+|---|---|---|
+| M1 (Medium) | `gc_orphans` ran in `start_persistence`, before the first link, against the file alone | GC runs once inside the first `link_held`, after `reconcile_registry`, before any actor of that link writes (under `request_lock`). It keeps in-memory registry ∪ uuids ptyd listed ∪ table ∪ file. Skipped (`Gc::Skipped`) while the registry is unreadable, stale, or was not loaded from a same-schema file (missing/corrupt start); never runs without a link |
+| L4 (Low) | blocking `flock` at start | `muya_core::scrollback::try_lock_file` (`LOCK_NB`); busy → `Gc::Busy`, one log line, nothing deleted |
+| L1 (Low) | exited adoption matched `(id, pid)` across ptyd processes | entries carry the ptyd process (pid + start time), stamped on spawn, adopt and reconcile. Adoption matches `(id, pid)` only within the same ptyd process (ids never repeat in one), else only by `(id, pid, pid_started)`. Unknown ptyd identity never matches by instance. App: `spawnedUUID` takes the uuid muyad lists; only when `list` fails does it read the registry, and then only a unique live match (`RegistryEntry.liveUUID`) |
+| L2 (Low) | unreadable start time minted a new uuid each start and left the old entry live without an id | same-ptyd `(id, pid)` match keeps one uuid. A superseded non-exited entry is removed. Not marked Exited: `restore_rule` restores an Exited entry with no teardown or inside the grace window, so that would still allow a ghost |
+| L3 (Low) | `Data(contentsOf:)` unbounded, followed symlinks, blocked on FIFOs; keys unvalidated | `BoundedFile.read`: `O_RDONLY\|O_NOFOLLOW\|O_NONBLOCK\|O_CLOEXEC`, `fstat` regular file, reads at most 1 MiB + 1. A refused file makes `SessionUIFile` read-only (memory only, never overwritten, `ui-migration` status names why), like a newer schema. Non-uuid keys (`muya_proto::is_uuid` form) dropped at decode. The three legacy reads in `Store.init` use the same helper |
+
+### Tests (real entry points)
+
+- `tests/registry.rs` (muyad, real ptyd or the in-process `ListingPtyd` via `Bundle::muyad`, production start order
+  offline → state dir → hooks → `start_persistence` → `ensure_link`): `scrollback_gc_waits_for_the_first_link`,
+  `scrollback_gc_keeps_the_file_of_a_session_ptyd_holds_but_the_registry_lost`,
+  `scrollback_gc_skips_after_a_link_without_a_trustworthy_registry` (missing / corrupt / higher schema / stale),
+  `scrollback_gc_does_not_wait_for_a_held_registry_lock`, `registry_adopts_exited_session_only_within_the_same_ptyd`,
+  `registry_adopts_exited_session_of_a_dead_ptyd_gets_a_new_uuid_on_a_link` (with a same-ptyd control),
+  `registry_adopts_live_session_with_unreadable_start_time_keeps_one_uuid`,
+  `registry_adopts_unreadable_start_time_on_a_link_keeps_one_uuid` (pid 1, whose start time this uid cannot read).
+  Updated: the three P3.5 adoption tests set the ptyd process; the superseded entry is now asserted gone.
+- `Tests/SessionUIStoreTests.swift`: >1 MiB refused and byte-identical after a save attempt; symlink and FIFO refused
+  without blocking (3 s guard); non-uuid keys dropped; `liveUUID` unique-only.
+
+### Negative controls (manual; one mutation each → targeted tests red → file restored byte-identical → green)
+
+`hotfix-negative-control.sh` reverts whole files to HEAD, which removes APIs the new tests call; its red would be a
+compile error, not proof. Each control below disables one behaviour and keeps everything compiling.
+
+| Control | Red with the fix disabled | Restored |
+|---|---|---|
+| M1: GC back in `start_persistence` against the file | `keeps_the_file...`: scrollback files 0 vs 2; `waits_for_the_first_link`: `Deleted([orphan])` vs `None` | 2 passed |
+| M1: skip guard reduced to `!unreadable` | `skips_after_a_link...`: `Deleted([orphan])` vs `Skipped` | passed |
+| L4: blocking `lock_file` | `does_not_wait...`: `None` vs `Some(Busy)` after 3 s | passed |
+| L1: exited matched on `(id, pid)` again | both L1 tests (uuid PRE handed to another ptyd's session) | 2 passed |
+| L2: superseded entry kept | `reused_pid...` and `unreadable_start_time_keeps_one_uuid` (id-less live entry) | 2 passed |
+| L2: live match by start time only | both unreadable-start-time tests (a new uuid each start) | 2 passed |
+| L3: no size cap / no `O_NOFOLLOW\|O_NONBLOCK` / names unfiltered | 4 / 3 / 1 FAIL in `build.sh test` | 448 tests, 0 failures |
+| L1 app: first registry match | `two matches: wait for the listed uuid` FAIL | 448 tests, 0 failures |
+
+### Caller classes (before → after)
+
+| Caller / input | Before | After | Intended |
+|---|---|---|---|
+| muyad start, 1.4 ptyd holds a session missing from the file | its `.bin` deleted before the link | kept (listed uuid is known) | yes (M1) |
+| muyad start, 1.3 / compat ptyd | GC against the file | GC after the link against memory ∪ adopted uuids ∪ file; nothing is removed from the registry there | yes |
+| muyad start, ptyd not reachable | GC against the file | no GC until a link | yes (more conservative) |
+| registry missing, corrupt, newer or stale | missing/corrupt/newer skipped; stale not checked | all skipped | yes |
+| registry lock held by another process | start blocked | `Gc::Busy`, nothing deleted | yes (L4) |
+| exited uuid-less session, same 1.3 ptyd | matched by (id, pid) | matched (same ptyd process) | yes |
+| exited uuid-less session, another ptyd process | matched by (id, pid): stale uuid inherited | new uuid | yes (L1) |
+| ptyd identity unreadable | n/a | never matched by instance; start-time match only | yes (fails closed) |
+| live leader with unreadable start time, same ptyd | new uuid each start, old entry live without id | one stable uuid | yes (L2) |
+| superseded live entry (other ptyd or start time) | kept live without id (later restored as a ghost) | removed | yes (L2) |
+| exited entries written by 26eb855 dev builds (no ptyd stamp) | matched | new uuid once (unreleased schema, accepted) | accepted |
+| uuid-less session after a 1.4 handoff (ptyd pid changes) | n/a | a 1.4 ptyd lists uuids, so adoption does not apply | n/a |
+| app reads `session-ui.json` / legacy files | unbounded, follows symlinks, blocks on FIFO | bounded, refused → memory only | yes (L3) |
+| app learns a spawn's uuid | first registry entry with (id, pid) | uuid from `list`; registry only if `list` fails, unique live match only | yes (L1) |
+
+Nothing became more permissive. Fail-open audit: every new branch fails closed. A registry that cannot be trusted, a busy
+lock, an unknown ptyd identity, an ambiguous registry match, or a refused file each judges, matches or writes nothing.
+The registry wire stays allow-listed (the new fields are not sent to the app).
+
+### Performance
+
+No hot path changed. The GC runs once per process (one `read_dir` of `scrollback/`, under the link). Adoption stays
+O(unnamed × entries) as before. `BoundedFile` reads at most 1 MiB + 1 in 64 KiB chunks. Finding (Low, accepted):
+`Model.spawnedUUID` (`native/app/Sources/App/Model.swift`) can block the main thread up to 6 s instead of 3 s when `list`
+fails and the registry call is then also slow. When `list` answers, the cost is unchanged (one round trip).
+
+### Regression
+
+| Command | Result |
+|---|---|
+| `cargo test -p muyad -p muya-core -p muya-ptyd -p muya-peer --features test-hooks --no-fail-fast` | all `test result: ok` (muyad `registry` 32 passed, muya-core 547 passed) |
+| `cargo check -p muyad` (no test hooks) | builds |
+| `bash app/build.sh test` | 448 tests, 0 failures |
+| `bash app/verify-session-identity.sh` | `RESULT: PASS`, 0 FAIL (run twice; the second on the final build) |
+| `bash app/verify-durable-restore.sh` | `SUMMARY: 74 PASS, 0 FAIL, 1 SKIP` (the designed AC43 keychain SKIP) |
+| `SCENARIOS=main bash app/verify-update-keeps-sessions.sh` | `RESULT: PASS` |
+| Operator pids 53937 / 53942 / 54230 | alive after every run |
+
+### Not done
+
+- L1/L2 have no live run. The three required scripts use a 1.4 ptyd, so adoption never sees a uuid-less session there.
+  `SCENARIOS=from-5.0.12` (needs `MUYA_OLD_BIN_DIR`, the v5.0.12 daemons) is the live path, and those binaries are not on
+  this host. Covered by the real-link tests above (`ListingPtyd` speaking 1.3).
+
+Security-Review: done (Claude) - 5 findings, 5 fixed

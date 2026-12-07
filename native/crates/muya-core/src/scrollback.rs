@@ -139,6 +139,23 @@ pub fn lock_file(path: &Path) -> io::Result<FileLock> {
     }
 }
 
+/// [`lock_file`] without waiting: `Ok(None)` while another holder has it.
+pub fn try_lock_file(path: &Path) -> io::Result<Option<FileLock>> {
+    use std::os::fd::AsRawFd;
+    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    loop {
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(FileLock(f)));
+        }
+        let e = io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EWOULDBLOCK) => return Ok(None),
+            _ => return Err(e),
+        }
+    }
+}
+
 /// Refuses a file this user does not solely own: a symlink, another owner, or any group/other permission bit.
 pub fn check_private(f: &File, what: &str) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
