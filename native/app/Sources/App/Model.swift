@@ -184,6 +184,12 @@ final class Store: @unchecked Sendable {
         return false
         #endif
     }
+    #if MUYA_TEST_HOOKS
+    /// Test hook: postpones applying a learned uuid by this many ms (read once), to hold a session in the `id:pid` gap.
+    static let uuidDelayMs: Int = Int(ProcessInfo.processInfo.environment["MUYA_TEST_UUID_DELAY_MS"] ?? "") ?? 0
+    var uuidHeld = Set<String>()
+    var uuidReleased = Set<String>()
+    #endif
     /// The app's own preferences (theme, flags); the ones muya-core owns go through `call`.
     let prefs: UIPrefs
     /// P4: today's localStorage keys (ui-prefs.json); `bridge` keeps the settings above in step with them.
@@ -929,6 +935,18 @@ extension Store {
     /// The one place a session's uuid arrives after its adoption: its state moves from the `id:pid` key to the uuid.
     func learnedUUID(_ s: SessionModel, _ uuid: String) {
         guard s.uuid == nil else { return }
+        #if MUYA_TEST_HOOKS
+        let held = "\(s.id):\(s.pid)"
+        if Self.uuidDelayMs > 0, !uuidReleased.contains(held) {
+            if uuidHeld.insert(held).inserted {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Self.uuidDelayMs)) { [weak self, weak s] in
+                    guard let self, let s, self.sessions.contains(where: { $0 === s }) else { return }
+                    self.uuidReleased.insert(held); self.learnedUUID(s, uuid)
+                }
+            }
+            return
+        }
+        #endif
         s.uuid = uuid
         let old = s.uiKey
         refreshKey(s)

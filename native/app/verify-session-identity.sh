@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # PRD update-keeps-sessions P3.6 (AC28-AC34) on the stacks of verify-update-keeps-sessions.sh; `crash` includes the AC34
-# control (MUYA_TEST_DISABLE_UUID=1). SCENARIOS="update crash migrate gc" picks scenarios; exit 1 on any FAIL.
+# control (MUYA_TEST_DISABLE_UUID=1). SCENARIOS="update crash migrate gc early" picks scenarios; exit 1 on any FAIL.
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 UKS_SOURCE_ONLY=1 . "$HERE/verify-update-keeps-sessions.sh"
-RUN=${SCENARIOS:-update crash migrate gc}
+RUN=${SCENARIOS:-update crash migrate gc early}
 
 MN() { echo "$W/home/Library/Application Support/MuyaNative"; }
 UIF() { echo "$(MN)/session-ui.json"; }
@@ -204,9 +204,75 @@ scenario_gc() {
   down
 }
 
+# ---- early (the early-rename gap): state set before a new session's uuid arrives lands on the uuid ---------------------------------
+# MUYA_TEST_UUID_DELAY_MS holds the learned uuid back, so the session sits under its `id:pid` key while the operator acts.
+EARLY_WANT="name=early one pin=True grp=True open=boss session ord=True sel=True stale=0 pend=0"
+# <uuid of the early session> <uuid of the base session>, the state file on stdin.
+early_summary() { python3 -I -c 'import json,sys
+d=json.load(sys.stdin); u,b=sys.argv[1:]; o=d["order"]
+ks=list(d["names"])+list(d["openers"])+o+d["pins"]+[k for g in d["groups"] for k in g["keys"]]
+print("name=%s pin=%s grp=%s open=%s ord=%s sel=%s stale=%d pend=%d" % (d["names"].get(u), u in d["pins"], any(u in g["keys"] and b in g["keys"] for g in d["groups"]), d["openers"].get(u), (o.index(u) < o.index(b)) if u in o and b in o else "missing", d.get("selected") == u, sum(":" in k for k in ks), len(d.get("pending", {}))))' "$1" "$2"; }
+base_state() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["names"].get(sys.argv[1]), sys.argv[1] in d["pins"])' "$1"; }
+wait_uuid() { for _ in $(seq "${2:-120}"); do local u; u=$(uuid_of "$1"); [ -n "$u" ] && [ "$u" != "-" ] && return 0; sleep 0.25; done; return 1; }
+# early_gap <stack> <delay ms>: sets BASE, EID; every piece of state of EID is set while its uuid is still unknown.
+early_gap() {
+  stack "$1"; launch_jobs; app_start 0
+  wait_migrated || bad "not migrated: $(dbg ui-migration)"
+  BASE=$(new_session "$W/home/w1"); typecmd "$BASE" "echo READY$BASE"; sleep 1
+  dbg "ac-rename $BASE base" >/dev/null; sleep 1; app_stop
+  APP_ENV="MUYA_TEST_UUID_DELAY_MS=$2" app_start 0; wait_conn; wait_migrated || bad "not migrated again: $(dbg ui-migration)"
+  wait_uuid "$BASE" || bad "the base session has no uuid after the restart"
+  EID=$(new_session "$W/home/w1"); typecmd "$EID" "echo READY$EID"
+  dbg "select $BASE" >/dev/null
+  dbg "ac-rename $EID early one" >/dev/null; dbg "ac-pin $EID" >/dev/null; dbg "split-group $EID $BASE" >/dev/null
+  dbg "uf-mark-opened $EID boss session" >/dev/null; dbg "ui-move $EID $BASE" >/dev/null; dbg "select $EID" >/dev/null
+  local row; row=$(uis | awk -F'\t' -v i="$EID" '$1 == i')
+  check "early: still in the gap after the last operation (uuid unknown, key id:pid)" "$(echo "$row" | awk -F'\t' '{print $2 " " ($3 ~ /^[0-9]+:[0-9]+$/ ? "runtime" : "other")}')" "- runtime"
+  UB=$(uuid_of "$BASE")
+}
+early_arrive() {
+  wait_uuid "$EID" || bad "early: the uuid never arrived: $(uis)"; sleep 1
+  UE=$(uuid_of "$EID")
+  check "early: state lands on the uuid" "$(dbg ui-file | tail -n +2 | early_summary "$UE" "$UB")" "$EARLY_WANT"
+  check "early: the other session kept its own state" "$(dbg ui-file | tail -n +2 | base_state "$UB")" "base False"
+}
+early_after() { # <label>: the state of the early session, by uuid, from the live app
+  check "early: the same uuid after $1" "$(uis | awk -F'\t' '$4 == "early one" {print $2}')" "$UE"
+  check "early: state intact after $1" "$(dbg ui-file | tail -n +2 | early_summary "$UE" "$UB")" "$EARLY_WANT"
+}
+scenario_early() {
+  echo "== early: name, pin, split, order, opener and selection set before the uuid arrives survive the uuid, an update and a ptyd crash"
+  early_gap idearly 8000; early_arrive
+  local pids muyad_before; pids=$(spids); muyad_before=$(muyad_pid)
+  app_stop; swap_in_new; app_start 1 --switched-from=update
+  wait_steady "$muyad_before" 2 || bad "the new muyad did not come up: $(dbg ac-state)"
+  wait_img "$(ptyd_pid)" "$B1/muya-ptyd" 160; sleep 3
+  check "early: ...the update kept every process" "$(spids)" "$pids"
+  early_after "the update"
+  down
+  early_gap idearlycrash 8000; early_arrive
+  local old; old=$(spids)
+  kill -9 "$(ptyd_pid)"
+  wait_restored 2 "$old" || bad "early: the sessions did not come back: $(dbg restore-state)"
+  sleep 2; early_after "the ptyd crash"
+  down
+  echo "-- early: the app quits inside the gap"
+  early_gap idearlyquit 600000
+  local pid0; pid0=$(spids)
+  app_stop
+  check "early: the quit wrote the buffered runtime key" "$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); k=list(d.get("pending",{})); print(len(k), all(x in d["names"] for x in k), d["names"].get(k[0]) if k else None)' "$(UIF)")" "1 True early one"
+  app_start 0; wait_conn; wait_migrated || bad "early: not migrated after the relaunch: $(dbg ui-migration)"
+  wait_uuid "$EID" || bad "early: no uuid after the relaunch: $(uis)"; sleep 2
+  UE=$(uuid_of "$EID")
+  check "early: the relaunch found the same session (same pids)" "$(spids)" "$pid0"
+  check "early: the buffered state moved onto that session's uuid" "$(dbg ui-file | tail -n +2 | early_summary "$UE" "$UB")" "$EARLY_WANT"
+  check "early: the base session is untouched" "$(dbg ui-file | tail -n +2 | base_state "$UB")" "base False"
+  down
+}
+
 for sc in $RUN; do
   case "$sc" in
-    update) scenario_update ;; crash) scenario_crash; scenario_control ;; control) scenario_control ;; migrate) scenario_migrate ;; gc) scenario_gc ;;
+    update) scenario_update ;; crash) scenario_crash; scenario_control ;; control) scenario_control ;; migrate) scenario_migrate ;; gc) scenario_gc ;; early) scenario_early ;;
     *) bad "unknown scenario $sc" ;;
   esac
 done
