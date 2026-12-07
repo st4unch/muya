@@ -107,8 +107,7 @@ impl Muyad {
 
     /// Ends session `id`: the same as the app's close. An unknown id is not an error.
     pub fn close_terminal(self: &Arc<Self>, id: u64) -> Result<(), String> {
-        if let Some(e) = self.sessions.lock().unwrap().remove(&id) {
-            let _ = e.tx.send(Cmd::Stop);
+        if self.forget_closed(id) {
             self.request(muya_proto::Control::Close { id }).map_err(|e| e.to_string())?;
         }
         Ok(())

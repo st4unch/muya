@@ -66,7 +66,7 @@ fn kernel(valid: bool, cdhash: Option<[u8; 20]>) -> KernelIdentity {
 }
 
 fn facts(same_uid: bool, file_gone: bool, kernel: KernelIdentity) -> FallbackFacts {
-    let peer = Peer { pid: 1, uid: 0, sid: 1, trust: Trust::KernelCdhash, check_us: 0 };
+    let peer = Peer { pid: 1, uid: 0, sid: 1, trust: Trust::KernelCdhash, identifier: None, check_us: 0 };
     FallbackFacts { same_uid, file_gone, kernel, peer }
 }
 

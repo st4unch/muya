@@ -23,6 +23,9 @@ const MAX_RECORDS: usize = 64;
 /// only this many times per pair, spaced by [`TRANSIENT_RETRY_AFTER`], so the bound still survives restarts (D19).
 pub const TRANSIENT_TRIES: u32 = 3;
 pub const TRANSIENT_RETRY_AFTER: Duration = Duration::from_secs(30);
+/// D19: this many ptyd deaths inside [`DEATH_WINDOW`] suspend automatic restore.
+pub const DEATHS_TO_SUSPEND: usize = 3;
+pub const DEATH_WINDOW: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileId {
@@ -119,7 +122,7 @@ pub struct LatchFile {
     pub schema: u16,
     #[serde(default)]
     pub attempts: Vec<Record>,
-    /// Phase 2 (D19 restore suspension) adds ptyd death times here; kept verbatim until then.
+    /// D19: ptyd death times (ms), pruned to [`DEATH_WINDOW`].
     #[serde(default)]
     pub deaths: Vec<u64>,
 }
@@ -198,6 +201,31 @@ impl Latch {
         Ok(exhausted)
     }
 
+    /// D19: records one ptyd death and answers how many fall inside [`DEATH_WINDOW`], this one included.
+    pub fn record_death(&self, at_ms: u64) -> io::Result<usize> {
+        let mut f = self.load().map_err(io::Error::other)?;
+        let floor = at_ms.saturating_sub(DEATH_WINDOW.as_millis() as u64);
+        f.deaths.retain(|t| *t > floor && *t <= at_ms);
+        f.deaths.push(at_ms);
+        self.save(&f)?;
+        Ok(f.deaths.len())
+    }
+
+    /// Deaths older than [`DEATH_WINDOW`] are dropped at each start (§7).
+    pub fn prune_deaths(&self, now_ms: u64) -> io::Result<()> {
+        let mut f = self.load().map_err(io::Error::other)?;
+        let floor = now_ms.saturating_sub(DEATH_WINDOW.as_millis() as u64);
+        let n = f.deaths.len();
+        f.deaths.retain(|t| *t > floor);
+        if f.deaths.len() != n { self.save(&f) } else { Ok(()) }
+    }
+
+    /// A handoff that failed (or was found `started` at this start) no earlier than `since_ms`: the cause of the
+    /// sessions lost with it is `handoff_failed`, also in the muyad that starts after the one that tried.
+    pub fn handoff_failed_since(&self, since_ms: u64) -> bool {
+        self.load().is_ok_and(|f| f.attempts.iter().any(|r| r.kind == "handoff" && r.state == "failed" && r.at_ms >= since_ms))
+    }
+
     /// A `started` record found by a starting muyad means the previous one died during the attempt (D19).
     pub fn fail_started(&self) -> io::Result<usize> {
         let mut f = self.load().map_err(io::Error::other)?;
@@ -231,6 +259,23 @@ mod tests {
         l.record("p", "handoff", "started", 1, "").unwrap();
         assert!(l.refuse("p", 1, "probe").unwrap());
         assert_eq!(l.state("p", "handoff").unwrap().unwrap().state, "failed");
+    }
+
+    /// D19: deaths are counted inside 10 minutes only and pruned; the file keeps its attempts.
+    #[test]
+    fn handoff_latch_counts_ptyd_deaths_in_ten_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Latch::in_dir(dir.path());
+        l.record("p", "handoff", "failed", 7, "x").unwrap();
+        let t = 10_000_000;
+        assert_eq!(l.record_death(t - 1_000_000).unwrap(), 1);
+        assert_eq!(l.record_death(t - 300_000).unwrap(), 1, "the first is older than 10 minutes by now");
+        assert_eq!(l.record_death(t - 100_000).unwrap(), 2);
+        assert_eq!(l.record_death(t).unwrap(), DEATHS_TO_SUSPEND);
+        l.prune_deaths(t + 450_000).unwrap();
+        assert_eq!(l.load().unwrap().deaths, vec![t - 100_000, t]);
+        assert_eq!(l.load().unwrap().attempts.len(), 1);
+        assert!(l.handoff_failed_since(0) && !l.handoff_failed_since(u64::MAX));
     }
 
     #[test]

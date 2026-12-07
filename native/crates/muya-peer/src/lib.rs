@@ -47,6 +47,8 @@ pub struct Peer {
     pub uid: u32,
     pub sid: i32,
     pub trust: Trust,
+    /// The signing identifier the peer's signature satisfied; only [`Trust::Signed`] has one.
+    pub identifier: Option<String>,
     pub check_us: u128,
 }
 
@@ -72,7 +74,7 @@ pub fn verify(stream: &UnixStream, identifiers: &[&str], refused_sids: Option<&[
         }
     }
     let Some(team) = own_team() else {
-        return Ok(Peer { pid, uid, sid, trust: Trust::DevSameUser, check_us: start.elapsed().as_micros() });
+        return Ok(Peer { pid, uid, sid, trust: Trust::DevSameUser, identifier: None, check_us: start.elapsed().as_micros() });
     };
     let data = CFData::from_buffer(&token);
     let mut attrs = GuestAttributes::new();
@@ -83,7 +85,7 @@ pub fn verify(stream: &UnixStream, identifiers: &[&str], refused_sids: Option<&[
             .parse()
             .map_err(|e| format!("bad requirement: {e}"))?;
         if code.check_validity(Flags::NONE, &req).is_ok() {
-            return Ok(Peer { pid, uid, sid, trust: Trust::Signed, check_us: start.elapsed().as_micros() });
+            return Ok(Peer { pid, uid, sid, trust: Trust::Signed, identifier: Some((*id).to_owned()), check_us: start.elapsed().as_micros() });
         }
     }
     Err(format!("peer pid {pid} is not one of {identifiers:?} signed by our team"))
@@ -375,7 +377,7 @@ fn read_facts(stream: &UnixStream, start: Instant) -> Result<FallbackFacts, Stri
     let same_uid = uid == unsafe { libc::getuid() };
     let file_gone = same_uid && file_gone(pid);
     let kernel = if file_gone { kernel_identity(&token) } else { KernelIdentity { valid: false, cdhash: None, identifier: None } };
-    let peer = Peer { pid, uid, sid: unsafe { libc::getsid(pid) }, trust: Trust::KernelCdhash, check_us: start.elapsed().as_micros() };
+    let peer = Peer { pid, uid, sid: unsafe { libc::getsid(pid) }, trust: Trust::KernelCdhash, identifier: None, check_us: start.elapsed().as_micros() };
     Ok(FallbackFacts { same_uid, file_gone, kernel, peer })
 }
 
@@ -415,8 +417,36 @@ fn audit_token(stream: &UnixStream) -> std::io::Result<[u8; 32]> {
 unsafe extern "C" {
     fn SecCodeCopySigningInformation(code: *const libc::c_void, flags: u32, info: *mut CFDictionaryRef) -> i32;
     static kSecCodeInfoTeamIdentifier: CFStringRef;
+    static kSecCodeInfoFlags: CFStringRef;
 }
 const K_SEC_CS_SIGNING_INFORMATION: u32 = 1 << 1;
+/// CodeDirectory flags `adhoc` and `linker-signed` (the kernel's process flags do not carry them).
+const CD_ADHOC: u32 = 0x2;
+const CD_LINKER_SIGNED: u32 = 0x20000;
+
+/// `false` when the signing information cannot be read, so an unreadable signed build never falls back to a key
+/// file; a readable one without Team ID that is ad-hoc, linker-signed or carries no flags (unsigned) is a dev build.
+pub fn own_dev_signed() -> bool {
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+    static DEV: OnceLock<bool> = OnceLock::new();
+    *DEV.get_or_init(|| {
+        let Ok(me) = SecCode::for_self(Flags::NONE) else { return false };
+        let mut info: CFDictionaryRef = std::ptr::null();
+        let rc = unsafe { SecCodeCopySigningInformation(me.as_CFTypeRef(), K_SEC_CS_SIGNING_INFORMATION, &mut info) };
+        if rc != 0 || info.is_null() {
+            return false;
+        }
+        let dict: CFDictionary<CFString, core_foundation::base::CFType> = unsafe { CFDictionary::wrap_under_create_rule(info) };
+        if dict.find(&unsafe { CFString::wrap_under_get_rule(kSecCodeInfoTeamIdentifier) }).is_some() {
+            return false;
+        }
+        match dict.find(&unsafe { CFString::wrap_under_get_rule(kSecCodeInfoFlags) }) {
+            Some(v) => v.downcast::<CFNumber>().and_then(|n| n.to_i64()).is_some_and(|f| f as u32 & (CD_ADHOC | CD_LINKER_SIGNED) != 0),
+            None => true,
+        }
+    })
+}
 
 /// Our own Team ID, read from our signature (nothing team-specific compiled in); `None` when
 /// this binary is not signed with a Team ID (development build).
@@ -479,6 +509,8 @@ mod tests {
         let peer = verify(&a, &[MUYAD_ID], None).unwrap();
         assert_eq!(peer.pid, std::process::id() as i32);
         assert_eq!(peer.trust, if own_team().is_some() { Trust::Signed } else { Trust::DevSameUser });
+        // muyad's caller class reads the matched identifier: a Signed peer names it, a dev-build peer has none.
+        assert_eq!(peer.identifier.as_deref(), own_team().is_some().then_some(MUYAD_ID));
         let my_sid = unsafe { libc::getsid(0) };
         let err = verify(&a, &[MUYAD_ID], Some(&[my_sid])).unwrap_err();
         assert!(err.contains("inside PTY session"), "{err}");

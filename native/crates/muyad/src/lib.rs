@@ -11,6 +11,8 @@ pub mod broker_host;
 pub mod handoff;
 pub mod handoff_policy;
 pub mod prompt_watch;
+pub mod registry;
+pub mod restore;
 pub mod rpc;
 pub mod rpc_agents;
 pub mod rpc_bridge;
@@ -20,6 +22,7 @@ pub mod rpc_term_history;
 pub mod rpc_vault_notes;
 pub mod vault_idle;
 pub mod scheduler_host;
+pub mod scrollback_host;
 pub mod ssh_connect;
 pub mod switchover_host;
 pub mod terminals;
@@ -108,6 +111,14 @@ pub struct TestHooks {
     pub begin_skips_supervise: bool,
     /// `MUYA_TEST_BEGIN_EXIT_DELAY_MS`: keeps the old muyad answering after `upgrade.begin` (D28 window).
     pub begin_exit_delay: Duration,
+    /// `MUYA_TEST_NO_SCROLLBACK_KEY` (AC27): no key, so nothing is written under `scrollback/`.
+    pub no_scrollback_key: bool,
+    /// `MUYA_TEST_DISABLE_DURABLE_RESTORE` (AC25 negative control): `restore.begin` / `restore.now` spawn nothing.
+    pub disable_durable_restore: bool,
+    /// `MUYA_TEST_RESTORE_CAUSE` (AC61): the cause given to the next loss instead of the boot-time comparison.
+    pub restore_cause: Option<String>,
+    /// `MUYA_TEST_RESTORE_SPAWN_PAUSE_MS`: each restore spawn stays in flight this long (AC63 window, parallelism bound).
+    pub restore_spawn_pause: Duration,
 }
 
 /// ptyd cannot be reached (nothing listens on its socket): in practice its LaunchAgent is not
@@ -215,6 +226,18 @@ pub struct Muyad {
     replace_requested: AtomicBool,
     replace_acked: AtomicBool,
     app_minors: Mutex<std::collections::HashMap<u64, u16>>,
+    /// P2.1: loaded with the state dir; `None` without one (library tests).
+    registry: Mutex<Option<Arc<registry::Registry>>>,
+    scrollback: std::sync::OnceLock<Arc<scrollback_host::Hub>>,
+    /// How the ptyd link last ended: the D18 reference while this process keeps running.
+    link_end: Mutex<Option<registry::LinkEnd>>,
+    /// What the last link's reconciliation left pending (the restore engine's input, P2.2).
+    last_reconciled: Mutex<Option<registry::Reconciled>>,
+    restore: Mutex<restore::Runtime>,
+    /// The app's `prefs.json` (`resumeOnLaunch`, AS8); `None` = no opt-out is read.
+    prefs_path: Mutex<Option<std::path::PathBuf>>,
+    /// D19: this start failed a `started` handoff record, so a loss found by the first link is `handoff_failed`.
+    handoff_failed_at_start: AtomicBool,
     #[cfg(feature = "test-hooks")]
     hooks: Mutex<TestHooks>,
 }
@@ -283,6 +306,13 @@ impl Muyad {
             replace_requested: AtomicBool::new(false),
             replace_acked: AtomicBool::new(false),
             app_minors: Mutex::new(Default::default()),
+            registry: Mutex::new(None),
+            scrollback: std::sync::OnceLock::new(),
+            link_end: Mutex::new(None),
+            last_reconciled: Mutex::new(None),
+            restore: Mutex::new(restore::Runtime::default()),
+            prefs_path: Mutex::new(None),
+            handoff_failed_at_start: AtomicBool::new(false),
             #[cfg(feature = "test-hooks")]
             hooks: Mutex::new(TestHooks::default()),
         })
@@ -389,6 +419,7 @@ impl Muyad {
         let same_process = prev_pid.is_some() && prev_pid == facts.as_ref().map(|f| f.pid);
         *self.ptyd_facts.lock().unwrap() = facts;
         let Control::Sessions { sessions } = self.request_held(req, Control::List)? else { return Err(io::Error::other("bad list reply")) };
+        self.reconcile_registry(&sessions);
         let ids = self.reconcile(req, sessions, same_process, minor)?;
         self.attach_all_held(req, &ids)?;
         *self.readopt_ms.lock().unwrap() = started.elapsed().as_millis();
@@ -434,10 +465,20 @@ impl Muyad {
                 },
                 _ => None,
             };
+            let parked = park.is_some();
+            // P2.5: read before this actor's first base replaces the file; the `Attached` contiguity check decides.
+            let park = match (park, &info.uuid) {
+                (None, Some(uuid)) if minor >= muya_proto::MINOR_HANDOFF => self.stored_output(uuid),
+                (p, _) => p,
+            };
             ids.push(info.id);
-            self.start_actor(info, true)?;
-            if park.is_some() {
+            let stored = !parked && park.is_some();
+            self.start_actor(info, true, None)?;
+            if parked {
                 eprintln!("muyad: session {}: took back its parked snapshot", ids[ids.len() - 1]);
+            }
+            if stored {
+                eprintln!("muyad: session {}: took back its stored output", ids[ids.len() - 1]);
             }
             if let Some(p) = park
                 && let Some(e) = self.sessions.lock().unwrap().get_mut(&ids[ids.len() - 1])
@@ -511,9 +552,9 @@ impl Muyad {
 
     /// Starts the actor for a session, then attaches to ptyd (header and ring arrive on the
     /// reader thread, in order, after the entry exists).
-    fn adopt(self: &Arc<Self>, info: SessionInfo, replaying: bool) -> io::Result<()> {
+    fn adopt(self: &Arc<Self>, info: SessionInfo, replaying: bool, preload: Option<Vec<u8>>) -> io::Result<()> {
         let id = info.id;
-        self.start_actor(info, replaying)?;
+        self.start_actor(info, replaying, preload)?;
         self.attach_all(&[id])
     }
 
@@ -541,10 +582,16 @@ impl Muyad {
         Ok(())
     }
 
-    /// Creates the session's actor and registry entry (no attach yet).
-    fn start_actor(self: &Arc<Self>, info: SessionInfo, replaying: bool) -> io::Result<()> {
+    /// Creates the session's actor and registry entry (no attach yet). `preload` (P2.5) is stored output fed under the
+    /// reply gate before anything the new program prints; the gate opens again before its own output arrives.
+    fn start_actor(self: &Arc<Self>, info: SessionInfo, replaying: bool, preload: Option<Vec<u8>>) -> io::Result<()> {
         let (tx, rx) = channel();
+        let replaying = replaying || preload.is_some();
         let (id, pid, cols, rows) = (info.id, info.pid, info.cols, info.rows);
+        let persist = match (self.scrollback.get(), &info.uuid) {
+            (Some(hub), Some(uuid)) => Some(actor::Persist { hub: hub.clone(), uuid: uuid.clone() }),
+            _ => None,
+        };
         let weak = Arc::downgrade(self);
         std::thread::Builder::new().name(format!("session-{id}")).spawn(move || {
             let to_pty = move |data: &[u8]| {
@@ -552,8 +599,12 @@ impl Muyad {
                     me.send_input(id, data.to_vec());
                 }
             };
-            actor::run(id, pid, cols, rows, rx, to_pty, replaying);
+            actor::run(id, pid, cols, rows, rx, to_pty, replaying, persist);
         })?;
+        if let Some(data) = preload {
+            let _ = tx.send(Cmd::Restore { seq: 0, data });
+            let _ = tx.send(Cmd::Replayed { modes: String::new() });
+        }
         if let Some(status) = info.exited {
             let _ = tx.send(Cmd::Exited(status));
         }
@@ -646,6 +697,17 @@ impl Muyad {
     }
 
     pub fn spawn(self: &Arc<Self>, argv: Vec<String>, cwd: String, env: Vec<(String, String)>, cols: u16, rows: u16) -> io::Result<(u64, i32)> {
+        self.spawn_as(None, argv, cwd, env, cols, rows)
+    }
+
+    /// [`Muyad::spawn`] under a given UUID (a restore keeps its old one, D4); `None` mints a new one.
+    pub fn spawn_as(self: &Arc<Self>, uuid: Option<String>, argv: Vec<String>, cwd: String, env: Vec<(String, String)>, cols: u16, rows: u16) -> io::Result<(u64, i32)> {
+        self.spawn_with(uuid, argv, cwd, env, cols, rows, None)
+    }
+
+    /// [`Muyad::spawn_as`] with stored output shown above the new program (P2.5 restore).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with(self: &Arc<Self>, uuid: Option<String>, argv: Vec<String>, cwd: String, env: Vec<(String, String)>, cols: u16, rows: u16, preload: Option<Vec<u8>>) -> io::Result<(u64, i32)> {
         let (argv, mut env) = session_command(argv, env);
         // Per-terminal zsh history (term_history) and the Claude status-line capture file, as the Tauri
         // app's pty.rs sets them up. Both are optional: a failure leaves the terminal as it was.
@@ -663,13 +725,19 @@ impl Muyad {
         self.enter_gate()?;
         let _in_flight = GateTicket(self);
         // D4: minted here; ptyd stores it opaquely and returns it after a handoff or a muyad restart.
-        let uuid = muya_proto::uuid_v4_from(rand::random::<[u8; 16]>());
+        let uuid = uuid.unwrap_or_else(|| muya_proto::uuid_v4_from(rand::random::<[u8; 16]>()));
         match self.request(Control::Spawn { argv, cwd: cwd.clone(), env, cols, rows, uuid: Some(uuid.clone()) })? {
             Control::Spawned { id, pid } => {
+                // Read after `request` linked: a spawn may itself be the first link.
+                let tracked = self.ptyd_keeps_uuids();
                 if tapped.is_some() {
                     self.status_tokens.lock().unwrap().insert(id, token);
                 }
-                self.adopt(SessionInfo { id, pid, cols, rows, end_seq: 0, exited: None, cwd: cwd.clone(), uuid: Some(uuid) }, false)?;
+                if tracked && let Some(r) = self.registry() {
+                    r.on_spawn(&uuid, id, pid, &cwd);
+                }
+                let uuid = tracked.then_some(uuid);
+                self.adopt(SessionInfo { id, pid, cols, rows, end_seq: 0, exited: None, cwd: cwd.clone(), uuid }, false, preload)?;
                 {
                     let mut cwds = self.spawn_cwds.lock().unwrap();
                     if !cwds.contains(&cwd) && cwds.len() < 256 {
@@ -692,17 +760,17 @@ impl Muyad {
         fan_out(&self.apps, &bytes)
     }
 
-    /// Serves one app/muyactl connection (peer already verified).
-    pub fn serve(self: &Arc<Self>, stream: UnixStream) {
+    /// Serves one app/muyactl connection (peer already verified); `caller` ([`caller_for`]) gates its rpc calls.
+    pub fn serve(self: &Arc<Self>, stream: UnixStream, caller: rpc_bridge::Caller) {
         let mut registered = None;
-        self.serve_inner(stream, &mut registered);
+        self.serve_inner(stream, caller, &mut registered);
         if let Some(cid) = registered {
             self.apps.lock().unwrap().retain(|(id, _)| *id != cid);
             self.app_minors.lock().unwrap().remove(&cid);
         }
     }
 
-    fn serve_inner(self: &Arc<Self>, stream: UnixStream, registered: &mut Option<u64>) {
+    fn serve_inner(self: &Arc<Self>, stream: UnixStream, caller: rpc_bridge::Caller, registered: &mut Option<u64>) {
         let Ok(mut reader) = stream.try_clone() else { return };
         muya_proto::tune_link(std::os::fd::AsRawFd::as_raw_fd(&stream));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
@@ -787,7 +855,7 @@ impl Muyad {
                     // Rpc replies carry their id, so calls start at once: a spawn waiting at the idle-replacement gate
                     // must not keep `ptyd.job_replaced` from being read on the same connection (§2.1).
                     (Role::App, Frame::Control(Control::Rpc { req, method, params })) => {
-                        self.start_rpc(req, method, params, &out, &cancels);
+                        self.start_rpc(caller, req, method, params, &out, &cancels);
                         continue;
                     }
                     (Role::App, Frame::Control(Control::RpcCancel { req })) => {
@@ -883,6 +951,7 @@ impl Muyad {
     /// Runs an rpc call on its own thread and writes the `RpcReply` when it is done.
     fn start_rpc(
         self: &Arc<Self>,
+        caller: rpc_bridge::Caller,
         req: u64,
         method: String,
         params: String,
@@ -894,7 +963,7 @@ impl Muyad {
         let (thread_out, cancels, handler) = (out.clone(), cancels.clone(), self.rpc.get().cloned());
         let spawned = std::thread::Builder::new().name("rpc".into()).spawn(move || {
             let outcome = match handler {
-                Some(h) => h.call(&method, &params, &flag),
+                Some(h) => h.call_as(caller, &method, &params, &flag),
                 None => Err("this muyad serves no rpc calls".to_string()),
             };
             let was_cancelled = flag.load(std::sync::atomic::Ordering::Relaxed);
@@ -955,7 +1024,7 @@ impl Muyad {
                 self.request(Control::Resize { id, cols, rows }).unwrap_or_else(|e| internal(e))
             }
             Control::Close { id } => {
-                let known = self.sessions.lock().unwrap().remove(&id).map(|e| e.tx.send(Cmd::Stop)).is_some();
+                let known = self.forget_closed(id);
                 let reply = match self.request(Control::Close { id }) {
                     // An exited terminal muyad kept after ptyd was replaced is closed here alone.
                     Ok(Control::Error { code: ErrorCode::NoSuchSession, .. }) if known => Control::Ok,
@@ -1088,6 +1157,16 @@ impl Muyad {
     }
 
     fn link_lost(&self, code: i32) {
+        // D18: the next start judges exits against the moment the link ended, not against a later marker touch.
+        if code != 0
+            && let Some(r) = self.registry()
+        {
+            let at = match *self.link_end.lock().unwrap() {
+                Some(registry::LinkEnd::Lost(t)) => t,
+                _ => registry_now(),
+            };
+            r.record_teardown(at);
+        }
         match self.on_link_lost.get() {
             Some(f) => f(code),
             None => std::process::exit(code),
@@ -1101,7 +1180,12 @@ impl Muyad {
         }
         *self.to_ptyd.lock().unwrap() = None;
         eprintln!("muyad: ptyd connection closed");
-        match self.phase() {
+        let phase = self.phase();
+        *self.link_end.lock().unwrap() = Some(match phase {
+            Phase::Replacing => registry::LinkEnd::Planned,
+            _ => registry::LinkEnd::Lost(registry_now()),
+        });
+        match phase {
             Phase::Handoff => self.handoff_msg(HandoffMsg::Eof),
             Phase::Replacing => eprintln!("muyad: the idle ptyd exited for its replacement"),
             Phase::Normal if self.upgrading.load(Ordering::SeqCst) => self.link_lost(0),
@@ -1124,10 +1208,11 @@ impl Muyad {
         cache.clone()
     }
 
-    /// Sessions whose program still runs, plus spawns in flight; exited ones never block a replacement (D18).
+    /// Sessions whose program still runs, plus spawns in flight and a running restore pass (§2.1: the idle exchange
+    /// never overlaps a restore); exited ones never block a replacement (D18).
     fn live_count(&self) -> usize {
         let running = self.sessions.lock().unwrap().values().filter(|e| e.info.exited.is_none()).count();
-        running + self.gate.0.lock().unwrap().in_flight
+        running + self.gate.0.lock().unwrap().in_flight + self.restore.lock().unwrap().busy()
     }
 
     fn app_ge14(&self) -> bool {
@@ -1503,17 +1588,179 @@ impl Muyad {
     }
 }
 
+// ---- Session registry and stored output (PRD update-keeps-sessions P2.1, P2.4, D18) -------------------------------
+
+/// The rpc caller class of a verified control-socket peer. The `Hello` role is self-declared, so only the verified
+/// identity counts: an app identifier is the operator; muyactl, a kernel-cdhash peer or any other identity is not.
+pub fn caller_for(peer: &muya_peer::Peer, operator_ids: &[&str]) -> rpc_bridge::Caller {
+    match peer.trust {
+        muya_peer::Trust::Signed if peer.identifier.as_deref().is_some_and(|id| operator_ids.contains(&id)) => rpc_bridge::Caller::Operator,
+        // Unsigned dev build: nothing tells the app from another same-user process outside a Muya terminal (unchanged).
+        muya_peer::Trust::DevSameUser => rpc_bridge::Caller::Operator,
+        muya_peer::Trust::Signed | muya_peer::Trust::KernelCdhash => rpc_bridge::Caller::Agent,
+    }
+}
+
+/// The state dir holds resume facts and the dev scrollback key: a real directory of this user, narrowed to `0700`.
+pub fn ensure_private_dir(dir: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let m = std::fs::symlink_metadata(dir)?;
+    if !m.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not a directory (or a symlink)"));
+    }
+    if m.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("owned by uid {}", m.uid())));
+    }
+    if m.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+pub fn registry_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Keychain service of the scrollback key; the e2e variant has its own (D17).
+#[cfg(not(feature = "e2e"))]
+pub const SCROLLBACK_SERVICE: &str = muya_core::scrollback::KEYCHAIN_SERVICE;
+#[cfg(feature = "e2e")]
+pub const SCROLLBACK_SERVICE: &str = "com.staunch.muya.e2e.scrollback";
+
+impl Muyad {
+    pub fn registry(&self) -> Option<Arc<registry::Registry>> {
+        self.registry.lock().unwrap().clone()
+    }
+
+    pub fn scrollback_hub(&self) -> Option<Arc<scrollback_host::Hub>> {
+        self.scrollback.get().cloned()
+    }
+
+    pub fn last_reconciled(&self) -> Option<registry::Reconciled> {
+        self.last_reconciled.lock().unwrap().clone()
+    }
+
+    fn hook_no_scrollback_key(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        return self.hooks.lock().unwrap().no_scrollback_key;
+        #[cfg(not(feature = "test-hooks"))]
+        false
+    }
+
+    /// Call after the test hooks and before the first link; the key is fetched off the start path (D8), and builds
+    /// without a Team ID use a state-dir key file, never the Keychain (AC43).
+    pub fn start_persistence(self: &Arc<Self>) {
+        let Some(dir) = self.state_dir.lock().unwrap().clone() else { return };
+        let team = muya_peer::own_team();
+        let source = muya_core::scrollback::select_key_source(team.as_deref(), muya_peer::own_dev_signed(), self.hook_no_scrollback_key(), &dir, SCROLLBACK_SERVICE);
+        let _ = self.scrollback.set(scrollback_host::Hub::start(&dir, source));
+        let weak = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("liveness".into()).spawn(move || {
+            loop {
+                let Some(r) = weak.upgrade().and_then(|m| m.registry()) else { return };
+                r.touch_liveness();
+                drop(r);
+                std::thread::sleep(registry::LIVENESS_EVERY);
+            }
+        });
+    }
+
+    /// `SIGTERM` (and a lost ptyd link): the reference point of the next start's restore rule (D18).
+    pub fn record_teardown(&self) {
+        if let Some(r) = self.registry() {
+            r.record_teardown(registry_now());
+        }
+    }
+
+    /// A ptyd below 1.4 (or in compat mode) never lists UUIDs: judging its sessions "not held" would restore running ones.
+    fn ptyd_keeps_uuids(&self) -> bool {
+        self.ptyd_facts.lock().unwrap().as_ref().is_some_and(|f| f.minor >= muya_proto::MINOR_HANDOFF)
+    }
+
+    fn reconcile_registry(&self, listed: &[SessionInfo]) {
+        let Some(r) = self.registry() else { return };
+        if !self.ptyd_keeps_uuids() {
+            return;
+        }
+        let held: Vec<registry::Held> = listed
+            .iter()
+            .filter_map(|s| Some(registry::Held { uuid: s.uuid.clone()?, id: s.id, pid: s.pid, cwd: s.cwd.clone(), exited: s.exited.is_some() }))
+            .collect();
+        let end = self.link_end.lock().unwrap().take();
+        let rec = r.reconcile(&held, end);
+        if !rec.pending.is_empty() {
+            eprintln!("muyad: {} registry entries are pending restore (teardown {:?})", rec.pending.len(), rec.teardown);
+        }
+        self.judge_loss(&r, &rec, end);
+        *self.last_reconciled.lock().unwrap() = Some(rec);
+    }
+
+    /// The actor removes the file itself, so no write of its own queued earlier can recreate it.
+    fn forget_closed(&self, id: u64) -> bool {
+        let Some(e) = self.sessions.lock().unwrap().remove(&id) else { return false };
+        let sent = e.tx.send(Cmd::Discard).is_ok();
+        if let Some(uuid) = &e.info.uuid {
+            if let Some(r) = self.registry() {
+                r.remove(uuid);
+            }
+            if !sent && let Some(hub) = self.scrollback.get() {
+                hub.discard(uuid);
+            }
+        }
+        true
+    }
+
+    fn drop_persisted(&self, uuid: &str) {
+        if let Some(r) = self.registry() {
+            r.remove(uuid);
+        }
+        if let Some(hub) = self.scrollback.get() {
+            hub.discard(uuid);
+        }
+    }
+
+    /// `sessions.annotate` (D22): app-supplied resume facts, allow-listed; never environment values.
+    pub fn annotate(&self, a: &registry::Annotate) -> Result<serde_json::Value, String> {
+        let r = self.registry().ok_or("NoSuchSession: this muyad keeps no registry")?;
+        let hub = self.scrollback_hub();
+        if let Some(h) = &hub {
+            h.wait_key(muya_core::scrollback::KEY_WAIT);
+        }
+        r.annotate(a, |facts| hub.as_ref().and_then(|h| h.facts_mac(facts))).map(|()| serde_json::json!({ "ok": true }))
+    }
+
+    pub fn registry_wire(&self) -> serde_json::Value {
+        match self.registry() {
+            Some(r) => r.wire(),
+            None => serde_json::json!({ "schema": registry::SCHEMA, "sessions": [] }),
+        }
+    }
+}
+
 // ---- Version skew: "restart sessions now / later" (PRD AC19, R7) -------------------------------
 
 impl Muyad {
     /// Where the resume plan survives the restart (a private folder; the file holds folders and ids).
     pub fn set_state_dir(&self, dir: &std::path::Path) {
+        if let Err(e) = ensure_private_dir(dir) {
+            eprintln!("muyad: state dir {} refused ({e}): no registry, stored output or resume plan", dir.display());
+            return;
+        }
         *self.state_dir.lock().unwrap() = Some(dir.to_owned());
+        // Loaded before the first link and before the liveness toucher runs: the marker's mtime is the old teardown.
+        *self.registry.lock().unwrap() = Some(Arc::new(registry::Registry::load(dir)));
         // D19: an attempt still `started` means the muyad that made it died during it.
-        match handoff::Latch::in_dir(dir).fail_started() {
+        let latch = handoff::Latch::in_dir(dir);
+        match latch.fail_started() {
             Ok(0) => {}
-            Ok(n) => eprintln!("muyad: {n} handoff attempt(s) of a previous muyad never finished: marked failed"),
+            Ok(n) => {
+                self.handoff_failed_at_start.store(true, Ordering::SeqCst);
+                eprintln!("muyad: {n} handoff attempt(s) of a previous muyad never finished: marked failed");
+            }
             Err(e) => eprintln!("muyad: handoff attempts unreadable: {e}"),
+        }
+        if let Err(e) = latch.prune_deaths(registry_now()) {
+            eprintln!("muyad: ptyd death times not pruned: {e}");
         }
     }
 
@@ -1555,6 +1802,15 @@ impl Muyad {
         if let Err(e) = self.write_resume_plan(&plan) {
             self.upgrading.store(false, SeqCst);
             return internal(e);
+        }
+        // The legacy restart ends every session and the app reopens them from the resume plan: an explicit Close for
+        // the registry, or the durable restore would resume them a second time.
+        let ended: Vec<String> = {
+            let ids: Vec<u64> = plan.iter().map(|s| s.id).collect();
+            self.sessions.lock().unwrap().iter().filter(|(id, _)| ids.contains(id)).filter_map(|(_, e)| e.info.uuid.clone()).collect()
+        };
+        for uuid in &ended {
+            self.drop_persisted(uuid);
         }
         let ptyd_new_enough = self.ptyd_version.lock().unwrap().as_ref().is_some_and(|v| v.major == muya_proto::PROTO_MAJOR && v.minor >= muya_proto::MINOR_UPGRADE);
         let mut ptyd_restarting = false;
@@ -1642,9 +1898,8 @@ impl Muyad {
             "ptyd_replace_required": st.replace_required,
             "last_handoff_refused": st.last_refused,
             "handoff_in_progress": st.in_progress,
-            // Phase 2 (session registry) fills these; false until then.
-            "registry_unreadable": false,
-            "registry_stale": false,
+            "registry_unreadable": self.registry().is_some_and(|r| r.unreadable()),
+            "registry_stale": self.registry().is_some_and(|r| r.stale()),
             "sessions": self.live_sessions(),
         })
     }
@@ -1751,11 +2006,17 @@ fn read_ptyd(mut stream: UnixStream, me: std::sync::Weak<Muyad>, replies: Sender
                     let _ = replies.send(Control::Attached { id, start_seq, end_seq, modes });
                 }
                 Frame::Control(Control::Exited { id, status }) => {
+                    let mut exited_uuid = None;
                     if let Some(e) = me.sessions.lock().unwrap().get_mut(&id)
                         && e.info.exited.is_none()
                     {
                         e.info.exited = Some(status);
                         let _ = e.tx.send(Cmd::Exited(status));
+                        exited_uuid = e.info.uuid.clone();
+                    }
+                    // Outside the sessions lock: the registry write fsyncs.
+                    if let (Some(uuid), Some(r)) = (exited_uuid, me.registry()) {
+                        r.on_exit(&uuid, registry_now());
                     }
                     me.kick();
                 }

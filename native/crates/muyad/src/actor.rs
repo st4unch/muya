@@ -96,6 +96,87 @@ pub enum Cmd {
         reply: Sender<String>,
     },
     Stop,
+    /// Explicit Close; `Stop` keeps the stored output because a restore may need it.
+    Discard,
+    /// `Stop`, then a reply once this actor will write nothing more (a restore of its UUID reads the file next).
+    Retire {
+        reply: Sender<()>,
+    },
+}
+
+pub struct Persist {
+    pub hub: Arc<crate::scrollback_host::Hub>,
+    pub uuid: String,
+}
+
+/// Decides on the session thread; the hub's I/O thread writes, so an fsync never stalls output.
+struct Persisting {
+    p: Persist,
+    policy: muya_core::scrollback::FlushPolicy,
+    started: bool,
+    epoch: u64,
+    last_rebase: Option<std::time::Instant>,
+}
+
+impl Persisting {
+    fn base(&mut self, term: &Terminal, end_seq: u64) {
+        let snap = muya_core::scrollback::bound_base(&snapshot(term), muya_core::scrollback::SCROLLBACK_PERSIST_BYTES);
+        self.policy.based_at(end_seq);
+        self.epoch = self.p.hub.epoch();
+        self.last_rebase = Some(std::time::Instant::now());
+        if self.p.hub.submit(crate::scrollback_host::Job::Base { uuid: self.p.uuid.clone(), seq: end_seq, snapshot: snap }) {
+            self.p.hub.rebased(&self.p.uuid);
+        }
+    }
+
+    fn apply(&mut self, f: Option<muya_core::scrollback::Flush>, term: &Terminal, end_seq: u64) {
+        match f {
+            // After a dropped write the file has a gap: nothing is appended until a new base is queued.
+            Some(muya_core::scrollback::Flush::Segment { .. }) if self.p.hub.needs_rebase(&self.p.uuid) => {}
+            Some(muya_core::scrollback::Flush::Segment { seq, data }) => {
+                self.p.hub.submit(crate::scrollback_host::Job::Segment { uuid: self.p.uuid.clone(), seq, data });
+            }
+            Some(muya_core::scrollback::Flush::Base) => self.base(term, end_seq),
+            None => {}
+        }
+    }
+
+    /// The first base waits for replay: an existing file is what a restore reads, so it is replaced only then.
+    fn tick(&mut self, term: &Terminal, replaying: bool, end_seq: u64) {
+        use crate::scrollback_host::KeyState;
+        if self.p.hub.session_failed(&self.p.uuid) {
+            return;
+        }
+        if !self.started {
+            if !replaying && self.p.hub.key_state() == KeyState::Ready {
+                self.started = true;
+                self.base(term, end_seq);
+            }
+            return;
+        }
+        let retry = self.last_rebase.is_none_or(|t| t.elapsed() >= muya_core::scrollback::FLUSH_IDLE);
+        if self.p.hub.epoch() != self.epoch || (self.p.hub.needs_rebase(&self.p.uuid) && retry) {
+            return self.base(term, end_seq);
+        }
+        let f = self.policy.tick(std::time::Instant::now());
+        self.apply(f, term, end_seq);
+    }
+
+    fn output(&mut self, seq: u64, data: &[u8], term: &Terminal, end_seq: u64) {
+        if !self.started || self.p.hub.session_failed(&self.p.uuid) {
+            return;
+        }
+        for f in self.policy.push(seq, data, std::time::Instant::now()) {
+            self.apply(Some(f), term, end_seq);
+        }
+    }
+
+    fn flush(&mut self, term: &Terminal, end_seq: u64) {
+        if self.started && !self.p.hub.session_failed(&self.p.uuid) {
+            let f = self.policy.flush_now();
+            self.apply(f, term, end_seq);
+        }
+    }
 }
 
 /// Runs the actor. `to_pty` receives terminal replies (DA, DSR, Kitty queries) for the program.
@@ -107,7 +188,9 @@ pub fn run(
     rx: Receiver<Cmd>,
     to_pty: impl Fn(&[u8]) + 'static,
     replaying: bool,
+    persist: Option<Persist>,
 ) {
+    let mut persisting = persist.map(|p| Persisting { p, policy: Default::default(), started: false, epoch: 0, last_rebase: None });
     let mut term = Terminal::new(Options {
         cols,
         rows,
@@ -168,12 +251,18 @@ pub fn run(
                 sinks.retain(|s| (s.1)(&frame));
             }
         }
+        if let Some(p) = persisting.as_mut() {
+            p.tick(&term, replay.get(), end_seq);
+        }
         let Some(cmd) = cmd else { continue };
         match cmd {
             Cmd::Output { seq, data } => {
                 term.vt_write(&data);
                 end_seq = seq + data.len() as u64;
                 screen_dirty = true;
+                if let Some(p) = persisting.as_mut() {
+                    p.output(seq, &data, &term, end_seq);
+                }
                 let frame = Frame::Output {
                     session: id,
                     seq,
@@ -196,6 +285,9 @@ pub fn run(
             }
             Cmd::Exited(status) => {
                 exited = Some(status);
+                if let Some(p) = persisting.as_mut() {
+                    p.flush(&term, end_seq);
+                }
                 let frame = Frame::Control(muya_proto::Control::Exited { id, status });
                 sinks.retain(|s| (s.1)(&frame));
             }
@@ -292,7 +384,25 @@ pub fn run(
             Cmd::Text { reply } => {
                 let _ = reply.send(plain_text(&term));
             }
-            Cmd::Stop => return,
+            Cmd::Stop => {
+                if let Some(p) = persisting.as_mut() {
+                    p.flush(&term, end_seq);
+                }
+                return;
+            }
+            Cmd::Discard => {
+                if let Some(p) = persisting.as_ref() {
+                    p.p.hub.discard(&p.p.uuid);
+                }
+                return;
+            }
+            Cmd::Retire { reply } => {
+                if let Some(p) = persisting.as_mut() {
+                    p.flush(&term, end_seq);
+                }
+                let _ = reply.send(());
+                return;
+            }
         }
     }
 }

@@ -35,6 +35,7 @@ pub mod opencode;
 pub mod pm;
 pub mod pty_state;
 pub mod schedules;
+pub mod scrollback;
 pub mod screen;
 pub mod secret_refs;
 pub mod sessions;

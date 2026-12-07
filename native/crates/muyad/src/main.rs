@@ -20,6 +20,49 @@ fn fail(msg: String) -> ! {
     std::process::exit(1);
 }
 
+static TERM_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" fn on_term(_: libc::c_int) {
+    let fd = TERM_PIPE.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        // Async-signal-safe: one byte to the watcher thread, which does the real work.
+        unsafe { libc::write(fd, b"t".as_ptr().cast(), 1) };
+    }
+}
+
+/// D18: `SIGTERM` writes `teardown_at`, then the default action runs, so the exit status launchd sees is unchanged.
+fn on_sigterm_record_teardown(muyad: &std::sync::Arc<muyad::Muyad>) {
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return eprintln!("muyad: no SIGTERM pipe; teardown_at will not be written");
+    }
+    for fd in fds {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    TERM_PIPE.store(fds[1], std::sync::atomic::Ordering::Relaxed);
+    let weak = std::sync::Arc::downgrade(muyad);
+    let read_fd = fds[0];
+    let _ = std::thread::Builder::new().name("sigterm".into()).spawn(move || {
+        let mut b = [0u8; 1];
+        while unsafe { libc::read(read_fd, b.as_mut_ptr().cast(), 1) } != 1 {}
+        if let Some(m) = weak.upgrade() {
+            m.record_teardown();
+        }
+        eprintln!("muyad: SIGTERM: teardown recorded");
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::raise(libc::SIGTERM);
+        }
+    });
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_term as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     // One-shot mode, handled before anything binds a socket: the launcher restores classic when macOS is too old for Muya 5.
@@ -55,7 +98,7 @@ fn main() {
     // soon as ptyd appears (no restart).
     let muyad = muyad::Muyad::offline(&ptyd, &muya_proto::build_id(env!("CARGO_PKG_VERSION"), option_env!("MUYA_PRODUCT_VERSION")));
     // Before the first link: the handoff attempt latch lives here and a `started` attempt must be failed first (D19).
-    let state_dir = arg(&args, "--state-dir").or_else(|| socket.parent().map(std::path::Path::to_path_buf));
+    let state_dir = arg(&args, "--state-dir").or_else(|| socket.parent().map(|p| if p.as_os_str().is_empty() { ".".into() } else { p.to_path_buf() }));
     if let Some(dir) = &state_dir {
         muyad.set_state_dir(dir);
     }
@@ -69,8 +112,18 @@ fn main() {
             no_self_stale: std::env::var_os("MUYA_TEST_NO_SELF_STALE").is_some(),
             begin_skips_supervise: std::env::var_os("MUYA_TEST_BEGIN_SKIPS_SUPERVISE").is_some(),
             begin_exit_delay: ms("MUYA_TEST_BEGIN_EXIT_DELAY_MS"),
+            no_scrollback_key: std::env::var_os("MUYA_TEST_NO_SCROLLBACK_KEY").is_some(),
+            disable_durable_restore: std::env::var_os("MUYA_TEST_DISABLE_DURABLE_RESTORE").is_some(),
+            restore_cause: std::env::var("MUYA_TEST_RESTORE_CAUSE").ok(),
+            restore_spawn_pause: ms("MUYA_TEST_RESTORE_SPAWN_PAUSE_MS"),
         });
     }
+    // AS8: the reboot opt-out is read from the app's preferences at each `restore.begin`.
+    if let Some(home) = std::env::var_os("HOME") {
+        muyad.set_prefs_path(&muyad::restore::prefs_path_in(std::path::Path::new(&home)));
+    }
+    muyad.start_persistence();
+    on_sigterm_record_teardown(&muyad);
     let deadline = Instant::now() + PTYD_WAIT;
     loop {
         match muyad.ensure_link() {
@@ -161,12 +214,14 @@ fn main() {
         accepted.push(ids.legacy);
     }
     let accepted: Vec<&str> = accepted.iter().map(String::as_str).collect();
+    let operators: Vec<&str> = accepted.iter().copied().filter(|id| *id != muya_peer::MUYACTL_ID).collect();
     for stream in listener.incoming().flatten() {
         let sids = muyad.session_sids();
         match muya_peer::verify(&stream, &accepted, Some(&sids)) {
-            Ok(_) => {
+            Ok(peer) => {
+                let caller = muyad::caller_for(&peer, &operators);
                 let m = muyad.clone();
-                std::thread::spawn(move || m.serve(stream));
+                std::thread::spawn(move || m.serve(stream, caller));
             }
             Err(why) => {
                 let frame = muya_proto::Frame::Control(muya_proto::Control::Error {

@@ -190,9 +190,14 @@ pub struct App {
 
 impl App {
     pub fn connect(m: &Arc<muyad::Muyad>, minor: u16) -> Self {
+        Self::connect_as(m, minor, muyad::rpc_bridge::Caller::Operator)
+    }
+
+    /// `caller` is what `main.rs` derives from the verified peer (`muyad::caller_for`); the `Hello` still says App.
+    pub fn connect_as(m: &Arc<muyad::Muyad>, minor: u16, caller: muyad::rpc_bridge::Caller) -> Self {
         let (a, b) = UnixStream::pair().unwrap();
         let m = m.clone();
-        std::thread::spawn(move || m.serve(b));
+        std::thread::spawn(move || m.serve(b, caller));
         a.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
         let mut app = Self { s: a, dec: Decoder::default(), queue: VecDeque::new(), events: Vec::new(), next_req: 1 };
         app.send(Control::Hello { major: muya_proto::PROTO_MAJOR, minor, role: Role::App, build: "test-app".into() });

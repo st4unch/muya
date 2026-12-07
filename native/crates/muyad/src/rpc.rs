@@ -411,15 +411,16 @@ impl Rpc {
     }
 
     /// Runs one call on the calling thread (the connection spawns one thread per call). `cancel` is
-    /// polled by the long ones.
-    pub fn call(&self, method: &str, params: &str, cancel: &AtomicBool) -> Result<Value, String> {
-        // The control socket is the app's own connection (muyactl is read-only and agents use the broker).
-        self.call_as(crate::rpc_bridge::Caller::Operator, method, params, cancel)
-    }
-
+    /// polled by the long ones. `caller` comes from the connection's verified peer (`crate::caller_for`).
     pub fn call_as(&self, caller: crate::rpc_bridge::Caller, method: &str, params: &str, cancel: &AtomicBool) -> Result<Value, String> {
         if vault_operator_only(method) && caller != crate::rpc_bridge::Caller::Operator {
             return Err("the Password Store's reveal / edit / export / import are operator-only: use the Password Store tab".into());
+        }
+        // Resume facts decide what runs at the next login (D22): an agent must not set its own resume flags.
+        if matches!(method, "sessions.annotate" | "sessions.close" | "sessions.registry" | "restore.begin" | "restore.now" | "restore.status")
+            && caller != crate::rpc_bridge::Caller::Operator
+        {
+            return Err(format!("BadRequest: {method} is app-only"));
         }
         if let Some(bridge) = &self.bridge {
             if let Some(r) = crate::rpc_bridge::call(bridge, method, caller, || parse_or_default::<Value>(params)) {
@@ -535,6 +536,19 @@ impl Rpc {
                 Ok(v)
             }
             "upgrade.begin" => self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.upgrade_begin(),
+            "sessions.annotate" => {
+                let p: crate::registry::Annotate = serde_json::from_str(params).map_err(|e| format!("BadRequest: {e}"))?;
+                self.on_muyad(|m| m.annotate(&p))
+            }
+            "sessions.registry" => self.on_muyad(|m| Ok(m.registry_wire())),
+            "restore.status" => self.on_muyad(|m| Ok(m.restore_status())),
+            "restore.begin" => self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.restore_begin(false),
+            "restore.now" => self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.restore_begin(true),
+            "sessions.close" => {
+                let p: Value = parse_or_default(params)?;
+                let uuid = p.get("uuid").and_then(Value::as_str).ok_or("BadRequest: uuid is required")?.to_owned();
+                self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.close_by_uuid(&uuid)
+            }
             "ptyd.job_replaced" => self.on_muyad(|m| m.job_replaced().map(|()| json!({ "ok": true }))),
             "ptyd.request_replace" => {
                 let p: Value = parse_or_default(params)?;
