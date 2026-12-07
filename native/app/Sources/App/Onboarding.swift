@@ -147,7 +147,7 @@ final class OnboardingView: ModalOverlay {
 
 /// What the system says about the two background services (only meaningful in a real, installed app bundle).
 enum ServiceApproval {
-    static let plists = ["com.staunch.muya.muyad.plist", "com.staunch.muya.ptyd.plist"]
+    static let plists = [ServiceTakeover.muyadPlist, ServiceTakeover.ptydPlist]
 
     /// True when the bundle carries the services and the system lists one of them as waiting for approval. Never true
     /// for a dev build or a fake HOME: nothing is registered there, so the answer is a plain "no".
@@ -222,7 +222,7 @@ enum ServiceApproval {
         return problems.isEmpty ? nil : problems.joined(separator: "; ")
     }
 
-    static let bundleLabel = "com.staunch.muya.muyad"
+    static let bundleLabel = ServiceTakeover.muyadLabel
 
     /// The copies of this app and the job state (nil = a dev build or a fake HOME: nothing registered there).
     static func bundleReport(home: String) -> BundleReport? {
@@ -243,7 +243,7 @@ enum ServiceApproval {
         guard LoginItem.isRealHome(home) else { return nil }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = ["print", "gui/\(getuid())/com.staunch.muya.muyad"]
+        p.arguments = ["print", "gui/\(getuid())/\(ServiceTakeover.muyadLabel)"]
         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
         do { try p.run(); p.waitUntilExit() } catch { return nil }
         return p.terminationStatus == 0

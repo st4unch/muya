@@ -46,6 +46,10 @@ pub fn ids() -> Ids {
             };
         }
     }
+    // D17: without the override an e2e build is the e2e app's own, never the production one.
+    #[cfg(feature = "e2e")]
+    return Ids { release: "com.staunch.muya.e2e".into(), legacy: "com.staunch.muya.e2e.native".into() };
+    #[cfg(not(feature = "e2e"))]
     Ids::production()
 }
 

@@ -14,6 +14,8 @@ muya-proto = { path = "../muya-proto" }
 # Compile-time test switches (D11). Only the self dev-dependency enables it, and cargo applies dev-dependency
 # features to test builds only, so a release build carries none (AC58).
 test-hooks = []
+# D17 e2e variant (scripts/bundle.sh MUYA_E2E_ID): e2e peer ids, explicit socket only, real-home guard. Never released.
+e2e = ["muya-peer/e2e"]
 
 [dev-dependencies]
 muya-ptyd = { path = ".", features = ["test-hooks"] }

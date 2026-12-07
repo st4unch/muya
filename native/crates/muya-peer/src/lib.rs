@@ -21,13 +21,33 @@ use std::os::unix::net::UnixStream;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+#[cfg(not(feature = "e2e"))]
 pub const APP_ID: &str = "com.staunch.muya";
 /// The beta / bridge app's id. Muya 5 itself connects as `APP_ID` (it has classic's identity); this one stays accepted for the published beta apps.
+#[cfg(not(feature = "e2e"))]
 pub const APP_NATIVE_ID: &str = "com.staunch.muya.native";
+#[cfg(not(feature = "e2e"))]
 pub const PTYD_ID: &str = "com.staunch.muya.ptyd";
+#[cfg(not(feature = "e2e"))]
 pub const MUYAD_ID: &str = "com.staunch.muya.muyad";
+#[cfg(not(feature = "e2e"))]
 pub const SIDECAR_ID: &str = "com.staunch.muya.mcp";
+#[cfg(not(feature = "e2e"))]
 pub const MUYACTL_ID: &str = "com.staunch.muya.muyactl";
+
+// D17: whole literals, not prefix + suffix, so `strings` on either build shows which namespace it carries.
+#[cfg(feature = "e2e")]
+pub const APP_ID: &str = "com.staunch.muya.e2e";
+#[cfg(feature = "e2e")]
+pub const APP_NATIVE_ID: &str = "com.staunch.muya.e2e.native";
+#[cfg(feature = "e2e")]
+pub const PTYD_ID: &str = "com.staunch.muya.e2e.ptyd";
+#[cfg(feature = "e2e")]
+pub const MUYAD_ID: &str = "com.staunch.muya.e2e.muyad";
+#[cfg(feature = "e2e")]
+pub const SIDECAR_ID: &str = "com.staunch.muya.e2e.mcp";
+#[cfg(feature = "e2e")]
+pub const MUYACTL_ID: &str = "com.staunch.muya.e2e.muyactl";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trust {
@@ -470,6 +490,7 @@ pub fn own_team() -> Option<String> {
 /// The directory for Muya's sockets: `~/Library/Application Support/Muya`, or the per-user
 /// temporary directory when that path would not fit `sockaddr_un` (103 bytes) for the longest
 /// socket name. Created 0700 and checked to be ours.
+#[cfg(not(feature = "e2e"))]
 pub fn socket_dir() -> std::io::Result<std::path::PathBuf> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let longest = "/muyad-broker.sock".len();
@@ -487,7 +508,52 @@ pub fn socket_dir() -> std::io::Result<std::path::PathBuf> {
     Ok(dir)
 }
 
+/// D17: an e2e build has no default socket and no temp-dir fallback; every socket path is passed explicitly.
+#[cfg(feature = "e2e")]
+pub fn socket_dir() -> std::io::Result<std::path::PathBuf> {
+    Err(std::io::Error::other("this test build has no default socket directory: pass --socket"))
+}
+
+/// The passwd-database home of this user (`getpwuid_r`); `None` when the lookup fails.
+#[cfg(any(test, feature = "e2e"))]
+pub fn passwd_home() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let rc = unsafe { libc::getpwuid_r(libc::getuid(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) };
+    if rc != 0 || out.is_null() || pw.pw_dir.is_null() {
+        return None;
+    }
+    let dir = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) };
+    (!dir.to_bytes().is_empty()).then(|| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+}
+
+/// Why `home` must be refused (D17 guard), `None` for a redirected state root. Equality after resolving symlinks,
+/// never a prefix test: the state root itself lives under the real home.
+#[cfg(any(test, feature = "e2e"))]
+pub fn real_home_refusal(home: Option<&std::ffi::OsStr>, passwd: Option<&std::path::Path>) -> Option<String> {
+    let Some(home) = home.filter(|h| !h.is_empty()) else { return Some("HOME is not set".into()) };
+    let home = std::path::Path::new(home);
+    if !home.is_absolute() {
+        return Some(format!("HOME {} is not absolute", home.display()));
+    }
+    let Some(passwd) = passwd else { return Some("the passwd home cannot be read".into()) };
+    let norm = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.components().collect());
+    (norm(home) == norm(passwd)).then(|| format!("HOME {} is the real home", home.display()))
+}
+
+/// D17: every e2e daemon and helper calls this before it creates or binds anything.
+#[cfg(feature = "e2e")]
+pub fn refuse_real_home(program: &str) {
+    if let Some(why) = real_home_refusal(std::env::var_os("HOME").as_deref(), passwd_home().as_deref()) {
+        eprintln!("{program}: test build refuses to run: {why}");
+        std::process::exit(78);
+    }
+}
+
 /// `confstr(_CS_DARWIN_USER_TEMP_DIR)`: per-user, 0700, short (/var/folders/..../T/).
+#[cfg(not(feature = "e2e"))]
 fn user_temp_dir() -> std::io::Result<std::path::PathBuf> {
     const CS_DARWIN_USER_TEMP_DIR: libc::c_int = 65537;
     let mut buf = vec![0u8; 1024];
@@ -516,6 +582,57 @@ mod tests {
         assert!(err.contains("inside PTY session"), "{err}");
     }
 
+    const PRODUCTION_IDS: [&str; 6] =
+        ["com.staunch.muya", "com.staunch.muya.native", "com.staunch.muya.ptyd", "com.staunch.muya.muyad", "com.staunch.muya.mcp", "com.staunch.muya.muyactl"];
+
+    #[test]
+    fn identifiers_belong_to_exactly_one_namespace() {
+        let ids = [APP_ID, APP_NATIVE_ID, PTYD_ID, MUYAD_ID, SIDECAR_ID, MUYACTL_ID];
+        #[cfg(not(feature = "e2e"))]
+        {
+            assert_eq!(ids, PRODUCTION_IDS);
+            assert!(ids.iter().all(|i| !i.contains(".e2e")), "a production id names the e2e namespace");
+        }
+        #[cfg(feature = "e2e")]
+        {
+            assert_eq!(APP_ID, "com.staunch.muya.e2e");
+            assert!(ids[1..].iter().all(|i| i.starts_with("com.staunch.muya.e2e.")), "{ids:?}");
+            assert!(ids.iter().all(|i| !PRODUCTION_IDS.contains(i)), "an e2e id equals a production id");
+            assert!(socket_dir().is_err(), "an e2e build has no default socket directory");
+        }
+        let mut uniq = ids.to_vec();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), ids.len());
+    }
+
+    #[test]
+    fn the_real_home_is_refused_and_a_state_root_is_not() {
+        let base = std::env::temp_dir().join(format!("muya-peer-home-{}", std::process::id()));
+        let real = base.join("real");
+        let root = real.join("Library/Application Support/MuyaE2E/home");
+        std::fs::create_dir_all(&root).unwrap();
+        let link = base.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let refused = |h: &std::path::Path| real_home_refusal(Some(h.as_os_str()), Some(&real));
+        // Negative controls: the real home in every spelling, an unset / empty / relative HOME, an unreadable passwd entry.
+        assert!(refused(&real).is_some());
+        assert!(refused(std::path::Path::new(&format!("{}/", real.display()))).is_some());
+        assert!(refused(&real.join("Library/..")).is_some());
+        assert!(refused(&link).is_some(), "a symlink to the real home is the real home");
+        assert!(real_home_refusal(None, Some(&real)).is_some());
+        assert!(real_home_refusal(Some(std::ffi::OsStr::new("")), Some(&real)).is_some());
+        assert!(real_home_refusal(Some(std::ffi::OsStr::new("rel/home")), Some(&real)).is_some());
+        assert!(real_home_refusal(Some(root.as_os_str()), None).is_some());
+        // Accepted: the state root under the real home (no prefix rule) and an unrelated directory.
+        assert_eq!(refused(&root), None);
+        assert_eq!(refused(&base), None);
+        assert!(passwd_home().is_some_and(|p| p.is_absolute()));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(not(feature = "e2e"))]
     #[test]
     fn socket_dir_is_private_and_fits_sun_path() {
         use std::os::unix::fs::PermissionsExt;

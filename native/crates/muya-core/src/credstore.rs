@@ -355,7 +355,10 @@ pub async fn credstore_unlock(master: String, state: &CredStore) -> Result<(), S
 /// so an agent holding a placeholder can hit it; say who can fix it and how.
 pub const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes idle";
 
+#[cfg(not(feature = "e2e"))]
 const KEYCHAIN_SERVICE: &str = "com.staunch.muya.vault";
+#[cfg(feature = "e2e")]
+const KEYCHAIN_SERVICE: &str = "com.staunch.muya.e2e.vault";
 const KEYCHAIN_ACCOUNT: &str = "master-key";
 
 /// Bit flags proven against the `security-framework` 3.7.0 source

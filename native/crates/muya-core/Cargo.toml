@@ -46,3 +46,5 @@ tempfile = "3"
 [features]
 # Test seams (scrollback write faults, injectable key rotation); muyad's test-hooks forwards it. Never in a release build.
 test-hooks = []
+# D17 e2e variant: the Keychain services and scheduler label of the throwaway namespace (muyad's e2e forwards it).
+e2e = []

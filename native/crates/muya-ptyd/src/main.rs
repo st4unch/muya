@@ -97,6 +97,11 @@ fn resume_handoff(fd: Option<&String>) -> (std::sync::Arc<muya_ptyd::Daemon>, Un
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // D17 guard; not for --exec-with-ctty, which creates nothing and runs with the session's own HOME.
+    #[cfg(feature = "e2e")]
+    if args.get(1).map(String::as_str) != Some("--exec-with-ctty") {
+        muya_peer::refuse_real_home("muya-ptyd");
+    }
     // These argv shapes are frozen: an old image runs them on whatever newer binary sits at its path (PRD §4).
     match args.get(1).map(String::as_str) {
         Some("--exec-with-ctty") => exec_with_ctty(&args[2..]),

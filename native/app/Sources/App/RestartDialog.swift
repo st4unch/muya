@@ -544,7 +544,7 @@ extension Store {
                 return
             }
             if let st = self.service.staleAfterRestart, case let .otherCopy(running) = st.verdict {
-                self.progress(.failed("The service came back from the same other copy of Muya (\(KeptSession.abbreviate(running, home: self.home))). Your sessions were opened again, but the old program still runs. Quit Muya, move that old copy out of the way, then sign out of macOS and in again (or run: launchctl bootout gui/$(id -u)/com.staunch.muya.muyad)." + (self.service.reregisterError.map { " Registering this copy said: \($0)." } ?? "")))
+                self.progress(.failed("The service came back from the same other copy of Muya (\(KeptSession.abbreviate(running, home: self.home))). Your sessions were opened again, but the old program still runs. Quit Muya, move that old copy out of the way, then sign out of macOS and in again (or run: launchctl bootout gui/$(id -u)/\(ServiceTakeover.muyadLabel))." + (self.service.reregisterError.map { " Registering this copy said: \($0)." } ?? "")))
                 return
             }
             self.service.staleDismissed = false; self.service.lastStale = nil; self.service.staleAfterRestart = nil; self.service.takeoverFailure = nil
@@ -566,7 +566,7 @@ extension Store {
             return
         }
         if let st = service.staleAfterRestart, case let .otherCopy(running) = st.verdict {
-            progress(.failed("The service came back from the same other copy of Muya (\(KeptSession.abbreviate(running, home: home))). Your sessions kept running, but the old program still runs. Quit Muya, move that old copy out of the way, then sign out of macOS and in again (or run: launchctl bootout gui/$(id -u)/com.staunch.muya.muyad)." + (service.reregisterError.map { " Registering this copy said: \($0)." } ?? "")))
+            progress(.failed("The service came back from the same other copy of Muya (\(KeptSession.abbreviate(running, home: home))). Your sessions kept running, but the old program still runs. Quit Muya, move that old copy out of the way, then sign out of macOS and in again (or run: launchctl bootout gui/$(id -u)/\(ServiceTakeover.muyadLabel))." + (service.reregisterError.map { " Registering this copy said: \($0)." } ?? "")))
             return
         }
         service.staleDismissed = false; service.lastStale = nil; service.staleAfterRestart = nil; service.takeoverFailure = nil

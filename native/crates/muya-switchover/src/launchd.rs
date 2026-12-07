@@ -7,9 +7,16 @@
 use std::process::Command;
 
 /// The two background services of the Native app (their labels carry no `.native`: the new bundle reuses them).
+#[cfg(not(feature = "e2e"))]
 pub const SERVICE_LABELS: [&str; 2] = ["com.staunch.muya.muyad", "com.staunch.muya.ptyd"];
 /// Classic's scheduler agent (`muya --scheduler`). Muya 5 does not ship it; a job left over from classic is booted out.
+#[cfg(not(feature = "e2e"))]
 pub const CLASSIC_SCHEDULER_LABEL: &str = "com.staunch.muya.scheduler";
+// D17: with no env override an e2e build falls back to its own jobs, never to the production ones.
+#[cfg(feature = "e2e")]
+pub const SERVICE_LABELS: [&str; 2] = ["com.staunch.muya.e2e.muyad", "com.staunch.muya.e2e.ptyd"];
+#[cfg(feature = "e2e")]
+pub const CLASSIC_SCHEDULER_LABEL: &str = "com.staunch.muya.e2e.scheduler";
 
 /// Labels in this build: the production list, or (feature `e2e`) `MUYA_SWITCHOVER_E2E_LABELS` (comma separated),
 /// so a test never touches the real jobs.

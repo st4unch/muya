@@ -5,8 +5,8 @@ import Foundation
 
 extension ServiceTakeover {
     public static let muyadProgram = "muyad", ptydProgram = "muya-ptyd"
-    public static let muyadPlist = "com.staunch.muya.muyad.plist", ptydPlist = "com.staunch.muya.ptyd.plist"
-    public static let muyadLabel = "com.staunch.muya.muyad", ptydLabel = "com.staunch.muya.ptyd"
+    public static let muyadPlist = MuyaNamespace.plist(MuyaNamespace.muyadLabel), ptydPlist = MuyaNamespace.plist(MuyaNamespace.ptydLabel)
+    public static let muyadLabel = MuyaNamespace.muyadLabel, ptydLabel = MuyaNamespace.ptydLabel
 
     /// How a takeover is carried out once `decide` said `.takeover` (or the dialog's button was pressed).
     public enum Plan: Equatable, Sendable {

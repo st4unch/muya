@@ -38,7 +38,10 @@ pub const COUNTER_FILE: &str = "scrollback-key.json";
 pub const KEY_FILE: &str = "scrollback.key";
 /// `flock`ed around opening and rotating the key, so two muyads on one state dir never mint two keys.
 pub const KEY_LOCK_FILE: &str = "scrollback-key.lock";
+#[cfg(not(feature = "e2e"))]
 pub const KEYCHAIN_SERVICE: &str = "com.staunch.muya.scrollback";
+#[cfg(feature = "e2e")]
+pub const KEYCHAIN_SERVICE: &str = "com.staunch.muya.e2e.scrollback";
 pub const KEYCHAIN_ACCOUNT: &str = "scrollback-key";
 /// D24 reset after replay. `ESC 7` first: on the primary screen `?1049l` restores a stale saved cursor and the restored
 /// line overwrote the last stored rows; on the alternate screen it saves only that screen's cursor.

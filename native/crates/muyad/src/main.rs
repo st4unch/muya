@@ -64,6 +64,9 @@ fn on_sigterm_record_teardown(muyad: &std::sync::Arc<muyad::Muyad>) {
 }
 
 fn main() {
+    // D17: first, before `--return-classic` or the MCP-helper refresh can write into a home.
+    #[cfg(feature = "e2e")]
+    muya_peer::refuse_real_home("muyad");
     let args: Vec<String> = std::env::args().collect();
     // One-shot mode, handled before anything binds a socket: the launcher restores classic when macOS is too old for Muya 5.
     if let Some(i) = args.iter().position(|a| a == "--return-classic") {
@@ -210,8 +213,12 @@ fn main() {
     #[cfg(feature = "e2e")]
     {
         let ids = muya_switchover::v5::ids();
-        accepted.push(ids.release);
-        accepted.push(ids.legacy);
+        // Only ids of the build's own namespace: an env override must not admit a production app.
+        for id in [ids.release, ids.legacy] {
+            if id.starts_with(muya_peer::APP_ID) && !accepted.contains(&id) {
+                accepted.push(id);
+            }
+        }
     }
     let accepted: Vec<&str> = accepted.iter().map(String::as_str).collect();
     let operators: Vec<&str> = accepted.iter().copied().filter(|id| *id != muya_peer::MUYACTL_ID).collect();

@@ -2,6 +2,13 @@ import AppKit
 import Foundation
 
 signal(SIGPIPE, SIG_IGN)
+#if MUYA_E2E
+// D17 guard, before AppKit or any of our code can write into a home.
+if MuyaNamespace.refusesHome(ProcessInfo.processInfo.environment["HOME"], passwdHome: MuyaNamespace.passwdHome()) {
+    FileHandle.standardError.write(Data("Muya: test build refuses to run: HOME is unset or the real home\n".utf8))
+    exit(78)
+}
+#endif
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var controller: MainController!
@@ -22,7 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let hiddenStart = SwitchTakeover.startsHidden(args: Array(CommandLine.arguments.dropFirst()))
         if hiddenStart { NSApp.setActivationPolicy(.accessory) }
         LaunchHandshake.acknowledge(args: Array(CommandLine.arguments.dropFirst()), home: home) // classic waits for this file after a switch
-        let fixedSocket = home + "/Library/Application Support/Muya/muyad.sock"
+        let fixedSocket = MuyaNamespace.socketPath(home: home)
         #if MUYA_TEST_HOOKS
         let socket = env["MUYA_SOCKET"] ?? fixedSocket // tests only: the shipping app always uses the fixed path (an env var must not redirect it)
         #else

@@ -33,6 +33,8 @@ fn request(sock: &PathBuf, c: Control) -> Result<(String, Control), String> {
 }
 
 fn main() {
+    #[cfg(feature = "e2e")]
+    muya_peer::refuse_real_home("muyactl");
     let args: Vec<String> = std::env::args().collect();
     let sock = args
         .iter()

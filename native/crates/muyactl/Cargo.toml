@@ -9,3 +9,7 @@ license.workspace = true
 muya-peer = { path = "../muya-peer" }
 muya-proto = { path = "../muya-proto" }
 serde_json.workspace = true
+
+[features]
+# D17 e2e variant: e2e peer ids, explicit --socket only, real-home guard. Never released.
+e2e = ["muya-peer/e2e"]

@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::schedules;
 
-pub const PLIST: &str = "com.staunch.muya.scheduler.plist";
+pub const PLIST: &str = schedules::SCHEDULER_AGENT_PLIST;
 
 /// What the Schedules page shows next to the switch.
 #[derive(Serialize, Debug, PartialEq)]
