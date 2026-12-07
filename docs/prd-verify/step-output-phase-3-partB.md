@@ -246,7 +246,7 @@ The first three ran at 453 tests, before the last two unit tests were added.
 |---|---|
 | `bash app/build.sh test` | 454 tests, 0 failures |
 | `SCENARIOS=from-5.0.12 bash app/verify-update-keeps-sessions.sh` (`MUYA_OLD_BIN_DIR` = debug daemons built from tag v5.0.12; the path first given did not exist) | `RESULT: PASS`, 19 PASS (1.3 plan, uuid for every 1.3 session, names, pins, split kept, new session under the deferred ptyd) |
-| `bash app/verify-session-identity.sh` ×3 | `RESULT: PASS`, 43 PASS each, 0 FAIL |
+| `bash app/verify-session-identity.sh` ×2, plus the restored run inside the live control | `RESULT: PASS` each; 43 PASS, 0 FAIL in both counted runs |
 | `bash app/verify-durable-restore.sh` | `SUMMARY: 74 PASS, 0 FAIL, 1 SKIP` (designed AC43 keychain SKIP) |
 | `SCENARIOS=main bash app/verify-update-keeps-sessions.sh` | `RESULT: PASS`, 20 PASS |
 | `bash app/verify-newterminal-split.sh` | `RESULT: PASS`, 35 PASS |
@@ -257,7 +257,11 @@ The first three ran at 453 tests, before the last two unit tests were added.
 - The from-5.0.12 run covers adoption of uuid-less 1.3 sessions end to end, but not the L1 cross-ptyd case (an exited
   session of a dead ptyd). That stays covered by the real-link tests above (`ListingPtyd` speaking 1.3).
 - No live scenario holds the uuid back long enough to rename before it arrives; the buffer window is pinned by unit
-  tests, and the live control above pins the wiring.
+  tests. The live control proves a learned uuid reaches the UI key; it does not pin `resolveUUIDs` or the buffer
+  window. Order on the real paths was read instead: `adopt` sets `started` before `refreshKey`, and `spawn` calls
+  `adopt` before `setName` and `select`. `restoreTick` adopts unmatched live entries before the UI GC runs.
+- A session that exits before its uuid is known and before an app restart loses its buffer (no start time is read
+  for an exited leader, so it fails closed).
 
 Security-Review: done (Claude) - 5 findings, 5 fixed
 Security-Review (follow-up): done (Claude) - 2 findings, 2 fixed (main-thread wait; unreadable start time flushed a buffer)
