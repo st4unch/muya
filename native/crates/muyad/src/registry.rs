@@ -42,6 +42,9 @@ pub struct Entry {
     pub id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<i32>,
+    /// Start time of `pid` (µs since the epoch): a pre-1.4 ptyd lists no uuid, so `(id, pid, pid_started)` names it (P3.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_started: Option<u64>,
     pub cwd: String,
     #[serde(default)]
     pub kind: Kind,
@@ -341,6 +344,35 @@ pub struct Reconciled {
     pub teardown: Option<(u64, TeardownSource)>,
 }
 
+/// A session ptyd listed without a uuid (a ptyd below 1.4, or one spawned by an older muyad): P3.5 adoption input.
+#[derive(Debug, Clone)]
+pub struct Unnamed {
+    pub id: u64,
+    pub pid: i32,
+    /// `None` for an exited session: its pid may already belong to another process.
+    pub pid_started: Option<u64>,
+    pub cwd: String,
+    pub exited: bool,
+}
+
+/// Start time of `pid` in µs since the epoch (macOS `proc_pidinfo`), `None` when unreadable.
+pub fn pid_start_time(pid: i32) -> Option<u64> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let rc = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) };
+    (rc == size).then(|| info.pbi_start_tvsec.saturating_mul(1_000_000).saturating_add(info.pbi_start_tvusec))
+}
+
+/// Every uuid of a registry file that parses at this schema; `None` when it is missing, unparsable or newer (P3.4: then
+/// nothing may be judged an orphan).
+pub fn known_uuids(path: &Path) -> Option<std::collections::HashSet<String>> {
+    let doc: Doc = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (doc.schema == SCHEMA).then(|| doc.sessions.into_iter().map(|e| e.uuid).collect())
+}
+
 #[derive(Debug, Clone)]
 pub struct Held {
     pub uuid: String,
@@ -515,15 +547,21 @@ impl Registry {
 
     /// Spawn argv and env are not stored: they may carry secrets, and resume facts come only through annotate (D22).
     pub fn on_spawn(&self, uuid: &str, id: u64, pid: i32, cwd: &str) {
+        self.on_spawn_started(uuid, id, pid, pid_start_time(pid), cwd)
+    }
+
+    /// [`Registry::on_spawn`] with the leader's start time given (tests pin it).
+    pub fn on_spawn_started(&self, uuid: &str, id: u64, pid: i32, pid_started: Option<u64>, cwd: &str) {
         self.change(|d| match d.sessions.iter_mut().find(|e| e.uuid == uuid) {
             Some(e) => {
                 e.state = State::Live;
-                (e.id, e.pid, e.exited_at) = (Some(id), Some(pid), None);
+                (e.id, e.pid, e.pid_started, e.exited_at) = (Some(id), Some(pid), pid_started, None);
             }
             None => d.sessions.push(Entry {
                 uuid: uuid.to_owned(),
                 id: Some(id),
                 pid: Some(pid),
+                pid_started,
                 cwd: cwd.to_owned(),
                 kind: Kind::Shell,
                 agent_session_id: None,
@@ -577,6 +615,71 @@ impl Registry {
             }
             None => Err("NoSuchSession: no session with that uuid".to_string()),
         })
+    }
+
+    /// P3.5: a uuid for each session listed without one — the entry with the same `(id, pid, pid_started)`, else a new
+    /// one recorded now. A reused id/pid with another start time gets a new uuid; nothing is judged "not held" here.
+    /// `taken` are the uuids ptyd listed itself. Unreadable registry: `None` for all (an unrecorded uuid would not last).
+    pub fn adopt(&self, unnamed: &[Unnamed], taken: &[String]) -> Vec<Option<String>> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.unreadable || unnamed.is_empty() {
+            return vec![None; unnamed.len()];
+        }
+        let now = now_ms();
+        let mut claimed: Vec<String> = Vec::new();
+        let mut changed = false;
+        let mut out = Vec::with_capacity(unnamed.len());
+        let doc = &mut inner.doc;
+        for u in unnamed {
+            let same = |e: &Entry| {
+                e.id == Some(u.id)
+                    && e.pid == Some(u.pid)
+                    && !taken.contains(&e.uuid)
+                    && !claimed.contains(&e.uuid)
+                    && match u.pid_started {
+                        Some(t) => e.pid_started == Some(t),
+                        None => u.exited,
+                    }
+            };
+            let uuid = match doc.sessions.iter_mut().find(|e| same(e)) {
+                Some(e) => {
+                    if u.exited && e.state != State::Exited {
+                        (e.state, e.exited_at) = (State::Exited, Some(now));
+                        changed = true;
+                    }
+                    e.uuid.clone()
+                }
+                None => {
+                    // The process the stale entry named is gone: it must not match again.
+                    for e in doc.sessions.iter_mut().filter(|e| e.id == Some(u.id) && e.pid == Some(u.pid) && !taken.contains(&e.uuid)) {
+                        (e.id, e.pid, e.pid_started) = (None, None, None);
+                    }
+                    let uuid = muya_proto::uuid_v4_from(rand::random::<[u8; 16]>());
+                    doc.sessions.push(Entry {
+                        uuid: uuid.clone(),
+                        id: Some(u.id),
+                        pid: Some(u.pid),
+                        pid_started: u.pid_started,
+                        cwd: u.cwd.clone(),
+                        kind: Kind::Shell,
+                        agent_session_id: None,
+                        permission_mode: None,
+                        resume_argv: None,
+                        state: if u.exited { State::Exited } else { State::Live },
+                        exited_at: u.exited.then_some(now),
+                        facts_mac: None,
+                    });
+                    changed = true;
+                    uuid
+                }
+            };
+            claimed.push(uuid.clone());
+            out.push(Some(uuid));
+        }
+        if changed {
+            self.persist(&mut inner);
+        }
+        out
     }
 
     /// `pending_restore → spawning`, persisted before the caller spawns. `false` = not pending (already `live` or
@@ -635,7 +738,8 @@ impl Registry {
             _ => None,
         };
         // D7 / D19: an idle replacement is planned; the exited sessions it outlived stay exited, never restored.
-        let planned = !first && link_end == Some(LinkEnd::Planned);
+        // Planned is set only by an earlier link of this process, also a 1.3 one that was never reconciled (P3.5).
+        let planned = link_end == Some(LinkEnd::Planned);
         let teardown = if first { inner.start_teardown } else { teardown_time(false, None, None, lost_at) };
         let now = now_ms();
         let mut out = Reconciled { teardown, ..Default::default() };
@@ -643,6 +747,9 @@ impl Registry {
         for h in held {
             match doc.sessions.iter_mut().find(|e| e.uuid == h.uuid) {
                 Some(e) => {
+                    if e.pid != Some(h.pid) {
+                        e.pid_started = None;
+                    }
                     (e.id, e.pid) = (Some(h.id), Some(h.pid));
                     if h.exited {
                         if e.state != State::Exited {
@@ -658,6 +765,7 @@ impl Registry {
                     uuid: h.uuid.clone(),
                     id: Some(h.id),
                     pid: Some(h.pid),
+                    pid_started: None,
                     cwd: h.cwd.clone(),
                     kind: Kind::Shell,
                     agent_session_id: None,
@@ -671,7 +779,7 @@ impl Registry {
         }
         let t = teardown.map(|(t, _)| t);
         for e in doc.sessions.iter_mut().filter(|e| !held.iter().any(|h| h.uuid == e.uuid)) {
-            (e.id, e.pid) = (None, None);
+            (e.id, e.pid, e.pid_started) = (None, None, None);
             if planned && e.state == State::Exited {
                 continue;
             }
@@ -793,7 +901,14 @@ impl Registry {
         (total, done, pending)
     }
 
+    /// `sessions.registry` without link facts (`ptyd_linked: false`): see [`Registry::wire_with`].
     pub fn wire(&self) -> serde_json::Value {
+        self.wire_with(false, 0)
+    }
+
+    /// `ptyd_linked`: list and adoption of the current link are done; `unadopted`: live sessions still without a uuid.
+    /// The app migrates and collects UI state only when linked, adopted and readable (P3.3, P3.4).
+    pub fn wire_with(&self, ptyd_linked: bool, unadopted: usize) -> serde_json::Value {
         let inner = self.inner.lock().unwrap();
         let sessions: Vec<serde_json::Value> = inner
             .doc
@@ -806,7 +921,10 @@ impl Registry {
                 })
             })
             .collect();
-        serde_json::json!({ "schema": SCHEMA, "sessions": sessions, "unreadable": inner.unreadable, "stale": inner.stale })
+        serde_json::json!({
+            "schema": SCHEMA, "sessions": sessions, "unreadable": inner.unreadable, "stale": inner.stale,
+            "ptyd_linked": ptyd_linked, "unadopted": unadopted,
+        })
     }
 }
 
@@ -1300,6 +1418,7 @@ mod tests {
             uuid: A.into(),
             id: None,
             pid: None,
+            pid_started: None,
             cwd: "/w".into(),
             kind: Kind::Claude,
             agent_session_id: Some("c1".into()),

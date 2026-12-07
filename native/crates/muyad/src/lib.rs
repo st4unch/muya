@@ -208,6 +208,8 @@ pub struct Muyad {
     /// Bumped per link attempt; only the established link's reader may act on its end.
     link_gen: AtomicU64,
     established_gen: AtomicU64,
+    /// The link whose list and uuid adoption finished (`sessions.registry.ptyd_linked`).
+    adopted_gen: AtomicU64,
     ptyd_facts: Mutex<Option<handoff::PtydFacts>>,
     phase: Mutex<Phase>,
     handoff_tx: Mutex<Option<Sender<HandoffMsg>>>,
@@ -289,6 +291,7 @@ impl Muyad {
             ptyd_unverified: std::sync::atomic::AtomicBool::new(false),
             link_gen: AtomicU64::new(0),
             established_gen: AtomicU64::new(0),
+            adopted_gen: AtomicU64::new(0),
             ptyd_facts: Mutex::new(None),
             phase: Mutex::new(Phase::Normal),
             handoff_tx: Mutex::new(None),
@@ -418,10 +421,11 @@ impl Muyad {
         });
         let same_process = prev_pid.is_some() && prev_pid == facts.as_ref().map(|f| f.pid);
         *self.ptyd_facts.lock().unwrap() = facts;
-        let Control::Sessions { sessions } = self.request_held(req, Control::List)? else { return Err(io::Error::other("bad list reply")) };
-        self.reconcile_registry(&sessions);
+        let Control::Sessions { mut sessions } = self.request_held(req, Control::List)? else { return Err(io::Error::other("bad list reply")) };
+        self.reconcile_registry(&mut sessions);
         let ids = self.reconcile(req, sessions, same_process, minor)?;
         self.attach_all_held(req, &ids)?;
+        self.adopted_gen.store(self.established_gen.load(Ordering::SeqCst), Ordering::SeqCst);
         *self.readopt_ms.lock().unwrap() = started.elapsed().as_millis();
         self.kick();
         Ok(())
@@ -733,10 +737,15 @@ impl Muyad {
                 if tapped.is_some() {
                     self.status_tokens.lock().unwrap().insert(id, token);
                 }
-                if tracked && let Some(r) = self.registry() {
-                    r.on_spawn(&uuid, id, pid, &cwd);
-                }
-                let uuid = tracked.then_some(uuid);
+                // P3.5: a pre-1.4 ptyd drops the uuid, so only a durable record keeps it across a muyad restart.
+                let recorded = match self.registry() {
+                    Some(r) if tracked || !r.unreadable() => {
+                        r.on_spawn_started(&uuid, id, pid, registry::pid_start_time(pid), &cwd);
+                        true
+                    }
+                    _ => false,
+                };
+                let uuid = (tracked || recorded).then_some(uuid);
                 self.adopt(SessionInfo { id, pid, cols, rows, end_seq: 0, exited: None, cwd: cwd.clone(), uuid }, false, preload)?;
                 {
                     let mut cwds = self.spawn_cwds.lock().unwrap();
@@ -1653,6 +1662,9 @@ impl Muyad {
         let Some(dir) = self.state_dir.lock().unwrap().clone() else { return };
         let team = muya_peer::own_team();
         let source = muya_core::scrollback::select_key_source(team.as_deref(), muya_peer::own_dev_signed(), self.hook_no_scrollback_key(), &dir, SCROLLBACK_SERVICE);
+        if self.scrollback.get().is_none() {
+            scrollback_host::gc_orphans(&dir);
+        }
         let _ = self.scrollback.set(scrollback_host::Hub::start(&dir, source));
         let weak = Arc::downgrade(self);
         let _ = std::thread::Builder::new().name("liveness".into()).spawn(move || {
@@ -1677,8 +1689,25 @@ impl Muyad {
         self.ptyd_facts.lock().unwrap().as_ref().is_some_and(|f| f.minor >= muya_proto::MINOR_HANDOFF)
     }
 
-    fn reconcile_registry(&self, listed: &[SessionInfo]) {
+    fn reconcile_registry(&self, listed: &mut [SessionInfo]) {
         let Some(r) = self.registry() else { return };
+        // P3.5 before the judgement: an adopted session is held, so its entry is never taken for a lost one.
+        let taken: Vec<String> = listed.iter().filter_map(|s| s.uuid.clone()).collect();
+        let unnamed: Vec<registry::Unnamed> = listed
+            .iter()
+            .filter(|s| s.uuid.is_none())
+            .map(|s| registry::Unnamed {
+                id: s.id,
+                pid: s.pid,
+                pid_started: if s.exited.is_some() { None } else { registry::pid_start_time(s.pid) },
+                cwd: s.cwd.clone(),
+                exited: s.exited.is_some(),
+            })
+            .collect();
+        let mut named = r.adopt(&unnamed, &taken).into_iter();
+        for s in listed.iter_mut().filter(|s| s.uuid.is_none()) {
+            s.uuid = named.next().flatten();
+        }
         if !self.ptyd_keeps_uuids() {
             return;
         }
@@ -1729,10 +1758,14 @@ impl Muyad {
         r.annotate(a, |facts| hub.as_ref().and_then(|h| h.facts_mac(facts))).map(|()| serde_json::json!({ "ok": true }))
     }
 
+    /// `sessions.registry`. Without a registry it reads as unreadable and unlinked, so the app never migrates against it.
     pub fn registry_wire(&self) -> serde_json::Value {
+        let unadopted = self.sessions.lock().unwrap().values().filter(|e| e.info.uuid.is_none() && e.info.exited.is_none()).count();
+        let link = self.established_gen.load(Ordering::SeqCst);
+        let linked = self.is_linked() && self.phase() == Phase::Normal && link != 0 && self.adopted_gen.load(Ordering::SeqCst) == link;
         match self.registry() {
-            Some(r) => r.wire(),
-            None => serde_json::json!({ "schema": registry::SCHEMA, "sessions": [] }),
+            Some(r) => r.wire_with(linked, unadopted),
+            None => serde_json::json!({ "schema": registry::SCHEMA, "sessions": [], "unreadable": true, "stale": false, "ptyd_linked": false, "unadopted": unadopted }),
         }
     }
 }

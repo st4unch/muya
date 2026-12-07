@@ -33,6 +33,41 @@ pub enum Job {
     Stall { ms: u64 },
 }
 
+/// Outcome of the start-time scrollback GC (P3.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gc {
+    /// The registry is missing, unparsable or of another schema: nothing can be judged an orphan.
+    Skipped,
+    Deleted(Vec<String>),
+}
+
+/// Once at start, before the I/O thread: removes `<uuid>.bin` whose uuid no same-schema registry entry names. The
+/// registry lock is held across read and delete, so a predecessor cannot record a new session in between.
+pub fn gc_orphans(state_dir: &Path) -> Gc {
+    let reg = state_dir.join(crate::registry::REGISTRY_FILE);
+    let Ok(_lock) = scrollback::lock_file(&state_dir.join(crate::registry::REGISTRY_LOCK_FILE)) else { return Gc::Skipped };
+    let Some(known) = crate::registry::known_uuids(&reg) else {
+        eprintln!("muyad: scrollback GC skipped: the session registry is missing, unreadable or newer");
+        return Gc::Skipped;
+    };
+    let dir = state_dir.join(scrollback::DIR_NAME);
+    let mut gone = Vec::new();
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(uuid) = name.strip_suffix(".bin") else { continue };
+        if !muya_proto::is_uuid(uuid) || known.contains(uuid) || !e.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        if std::fs::remove_file(e.path()).is_ok() {
+            gone.push(uuid.to_owned());
+        }
+    }
+    if !gone.is_empty() {
+        eprintln!("muyad: scrollback GC removed {} file(s) no registry entry names", gone.len());
+    }
+    Gc::Deleted(gone)
+}
+
 pub struct Hub {
     dir: PathBuf,
     key: Mutex<KeyState>,

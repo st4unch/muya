@@ -447,3 +447,309 @@ fn registry_state_dir_must_be_a_private_directory_of_this_user() {
     m.set_state_dir(&file);
     assert!(m.registry().is_none());
 }
+
+// ---- Phase 3: uuid adoption for a pre-1.4 ptyd (P3.5), link facts on the wire, scrollback GC (P3.4) ---------------
+
+const PRE: &str = "22222222-3333-4444-8555-666666666666";
+
+fn unnamed(id: u64, pid: i32, started: Option<u64>, exited: bool) -> muyad::registry::Unnamed {
+    muyad::registry::Unnamed { id, pid, pid_started: started, cwd: "/w".into(), exited }
+}
+
+/// P3.5: a session a pre-1.4 ptyd lists without a uuid gets the uuid of the entry with the same (id, pid, start time),
+/// across a muyad restart; once exited (start time no longer readable) it still keeps it by (id, pid).
+#[test]
+fn registry_adopts_pre_1_4_session_by_id_pid_and_start_time() {
+    let d = tempfile::tempdir().unwrap();
+    let r = muyad::registry::Registry::load(d.path());
+    r.on_spawn_started(PRE, 3, 4242, Some(1_700_000_000_000_001), "/w");
+    drop(r);
+    let r = muyad::registry::Registry::load(d.path());
+    assert_eq!(r.adopt(&[unnamed(3, 4242, Some(1_700_000_000_000_001), false)], &[]), vec![Some(PRE.to_string())]);
+    assert_eq!(r.entries().len(), 1, "matched, nothing minted");
+    let r = muyad::registry::Registry::load(d.path());
+    assert_eq!(r.adopt(&[unnamed(3, 4242, None, true)], &[]), vec![Some(PRE.to_string())]);
+    assert_eq!(r.get(PRE).unwrap().state, muyad::registry::State::Exited);
+    // A uuid ptyd listed itself is never handed to an unnamed session.
+    let r = muyad::registry::Registry::load(d.path());
+    assert_ne!(r.adopt(&[unnamed(3, 4242, None, true)], &[PRE.to_string()]), vec![Some(PRE.to_string())]);
+}
+
+/// P3.5: no entry -> a uuid is minted and recorded, so the next muyad finds the same one.
+#[test]
+fn registry_adopts_pre_1_4_session_mints_and_records_a_uuid() {
+    let d = tempfile::tempdir().unwrap();
+    let r = muyad::registry::Registry::load(d.path());
+    let got = r.adopt(&[unnamed(1, 4243, Some(77), false), unnamed(2, 4244, Some(78), false)], &[]);
+    let (a, b) = (got[0].clone().unwrap(), got[1].clone().unwrap());
+    assert!(muya_proto::is_uuid(&a) && muya_proto::is_uuid(&b) && a != b);
+    drop(r);
+    let r = muyad::registry::Registry::load(d.path());
+    assert_eq!(r.get(&a).unwrap().pid_started, Some(77), "recorded on disk with its start time");
+    assert_eq!(r.adopt(&[unnamed(2, 4244, Some(78), false), unnamed(1, 4243, Some(77), false)], &[]), vec![Some(b), Some(a)]);
+    assert_eq!(r.entries().len(), 2);
+}
+
+/// P3.5: ptyd ids restart at 1 and pids are reused; another start time is another process: a new uuid, and the stale
+/// entry no longer names that id/pid.
+#[test]
+fn registry_adopts_pre_1_4_reused_pid_with_a_new_start_time_gets_a_new_uuid() {
+    let d = tempfile::tempdir().unwrap();
+    let r = muyad::registry::Registry::load(d.path());
+    r.on_spawn_started(PRE, 1, 4245, Some(100), "/w");
+    let got = r.adopt(&[unnamed(1, 4245, Some(200), false)], &[]).remove(0).unwrap();
+    assert_ne!(got, PRE);
+    let old = r.get(PRE).unwrap();
+    assert_eq!((old.id, old.pid, old.pid_started), (None, None, None));
+    assert_eq!(r.adopt(&[unnamed(1, 4245, Some(200), false)], &[]), vec![Some(got)], "the new one is stable");
+}
+
+/// D7 + P3.5: a 1.3 ptyd is never reconciled, so the first 1.4 link after its idle replacement is this muyad's first
+/// judgement; the sessions the user ended under 1.3 must still stay exited, not come back.
+#[test]
+fn registry_adopts_pre_1_4_exited_session_is_not_restored_after_idle_replacement() {
+    let d = tempfile::tempdir().unwrap();
+    let r = muyad::registry::Registry::load(d.path());
+    r.on_spawn_started(PRE, 2, 4247, Some(5), "/w");
+    assert_eq!(r.adopt(&[unnamed(2, 4247, None, true)], &[]), vec![Some(PRE.to_string())]);
+    let rec = r.reconcile(&[], Some(muyad::registry::LinkEnd::Planned));
+    assert!(rec.pending.is_empty() && rec.not_restored.is_empty(), "{rec:?}");
+    assert_eq!(r.get(PRE).unwrap().state, muyad::registry::State::Exited);
+}
+
+/// P3.5: with a newer-schema registry nothing is recorded, so no uuid is handed out (it would change at every start).
+#[test]
+fn registry_adopts_pre_1_4_nothing_on_an_unreadable_registry() {
+    let d = tempfile::tempdir().unwrap();
+    let future = br#"{"schema":2,"sessions":[]}"#;
+    std::fs::write(d.path().join(muyad::registry::REGISTRY_FILE), future).unwrap();
+    let r = muyad::registry::Registry::load(d.path());
+    assert_eq!(r.adopt(&[unnamed(1, 4246, Some(1), false)], &[]), vec![None]);
+    assert_eq!(std::fs::read(d.path().join(muyad::registry::REGISTRY_FILE)).unwrap(), future);
+}
+
+/// A stand-in ptyd that speaks `minor`, lists `sessions` (without uuids) and answers their attach.
+struct ListingPtyd {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    sock: std::path::PathBuf,
+}
+
+impl ListingPtyd {
+    fn start(sock: &Path, minor: u16, sessions: Vec<muya_proto::SessionInfo>) -> Self {
+        Self::start_slow(sock, minor, sessions, Duration::ZERO)
+    }
+
+    /// `attach_delay` holds each attach answer, so a test can look at muyad between hello and the end of adoption.
+    fn start_slow(sock: &Path, minor: u16, sessions: Vec<muya_proto::SessionInfo>, attach_delay: Duration) -> Self {
+        use muya_proto::{Decoder, Frame};
+        use std::io::{Read, Write};
+        let _ = std::fs::remove_file(sock);
+        let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = stop.clone();
+        std::thread::spawn(move || {
+            while !s2.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let sessions = sessions.clone();
+                std::thread::spawn(move || {
+                    let (mut w, mut r) = (s.try_clone().unwrap(), s);
+                    let (mut dec, mut buf) = (Decoder::default(), [0u8; 65536]);
+                    loop {
+                        match r.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => dec.push(&buf[..n]),
+                        }
+                        while let Ok(Some(f)) = dec.next_frame() {
+                            let Frame::Control(c) = f else { continue };
+                            let reply = match c {
+                                Control::Hello { .. } => Control::Welcome { major: muya_proto::PROTO_MAJOR, minor, server_build: "0.1.0+5.0.12".into() },
+                                Control::List => Control::Sessions { sessions: sessions.clone() },
+                                Control::Attach { id } => {
+                                    std::thread::sleep(attach_delay);
+                                    Control::Attached { id, start_seq: 0, end_seq: 0, modes: String::new() }
+                                }
+                                _ => Control::Ok,
+                            };
+                            let _ = w.write_all(&Frame::Control(reply).encode());
+                        }
+                    }
+                });
+            }
+        });
+        Self { stop, sock: sock.to_owned() }
+    }
+}
+
+impl Drop for ListingPtyd {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_file(&self.sock);
+    }
+}
+
+fn listed(id: u64, pid: i32) -> muya_proto::SessionInfo {
+    muya_proto::SessionInfo { id, pid, cols: 80, rows: 24, end_seq: 0, exited: None, cwd: "/w".into(), uuid: None }
+}
+
+/// P3.5 + D7 on a real link: a 1.3 ptyd's running session gets its recorded uuid in `list`, a muyad restart finds the
+/// same one, and nothing is ever judged "not held" (no second restore). The same uuid-less listing on a 1.4 stand-in
+/// is adopted before the judgement, so its entry stays live instead of pending.
+#[test]
+fn registry_adopts_pre_1_4_session_and_never_restores_it_twice() {
+    struct Reap(std::process::Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let child = Reap(std::process::Command::new("/bin/sleep").arg("600").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap());
+    let pid = child.0.id() as i32;
+    let started = muyad::registry::pid_start_time(pid).expect("start time of a child is readable");
+    for minor in [3u16, muya_proto::MINOR_HANDOFF] {
+        let b = Bundle::new(&format!("adopt-minor{minor}"));
+        let doc = serde_json::json!({ "schema": 1, "sessions": [
+            { "uuid": PRE, "id": 5, "pid": pid, "pid_started": started, "cwd": "/w", "kind": "shell", "state": "live" },
+        ] });
+        std::fs::write(b.state.join(muyad::registry::REGISTRY_FILE), doc.to_string()).unwrap();
+        let _fake = ListingPtyd::start(&b.sock, minor, vec![listed(5, pid)]);
+        for round in 0..2 {
+            let (m, _) = b.muyad_on_fake();
+            assert_eq!(uuid_of(&m, 5), PRE, "minor {minor} round {round}: list carries the recorded uuid");
+            let r = m.registry().unwrap();
+            assert_eq!(r.entries().len(), 1, "minor {minor}: nothing minted beside it");
+            assert_eq!(r.get(PRE).unwrap().state, muyad::registry::State::Live, "minor {minor}: held, not pending");
+            assert_eq!(r.counts().2, 0, "minor {minor}: nothing pending restore");
+            let w = m.registry_wire();
+            assert_eq!((w["ptyd_linked"].as_bool(), w["unadopted"].as_u64()), (Some(true), Some(0)), "minor {minor}: {w}");
+        }
+    }
+    drop(child);
+}
+
+/// `sessions.registry` link facts: linked only after list and adoption; uuid-less live sessions are counted when the
+/// registry cannot record them; a muyad without a registry reads as unreadable and unlinked.
+#[test]
+fn registry_wire_reports_ptyd_linked_and_unadopted() {
+    let d = tempfile::tempdir().unwrap();
+    let r = muyad::registry::Registry::load(d.path());
+    let w = r.wire_with(true, 2);
+    assert_eq!((w["ptyd_linked"].as_bool(), w["unadopted"].as_u64(), w["schema"].as_u64()), (Some(true), Some(2), Some(1)));
+    assert!(w.get("unreadable").is_some() && w.get("stale").is_some() && w["sessions"].is_array(), "earlier fields kept");
+    assert_eq!(r.wire()["ptyd_linked"], false);
+
+    let t = tempfile::tempdir().unwrap();
+    let m = muyad::Muyad::offline(&t.path().join("none.sock"), "0.1.0+5.0.99");
+    let w = m.registry_wire();
+    assert_eq!((w["unreadable"].as_bool(), w["ptyd_linked"].as_bool()), (Some(true), Some(false)), "no registry: not ready");
+
+    let b = Bundle::new("wire-unadopted");
+    std::fs::write(b.state.join(muyad::registry::REGISTRY_FILE), br#"{"schema":2,"sessions":[]}"#).unwrap();
+    let _fake = ListingPtyd::start(&b.sock, 3, vec![listed(1, std::process::id() as i32)]);
+    let (m, _) = b.muyad_on_fake();
+    let w = m.registry_wire();
+    assert_eq!((w["unreadable"].as_bool(), w["ptyd_linked"].as_bool(), w["unadopted"].as_u64()), (Some(true), Some(true), Some(1)), "{w}");
+}
+
+fn seed_scrollback(state: &Path, names: &[&str]) {
+    let dir = state.join(muya_core::scrollback::DIR_NAME);
+    std::fs::create_dir_all(&dir).unwrap();
+    for n in names {
+        std::fs::write(dir.join(n), b"ciphertext").unwrap();
+    }
+}
+
+fn scrollback_names(state: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(state.join(muya_core::scrollback::DIR_NAME)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+const SB_LIVE: &str = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0";
+const SB_PENDING: &str = "11111111-2222-4333-8444-555555555555";
+const SB_ORPHAN: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+/// P3.4 daemon half: a `<uuid>.bin` no entry names is deleted; files of entries in any state and files that are not
+/// session files stay.
+#[test]
+fn scrollback_gc_deletes_orphans_and_keeps_known() {
+    let d = tempfile::tempdir().unwrap();
+    let doc = serde_json::json!({ "schema": 1, "sessions": [
+        { "uuid": SB_LIVE, "cwd": "/w", "state": "live" },
+        { "uuid": SB_PENDING, "cwd": "/w", "state": "pending_restore" },
+    ] });
+    std::fs::write(d.path().join(muyad::registry::REGISTRY_FILE), doc.to_string()).unwrap();
+    let orphan = format!("{SB_ORPHAN}.bin");
+    let (live, pending) = (format!("{SB_LIVE}.bin"), format!("{SB_PENDING}.bin"));
+    seed_scrollback(d.path(), &[&live, &pending, &orphan, "not-a-uuid.bin", "notes.txt"]);
+    assert_eq!(muyad::scrollback_host::gc_orphans(d.path()), muyad::scrollback_host::Gc::Deleted(vec![SB_ORPHAN.to_string()]));
+    let mut want = vec![live, pending, "not-a-uuid.bin".to_string(), "notes.txt".to_string()];
+    want.sort();
+    assert_eq!(scrollback_names(d.path()), want);
+}
+
+/// P3.4: a missing, unparsable or other-schema registry judges nothing: every file stays, the registry byte-identical.
+#[test]
+fn scrollback_gc_leaves_everything_when_the_registry_is_unreadable() {
+    let orphan = format!("{SB_ORPHAN}.bin");
+    let cases: [(&str, Option<&[u8]>); 4] = [
+        ("missing", None),
+        ("corrupt", Some(b"{not json")),
+        ("higher schema", Some(br#"{"schema":2,"sessions":[]}"#)),
+        ("schema 0", Some(br#"{"schema":0,"sessions":[]}"#)),
+    ];
+    for (what, body) in cases {
+        let d = tempfile::tempdir().unwrap();
+        let reg = d.path().join(muyad::registry::REGISTRY_FILE);
+        if let Some(b) = body {
+            std::fs::write(&reg, b).unwrap();
+        }
+        seed_scrollback(d.path(), &[&orphan]);
+        assert_eq!(muyad::scrollback_host::gc_orphans(d.path()), muyad::scrollback_host::Gc::Skipped, "{what}");
+        assert_eq!(scrollback_names(d.path()), vec![orphan.clone()], "{what}");
+        assert_eq!(std::fs::read(&reg).ok().as_deref(), body, "{what}: registry untouched");
+    }
+}
+
+/// `ptyd_linked` is the app's "adoption finished" signal (P3.3): while a link is up but its list and attach are not done
+/// it must read false, or a migration could run against a half-adopted session table.
+#[test]
+fn registry_wire_is_not_linked_before_adoption_finishes() {
+    let b = Bundle::new("wire-window");
+    let _fake = ListingPtyd::start_slow(&b.sock, 3, vec![listed(1, std::process::id() as i32)], Duration::from_millis(1500));
+    let m = muyad::Muyad::offline(&b.sock, "0.1.0+5.0.99");
+    m.set_state_dir(&b.state);
+    let m2 = m.clone();
+    let linking = std::thread::spawn(move || m2.ensure_link().is_ok());
+    let mut seen_window = false;
+    let mut up_since = None;
+    while !linking.is_finished() {
+        // Sampled only well inside the held attach (1.5 s), so a link that just finished cannot be mistaken.
+        if m.is_linked() && up_since.get_or_insert_with(std::time::Instant::now).elapsed() < Duration::from_millis(900) {
+            assert_eq!(m.registry_wire()["ptyd_linked"], false, "linked before adoption finished");
+            seen_window = true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(linking.join().unwrap(), "linked");
+    assert!(seen_window, "the window between hello and the end of adoption was observed");
+    assert_eq!(m.registry_wire()["ptyd_linked"], true);
+}
+
+/// P3.4 wiring: the GC runs once when persistence starts.
+#[test]
+fn scrollback_gc_runs_when_persistence_starts() {
+    let b = Bundle::new("sb-gc-start");
+    std::fs::write(b.state.join(muyad::registry::REGISTRY_FILE), br#"{"schema":1,"sessions":[]}"#).unwrap();
+    let orphan = format!("{SB_ORPHAN}.bin");
+    seed_scrollback(&b.state, &[&orphan]);
+    let m = muyad::Muyad::offline(&b.sock, "0.1.0+5.0.99");
+    m.set_state_dir(&b.state);
+    m.start_persistence();
+    assert!(!b.state.join(muya_core::scrollback::DIR_NAME).join(&orphan).exists(), "orphan removed at start");
+}
