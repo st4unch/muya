@@ -368,11 +368,21 @@ fn biometric_or_passcode_flags() -> security_framework::passwords::AccessControl
     F::BIOMETRY_CURRENT_SET | F::DEVICE_PASSCODE | F::OR
 }
 
+// D17: an e2e build runs with HOME redirected, and these calls go through the default keychain lookup (this item
+// lives in the data-protection keychain, which has no path to name), so the e2e vault never touches a keychain.
+fn e2e_no_keychain() -> Result<(), String> {
+    if cfg!(feature = "e2e") {
+        return Err("Touch ID unlock is not available in this test build".into());
+    }
+    Ok(())
+}
+
 /// Write `key` to the Keychain under the biometry-or-passcode gate. Deletes any
 /// existing item first — access-control attributes are safest set on a fresh
 /// insert rather than relying on `SecItemUpdate`'s partial-attribute semantics
 /// (see PRD §2 "Re-key uyumu").
 fn keychain_store_key(key: &[u8; KEY_LEN]) -> Result<(), String> {
+    e2e_no_keychain()?;
     use security_framework::passwords::{
         delete_generic_password_options, set_generic_password_options, PasswordOptions,
     };
@@ -389,6 +399,7 @@ fn keychain_store_key(key: &[u8; KEY_LEN]) -> Result<(), String> {
 /// Read the cached key back. This is the call that triggers the OS Touch
 /// ID/passcode prompt (nothing on our side drives biometry directly).
 fn keychain_load_key() -> Result<[u8; KEY_LEN], String> {
+    e2e_no_keychain()?;
     use security_framework::passwords::{generic_password, PasswordOptions};
     let mut opts = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
     opts.use_protected_keychain();
@@ -402,6 +413,7 @@ fn keychain_load_key() -> Result<[u8; KEY_LEN], String> {
 }
 
 fn keychain_delete_key() -> Result<(), String> {
+    e2e_no_keychain()?;
     use security_framework::passwords::{delete_generic_password_options, PasswordOptions};
     delete_generic_password_options(PasswordOptions::new_generic_password(
         KEYCHAIN_SERVICE,
@@ -460,6 +472,7 @@ pub fn credstore_biometric_available() -> bool {
 /// classic's own keychain access group, so Native normally cannot see it until the user unlocks once with the master
 /// password and Native writes its own (unlock itself is not wired in this build: S6).
 pub fn keychain_item_visible() -> Result<bool, String> {
+    e2e_no_keychain()?;
     use security_framework::item::{ItemClass, ItemSearchOptions};
     let mut q = ItemSearchOptions::new();
     q.class(ItemClass::generic_password())

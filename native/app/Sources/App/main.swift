@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ServiceManagement
 
 signal(SIGPIPE, SIG_IGN)
 #if MUYA_E2E
@@ -7,6 +8,23 @@ signal(SIGPIPE, SIG_IGN)
 if MuyaNamespace.refusesHome(ProcessInfo.processInfo.environment["HOME"], passwdHome: MuyaNamespace.passwdHome()) {
     FileHandle.standardError.write(Data("Muya: test build refuses to run: HOME is unset or the real home\n".utf8))
     exit(78)
+}
+// Signed e2e runs only (native/scripts/e2e-self-update.sh). SMAppService answers only to the bundle that registered,
+// so cleanup and the AC45 control (the pre-fix "re-register every agent") must run as this executable.
+if let mode = CommandLine.arguments.dropFirst().first, mode == "--e2e-unregister-agents" || mode == "--e2e-reregister-all" {
+    var failed = false
+    var services: [(String, SMAppService)] = [MuyaNamespace.muyadLabel, MuyaNamespace.ptydLabel].map { ($0, SMAppService.agent(plistName: MuyaNamespace.plist($0))) }
+    if mode == "--e2e-unregister-agents" { services.append(("login item", SMAppService.mainApp)) }
+    for (name, svc) in services {
+        if svc.status != .notRegistered && svc.status != .notFound {
+            do { try svc.unregister() } catch { failed = true; print("\(name): unregister failed: \(error.localizedDescription)") }
+        }
+        if mode == "--e2e-reregister-all" {
+            do { try svc.register() } catch { failed = true; print("\(name): register failed: \(error.localizedDescription)") }
+        }
+        print("\(name): status \(svc.status.rawValue)")
+    }
+    exit(failed ? 1 : 0)
 }
 #endif
 

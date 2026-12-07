@@ -303,6 +303,7 @@ pub struct KeychainKeyStore {
     pub service: String,
 }
 
+#[cfg(not(feature = "e2e"))]
 impl KeyStore for KeychainKeyStore {
     fn load(&self) -> io::Result<Option<KeyRing>> {
         match security_framework::passwords::get_generic_password(&self.service, KEYCHAIN_ACCOUNT) {
@@ -315,6 +316,45 @@ impl KeyStore for KeychainKeyStore {
 
     fn store(&self, ring: &KeyRing) -> io::Result<()> {
         security_framework::passwords::set_generic_password(&self.service, KEYCHAIN_ACCOUNT, &ring.to_bytes())
+            .map_err(|e| io::Error::other(format!("Keychain write failed: {e}")))
+    }
+}
+
+/// The keychain file of an e2e build: an absolute path its LaunchAgent sets (bundle.sh `MUYA_E2E_KEYCHAIN`).
+#[cfg(feature = "e2e")]
+pub const E2E_KEYCHAIN_ENV: &str = "MUYA_E2E_KEYCHAIN";
+
+// D17: HOME is redirected, so the default search list is the wrong one; without a named file there is no key.
+// Interaction stays off: a prompt would land on the operator's screen, and AC50 requires that none appears.
+#[cfg(feature = "e2e")]
+impl KeychainKeyStore {
+    fn keychain() -> io::Result<security_framework::os::macos::keychain::SecKeychain> {
+        let path = std::env::var(E2E_KEYCHAIN_ENV)
+            .ok()
+            .filter(|p| p.starts_with('/'))
+            .ok_or_else(|| io::Error::other(format!("e2e build: {E2E_KEYCHAIN_ENV} is not an absolute path, no scrollback key")))?;
+        security_framework::os::macos::keychain::SecKeychain::open(&path).map_err(|e| io::Error::other(format!("Keychain open failed: {e}")))
+    }
+}
+
+#[cfg(feature = "e2e")]
+impl KeyStore for KeychainKeyStore {
+    fn load(&self) -> io::Result<Option<KeyRing>> {
+        let kc = Self::keychain()?;
+        let _quiet = security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()
+            .map_err(|e| io::Error::other(format!("Keychain: {e}")))?;
+        match kc.find_generic_password(&self.service, KEYCHAIN_ACCOUNT) {
+            Ok((pw, _)) => KeyRing::from_bytes(&Zeroizing::new(pw.as_ref().to_vec())).map(Some),
+            Err(e) if e.code() == -25300 => Ok(None),
+            Err(e) => Err(io::Error::other(format!("Keychain read failed: {e}"))),
+        }
+    }
+
+    fn store(&self, ring: &KeyRing) -> io::Result<()> {
+        let kc = Self::keychain()?;
+        let _quiet = security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()
+            .map_err(|e| io::Error::other(format!("Keychain: {e}")))?;
+        kc.set_generic_password(&self.service, KEYCHAIN_ACCOUNT, &ring.to_bytes())
             .map_err(|e| io::Error::other(format!("Keychain write failed: {e}")))
     }
 }
@@ -1396,5 +1436,23 @@ mod tests {
         let next = ring.rotated();
         assert!(next.facts_verify(id, b"facts", &tag), "the predecessor still verifies after one rotation");
         assert!(!next.facts_verify(id, b"facts", &tag[..31]), "a short tag");
+    }
+
+    // GR-8: an e2e build with no absolute keychain path must fail before any keychain (and so the login one) is opened.
+    #[cfg(feature = "e2e")]
+    #[test]
+    fn e2e_keystore_refuses_without_absolute_keychain_path() {
+        let ks = KeychainKeyStore { service: "com.staunch.muya.e2e.unit-test".into() };
+        for v in [None, Some(""), Some("e2e.keychain-db"), Some("~/kc/e2e.keychain-db")] {
+            match v {
+                Some(v) => std::env::set_var(E2E_KEYCHAIN_ENV, v),
+                None => std::env::remove_var(E2E_KEYCHAIN_ENV),
+            }
+            let err = ks.load().expect_err("load must refuse");
+            assert!(err.to_string().contains("is not an absolute path"), "{v:?}: {err}");
+            let err = ks.store(&KeyRing::generate(1)).expect_err("store must refuse");
+            assert!(err.to_string().contains("is not an absolute path"), "{v:?}: {err}");
+        }
+        std::env::remove_var(E2E_KEYCHAIN_ENV);
     }
 }

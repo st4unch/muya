@@ -8,6 +8,8 @@
 #                                               (e2e ids, real-home guard, LaunchAgents with HOME=<root>, sockets in <root>/run)
 #     MUYA_E2E_HOME=<abs path>                  the state root [~/Library/Application Support/MuyaE2E/home]
 #     MUYA_E2E_HOOKS=1                          also compile the test hooks (bundle/<flavor>-hooks/); never shipped
+#     MUYA_E2E_KEYCHAIN=<abs path>              the keychain file the e2e muyad keeps its scrollback key in [none: no key]
+#     MUYA_E2E_LEDGER=<file>                    extra "<version> <cdhash>" lines for the e2e muyad's ptyd ledger (AC59)
 #   MUYA_SKIP_APP_BUILD=1 ...                   reuse native/app/build-release as it is (throwaway e2e runs only; a
 #                                               release always rebuilds, and the binary must be newer than the sources)
 #   MUYA_SIDECAR=<path> ...                     ship this muya-ssh-mcp instead of building it
@@ -50,6 +52,10 @@ if [ -n "${MUYA_E2E_ID:-}" ]; then
   E2E_HOME=${E2E_HOME%/}
   [ -n "$REAL_HOME" ] && [ "$E2E_HOME" != "${REAL_HOME%/}" ] || { log "the e2e state root must not be the real home"; exit 2; }
   E2E_RUN=$E2E_HOME/run
+  E2E_LOGS=$(dirname "$E2E_HOME")/logs
+  # D17: the e2e muyad opens one keychain file by this path (never the search list); unset = no scrollback key.
+  E2E_KEYCHAIN=${MUYA_E2E_KEYCHAIN:-}
+  case "$E2E_KEYCHAIN" in ""|/*) ;; *) log "MUYA_E2E_KEYCHAIN must be absolute"; exit 2 ;; esac
   # sockaddr_un holds 103 bytes; there is no temp-dir fallback in an e2e build, so every socket must fit here.
   for s in "$E2E_RUN/muyad.sock" "$E2E_RUN/ptyd.sock" "$E2E_RUN/muyad-broker.sock" "$E2E_HOME/.claude/muya-ssh-broker.sock"; do
     n=$(printf '%s' "$s" | wc -c | tr -d ' ')
@@ -102,11 +108,14 @@ BIN_EPOCH=$(stat -f %m "$APP_BIN")
 [ "$BIN_EPOCH" -ge "$HEAD_EPOCH" ] || { log "the app binary ($(date -r "$BIN_EPOCH" '+%F %T')) is older than HEAD ($(date -r "$HEAD_EPOCH" '+%F %T')): stale build (L105)"; exit 1; }
 # The sidecar lives in the Tauri crate (its own target dir; builds the whole lib, ~3 min cold). The prebuilt
 # src-tauri/binaries copy is NOT used: it carries cargo-registry paths (the leak gate below caught it).
+SIDECAR_TARGET=$TARGET/sidecar; SIDECAR_FEATURES=()
+# D17: the e2e sidecar carries the real-home guard, so it is its own build (never the shipping one).
+[ -z "${MUYA_E2E_ID:-}" ] || { SIDECAR_TARGET=$RELEASE_TARGET/sidecar; SIDECAR_FEATURES=(--features e2e-sidecar); }
 if [ -z "${MUYA_SIDECAR:-}" ]; then
-  (cd "$REPO/src-tauri" && RUSTFLAGS="--remap-path-prefix=$REPO=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$TARGET/sidecar=/target" \
-    cargo build --release --locked --bin muya-ssh-mcp --target-dir "$TARGET/sidecar")
+  (cd "$REPO/src-tauri" && RUSTFLAGS="--remap-path-prefix=$REPO=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$SIDECAR_TARGET=/target" \
+    cargo build --release --locked --bin muya-ssh-mcp --target-dir "$SIDECAR_TARGET" ${SIDECAR_FEATURES[@]+"${SIDECAR_FEATURES[@]}"})
 fi
-SIDECAR=${MUYA_SIDECAR:-$TARGET/sidecar/release/muya-ssh-mcp}
+SIDECAR=${MUYA_SIDECAR:-$SIDECAR_TARGET/release/muya-ssh-mcp}
 [ -x "$SIDECAR" ] || { log "sidecar not found: $SIDECAR"; exit 1; }
 
 BUILD=$(git -C "$REPO" rev-list --count HEAD 2>/dev/null || echo 1)
@@ -118,7 +127,7 @@ cp "$APP_BIN" "$APP/Contents/MacOS/MuyaNative"
 # The main executable is a tiny launcher (native/launcher): on macOS 14+ it execs MuyaNative, below that it restores Muya Classic.
 # Named `muya` like classic's executable. The e2e flavour gets the test build (fake-OS override), a shipping flavour never.
 LAUNCHER_FLAGS=()
-[ -z "${MUYA_E2E_ID:-}" ] || LAUNCHER_FLAGS=(-DMUYA_LAUNCHER_TEST)
+[ -z "${MUYA_E2E_ID:-}" ] || LAUNCHER_FLAGS=(-DMUYA_LAUNCHER_TEST -DMUYA_E2E)
 clang -arch arm64 -mmacosx-version-min=11.0 -O2 -Wall -Werror ${LAUNCHER_FLAGS[@]+"${LAUNCHER_FLAGS[@]}"} -I "$NATIVE/launcher" -o "$APP/Contents/MacOS/muya" "$NATIVE/launcher/launcher.c"
 cp "$RELEASE_TARGET/release/muya-ptyd" "$RELEASE_TARGET/release/muyad" "$RELEASE_TARGET/release/muyactl" "$APP/Contents/MacOS/"
 cp "$SIDECAR" "$APP/Contents/MacOS/muya-ssh-mcp"
@@ -139,16 +148,19 @@ for p in "$HERE"/bundle/LaunchAgents/*.plist; do
   case "$svc" in
     # `open` would start the relaunched app with the real home, which the e2e app refuses; this passes HOME on.
     muyad) args=(--socket "$E2E_RUN/muyad.sock" --ptyd "$E2E_RUN/ptyd.sock")
-           plutil -insert EnvironmentVariables.MUYA_SWITCHOVER_PASS_ENV -string 1 "$q" ;;
+           plutil -insert EnvironmentVariables.MUYA_SWITCHOVER_PASS_ENV -string 1 "$q"
+           [ -z "$E2E_KEYCHAIN" ] || plutil -insert EnvironmentVariables.MUYA_E2E_KEYCHAIN -string "$E2E_KEYCHAIN" "$q" ;;
     ptyd)  args=(--socket "$E2E_RUN/ptyd.sock"); plutil -insert ProgramArguments -array "$q"
            plutil -insert ProgramArguments -string Contents/MacOS/muya-ptyd -append "$q" ;;
     *) log "no e2e mapping for LaunchAgent $svc"; exit 1 ;;
   esac
   for a in "${args[@]}"; do plutil -insert ProgramArguments -string "$a" -append "$q"; done
+  # The signed scenarios read the daemons' own lines; next to the state root, which must end empty.
+  plutil -insert StandardErrorPath -string "$E2E_LOGS/$svc.log" "$q"
 done
 # The notifier helper: muyad launches it for permission-prompt notifications while no Muya window runs (it posts through
 # UNUserNotificationCenter, so the banner carries Muya's icon). Ad-hoc signed here; sign.sh re-signs it for release.
-bash "$NATIVE/helpers/notifier/build.sh" "$RELEASE_TARGET/helper" "$VERSION" "$BUILD" >/dev/null
+MUYA_NOTIFIER_E2E=${MUYA_E2E_ID:+1} bash "$NATIVE/helpers/notifier/build.sh" "$RELEASE_TARGET/helper" "$VERSION" "$BUILD" >/dev/null
 cp -R "$RELEASE_TARGET/helper/MuyaNotifier.app" "$APP/Contents/Helpers/"
 if [ -n "${MUYA_E2E_ID:-}" ]; then
   # D17: no second bundle on disk with a production id; muyad finds the notifier by path, not by id.
@@ -195,6 +207,10 @@ else
     # muyactl names no peer id of its own; it only needs the guard.
     [ "$b" = muyactl ] || grep -q "com\.staunch\.muya\.e2e" <<<"$s" || { log "$b does not carry the e2e namespace"; exit 1; }
     grep -q "test build refuses" <<<"$s" || { log "$b has no real-home guard"; exit 1; }
+  done
+  # AC44(e): the helpers too (launcher, sidecar, notifier).
+  for f in "$APP/Contents/MacOS/muya" "$APP/Contents/MacOS/muya-ssh-mcp" "$APP/Contents/Helpers/MuyaNotifier.app/Contents/MacOS/MuyaNotifier"; do
+    strings -a "$f" | grep -q "test build refuses" || { log "$(basename "$f") has no real-home guard"; exit 1; }
   done
   for q in "$APP"/Contents/Library/LaunchAgents/*.plist; do
     case "$(basename "$q")" in com.staunch.muya.e2e.*) ;; *) log "an e2e LaunchAgent has a production name: $q"; exit 1 ;; esac

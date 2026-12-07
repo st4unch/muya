@@ -66,8 +66,14 @@ pub fn product_version(build: &str) -> Option<Vec<u64>> {
 
 /// Panics on a malformed line: the file is compiled in, so that is a build defect AC55 (g) catches before release.
 pub fn ledger_entries() -> Vec<(String, Cdhash)> {
+    // e2e variant only (build.rs `MUYA_E2E_LEDGER`, AC59): the re-cut old e2e ptyd's cdhash.
+    #[cfg(feature = "e2e")]
+    let extra = include_str!(concat!(env!("OUT_DIR"), "/e2e-ledger.txt"));
+    #[cfg(not(feature = "e2e"))]
+    let extra = "";
     LEDGER_FILE
         .lines()
+        .chain(extra.lines())
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| {
