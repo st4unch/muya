@@ -39,7 +39,8 @@ pub fn ids() -> Ids {
         std::env::var("MUYA_SWITCHOVER_E2E_RELEASE_ID"),
         std::env::var("MUYA_SWITCHOVER_E2E_LEGACY_ID"),
     ) {
-        if !r.is_empty() && !l.is_empty() {
+        // Both inside the e2e namespace or neither is used: a production id here would let a test swap a real app.
+        if crate::in_e2e_namespace(&r) && crate::in_e2e_namespace(&l) {
             return Ids {
                 release: r,
                 legacy: l,

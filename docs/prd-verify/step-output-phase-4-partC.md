@@ -182,3 +182,118 @@ Now allowed: muyad serving its own socket while an unverified process holds ptyd
 | 8 | Low | Pre-existing, not changed: `run_handoff` takes `link_lock` + `request_lock`, writes the fsync'd latch record, then sets `Phase::Handoff`. An `upgrade.status` arriving in that window sees `Normal`, calls `ensure_link` and waits out the handoff (up to the 20 s reply window), although the handler's comment means to answer during a handoff. Found by the O4 test loop | reported |
 
 Security-Review: done (Claude) - 8 findings, 0 fixed (3 Low reported, 2 Low accepted, 3 Info)
+
+## Final review fixes
+
+**Date:** 2026-12-08 · **Subagent:** hot-fix (model claude-opus-5-5) · **Base:** 41ef21b. The PRD is unchanged. Each finding
+was re-checked against the code before it was fixed.
+
+| # | Finding (checked) | Root cause | Fix |
+|---|---|---|---|
+| M1 | Confirmed. The e2e `service_labels()` took `MUYA_SWITCHOVER_E2E_LABELS` unfiltered, `Post::HandOver` boots out every label, and `v5::ids()` took any non-empty release / legacy id. All of this is already compiled only with cargo feature `e2e`, so a production build has no override | No namespace filter at the source. The peer filter in `main.rs` was a bare prefix (`…e2evil` passed) | `muya_switchover::in_e2e_namespace` (feature `e2e` only): `com.staunch.muya.e2e` or a dotted child, label characters only (`label_is_safe`). The charset matters because muyad puts accepted ids into `identifier "{id}"` of a code requirement (`muya-peer` `verify`), so a quoted id such as `…e2e.x" or identifier "com.staunch.muya` would otherwise have reached it. Labels are filtered one by one (the compiled e2e labels if none are left), ids as a pair (both or neither). `main.rs` uses the same helper |
+| M2 | Confirmed. The EXIT trap was set after signing, so a `die` in `variant` / `sign_tool` left `<root>/signed` and `<root>/tools` | Trap order | The trap is installed before the first `mkdir` and after the "root exists" / "label loaded" refusals, so a refusal never removes another run's root. `declare -F` guards the functions defined later |
+| L1 | Confirmed. The production 5.0.12 `muyad` and `MuyaNative` each carry `MUYA_SWITCHOVER_PASS_ENV` (1 string hit each). Nothing in production sets it; only `bundle.sh` (e2e plist) and the test scripts do | Reads not gated | The `sysplatform.rs` read is under `#[cfg(feature = "e2e")]` and `V5Startup` under `#if MUYA_E2E`. Release gates: `bundle.sh` scans every `MacOS` binary for `MUYA_SWITCHOVER_(E2E\|PASS_ENV)`, and the `app/build.sh` release build checks for `MUYA_SWITCHOVER_PASS_ENV` |
+| L2 | Confirmed, and worse than reported. A session whose start time is unreadable writes under an unbuffered `id:pid` key. Close skipped that key (`persistable` guard), and GC keeps `id:pid` keys (AC32). A later session with the same `id:pid` inherited the state; if it already had its uuid, `rekey` moved the name, pin, opener and split onto the uuid, which **is** persisted | The `forgetUI` guard, and `adoptKey` clearing only when a buffer existed | `adoptKey(fresh:)`: on a new adoption (`Store.adopt`) unbuffered state under the runtime key is forgotten. A re-key of the session already shown (`learnedUUID`, migration) keeps it. Close goes through `SessionUIState.closed` for any key |
+| L3 | Confirmed. `kill -9 $IMP_PID` was unguarded, the `ppid == 1` test matches any launchd child, and `kill $s1 $s2` after a failed spawn gets `null` / `0` (`kill 0` = own process group) | Pids not tied to an identity | `ident` records `pid\|start time` (numeric, > 1). `safe_kill` signals only while the start time still matches, and never `$$`. Used for the listener, ptyd's children, recorded sessions and the from-1.3 sessions |
+| L4 | Confirmed. An empty `PH` gives `ROOT=/Library/Application Support/MuyaE2E` and `rm -f /Library/Preferences/...` | No validation | `PH` must be an existing absolute directory (not `/`); `KEEP` must be absolute |
+| L5 | Confirmed. The real `statusLine` and `muya-mcp` block were written to `prod.before/after`, and the diff printed them | Raw values logged | Only a 16-hex sha-256 prefix of each value is logged |
+| L6 | Confirmed. `ptyd_unverified` was cleared only by a successful verification | A failed connect returned early | Cleared when connect fails with `NotFound` / `ConnectionRefused` (nothing listens). It is a status-only flag: no trust decision reads it (`main.rs` uses the error type) |
+| L7 | Confirmed. Verification is time-bounded and never waits on the peer: audit token, `getsid`, the `SecCode` dynamic check, `csops`, and `proc_pidpath` + `stat` of the peer's file (never read). A signed build also statically validates **its own** sibling `muya-ptyd` on every call (`sibling_cdhash`, not cached): about 1 MB, 0.03-0.04 s warm and 0.44 s cold (`codesign --verify` on the 5.0.12 file as a proxy). That cost is bounded by our own file, not by anything the peer controls. The 5 s welcome wait follows only a passed verification. It was not backed off: every `upgrade.status` and `List` from any accepted caller did a connect + verify under `link_lock` + `request_lock` | No rate limit on the status probe | `Muyad::probe_link` for `upgrade.status` and `List`. After an unverified verdict it tries at most once per O4 window (1, 2, 4 … 30 s, the same constants). Concurrent callers share one try: they wait for it, as at base, and then read its outcome (linked, or the new gate). Spawn, restore and the relink thread keep `ensure_link`. AC21 is unchanged: an unavailable (not yet approved) ptyd leaves the gate open. Through `upgrade.status`, the L6 clear and a status-driven relink can lag by up to one window (≤ 30 s) |
+| Inv | A probe binary (output masked) shows `NSHomeDirectory`, `homeDirectoryForCurrentUser`, `~` expansion and the `.applicationSupportDirectory` URL all return the real home under a redirected `HOME`. In FileTree, OpenFilesList, Inspector and Queue these values only abbreviate paths for display or set `HOME` for read-only git (`check-ignore`, `rev-parse`, `show`); Queue's writes use `ProcessInfo` `HOME`. Writes to the real home: `UserDefaults.standard` (cfprefsd, domain `com.staunch.muya.e2e`, already removed by `end()`), and `trashItem` (Sessions archive, file delete), which needs a user action no scenario performs | — | No change to where these write. Isolation assertions are new: while the happy scenario runs, the real `~/Library` holds nothing e2e-named except the known prefs file, and after every scenario it holds nothing at all (names only, depth 2, `Containers` pruned) |
+
+Reported, not changed: the classic copy `crates/muya-switchover/src/sysplatform.rs:156` reads the same variable ungated. It ships
+only with a classic release, which is a separate lane. Changed in the script for the verification itself: `procs.py` (the production
+process probe) also skips a checkout's `native/app/build` and `native/target`. The first signed run reported "production changed"
+5 times, each for another agent's dev `MuyaNative` in the main checkout; production pids, start times and socket inodes were identical.
+
+### Candidates weighed (M1, L7, L2)
+
+| # | Candidate | Eliminated because |
+|---|---|---|
+| M1-1 | Filter at the source (`service_labels`, `ids`) with a dotted namespace test | **Chosen**: every consumer (`switchover_host.rs` 222/432/484/541/647/714, `main.rs`) receives only e2e names |
+| M1-2 | Filter only in `handover_script` | `ids()` would still admit a production app id to the swap / kind decisions |
+| M1-3 | Bare `starts_with("com.staunch.muya.e2e")` | admits `com.staunch.muya.e2evil.*` |
+| M1-4 | Remove the env overrides | the e2e scripts (`e2e-v5.sh`) pass their labels and ids through the env and would lose their isolation |
+| M1-5 | Refuse to start on a bad override | under launchd this becomes a restart loop, with the same end state as dropping the value |
+| L7-1 | Backoff gate on the status probe only, one shared try (blocking lock) | **Chosen**: mirrors O4, and spawn / restore keep their immediate link |
+| L7-2 | Gate inside `ensure_link` | a spawn or restore would wait up to 30 s after an impostor leaves |
+| L7-3 | Make `upgrade.status` app-only | agent / bridge callers lose the status, and `List` keeps the same path |
+| L7-4 | `try_lock`: a status call never queues behind a running try | a `List` that arrives while the peer is being verified answers an empty session list, which is the 5.0.9 "sessions did not load" bug. This was in my first commit; the advisor review caught it and it is pinned by `status_probe_list_during_a_running_link_answers_after_it` (the `try_lock` mutation fails it). The blocking lock keeps the bound: 40 concurrent calls, at most 1 verification |
+| L7-5 | Cache the last verdict and never re-probe | a genuine ptyd arriving after the impostor would never be linked from status |
+| L2-1 | `adoptKey(fresh:)` + Close for any key | **Chosen** |
+| L2-2 | Clear on every `adoptKey` with no buffer | `learnedUUID` would wipe what a live session set before its uuid arrived |
+| L2-3 | Let GC collect `id:pid` keys | breaks AC32 |
+| L2-4 | Fix Close only | a session that vanishes without a Close (`syncWithDaemonList`) still leaks into the next one |
+| L2-5 | Never write under an unbuffered key | a rename made before the uuid arrives would be lost in the UI, not only on disk |
+
+### Caller classes
+
+| Caller class | Reaches change? | Before | After | Intended? |
+|---|---|---|---|---|
+| Production muyad (no `e2e` feature) | M1/L1 code compiled out | no override | no override, no PASS_ENV read | yes |
+| e2e muyad with a production label / id in its env | M1 | boots it out / accepts it | dropped; e2e defaults | yes |
+| App / legacy app / muyactl (Operator) on `upgrade.status`, `List` | L7 | one verify per call | after an unverified verdict, ≤ 1 verify per backoff window; otherwise unchanged | yes |
+| MCP / bridge client (Agent) on `upgrade.status` | L7 | one verify per call | same bound (the test interleaves Agent and Operator) | yes |
+| Impostor on ptyd's socket | L6/L7 | refused, 0 bytes | refused, 0 bytes, fewer accepts | yes |
+| Spawn / restore / relink thread | no | `ensure_link` | unchanged | — |
+| Unauthenticated / another user | no | refused at muyad's socket | same | — |
+
+No row is more permissive. `probe_link` reports linked only when `is_linked()` is true, and L6 clears a status flag only.
+Now allowed: nothing new. Now denied: within a backoff window after an unverified verdict, `upgrade.status` and `List` answer
+from the current state instead of connecting to and verifying the process on ptyd's socket.
+
+### Tests and negative controls
+
+- `muya-switchover/tests/e2e_namespace.rs` (`cargo test -p muya-switchover --features e2e --test e2e_namespace`): mixed labels through `handover_script`, the ids fallback, the dotted rule. `hotfix-negative-control.sh`, fix files `launchd.rs` + `v5.rs`: RED `left: ["com.staunch.muya.muyad", "com.staunch.muya.e2e.ptyd", "com.staunch.muya.e2evil.muyad", "com.staunch.muya.ptyd", …]` → GREEN → **PROVEN**. `v5.rs` alone: RED `left: ("com.staunch.muya", "com.staunch.muya.e2e.native")` → **PROVEN**. The charset clause (added after review): manual mutation `label_is_safe(id)` → `true` fails both tests; restored (sha identical) → GREEN. The signed run does not exercise it: `e2e-self-update.sh` sets no `MUYA_SWITCHOVER_E2E_*` override, and the default ids are already accepted.
+- `muyad/tests/status_probe.rs` (real `serve` + rpc dispatcher, `Caller::Agent` and `Operator`, counting verifier). L7, fix file `rpc.rs`: RED `30 status calls from two callers verified the socket's process 30 times` → GREEN (1) → **PROVEN**. L6 manual NC (clear removed): RED `left: Bool(true)` → restored (sha identical) → GREEN. L6 through the rpc: cleared within one window. `List` during a running verification (800 ms verifier) waits for the link; the `try_lock` mutation fails it with `List answered before the running link finished`. 6 of 6 runs green while `handoff_daemon` (16/16) ran in parallel.
+- `app/Tests/SessionUIStoreTests.swift` (L2). `Model.swift` is not compiled into the test runner, so the test follows its call sequence on the Logic type it calls. Manual NC with the adopt half disabled: RED on 2 checks, including `nothing flushed onto its uuid: names: [u1: "old"]`. Close half with the old guard: RED on 2 checks. Restored (sha identical) → GREEN.
+- Scripts: a harness evaluates the real function text (`safe_kill`, `ident`, `session_ids`, the L4 guards, `real_e2e_paths`): 15 PASS. Mutation without the start-time check: `FAIL forged record killed`. M2 with a failing `swiftc` shim: the fixed script leaves `ROOT: gone`; the base script leaves `./tools/{pidpath,jget,procs}.py`, and exactly those files were removed afterwards.
+
+### Runs
+
+| Check | Result |
+|---|---|
+| `cargo test --workspace --no-fail-fast` | 945 passed, 0 failed (final code). A first run had 40 failures, all `cargo build -p muya-ptyd --features test-hooks failed`: the nested `--offline` build runs under the tests' fake `HOME` and had no `CARGO_HOME` (environment). Green with `CARGO_HOME` set |
+| `cargo check`, with and without `--features e2e` | clean |
+| `bash app/build.sh test` | 455 tests, 0 failures |
+| `SCENARIOS=main bash app/verify-update-keeps-sessions.sh` | RESULT: PASS (21) |
+| `bash app/verify-session-identity.sh` | RESULT: PASS (59 PASS, 0 FAIL) |
+| `MUYA_FLAVOR=release bash scripts/bundle.sh` | `check-no-test-hooks: 7 binaries clean`; 0 hits for `MUYA_SWITCHOVER_(PASS_ENV\|E2E)\|com.staunch.muya.e2e\|MuyaE2E` in all 7. The e2e bundles (both flavours) keep the string (1 hit each in `muyad` and `MuyaNative`) |
+| Signed e2e, all seven scenarios incl. `from-1.3`, on the final code (Developer ID by sha-1) | **RESULT: PASS, 114 PASS, 0 FAIL**: `PASS signed from-1.3 keeps sessions`, `PASS deferred ptyd survives an emptied Trash`, `PASS idle replacement` (the session end now goes through `safe_kill`), `PASS unlinked impostor refused`, `PASS ...link retries are backed off`, and the isolation checks in every scenario. `from-1.3` ran against the documented v5.0.12 re-cut: `git archive v5.0.12` + `scripts/e2e/v5.0.12-e2e-backport.patch` (applied clean), with its signed ptyd cdhash `a24294f6…` in `MUYA_E2E_LEDGER`, the same hash as the earlier run, so the re-cut is reproducible. The cdhash was read from a signed throwaway copy that was deleted at once. Earlier attempts: one with bundles built without `MUYA_E2E_KEYCHAIN` (my invocation: 4 scrollback-key failures), and one at the first commit (six scenarios: 100 PASS, 0 FAIL) |
+
+**Isolation:** my own fingerprint is the proof here, not the script's `production untouched` lines (whose process probe now skips dev
+build outputs). Production `com.staunch.muya.muyad` pid 53937, `.ptyd` 53942 and app 54230, their start times, and the socket dev/inode
+`16777230 110487050` / `16777230 114487214` were identical before the first build, after each run and at the end. No
+`com.staunch.muya.e2e` job is loaded, and the `MuyaE2E` root is gone. The login keychain was not queried; only the script's throwaway
+file keychain was used.
+
+### Performance
+
+| Path | Before → after |
+|---|---|
+| `probe_link` when linked | one `is_linked()` check, no new lock |
+| `probe_link` when unlinked | callers serialise on `probe_lock`, as they did on `link_lock`; within a backoff window they answer without connecting |
+| Verification | one static validation of the own sibling ptyd per verification (signed builds, 0.03-0.04 s warm); after an unverified verdict it runs ≤ 1 per window (1 → 30 s) instead of once per status / `List` call |
+| `in_e2e_namespace` | only in e2e builds, once per id at start / handover |
+| e2e script | `real_e2e_paths` is a depth-2 `find` in `~/Library` (`Containers` pruned), twice per scenario |
+| Pre-existing, not changed | `upgrade.status` calls `live_sessions()`, whose default `claude_ids` runs `list_agent_sessions_fresh` on every call (about 175 ms per status in the test diagnostic, before it was stubbed) |
+
+### Self-review (org rule 6)
+
+| # | Severity | Finding | State |
+|---|---|---|---|
+| M1 | Medium | e2e overrides could name production jobs / ids, including requirement syntax in an id | fixed |
+| M2 | Medium | signed artifacts left on an early die | fixed |
+| L1 | Low | PASS_ENV read in shipping code | fixed (+ release gates) |
+| L2 | Low | runtime-key UI state inherited, persisted through the uuid | fixed |
+| L3 | Low | pid-reuse / `kill 0` kills in the e2e script | fixed |
+| L4 | Low | empty `PH` / `KEEP` | fixed |
+| L5 | Low | real settings in logs | fixed |
+| L6 | Low | stale `ptyd_unverified` | fixed |
+| L7 | Low | unthrottled verification from status calls | fixed |
+| 10 | Low | classic copy of PASS_ENV ungated (`crates/muya-switchover`) | reported, classic lane |
+| 11 | Info | real-home writes by the e2e app: only the cfprefsd e2e domain (cleaned) and user-action Trash | reported, now asserted |
+| 12 | Medium | my own first L7 version (`try_lock`): a `List` during a verification answered an empty session list | fixed before the final commit, pinned by a test + mutation |
+| 13 | Info | open by design: spawn / restore still verify once per call (they need the link now); the status relink lags ≤ 30 s after an impostor; L2's `Store` wiring is covered by a call-sequence test only (`Model.swift` is not in the test runner); the re-cut cdhash came from a signed throwaway copy in the run's scratch dir (deleted at once), not under `<root>/signed` | reported |
+
+Security-Review: done (Claude) - 13 findings, 10 fixed

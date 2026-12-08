@@ -225,7 +225,7 @@ fn main() {
         let ids = muya_switchover::v5::ids();
         // Only ids of the build's own namespace: an env override must not admit a production app.
         for id in [ids.release, ids.legacy] {
-            if id.starts_with(muya_peer::APP_ID) && !accepted.contains(&id) {
+            if muya_switchover::in_e2e_namespace(&id) && !accepted.contains(&id) {
                 accepted.push(id);
             }
         }

@@ -41,12 +41,16 @@ enum V5Startup {
             action = StartupRelaunch.decide(facts(args: args))
         }
         guard action == .relaunch else { return }
-        let env = ProcessInfo.processInfo.environment
+        #if MUYA_E2E
         var pass: [String: String]? = nil
-        if env["MUYA_SWITCHOVER_PASS_ENV"] != nil { // test runs only: `open` hands the app launchd's environment, not the synthetic user's
+        let env = ProcessInfo.processInfo.environment
+        if env["MUYA_SWITCHOVER_PASS_ENV"] != nil { // e2e only: `open` hands the app launchd's environment, not the synthetic user's
             pass = [:]
             for k in ["HOME", "PATH"] { if let v = env[k] { pass?[k] = v } }
         }
+        #else
+        let pass: [String: String]? = nil
+        #endif
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         p.arguments = StartupRelaunch.openArguments(bundlePath: Bundle.main.bundlePath, passEnv: pass, args: args)

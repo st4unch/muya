@@ -433,7 +433,7 @@ final class Store: @unchecked Sendable {
         model.exited = info.exited
         model.uuid = info.uuid
         if info.exited == nil { model.started = SessionUIState.processStart(info.pid) }
-        refreshKey(model)
+        refreshKey(model, fresh: true)
         model.name = savedName(model) ?? defaultName(cwd)
         model.openedBy = uiMigrated ? ui.openers[model.uiKey] : legacyUI.openers[model.uiKey]
         noteInOrder(model)
@@ -889,11 +889,11 @@ extension Store {
     /// The 5.0.12 files are written only while the daemon gives no uuid (an old muyad): they are the downgrade copy.
     var legacyWrites: Bool { !uiMigrated && (linkMinor < minorHandoff || Self.disableUUID) }
 
-    func refreshKey(_ s: SessionModel) {
+    func refreshKey(_ s: SessionModel, fresh: Bool = false) {
         let runtime = "\(s.id):\(s.pid)"
         guard uiMigrated, !Self.disableUUID else { s.uiKey = runtime; return }
         let before = ui
-        s.uiKey = ui.adoptKey(runtime: runtime, uuid: s.uuid, started: s.started)
+        s.uiKey = ui.adoptKey(runtime: runtime, uuid: s.uuid, started: s.started, fresh: fresh)
         if ui != before { saveUISoon() }
     }
 
@@ -965,9 +965,9 @@ extension Store {
     }
 
     func forgetUI(_ key: String) {
-        guard uiMigrated, ui.persistable(key) else { return }
+        guard uiMigrated else { return }
         let groupsBefore = ui.groups
-        if ui.forget(key) { saveUINow() }
+        if ui.closed(key) { saveUINow() }
         if ui.groups != groupsBefore { onUIGroupsChanged?() }
     }
 

@@ -89,7 +89,7 @@ if [ "${MUYA_RELEASE:-}" = "1" ]; then
   if grep -qE "DebugServer|debug-socket|MUYA_SOCKET" <<<"$SYMS"; then
     echo "build: the release binary still contains the debug socket or the MUYA_SOCKET override" >&2; exit 1
   fi
-  if grep -qE "com\.staunch\.muya\.e2e|MuyaE2E" <<<"$SYMS"; then
+  if grep -qE "com\.staunch\.muya\.e2e|MuyaE2E|MUYA_SWITCHOVER_PASS_ENV" <<<"$SYMS"; then
     echo "build: the release binary names the e2e namespace (D17)" >&2; exit 1
   fi
 fi

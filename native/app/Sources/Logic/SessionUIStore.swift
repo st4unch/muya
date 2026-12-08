@@ -49,9 +49,12 @@ public struct SessionUIState: Equatable, Sendable {
 
     /// The key a session's state lives under: its runtime key until `uuid` is known (buffered, persisted while the leader's
     /// start time is known), then the uuid, onto which the buffer is flushed. `started` nil = not readable (exited, other uid).
-    public mutating func adoptKey(runtime: String, uuid: String?, started: UInt64?) -> String {
+    /// `fresh`: the first call for a newly adopted session (Store.adopt), not a re-key of one already shown.
+    public mutating func adoptKey(runtime: String, uuid: String?, started: UInt64?, fresh: Bool = false) -> String {
         // A reused id and pid, or a start time that cannot be read: not provably the buffering process, so drop (fail closed).
         if let t = pending[runtime], started != t { forget(runtime) }
+        // Unbuffered state under the key of a session just adopted belongs to an earlier one with the same id and pid.
+        else if fresh, pending[runtime] == nil { forget(runtime) }
         guard let uuid else {
             if let started, pending[runtime] == nil { pending[runtime] = started }
             return runtime
@@ -59,6 +62,10 @@ public struct SessionUIState: Equatable, Sendable {
         rekey(runtime, to: uuid)
         return uuid
     }
+
+    /// An explicit Close: the session's state goes under any key, also a runtime key that was never persistable.
+    @discardableResult
+    public mutating func closed(_ key: String) -> Bool { forget(key) }
 
     /// A key that may be written: a uuid, or a buffered runtime key.
     public func persistable(_ k: String) -> Bool { Self.durable(k) || pending[k] != nil }

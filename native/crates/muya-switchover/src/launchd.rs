@@ -23,10 +23,11 @@ pub const CLASSIC_SCHEDULER_LABEL: &str = "com.staunch.muya.e2e.scheduler";
 pub fn service_labels() -> Vec<String> {
     #[cfg(feature = "e2e")]
     if let Ok(v) = std::env::var("MUYA_SWITCHOVER_E2E_LABELS") {
+        // A handover boots out every label: one outside the e2e namespace could name a production job.
         let l: Vec<String> = v
             .split(',')
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| crate::in_e2e_namespace(s))
             .map(String::from)
             .collect();
         if !l.is_empty() {

@@ -530,7 +530,7 @@ impl Rpc {
                 // the onboarding screen polls, and `ptyd_linked` is how the app learns that it is still not approved.
                 let m = self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?;
                 // A handoff holds the link for up to 15 s: report it instead of waiting for it.
-                let linked = if m.phase() == crate::Phase::Normal { m.ensure_link().is_ok() } else { m.is_linked() };
+                let linked = if m.phase() == crate::Phase::Normal { m.probe_link() } else { m.is_linked() };
                 let mut v = m.upgrade_status();
                 v["ptyd_linked"] = json!(linked);
                 Ok(v)

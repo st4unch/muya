@@ -214,6 +214,9 @@ pub struct Muyad {
     term_names: Mutex<std::collections::HashMap<u64, String>>,
     ptyd_verifier: std::sync::OnceLock<PtydVerifier>,
     ptyd_unverified: std::sync::atomic::AtomicBool,
+    /// Status probes after an unverified verdict: next allowed try and the current wait (O4 backoff).
+    probe_gate: Mutex<Option<(Instant, Duration)>>,
+    probe_lock: Mutex<()>,
     /// Bumped per link attempt; only the established link's reader may act on its end.
     link_gen: AtomicU64,
     established_gen: AtomicU64,
@@ -301,6 +304,8 @@ impl Muyad {
             term_names: Mutex::new(Default::default()),
             ptyd_verifier: std::sync::OnceLock::new(),
             ptyd_unverified: std::sync::atomic::AtomicBool::new(false),
+            probe_gate: Mutex::new(None),
+            probe_lock: Mutex::new(()),
             link_gen: AtomicU64::new(0),
             established_gen: AtomicU64::new(0),
             adopted_gen: AtomicU64::new(0),
@@ -369,6 +374,32 @@ impl Muyad {
         });
     }
 
+    /// The link try behind status answers (`upgrade.status`, `List`), which any accepted peer may send at any rate.
+    /// After an unverified verdict it retries no faster than the O4 backoff; concurrent callers share one try.
+    pub fn probe_link(self: &Arc<Self>) -> bool {
+        if self.is_linked() {
+            return true;
+        }
+        // Waits for a running try (a List must answer ptyd's sessions, not an empty list), then reads its outcome.
+        let _one = self.probe_lock.lock().unwrap();
+        if self.is_linked() {
+            return true;
+        }
+        if self.probe_gate.lock().unwrap().is_some_and(|(next, _)| Instant::now() < next) {
+            return false;
+        }
+        let r = self.ensure_link();
+        let mut gate = self.probe_gate.lock().unwrap();
+        *gate = match &r {
+            Err(e) if is_ptyd_unverified(e) => {
+                let wait = gate.map_or(UNVERIFIED_RETRY_FIRST, |(_, w)| (w * 2).min(UNVERIFIED_RETRY_CAP));
+                Some((Instant::now() + wait, wait))
+            }
+            _ => None,
+        };
+        r.is_ok()
+    }
+
     /// Whether the ptyd link is up.
     pub fn is_linked(&self) -> bool {
         self.to_ptyd.lock().unwrap().is_some()
@@ -396,7 +427,13 @@ impl Muyad {
         let mut hello = muya_proto::hello(Role::Muyad, &self.build);
         let mut peer = None;
         for attempt in 0..2 {
-            let mut stream = UnixStream::connect(&self.ptyd_path).map_err(|e| unavailable(e))?;
+            let mut stream = UnixStream::connect(&self.ptyd_path).map_err(|e| {
+                // Nothing listens: no unverified peer is left to report (the flag is status only, never trust).
+                if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) {
+                    self.ptyd_unverified.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                unavailable(e)
+            })?;
             // Verified before the first byte is written: an unverified peer is sent neither hello nor Upgrade/Close.
             let verdict = match self.ptyd_verifier.get() {
                 Some(v) => v(&stream),
@@ -972,7 +1009,7 @@ impl Muyad {
 
                 // During a handoff the terminals are kept: answer them instead of waiting for the re-link (AC5).
                 if !self.is_linked() && self.phase() == Phase::Normal {
-                    let _ = self.ensure_link();
+                    let _ = self.probe_link();
                 }
                 Some(Control::Sessions { sessions: self.sessions() })
             }

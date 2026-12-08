@@ -59,6 +59,9 @@ ok() { printf 'PASS %s\n' "$*"; }
 bad() { printf 'FAIL %s\n' "$*"; FAILS=$((FAILS + 1)); }
 check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: got [$2] want [$3]"; fi; }
 die() { echo "e2e: $*" >&2; exit 2; }
+# Every path below hangs off these two: an empty or relative one would point rm -rf at / or the working dir.
+case "$PH" in /?*) [ -d "$PH" ] ;; *) false ;; esac || die "passwd home [$PH] is not an absolute directory"
+case "$KEEP" in /?*) mkdir -p "$KEEP" ;; *) false ;; esac || die "log dir [$KEEP] is not an absolute path"
 
 [[ "$ID" =~ ^[0-9A-Fa-f]{40}$ ]] || die "MUYA_SIGN_IDENTITY must be the sha-1 of the signing identity"
 [ -e "$ROOT" ] && die "$ROOT exists: a previous run did not clean up (inspect it, then remove it)"
@@ -70,7 +73,9 @@ lctl() { local verb=$1 label=$2; shift 2; e2e_label "$label"; launchctl "$verb" 
 jobpid() { e2e_label "$1"; launchctl print "gui/$UIDN/$1" 2>/dev/null | awk '$1 == "pid" && $2 == "=" {print $3; exit}'; }
 loaded() { e2e_label "$1"; launchctl print "gui/$UIDN/$1" >/dev/null 2>&1 && echo yes || echo no; }
 
-mkdir -p "$TOOLS" "$KEEP"
+# Installed before the first file exists: a die in signing must not leave Developer-ID-signed copies behind.
+trap 'declare -F app_quit >/dev/null && app_quit 2>/dev/null; [ -n "$SCEN" ] && [ "$SCEN" != setup ] && [ -e "$SR" ] && declare -F end >/dev/null && end; rm -rf "$SIGNED" "$TOOLS"; rmdir "$ROOT" 2>/dev/null' EXIT
+mkdir -p "$TOOLS"
 cat > "$TOOLS/procs.py" <<'PY'
 # procs.py <root> in|out: pids whose image is under <root> (in), or Muya images outside it (out: production)
 import ctypes, sys
@@ -82,8 +87,8 @@ for pid in sorted(arr[:n]):
     if pid <= 0 or lib.proc_pidpath(pid, buf, 4096) <= 0: continue
     p = buf.value.decode(errors="replace")
     if mode == "in" and p.startswith(root + "/"): print(pid, p)
-    # other agents' dev stacks (worktrees, temp dirs) come and go; production copies live elsewhere
-    if p.startswith(("/private/", "/tmp/", "/var/")) or "/.claude/worktrees/" in p: continue
+    # other agents' dev stacks (worktrees, temp dirs, a checkout's build outputs) come and go; production copies live elsewhere
+    if p.startswith(("/private/", "/tmp/", "/var/")) or "/.claude/worktrees/" in p or "/native/app/build" in p or "/native/target" in p: continue
     if mode == "out" and not p.startswith(root + "/") and "/Contents/" in p and ("/Muya" in p or "/muya" in p): print(pid, p)
 PY
 cat > "$TOOLS/pidpath.py" <<'PY'
@@ -100,6 +105,15 @@ for k in sys.argv[1].split("."):
 print("null" if v is None else (str(v).lower() if isinstance(v, bool) else json.dumps(v) if isinstance(v, (dict, list)) else v))
 PY
 pidpath() { python3 -I "$TOOLS/pidpath.py" "$1" 2>/dev/null; }
+# A pid is killed only as "pid|start time" recorded when this run learnt it: never pid 0/1, never a reused pid.
+pstart() { ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' '_'; }
+ident() { local t; [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -gt 1 ] && t=$(pstart "$1") && [ -n "$t" ] && printf '%s|%s\n' "$1" "$t"; }
+safe_kill() { # <signal> <pid|start>...
+  local sig=$1 r p; shift
+  for r in "$@"; do p=${r%%|*}; [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 1 ] && [ "$p" != $$ ] && [ -n "${r#*|}" ] && [ "$(pstart "$p")" = "${r#*|}" ] && kill "-$sig" "$p" 2>/dev/null; done
+  return 0
+}
+session_ids() { local p; for p in "$@"; do grep -m1 "^$p|" "$W/sessions.pids" 2>/dev/null; done; }
 jget() { python3 -I "$TOOLS/jget.py" "$1"; }
 inroot() { python3 -I "$TOOLS/procs.py" "$ROOT" in; }
 app_pids() { inroot | awk '$0 ~ /\/MacOS\/MuyaNative$/ {print $1}'; }
@@ -109,14 +123,20 @@ AS="$PH/Library/Application Support"
 prod_snapshot() {
   for l in com.staunch.muya.muyad com.staunch.muya.ptyd; do echo "$l pid=$(launchctl print "gui/$UIDN/$l" 2>/dev/null | awk '$1 == "pid" && $2 == "=" {print $3; exit}')"; done
   python3 -I "$TOOLS/procs.py" "$ROOT" out
-  echo "statusLine $(jq -c .statusLine "$PH/.claude/settings.json" 2>&1)"
-  echo "mcp $(jq -c '.mcpServers["muya-mcp"]' "$PH/.claude.json" 2>&1)"
+  # Hashes only: the real settings must not land in the run's logs or its diff output.
+  echo "statusLine $(jq -c .statusLine "$PH/.claude/settings.json" 2>&1 | shasum -a 256 | cut -c1-16)"
+  echo "mcp $(jq -c '.mcpServers["muya-mcp"]' "$PH/.claude.json" 2>&1 | shasum -a 256 | cut -c1-16)"
   shasum "$AS/com.staunch.muya/bin/muya-ssh-mcp" 2>&1
   find "$AS/com.staunch.muya/statusline" -type f -exec shasum {} + 2>&1 | sort
   for s in muyad.sock ptyd.sock; do echo "$s $(stat -f '%d %i' "$AS/Muya/$s" 2>&1)"; done
   echo "socket dir: $(ls -1A "$AS/Muya" | tr '\n' ' ')"
 }
 kc_lists() { security list-keychains -d user; security list-keychains; }
+# Foundation's home APIs ignore HOME, so the e2e app could write e2e-named state into the real ~/Library (names only).
+real_e2e_paths() {
+  find "$PH/Library" -maxdepth 2 \( -name Containers -o -name "Group Containers" \) -prune -o \
+    \( -iname '*muya.e2e*' -o -iname '*MuyaE2E*' \) ! -path "$ROOT" ! -path "$ROOT/*" -print 2>/dev/null | sed "s|^$PH|~|" | sort
+}
 
 # ---- signing (once per run) -----------------------------------------------------------------------------------------
 plist_env() { /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:$2 string $3" "$1" >/dev/null; }
@@ -178,7 +198,7 @@ app_quit() { local p; for p in $(app_pids); do kill "$p" 2>/dev/null; done; for 
 wait_jobs() { local i; for i in $(seq "${1:-120}"); do [ -n "$(jobpid $L_MUYAD)" ] && [ -n "$(jobpid $L_PTYD)" ] && [ -S "$RUN/muyad.sock" ] && rpc upgrade.status | grep -q '"ok":true' && return 0; sleep 0.5; done; return 1; }
 rpc() { "${RPC_CALL:-$CALL}" "$RUN/muyad.sock" "$@" 2>&1; }
 ustat() { rpc upgrade.status | python3 -I -c 'import json,sys; print(json.dumps(json.loads(sys.stdin.readline()).get("result") or {}))' 2>/dev/null; }
-spawn() { local p; p=$(rpc spawn '{"argv":["/bin/sh","-c","while :; do sleep 2; done"],"cwd":"/"}' | jget pid); echo "$p" >> "$W/sessions.pids"; echo "$p"; }
+spawn() { local p; p=$(rpc spawn '{"argv":["/bin/sh","-c","while :; do sleep 2; done"],"cwd":"/"}' | jget pid); ident "$p" >> "$W/sessions.pids"; echo "$p"; }
 ppid_of() { ps -o ppid= -p "$1" 2>/dev/null | tr -d ' '; }
 alive_under() { local p n=0; for p in $1; do [ "$(ppid_of "$p")" = "$2" ] && n=$((n + 1)); done; echo $n; }   # <pids> <ptyd pid>
 swap_in() { # <signed variant>: the installer's same-volume swap
@@ -193,13 +213,11 @@ end() {
   local u=""; for b in "$APPP" "$TRASH"/Muya.app.*; do [ -x "$b/Contents/MacOS/MuyaNative" ] && { u=$(HOME="$SR" "$b/Contents/MacOS/MuyaNative" --e2e-unregister-agents 2>&1); break; }; done
   say_t "unregister: $(echo "$u" | tr '\n' ';')"
   # Session processes are children of the e2e ptyd (their image is /bin/sh or a shell, not under <root>).
-  local kids="" pt; pt=$(jobpid $L_PTYD); [ -n "$pt" ] && kids=$(pgrep -P "$pt" | tr '\n' ' ')
+  local kids="" pt k; pt=$(jobpid $L_PTYD); [ -n "$pt" ] && kids=$(for k in $(pgrep -P "$pt"); do ident "$k"; done)
   for l in $L_MUYAD $L_PTYD; do [ "$(loaded "$l")" = yes ] && lctl bootout "$l" 2>/dev/null; done
   local p left; for _ in $(seq 40); do left=$(inroot | awk '{print $1}'); [ -z "$left" ] && break; sleep 0.25; done
   # Only pids this run recorded (spawned leaders, ptyd's children, the listener) or whose image is under <root>.
-  for p in $left ${IMP_PID:-}; do kill -9 "$p" 2>/dev/null; done; IMP_PID=""
-  # A recorded session pid is killed only while it is still an orphan of the gone ptyd (guards against pid reuse).
-  for p in $kids $(cat "$W/sessions.pids" 2>/dev/null); do [ "$p" -gt 1 ] 2>/dev/null && { [ "$(ppid_of "$p")" = 1 ] || [ "$(ppid_of "$p")" = "${pt:-x}" ]; } && kill -9 "$p" 2>/dev/null; done
+  safe_kill 9 $(for p in $left; do ident "$p"; done) ${IMP_ID:-} $kids $(cat "$W/sessions.pids" 2>/dev/null); IMP_PID=""; IMP_ID=""
   cp "$LOGS"/*.log "$W/" 2>/dev/null
   if [ -e "$KC" ]; then
     local f s; for s in $SVC_SCROLL $SVC_VAULT; do security delete-generic-password -s "$s" "$KC" >/dev/null 2>&1; done
@@ -214,6 +232,7 @@ end() {
   defaults delete com.staunch.muya.e2e >/dev/null 2>&1
   rm -f "$PH/Library/Preferences/com.staunch.muya.e2e.plist"
   check "e2e preferences domain removed" "$([ -e "$PH/Library/Preferences/com.staunch.muya.e2e.plist" ] && echo left || echo none)" "none"
+  check "isolation: no e2e-named path left in the real ~/Library" "$(real_e2e_paths | tr '\n' ' ')" ""
   check "e2e cleaned up: jobs, processes, state root, keychain" \
     "$(loaded $L_MUYAD):$(loaded $L_PTYD):$(inroot | wc -l | tr -d ' '):$([ -e "$SR" ] && echo root || echo none):$([ -e "$KC" ] && echo kc || echo none)" "no:no:0:none:none"
   check "keychain search list identical before and after" "$(kc_lists | cksum)" "$(cksum < "$W/kc.before")"
@@ -222,7 +241,6 @@ end() {
   [ $FAILS = "$f0" ] && ok "e2e cleaned up"
   say_t "logs: $W"
 }
-trap 'app_quit 2>/dev/null; [ -n "$SCEN" ] && [ "$SCEN" != setup ] && [ -e "$SR" ] && end; rm -rf "$SIGNED" "$TOOLS"; rmdir "$ROOT" 2>/dev/null' EXIT
 
 # ---- AC44 (a) and (e) on every signed variant -------------------------------------------------------------------------
 isolation_static() {
@@ -275,6 +293,8 @@ sc_happy() {
   check "handoff recorded by the new muyad" "$(dlog muyad | grep -c 'handoff done')" "1"
   check "scrollback key held before and after the update (no prompt)" "$key0:$(rpc restore.status | jget result.output)" "restored:restored"
   isolation_static
+  check "isolation: while running, the real ~/Library holds only the known e2e prefs file" \
+    "$(real_e2e_paths | grep -vxF '~/Library/Preferences/com.staunch.muya.e2e.plist' | tr '\n' ' ')" ""
   end
 }
 
@@ -287,7 +307,7 @@ sc_reregister_all() {
   say_t "pre-fix behaviour: every e2e agent unregistered and registered from the new bundle"
   say_t "$(HOME="$SR" "$APPP/Contents/MacOS/MuyaNative" --e2e-reregister-all 2>&1 | tr '\n' ';')"
   local p=""; for _ in $(seq 60); do p=$(jobpid $L_PTYD); [ -n "$p" ] && [ "$p" != "$ptyd0" ] && break; sleep 0.5; done
-  say_t "ptyd pid $ptyd0 -> ${p:-none}; session $s1 $(kill -0 "$s1" 2>/dev/null && echo alive || echo gone)"
+  say_t "ptyd pid $ptyd0 -> ${p:-none}; session $s1 $(r=$(session_ids "$s1"); [ -n "$r" ] && [ "$(pstart "$s1")" = "${r#*|}" ] && echo alive || echo gone)"
   if [ -n "$p" ] && [ "$p" != "$ptyd0" ]; then ok "control: reregister-all replaces ptyd"; else bad "control: reregister-all replaces ptyd (pid $ptyd0 -> ${p:-none})"; fi
   end
 }
@@ -303,7 +323,7 @@ impostor_at_ptyd() { # <tool> <unlink yes|no>: real e2e ptyd stopped, the listen
   say_t "muyad $m0 -> $(jobpid $L_MUYAD) serving without ptyd: $(ustat | jget ptyd_linked | sed 's/^false$/unlinked/')"
   cp "$TOOLS/$1" "$IMP/muya-ptyd"; : > "$W/impostor.log"
   nohup "$IMP/muya-ptyd" "$RUN/ptyd.sock" "$W/impostor.log" >/dev/null 2>&1 &
-  IMP_PID=$!
+  IMP_PID=$!; IMP_ID=$(ident "$IMP_PID")
   for _ in $(seq 40); do grep -q listening "$W/impostor.log" && break; sleep 0.25; done
   [ "$2" = yes ] && rm -f "$IMP/muya-ptyd"
   say_t "listener pid $IMP_PID ($(codesign -dvv "$TOOLS/$1" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Signature)=' | tr '\n' ' ')) file $([ -e "$IMP/muya-ptyd" ] && echo present || echo unlinked)"
@@ -451,7 +471,7 @@ sc_from13() {
   for _ in $(seq 60); do [ -n "$(jobpid $L_MUYAD)" ] && [ "$(jobpid $L_MUYAD)" != "$m0" ] && rpc upgrade.status | grep -q '"ok":true' && break; sleep 0.5; done
   sleep 3; st=$(ustat); say_t "after the restart: $(echo "$st" | cut -c1-400)"
   if [ "$(echo "$st" | jget ptyd_linked)" = true ] && [ "$(echo "$st" | jget ptyd_unverified)" = false ] && [ "$(alive_under "$s1 $s2" "$ptyd0")" = 2 ]; then ok "deferred ptyd survives an emptied Trash"; else bad "deferred ptyd survives an emptied Trash"; fi
-  kill "$s1" "$s2" 2>/dev/null   # the run's own session processes: the last session ends, the idle exchange may start
+  safe_kill TERM $(session_ids "$s1" "$s2")   # the run's own session processes: the last session ends, the idle exchange may start
   local p="" t0=$SECONDS; for _ in $(seq 120); do p=$(jobpid $L_PTYD); [ -n "$p" ] && [ "$p" != "$ptyd0" ] && [ "$(pidpath "$p")" = "$APPP/Contents/MacOS/muya-ptyd" ] && break; sleep 0.5; done
   if [ -n "$p" ] && [ "$p" != "$ptyd0" ]; then ok "idle replacement (ptyd $ptyd0 -> $p in $((SECONDS - t0))s)"; else bad "idle replacement: $(ustat | cut -c1-300)"; fi
   end

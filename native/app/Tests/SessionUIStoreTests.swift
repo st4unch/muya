@@ -240,4 +240,29 @@ func runSessionUIStoreTests() {
         check(SessionUIMigration.collect(&live, keep: [u2, "3:300"]).isEmpty, "GC keeps a live session's buffer")
         check(SessionUIState.processStart(getpid()) != nil && SessionUIState.processStart(0) == nil, "own start time readable")
     }
+
+    // Model.swift: adopt -> refreshKey(fresh: true); setName/togglePin/markOpened/saveGroups write under uiKey;
+    // syncWithDaemonList drops a vanished session without a Close and GC keeps id:pid keys (AC32); learnedUUID re-keys.
+    test("session ui: a later session reusing an id:pid inherits nothing from an unbuffered one (review L2)") {
+        var s = SessionUIState(); s.migrated = SessionUIState.marker
+        check(s.adoptKey(runtime: "5:500", uuid: nil, started: nil, fresh: true) == "5:500" && s.pending.isEmpty, "start time unreadable: not buffered")
+        s.names["5:500"] = "old"; s.pins.append("5:500"); s.openers["5:500"] = "boss"; s.groups = [SplitGroup(id: "g", keys: [u2, "5:500"])]
+        check(SessionUIMigration.collect(&s, keep: [u2]).isEmpty && s.names["5:500"] == "old", "setup: GC leaves the runtime key (AC32)")
+        var a = s
+        check(a.adoptKey(runtime: "5:500", uuid: nil, started: 77, fresh: true) == "5:500", "the new session is keyed by its runtime key")
+        check(a.names.isEmpty && a.pins.isEmpty && a.openers.isEmpty && a.groups.isEmpty, "no name, pin, opener or split inherited: \(a)")
+        check(a.pending == ["5:500": 77], "and its own buffer starts empty")
+        var b = s
+        check(b.adoptKey(runtime: "5:500", uuid: u1, started: 77, fresh: true) == u1, "a new session that already has its uuid")
+        check(b.names.isEmpty && b.pins.isEmpty && b.openers.isEmpty && b.groups.isEmpty, "nothing flushed onto its uuid: \(b)")
+        var c = s
+        check(c.adoptKey(runtime: "5:500", uuid: u1, started: nil) == u1 && c.names == [u1: "old"] && c.pins == [u1], "a re-key of the session shown keeps its own state")
+        var d = s
+        check(d.closed("5:500"), "Close changes the state")
+        check(d.names.isEmpty && d.pins.isEmpty && d.openers.isEmpty && d.groups.isEmpty, "Close forgets a never-persistable key: \(d)")
+        var e = SessionUIState(); e.migrated = SessionUIState.marker
+        e.names[u1] = "kept"; e.pins = [u1]
+        let keyed = e
+        check(e.adoptKey(runtime: "5:500", uuid: u1, started: 77, fresh: true) == u1 && e == keyed, "a fresh adoption of a uuid-keyed session changes nothing")
+    }
 }
