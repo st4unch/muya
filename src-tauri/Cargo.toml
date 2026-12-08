@@ -1,6 +1,6 @@
 [package]
 name = "muya"
-version = "5.0.12"
+version = "5.0.13"
 description = "Muya — control plane for parallel Claude Code agents"
 authors = ["staunch"]
 edition = "2021"
@@ -33,6 +33,8 @@ path = "src/bin/muya_ssh_mcp.rs"
 [features]
 # Test-only build for the synthetic-user end-to-end run (local http manifest, test key).
 e2e = ["muya-switchover/e2e"]
+# The sidecar inside the Muya 5 e2e bundle (native/scripts/bundle.sh MUYA_E2E_ID): real-home guard only.
+e2e-sidecar = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

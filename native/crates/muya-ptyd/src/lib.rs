@@ -7,22 +7,38 @@
 //! session; fixed-capacity ring; a slow or dead client is dropped, never waited for; peers are
 //! checked once per connection and refused when they run inside one of our sessions.
 
+pub mod handoff;
 pub mod ring;
 pub mod tracker;
 
-use muya_proto::{Control, Decoder, ErrorCode, Frame, Role, SessionInfo};
+use muya_proto::{Control, Decoder, ErrorCode, Frame, HandoffRefusal, Role, SessionInfo};
 use ring::Ring;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 use tracker::ModeTracker;
 
 /// A client that writes slower than this is dropped; it re-attaches and resyncs (PRD §5).
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+
+pub use muya_proto::PARK_MAX_BYTES;
+
+/// A session's VT snapshot that a planned `muyad` exit left here (P1.7). Memory only, wiped when dropped.
+struct ParkSlot {
+    seq: u64,
+    data: Vec<u8>,
+    conn: u64,
+}
+
+impl Drop for ParkSlot {
+    fn drop(&mut self) {
+        self.data.iter_mut().for_each(|b| unsafe { std::ptr::write_volatile(b, 0) });
+    }
+}
 
 pub struct Client {
     out: Mutex<UnixStream>,
@@ -51,6 +67,7 @@ pub struct Session {
     pub pid: i32,
     /// The folder the session was started in.
     pub cwd: String,
+    pub uuid: Option<String>,
     master: OwnedFd,
     state: Mutex<SessionState>,
 }
@@ -66,6 +83,7 @@ impl Session {
             end_seq: st.ring.end(),
             exited: st.exited,
             cwd: self.cwd.clone(),
+            uuid: self.uuid.clone(),
         }
     }
 
@@ -98,6 +116,92 @@ impl Session {
     }
 }
 
+/// Bytes a pump has read but not pushed into the ring would die with its thread at the exec, so a handoff parks every
+/// pump at the top of its loop (pumps poll their master and the `wake` pipe; P1.2).
+struct Quiesce {
+    state: Mutex<QuiesceState>,
+    cv: Condvar,
+    wake_r: OwnedFd,
+    wake_w: OwnedFd,
+}
+
+#[derive(Default)]
+struct QuiesceState {
+    requested: bool,
+    parked: usize,
+    active: usize,
+}
+
+impl Default for Quiesce {
+    fn default() -> Self {
+        let mut p = [0; 2];
+        assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0, "pipe: {}", io::Error::last_os_error());
+        for fd in p {
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
+            }
+        }
+        let (wake_r, wake_w) = unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) };
+        Self { state: Mutex::default(), cv: Condvar::new(), wake_r, wake_w }
+    }
+}
+
+impl Quiesce {
+    fn checkpoint(&self) {
+        let mut st = self.state.lock().unwrap();
+        while st.requested {
+            st.parked += 1;
+            self.cv.notify_all();
+            st = self.cv.wait(st).unwrap();
+            st.parked -= 1;
+        }
+    }
+
+    /// A timeout withdraws the request: a pump stuck elsewhere must not freeze every session's output.
+    fn park_all(&self, timeout: Duration) -> bool {
+        let mut st = self.state.lock().unwrap();
+        st.requested = true;
+        unsafe { libc::write(self.wake_w.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+        let deadline = std::time::Instant::now() + timeout;
+        while st.parked < st.active {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                drop(st);
+                self.release();
+                return false;
+            }
+            st = self.cv.wait_timeout(st, left).unwrap().0;
+        }
+        true
+    }
+
+    fn release(&self) {
+        let mut buf = [0u8; 64];
+        while unsafe { libc::read(self.wake_r.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+        self.state.lock().unwrap().requested = false;
+        self.cv.notify_all();
+    }
+
+    fn pump_started(&self) {
+        self.state.lock().unwrap().active += 1;
+    }
+
+    fn pump_ended(&self) {
+        self.state.lock().unwrap().active -= 1;
+        self.cv.notify_all();
+    }
+}
+
+/// Compile-time only (D11): a run-time switch in a shipped daemon could make an update end sessions again.
+#[cfg(feature = "test-hooks")]
+#[derive(Default, Clone)]
+pub struct HandoffHooks {
+    pub exec_path: Option<String>,
+    pub force_schema: Option<u16>,
+    pub pause: Duration,
+}
+
 #[derive(Default)]
 pub struct Daemon {
     sessions: Mutex<BTreeMap<u64, Arc<Session>>>,
@@ -106,6 +210,18 @@ pub struct Daemon {
     /// Runs after an accepted `Upgrade` once its reply is written: the binary exits so launchd starts
     /// the new build. Unset (tests driving the library) = the daemon only ends its sessions.
     on_upgrade: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Shared by every table change and the reaping waitpid, exclusive from serialization to exec: the blob must
+    /// describe exactly what the new image inherits (D21).
+    gate: RwLock<()>,
+    quiesce: Quiesce,
+    handing_off: AtomicBool,
+    listener: Mutex<Option<(RawFd, String)>>,
+    helper: Mutex<Option<std::path::PathBuf>>,
+    #[cfg(feature = "test-hooks")]
+    hooks: Mutex<HandoffHooks>,
+    /// Parked snapshots by session uuid; held only until the next muyad link has had its chance to take them.
+    parks: Mutex<std::collections::HashMap<String, ParkSlot>>,
+    next_conn: AtomicU64,
 }
 
 impl Daemon {
@@ -115,6 +231,25 @@ impl Daemon {
             next_id: AtomicU64::new(1),
             ..Default::default()
         })
+    }
+
+    pub fn set_listener(&self, fd: RawFd, path: &str) {
+        *self.listener.lock().unwrap() = Some((fd, path.to_owned()));
+    }
+
+    /// For library users (tests) whose own executable is not muya-ptyd and cannot serve `--exec-with-ctty`.
+    pub fn set_helper(&self, path: &std::path::Path) {
+        *self.helper.lock().unwrap() = Some(path.to_owned());
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn set_handoff_hooks(&self, h: HandoffHooks) {
+        *self.hooks.lock().unwrap() = h;
+    }
+
+    #[doc(hidden)]
+    pub fn master_fds(&self) -> Vec<(u64, RawFd)> {
+        self.sessions.lock().unwrap().values().map(|s| (s.id, s.master.as_raw_fd())).collect()
     }
 
     /// Installs what happens after an `Upgrade` (once).
@@ -154,8 +289,32 @@ impl Daemon {
         cols: u16,
         rows: u16,
     ) -> io::Result<(u64, i32)> {
+        self.spawn_with_uuid(argv, cwd, env, cols, rows, None)
+    }
+
+    /// A uuid ptyd already holds is refused, so a retried spawn never duplicates a session.
+    pub fn spawn_with_uuid(
+        self: &Arc<Self>,
+        argv: &[String],
+        cwd: &str,
+        env: &[(String, String)],
+        cols: u16,
+        rows: u16,
+        uuid: Option<&str>,
+    ) -> io::Result<(u64, i32)> {
         if argv.is_empty() {
             return Err(io::Error::other("empty argv"));
+        }
+        if let Some(u) = uuid
+            && !muya_proto::is_uuid(u)
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "uuid is not a lowercase version-4 UUID"));
+        }
+        let _gate = self.gate.read().unwrap();
+        if let Some(u) = uuid
+            && self.sessions.lock().unwrap().values().any(|s| s.uuid.as_deref() == Some(u))
+        {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "a session with this uuid exists"));
         }
         let (mut m, mut s) = (0, 0);
         let mut ws = libc::winsize {
@@ -192,13 +351,18 @@ impl Daemon {
             .filter(|(k, _)| !k.starts_with("CLAUDE"))
             .cloned()
             .collect();
-        let pid = spawn_session(argv, cwd, &env, &slave)?;
+        let helper = match self.helper.lock().unwrap().clone() {
+            Some(p) => p,
+            None => std::env::current_exe()?,
+        };
+        let pid = spawn_session(&helper, argv, cwd, &env, &slave)?;
         drop(slave);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let session = Arc::new(Session {
             id,
             pid,
             cwd: cwd.to_owned(),
+            uuid: uuid.map(str::to_owned),
             master,
             state: Mutex::new(SessionState {
                 ring: Ring::default(),
@@ -210,26 +374,32 @@ impl Daemon {
             }),
         });
         self.sessions.lock().unwrap().insert(id, session.clone());
+        self.start_threads(&session, true)?;
+        Ok((id, pid))
+    }
 
-        let pump = session.clone();
-        std::thread::Builder::new()
-            .name(format!("pty-{id}"))
-            .spawn(move || pump_output(&pump))?;
-        let waiter = session.clone();
-        std::thread::Builder::new()
-            .name(format!("wait-{id}"))
-            .spawn(move || {
-                let status = wait_exit_status(pid);
+    fn start_threads(self: &Arc<Self>, session: &Arc<Session>, wait: bool) -> io::Result<()> {
+        let id = session.id;
+        let (pump, me) = (session.clone(), self.clone());
+        self.quiesce.pump_started();
+        if let Err(e) = std::thread::Builder::new().name(format!("pty-{id}")).spawn(move || {
+            pump_output(&pump, &me.quiesce);
+            me.quiesce.pump_ended();
+        }) {
+            self.quiesce.pump_ended();
+            return Err(e);
+        }
+        if wait {
+            let (waiter, me) = (session.clone(), self.clone());
+            std::thread::Builder::new().name(format!("wait-{id}")).spawn(move || {
+                let status = wait_exit_status(waiter.pid, &me.gate);
                 let mut st = waiter.state.lock().unwrap();
                 st.exited = Some(status);
-                let frame = Frame::Control(Control::Exited {
-                    id: waiter.id,
-                    status,
-                })
-                .encode();
+                let frame = Frame::Control(Control::Exited { id: waiter.id, status }).encode();
                 st.subs.retain(|c| c.send_raw(&frame).is_ok());
             })?;
-        Ok((id, pid))
+        }
+        Ok(())
     }
 
     fn get(&self, id: u64) -> Option<Arc<Session>> {
@@ -237,9 +407,13 @@ impl Daemon {
     }
 
     fn close(&self, id: u64) -> bool {
+        let _gate = self.gate.read().unwrap();
         let Some(s) = self.sessions.lock().unwrap().remove(&id) else {
             return false;
         };
+        if let Some(u) = &s.uuid {
+            self.parks.lock().unwrap().remove(u);
+        }
         let mut st = s.state.lock().unwrap();
         if st.exited.is_none() {
             unsafe { libc::killpg(s.pid, libc::SIGHUP) };
@@ -265,6 +439,8 @@ impl Daemon {
         let mut greeted = false;
         let mut role = Role::Muyad;
         let mut announced = 0u16;
+        let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        let mut sweep = ParkSweep { daemon: self, conn, muyad: false };
         loop {
             let n = match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
@@ -318,6 +494,7 @@ impl Daemon {
                     if let Control::Hello { role: r, .. } = hello {
                         role = *r;
                     }
+                    sweep.muyad = role == Role::Muyad;
                     continue;
                 }
                 if let Frame::Control(c) = &frame
@@ -330,11 +507,54 @@ impl Daemon {
                     self.upgrade(&client, role);
                     continue;
                 }
+                if let Frame::Control(Control::Handoff { exe, cdhash }) = &frame {
+                    self.handoff(&client, role, exe, cdhash.as_deref());
+                    continue;
+                }
+                if let Frame::Control(c @ (Control::Park { .. } | Control::Unpark { .. })) = &frame {
+                    let _ = client.send(&self.park(c, role, conn));
+                    continue;
+                }
                 if self.handle(&client, frame).is_err() {
                     return;
                 }
             }
         }
+    }
+
+    /// P1.7: the snapshot is opaque here; bounded per session and dropped with the session or after the next link.
+    fn park(&self, c: &Control, role: Role, conn: u64) -> Frame {
+        if role != Role::Muyad {
+            return error(ErrorCode::BadRequest, "only muyad parks snapshots");
+        }
+        let has = |u: &str| self.sessions.lock().unwrap().values().any(|s| s.uuid.as_deref() == Some(u));
+        match c {
+            Control::Park { uuid, seq, snapshot } => {
+                if !has(uuid) {
+                    return error(ErrorCode::NoSuchSession, "no session with this uuid");
+                }
+                if snapshot.len() / 4 * 3 > PARK_MAX_BYTES + 3 {
+                    return error(ErrorCode::TooLarge, &format!("a parked snapshot is at most {PARK_MAX_BYTES} bytes"));
+                }
+                let Some(data) = muya_proto::b64_decode(snapshot) else { return error(ErrorCode::BadRequest, "snapshot is not base64") };
+                if data.len() > PARK_MAX_BYTES {
+                    return error(ErrorCode::TooLarge, &format!("a parked snapshot is at most {PARK_MAX_BYTES} bytes"));
+                }
+                self.parks.lock().unwrap().insert(uuid.clone(), ParkSlot { seq: *seq, data, conn });
+                Frame::Control(Control::Ok)
+            }
+            Control::Unpark { uuid } => match self.parks.lock().unwrap().remove(uuid) {
+                Some(p) => Frame::Control(Control::Parked { seq: p.seq, snapshot: muya_proto::b64_encode(&p.data) }),
+                None if has(uuid) => Frame::Control(Control::NotParked),
+                None => error(ErrorCode::NoSuchSession, "no session with this uuid"),
+            },
+            _ => error(ErrorCode::BadRequest, "unexpected message"),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn parked_count(&self) -> usize {
+        self.parks.lock().unwrap().len()
     }
 
     /// `Upgrade` (muyad only): ends every session (SIGHUP to its group, ring wiped), answers with the
@@ -371,8 +591,12 @@ impl Daemon {
                     env,
                     cols,
                     rows,
-                } => match self.spawn(&argv, &cwd, &env, cols, rows) {
+                    uuid,
+                } => match self.spawn_with_uuid(&argv, &cwd, &env, cols, rows, uuid.as_deref()) {
                     Ok((id, pid)) => Frame::Control(Control::Spawned { id, pid }),
+                    Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::AlreadyExists) => {
+                        error(ErrorCode::BadRequest, &format!("spawn: {e}"))
+                    }
                     Err(e) => error(ErrorCode::Internal, &format!("spawn: {e}")),
                 },
                 Control::List => {
@@ -408,6 +632,7 @@ impl Daemon {
                 }
                 Control::Resize { id, cols, rows } => match self.get(id) {
                     Some(s) => {
+                        let _gate = self.gate.read().unwrap();
                         s.set_size(cols, rows);
                         Frame::Control(Control::Ok)
                     }
@@ -415,6 +640,7 @@ impl Daemon {
                 },
                 Control::Resync { id } => match self.get(id) {
                     Some(s) => {
+                        let _gate = self.gate.read().unwrap();
                         // Jiggle the size: TUIs repaint on SIGWINCH (Faz 0 S4 resync).
                         let (cols, rows) = {
                             let st = s.state.lock().unwrap();
@@ -443,6 +669,242 @@ impl Daemon {
         };
         client.send(&reply)
     }
+
+    /// HandoffStarting goes out before the exec because nothing can be sent after a successful one; a failed exec
+    /// therefore answers a second time on the same connection.
+    fn handoff(self: &Arc<Self>, client: &Arc<Client>, role: Role, exe: &str, cdhash: Option<&str>) {
+        let refuse = |reason: HandoffRefusal, detail: String| {
+            eprintln!("muya-ptyd: handoff to {exe} refused: {reason:?}: {detail}");
+            let _ = client.send(&Frame::Control(Control::HandoffRefused { reason, detail }));
+        };
+        if role != Role::Muyad {
+            let _ = client.send(&error(ErrorCode::BadRequest, "only muyad hands ptyd off"));
+            return;
+        }
+        if self.handing_off.swap(true, Ordering::SeqCst) {
+            return refuse(HandoffRefusal::Busy, "a handoff is already under way".into());
+        }
+        let result = self.prepare_handoff(exe, cdhash);
+        let prepared = match result {
+            Ok(p) => p,
+            Err((reason, detail)) => {
+                self.handing_off.store(false, Ordering::SeqCst);
+                return refuse(reason, detail);
+            }
+        };
+        let _ = client.send(&Frame::Control(Control::HandoffStarting { sessions: prepared.sessions as u32, schema: prepared.schema }));
+        #[cfg(feature = "test-hooks")]
+        let (exec_path, pause) = {
+            let h = self.hooks.lock().unwrap();
+            (h.exec_path.clone().unwrap_or_else(|| exe.to_owned()), h.pause)
+        };
+        #[cfg(not(feature = "test-hooks"))]
+        let exec_path = exe.to_owned();
+        #[cfg(feature = "test-hooks")]
+        std::thread::sleep(pause);
+        eprintln!("muya-ptyd: handing off {} sessions to {exe} (schema {})", prepared.sessions, prepared.schema);
+        let failure = if !prepared.target.unchanged() {
+            format!("{exe} was replaced after it was validated; not exec'd")
+        } else {
+            let rc = match std::ffi::CString::new(exec_path.as_str()) {
+                Ok(exe_c) => {
+                    let argv = [exe_c.clone(), c"--resume-handoff".to_owned(), std::ffi::CString::new(prepared.shm.fd().to_string()).unwrap()];
+                    handoff::exec_in_place(&exe_c, &argv, &prepared.inherit)
+                }
+                Err(_) => libc::EINVAL,
+            };
+            format!("exec {exec_path}: {}", io::Error::from_raw_os_error(rc))
+        };
+        drop(prepared);
+        self.handing_off.store(false, Ordering::SeqCst);
+        refuse(HandoffRefusal::ExecFailed, failure);
+    }
+
+    /// Everything that can still be undone happens here, so any refusal leaves every session untouched.
+    fn prepare_handoff(self: &Arc<Self>, exe: &str, cdhash: Option<&str>) -> Result<Prepared<'_>, (HandoffRefusal, String)> {
+        use HandoffRefusal::*;
+        let (listener_fd, socket_path) = self.listener.lock().unwrap().clone().ok_or((Busy, "no listener to hand over".to_owned()))?;
+        let team = muya_peer::own_team();
+        let path = std::path::Path::new(exe);
+        if !path.is_absolute() {
+            return Err((NotSigned, "the target is not an absolute path".into()));
+        }
+        // D11: own_team() is also None on any signing-API error, so only a build that never ships may read None as unsigned.
+        #[cfg(not(any(debug_assertions, feature = "test-hooks")))]
+        if team.is_none() {
+            return Err((NotSigned, "no Team ID could be read from this build's signature, so no target can be checked".into()));
+        }
+        let pinned = match cdhash {
+            Some(h) => Some(muya_proto::unhex(h).and_then(|v| <[u8; 20]>::try_from(v).ok()).ok_or((CdhashMismatch, "malformed cdhash".to_owned()))?),
+            None => None,
+        };
+        let expected = match (muya_peer::static_cdhash(path, muya_peer::PTYD_ID, team.as_deref()), &team) {
+            (Ok(h), _) => {
+                if pinned.is_some_and(|p| p != h) {
+                    return Err((CdhashMismatch, "the target's cdhash is not the one muyad pinned".into()));
+                }
+                Some(h)
+            }
+            (Err(e), Some(_)) => return Err((NotSigned, e)),
+            #[cfg(any(debug_assertions, feature = "test-hooks"))]
+            (Err(_), None) => pinned,
+            #[cfg(not(any(debug_assertions, feature = "test-hooks")))]
+            (Err(e), None) => return Err((NotSigned, e)),
+        };
+        let target = handoff::Target::open(exe).map_err(|e| (ProbeFailed, format!("open: {e}")))?;
+        let unchanged = |step: &str| match target.unchanged() {
+            true => Ok(()),
+            false => Err((CdhashMismatch, format!("the target file was replaced before the {step}"))),
+        };
+        let child_error = |reason: HandoffRefusal| move |e: handoff::ChildError| match e {
+            handoff::ChildError::Image(why) => (CdhashMismatch, why),
+            e => (reason, e.to_string()),
+        };
+        unchanged("probe")?;
+        let probe = handoff::run_child(exe, &["--handoff-probe"], None, handoff::PROBE_TIMEOUT, expected.as_ref()).map_err(child_error(ProbeFailed))?;
+        let range = match probe.status {
+            Some(0) => handoff::parse_probe(&probe.output).ok_or((ProbeFailed, format!("unreadable answer {:?}", probe.output.lines().next())))?,
+            Some(s) => return Err((ProbeFailed, format!("exit status {s}"))),
+            None => return Err((ProbeFailed, format!("no answer within {:?}", handoff::PROBE_TIMEOUT))),
+        };
+        let schema = handoff::choose_schema((handoff::SCHEMA_MIN, handoff::SCHEMA_MAX), range)
+            .ok_or((SchemaMismatch, format!("target reads schemas {}-{}, this build writes {}-{}", range.0, range.1, handoff::SCHEMA_MIN, handoff::SCHEMA_MAX)))?;
+
+        let gate = self.gate.write().unwrap();
+        let handlers = handoff::async_signal_handlers();
+        if !handlers.is_empty() {
+            return Err((Busy, format!("asynchronous signal handlers installed for {handlers:?} (AS1)")));
+        }
+        if !self.quiesce.park_all(Duration::from_secs(2)) {
+            return Err((Busy, "output pumps did not park".into()));
+        }
+        let parked = Parked(&self.quiesce);
+        let blob = self.snapshot(schema, expected, listener_fd, &socket_path);
+        #[cfg(feature = "test-hooks")]
+        let header_schema = self.hooks.lock().unwrap().force_schema.unwrap_or(schema);
+        #[cfg(not(feature = "test-hooks"))]
+        let header_schema = schema;
+        let bytes = handoff::encode(&blob, header_schema);
+        let shm = handoff::ShmBlob::create(&bytes).map_err(|e| (Busy, format!("shared memory: {e}")))?;
+        drop(bytes);
+        unchanged("verify")?;
+        let verify = handoff::run_child(exe, &["--handoff-verify", "3"], Some(shm.fd()), handoff::VERIFY_TIMEOUT, expected.as_ref()).map_err(child_error(VerifyFailed))?;
+        match verify.status {
+            Some(0) => {}
+            Some(s) => return Err((VerifyFailed, format!("exit status {s}: {}", verify.output.trim()))),
+            None => return Err((VerifyFailed, format!("no answer within {:?}", handoff::VERIFY_TIMEOUT))),
+        }
+        // The cdhash the child prints is its own claim; run_child already checked the kernel's.
+        let (v_schema, v_sessions, _) = handoff::parse_verify(&verify.output).ok_or((VerifyFailed, format!("unreadable answer {:?}", verify.output.trim())))?;
+        if v_schema != schema || v_sessions != blob.sessions.len() {
+            return Err((VerifyFailed, format!("verify read schema {v_schema} / {v_sessions} sessions")));
+        }
+        let mut inherit = vec![0, 1, 2, listener_fd, shm.fd()];
+        inherit.extend(blob.sessions.iter().map(|s| s.master_fd));
+        Ok(Prepared { _gate: gate, _parked: parked, shm, target, inherit, sessions: blob.sessions.len(), schema })
+    }
+
+    fn snapshot(&self, schema: u16, cdhash: Option<[u8; 20]>, listener_fd: RawFd, socket_path: &str) -> handoff::Blob {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|s| {
+                let st = s.state.lock().unwrap();
+                handoff::BlobSession {
+                    id: s.id,
+                    pid: s.pid,
+                    master_fd: s.master.as_raw_fd(),
+                    cols: st.cols,
+                    rows: st.rows,
+                    exited: st.exited,
+                    uuid: s.uuid.clone(),
+                    cwd: s.cwd.clone(),
+                    ring_start: st.ring.start,
+                    ring: st.ring.contents(),
+                    tracker: st.tracker.clone(),
+                }
+            })
+            .collect();
+        handoff::Blob {
+            schema,
+            writer_pid: std::process::id() as i32,
+            cdhash,
+            listener_fd,
+            socket_path: socket_path.to_owned(),
+            next_id: self.next_id.load(Ordering::SeqCst),
+            build: self.build.clone(),
+            sessions,
+        }
+    }
+
+    /// P1.4: the caller has checked writer pid and cdhash; a descriptor that is not an inherited terminal fails the
+    /// resume, because serving a session on a wrong fd would mix terminals.
+    pub fn resume(blob: &handoff::Blob, build: &str) -> io::Result<Arc<Self>> {
+        let me = Self::new(build);
+        me.next_id.store(blob.next_id, Ordering::SeqCst);
+        if unsafe { libc::fcntl(blob.listener_fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::other(format!("listener fd {} was not inherited", blob.listener_fd)));
+        }
+        me.set_listener(blob.listener_fd, &blob.socket_path);
+        let mut table = BTreeMap::new();
+        for s in &blob.sessions {
+            if unsafe { libc::fcntl(s.master_fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 || unsafe { libc::isatty(s.master_fd) } != 1 {
+                return Err(io::Error::other(format!("session {}: fd {} is not an inherited terminal", s.id, s.master_fd)));
+            }
+            let ring = Ring::restore(s.ring_start, &s.ring).ok_or_else(|| io::Error::other("ring too large"))?;
+            let session = Arc::new(Session {
+                id: s.id,
+                pid: s.pid,
+                cwd: s.cwd.clone(),
+                uuid: s.uuid.clone(),
+                master: unsafe { OwnedFd::from_raw_fd(s.master_fd) },
+                state: Mutex::new(SessionState { ring, tracker: s.tracker.clone(), subs: Vec::new(), exited: s.exited, cols: s.cols, rows: s.rows }),
+            });
+            table.insert(s.id, session);
+        }
+        *me.sessions.lock().unwrap() = table.clone();
+        for s in table.values() {
+            let exited = s.state.lock().unwrap().exited.is_some();
+            me.start_threads(s, !exited)?;
+        }
+        Ok(me)
+    }
+}
+
+/// When a muyad link ends, parks another link left are dropped: that link was "the next link" (D14 bound).
+struct ParkSweep<'a> {
+    daemon: &'a Daemon,
+    conn: u64,
+    muyad: bool,
+}
+
+impl Drop for ParkSweep<'_> {
+    fn drop(&mut self) {
+        if self.muyad {
+            self.daemon.parks.lock().unwrap().retain(|_, p| p.conn == self.conn);
+        }
+    }
+}
+
+/// Dropping it (the exec failed) un-parks the pumps and opens the gate again.
+struct Prepared<'a> {
+    _gate: std::sync::RwLockWriteGuard<'a, ()>,
+    _parked: Parked<'a>,
+    shm: handoff::ShmBlob,
+    target: handoff::Target,
+    inherit: Vec<RawFd>,
+    sessions: usize,
+    schema: u16,
+}
+
+struct Parked<'a>(&'a Quiesce);
+
+impl Drop for Parked<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
 }
 
 fn error(code: ErrorCode, message: &str) -> Frame {
@@ -453,9 +915,28 @@ fn error(code: ErrorCode, message: &str) -> Frame {
     })
 }
 
-fn pump_output(s: &Session) {
+fn pump_output(s: &Session, q: &Quiesce) {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
+        q.checkpoint();
+        let mut fds = [
+            libc::pollfd { fd: s.master.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: q.wake_r.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if r < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        // A quiesce request wins over pending output: the bytes stay in the PTY for the next image.
+        if fds[1].revents != 0 || fds[0].revents == 0 {
+            if fds[1].revents != 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            continue;
+        }
         let n = unsafe { libc::read(s.master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
             continue;
@@ -490,7 +971,7 @@ unsafe extern "C" {
 /// leak into sessions — on macOS FD_CLOEXEC is set only after a descriptor is created (found by
 /// a muya-core test where a closed socket kept accepting). Signal dispositions are reset and the
 /// mask cleared (an ignored SIGPIPE would otherwise survive exec).
-fn spawn_session(argv: &[String], cwd: &str, env: &[(String, String)], slave: &OwnedFd) -> io::Result<i32> {
+fn spawn_session(helper: &std::path::Path, argv: &[String], cwd: &str, env: &[(String, String)], slave: &OwnedFd) -> io::Result<i32> {
     use std::ffi::CString;
     let cstr = |s: &str| CString::new(s).map_err(|_| io::Error::other("NUL in argument"));
     // The program is started through this same binary (`muya-ptyd --exec-with-ctty -- argv...`): on macOS the child
@@ -498,8 +979,7 @@ fn spawn_session(argv: &[String], cwd: &str, env: &[(String, String)], slave: &O
     // control, and no SIGWINCH after a resize, so full-screen programs such as Claude kept the width they started with).
     // The helper is the session leader: it claims the tty explicitly (TIOCSCTTY) and then execs the real program, so the
     // pid, argv and environment the program sees do not change.
-    let exe = std::env::current_exe()?;
-    let exe_c = cstr(&exe.to_string_lossy())?;
+    let exe_c = cstr(&helper.to_string_lossy())?;
     let mut argv_c: Vec<CString> = vec![exe_c.clone(), cstr("--exec-with-ctty")?];
     for a in argv {
         argv_c.push(cstr(a)?);
@@ -543,8 +1023,20 @@ fn spawn_session(argv: &[String], cwd: &str, env: &[(String, String)], slave: &O
     }
 }
 
-/// Blocks until `pid` exits: its exit code, or 128 + signal.
-fn wait_exit_status(pid: i32) -> i32 {
+/// D21: observe the exit with WNOWAIT and reap only under the shared gate, so a thread killed by the exec never takes
+/// the status with it (the new image reaps). -1 = unknown (ECHILD: already reaped elsewhere).
+fn wait_exit_status(pid: i32, gate: &RwLock<()>) -> i32 {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        if r == 0 {
+            break;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return -1;
+        }
+    }
+    let _gate = gate.read().unwrap();
     let mut status = 0;
     loop {
         let r = unsafe { libc::waitpid(pid, &mut status, 0) };

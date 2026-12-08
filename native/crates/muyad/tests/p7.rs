@@ -397,7 +397,7 @@ fn p7_spawned_terminals_get_their_own_history_and_a_status_capture_file() {
     let env = start("spawnenv");
     let mut app = App::connect(&env.dir.join("m.sock"));
     // A zsh gets a private history file (the term_history wrappers), listed by term_history.entries.
-    app.send(Control::Spawn { argv: vec!["/bin/zsh".into(), "-i".into()], cwd: env.home.to_string_lossy().into(), env: vec![], cols: 80, rows: 24 });
+    app.send(Control::Spawn { argv: vec!["/bin/zsh".into(), "-i".into()], cwd: env.home.to_string_lossy().into(), env: vec![], cols: 80, rows: 24, uuid: None });
     let zid = match app.read_control() {
         Control::Spawned { id, .. } => id,
         other => panic!("{other:?}"),
@@ -408,7 +408,7 @@ fn p7_spawned_terminals_get_their_own_history_and_a_status_capture_file() {
         app.rpc("term_history.entries", json!({})).ok().is_some_and(|l| l.to_string().contains("p7-history-marker"))
     });
     // Any shell gets MUYA_STATUS_FILE; statusline.session reads what the tap wrote there.
-    app.send(Control::Spawn { argv: vec!["/bin/sh".into(), "-c".into(), "echo $MUYA_STATUS_FILE > $HOME/sf; sleep 20".into()], cwd: "/tmp".into(), env: vec![], cols: 80, rows: 24 });
+    app.send(Control::Spawn { argv: vec!["/bin/sh".into(), "-c".into(), "echo $MUYA_STATUS_FILE > $HOME/sf; sleep 20".into()], cwd: "/tmp".into(), env: vec![], cols: 80, rows: 24, uuid: None });
     let sid = match app.read_control() {
         Control::Spawned { id, .. } => id,
         other => panic!("{other:?}"),

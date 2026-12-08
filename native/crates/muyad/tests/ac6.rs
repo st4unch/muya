@@ -72,7 +72,7 @@ fn muyactl_is_read_only() {
     let sock = d.dir.join("m.sock");
     let r = talk(&sock, Role::Muyactl, Control::List);
     assert!(matches!(&r[1], Frame::Control(Control::Sessions { .. })), "{r:?}");
-    let r = talk(&sock, Role::Muyactl, Control::Spawn { argv: vec!["/bin/sh".into()], cwd: "/tmp".into(), env: vec![], cols: 80, rows: 24 });
+    let r = talk(&sock, Role::Muyactl, Control::Spawn { argv: vec!["/bin/sh".into()], cwd: "/tmp".into(), env: vec![], cols: 80, rows: 24, uuid: None });
     assert!(matches!(&r[1], Frame::Control(Control::Error { message, .. }) if message.contains("read-only")), "{r:?}");
     // muyactl is its own crate, so testing muyad does not build it: without this the check below could not run at
     // all and the "muyactl is read-only" guarantee went unproved in any clean checkout.
@@ -92,7 +92,7 @@ fn a_session_child_is_refused_also_after_a_double_fork() {
     let sock = d.dir.join("m.sock");
     // The grandchild is reparented to launchd (double fork) but keeps the session id.
     let script = format!("( ( sleep 0.3; nc -U {} </dev/null ) & ); sleep 3", sock.display());
-    let r = talk(&sock, Role::App, Control::Spawn { argv: vec!["/bin/sh".into(), "-c".into(), script], cwd: "/tmp".into(), env: vec![], cols: 120, rows: 24 });
+    let r = talk(&sock, Role::App, Control::Spawn { argv: vec!["/bin/sh".into(), "-c".into(), script], cwd: "/tmp".into(), env: vec![], cols: 120, rows: 24, uuid: None });
     let Frame::Control(Control::Spawned { id, .. }) = r[1] else { panic!("{r:?}") };
     let mut s = connect_retry(&sock);
     s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();

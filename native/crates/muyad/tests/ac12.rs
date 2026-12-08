@@ -220,7 +220,7 @@ fn with_an_app_attached_the_daemon_stays_silent() {
     let rig = rig("app", true);
     let (mine, theirs) = UnixStream::pair().unwrap();
     let m = rig.muyad.clone();
-    std::thread::spawn(move || m.serve(theirs));
+    std::thread::spawn(move || m.serve(theirs, muyad::rpc_bridge::Caller::Operator));
     let mut app = mine;
     app.write_all(&Frame::Control(muya_proto::hello(Role::App, "ac12")).encode())
         .unwrap();

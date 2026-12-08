@@ -1994,9 +1994,16 @@ impl ScheduleState {
 // ── Migration: the `muya --scheduler` SMAppService agent → muyad (PRD AC22, D8) ───────
 
 /// The bundled agent's launchd label (src-tauri/launchd/com.staunch.muya.scheduler.plist).
+#[cfg(not(feature = "e2e"))]
 pub const SCHEDULER_AGENT_LABEL: &str = "com.staunch.muya.scheduler";
 /// The plist name `SMAppService.agent` registers it under.
+#[cfg(not(feature = "e2e"))]
 pub const SCHEDULER_AGENT_PLIST: &str = "com.staunch.muya.scheduler.plist";
+// D17: an e2e build must never query or boot out the real scheduler job.
+#[cfg(feature = "e2e")]
+pub const SCHEDULER_AGENT_LABEL: &str = "com.staunch.muya.e2e.scheduler";
+#[cfg(feature = "e2e")]
+pub const SCHEDULER_AGENT_PLIST: &str = "com.staunch.muya.e2e.scheduler.plist";
 
 /// What to do about the old background agent before muyad owns the timers.
 #[derive(Debug, Clone, PartialEq, Eq)]

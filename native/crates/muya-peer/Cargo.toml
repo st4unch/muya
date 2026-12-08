@@ -9,3 +9,8 @@ license.workspace = true
 core-foundation = "0.10"
 libc.workspace = true
 security-framework = "3.7"
+
+[features]
+# D17 (PRD update-keeps-sessions): the throwaway e2e namespace and the real-home guard. Only scripts/bundle.sh's e2e
+# flavour enables it; a release build carries neither.
+e2e = []

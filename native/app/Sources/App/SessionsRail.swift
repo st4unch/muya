@@ -28,7 +28,8 @@ final class RailSwitcher: NSView {
         chevron(left, -1, page == .menu); chevron(right, 1, page == .sessions)   // the arrow that goes somewhere is the bright one
         for (i, p) in [RailPage.sessions, .menu].enumerated() {
             Theme.dynamic(p == page ? .text : .textFaint).setFill()
-            NSBezierPath(ovalIn: NSRect(x: 32 - 8 + CGFloat(i) * 11 - 2.5 + 2.5, y: 13.5, width: 5, height: 5)).fill()
+            let x: CGFloat = 24 + CGFloat(i) * 11   // = 32 - 8 + i*11 - 2.5 + 2.5, folded: the long sum times out the type checker
+            NSBezierPath(ovalIn: NSRect(x: x, y: 13.5, width: 5, height: 5)).fill()
         }
     }
     override func mouseDown(with event: NSEvent) {
@@ -120,7 +121,7 @@ extension MainController {
     /// Rebuilds what the rail shows from the Agents list (same order, same split groups).
     func syncRail() {
         guard let f = frameView else { return }
-        let groups = splitModel.groups
+        let groups = splitModel.live(store.sessions)
         let items = agentsPanel.onScreenSessions.map { s -> RailSession in
             let (icon, color) = s.kindIconChoice
             let status = s.statusLine ?? (s.exited != nil || s.screen == nil ? (s.state.text == "Shell" ? "Idle" : s.state.text) : s.state.text)

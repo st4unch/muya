@@ -107,12 +107,21 @@ public enum ServiceTakeover {
         case takeover
         /// A takeover was tried (it failed, or the other copy's program came back): show the dialog with the one-click fix.
         case dialog
+        /// Not this copy's, but a muya-ptyd that holds live sessions: keep it running, no dialog. muyad replaces it in place
+        /// (handoff) or once it is idle; a takeover never restarts it (PRD update-keeps-sessions §2.1, D7).
+        case keep
     }
 
-    public static func decide(verdict: ServiceIdentity.Verdict, takeoverTried: Bool, autoEnabled: Bool = true) -> Decision {
+    /// `program`: which service the verdict is about; `liveSessions`: sessions whose program still runs;
+    /// `ptydReplaceRequired`: muyad's policy says this ptyd build must go (D23), which only the user may decide.
+    public static func decide(verdict: ServiceIdentity.Verdict, takeoverTried: Bool, autoEnabled: Bool = true, program: String = "muyad",
+                              liveSessions: Int = 0, ptydReplaceRequired: Bool = false) -> Decision {
+        if ptydReplaceRequired { return .dialog }
         switch verdict {
         case .unknown, .current: return .use
-        case .otherCopy, .differentBuild, .replaced: return takeoverTried || !autoEnabled ? .dialog : .takeover
+        case .otherCopy, .differentBuild, .replaced:
+            if program == ptydProgram && liveSessions > 0 { return .keep }
+            return takeoverTried || !autoEnabled ? .dialog : .takeover
         }
     }
 

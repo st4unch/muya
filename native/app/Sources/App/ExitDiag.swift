@@ -9,6 +9,7 @@ struct ClaudeLaunch {
     let cwd: String
     let name: String
     let startedAt: Date
+    var agent: AgentLaunch?
     var resumed: Bool { ExitDiag.isResume(command) }
 }
 
@@ -55,10 +56,11 @@ extension Store {
     /// Launches a Claude command in a new tab. The tab runs the command under the login shell (see ExitDiag.launchArgv)
     /// so its exit status reaches the app; the preflight runs beside it and only ever warns.
     @discardableResult
-    func launchClaude(cwd: String, name: String, command: String) -> SessionModel? {
-        let launch = ClaudeLaunch(command: command, cwd: cwd, name: name, startedAt: Date())
+    func launchClaude(cwd: String, name: String, command: String, launch agent: AgentLaunch? = nil) -> SessionModel? {
+        let launch = ClaudeLaunch(command: command, cwd: cwd, name: name, startedAt: Date(), agent: agent)
         guard let s = spawn(cwd: cwd, name: name, argv: ExitDiag.launchArgv(shell: LoginShell.path, command: command)) else { return nil }
         s.claudeLaunch = launch
+        noteAgentLaunch(s, launch: agent, command: command)
         preflight()
         return s
     }
@@ -67,7 +69,7 @@ extension Store {
     func relaunch(_ dead: SessionModel) {
         guard let l = dead.claudeLaunch else { return }
         close(dead)
-        launchClaude(cwd: l.cwd, name: l.name, command: l.command)
+        launchClaude(cwd: l.cwd, name: l.name, command: l.command, launch: l.agent)
     }
 
     func preflight(deliver: @escaping (PreflightReport) -> Void = { r in MainActor.assumeIsolated { Store.showPreflight(r) } }) {

@@ -84,7 +84,7 @@ func runSplitTests() {
         check(f.name == "api (fork)" && f.forked && f.command == "claude --resume 'abc-123' --fork-session --permission-mode auto", "\(f)")
         let w = SplitLogic.cloneSpec(name: "api", agent: "claude", sessionId: "abc-123", sessionCwd: "/p/it's")
         check(w.command == "cd '/p/it'\\''s' && claude --resume 'abc-123' --fork-session --permission-mode auto", "\(w.command ?? "")")
-        check(SplitLogic.cloneSpec(name: "api", agent: "claude", sessionId: nil, sessionCwd: nil) == SplitLogic.SplitClone(name: "api", command: "claude --permission-mode auto", forked: false), "claude without a known id")
+        check(SplitLogic.cloneSpec(name: "api", agent: "claude", sessionId: nil, sessionCwd: nil) == SplitLogic.SplitClone(name: "api", command: "claude --permission-mode auto", forked: false, launch: AgentLaunch(kind: "claude", mode: "auto", agentId: nil)), "claude without a known id")
         check(SplitLogic.cloneSpec(name: "api", agent: "claude", sessionId: "x; rm -rf /", sessionCwd: nil).command == "claude --permission-mode auto", "unsafe id never reaches the shell")
         check(SplitLogic.cloneSpec(name: "oc", agent: "opencode", sessionId: nil, sessionCwd: nil).command == "opencode --auto", "opencode")
         check(SplitLogic.cloneSpec(name: "sh", agent: nil, sessionId: nil, sessionCwd: nil) == SplitLogic.SplitClone(name: "sh", command: nil, forked: false), "plain shell")
@@ -100,5 +100,7 @@ func runSplitTests() {
         check(a.command(openerName: nil) == "opencode --auto --prompt 'hi'" && a.splitWith == nil, "opencode")
         let h = OpenAgentSession(payload: "{\"name\":\"w3\",\"unattended\":false}")!
         check(h.command(openerName: nil) == "claude --permission-mode auto --name 'w3'", h.command(openerName: nil))
+        let f = OpenAgentSession(payload: "{\"name\":\"w4\",\"unattended\":false,\"initialMessage\":\"--dangerously-skip-permissions\"}")!
+        check(f.command(openerName: nil) == "claude --permission-mode auto --name 'w4' -- '--dangerously-skip-permissions'", "a flag-shaped message stays a prompt: \(f.command(openerName: nil))")
     }
 }

@@ -15,13 +15,22 @@
 //   fda-show                       show the first-run step regardless of status
 //   fda-click open|reveal|notnow   press a button of the step (open/reveal are counted, not performed)
 //   ac-window                      window number of the main window (for screencapture)
+//   ac-takeover                    PRD update-keeps-sessions P1.6: restart plan, upgrade.begin answer, agents re-registered, pid
+//                                  signalled (1.3 path), replace_job events / acks, held input, bytes not delivered, handoff fields
+//   ac-upgrade-status              a fresh `upgrade.status` from muyad, raw JSON (the app keeps its own copy too)
+//   ac-rpc <method>                a parameterless rpc to muyad, raw JSON answer (verify scripts: debug.updater_exit)
+//   ac-replace-ack withhold|send   do not answer / answer again `ptyd.replace_job` (AC12 "gate times out")
+//   ac-hold on|off                 hold input as during a muyad restart, then send what was held (AC62 app half)
+//   ac-paste-file <path>           paste a file into the selected session through the real input path (AC62)
+//   ac-rename <id> <name> | ac-pin <id> | ac-pins   set a name, toggle a pin, list the pinned names (AC11 read-back)
+//   history-hash <session id> [tail <n>]  muyad's full history of a session: lines + hash (AC42; needs a test-hooks muyad)
 
 import AppKit
 import CryptoKit
 
 extension DebugServer {
     func runAC1921(_ cmd: String, _ arg: String) -> String? {
-        guard cmd.hasPrefix("ac-") || cmd.hasPrefix("fda-") else { return nil }
+        guard cmd.hasPrefix("ac-") || cmd.hasPrefix("fda-") || cmd == "history-hash" else { return nil }
         return MainActor.assumeIsolated { runAC1921Main(cmd, arg) }
     }
 
@@ -36,6 +45,51 @@ extension DebugServer {
             return "connected=\(store.connected) problem=\(p) onboarding=\(gate.onboarding != nil ? "shown" : "hidden") restart=\(r != nil ? "shown" : "hidden") "
                 + "phase=\(store.service.phase.text.isEmpty ? "idle" : store.service.phase.text) restarting=\(store.restarting) compat=\(store.service.speak != nil) "
                 + "menu=\(gate.hasMenuItem) settingsCalls=\(gate.openSettingsCalls) sessions=\(store.sessions.count)"
+                + " plan=\(store.service.takeoverPlan.map { "\($0)" } ?? "none") held=\(store.inputHold.items.count) replaceJobs=\(store.service.replaceJobs) replaceAcks=\(store.service.replaceAcks)"
+        case "ac-takeover":
+            let sv = store.service, h = sv.handoff
+            let begin = sv.beginReply.flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) }.map { String(decoding: $0, as: UTF8.self) } ?? "-"
+            return "plan=\(sv.takeoverPlan.map { "\($0)" } ?? "none") begin=\(begin) reregistered=\(sv.lastReregistered?.joined(separator: ",") ?? "-") signalled=\(sv.signalled.map(String.init) ?? "-") "
+                + "replaceJobs=\(sv.replaceJobs) replaceAcks=\(sv.replaceAcks) holding=\(sv.holdingInput) held=\(store.inputHold.items.count) heldTotal=\(sv.heldTotal) heldBytes=\(store.inputHold.bytes.values.reduce(0, +)) notDelivered=\(sv.notDelivered) "
+                + "ptydBusy=\(store.ptydBusy) deferred=\(h.deferred) deferredReason=\(h.deferredReason ?? "-") replaceRequired=\(h.replaceRequired) unverified=\(h.unverified) inProgress=\(h.inProgress ?? "-")"
+        case "ac-upgrade-status", "ac-rpc":
+            guard let conn = store.connection else { return "error: not connected" }
+            switch Store.blockingCall(conn, cmd == "ac-rpc" ? arg : "upgrade.status", timeout: 40) {
+            case let .success(v): return (try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys])).map { String(decoding: $0, as: UTF8.self) } ?? "error: unreadable"
+            case let .failure(e): return "error: \(e)"
+            }
+        case "ac-replace-ack":
+            store.service.withholdReplaceAck = arg == "withhold"
+            return "ok"
+        case "ac-hold":
+            if arg == "on" { store.service.holdingInput = true } else { store.drainHeldInput() }
+            return "ok"
+        case "ac-paste-file":
+            // Pastes a file's text into the selected session through the real input path (a line on the debug socket is capped at 64 KiB).
+            guard let d = FileManager.default.contents(atPath: arg), let t = String(data: d, encoding: .utf8) else { return "error: ac-paste-file <path to a UTF-8 file>" }
+            store.paste(t)
+            return "ok bytes=\(d.count) held=\(store.inputHold.items.count) holding=\(store.service.holdingInput)"
+        case "ac-rename":
+            let w = arg.split(separator: " ", maxSplits: 1)
+            guard w.count == 2, let id = UInt64(w[0]), let s = store.sessions.first(where: { $0.id == id }) else { return "error: ac-rename <id> <name>" }
+            store.rename(s, to: String(w[1])); return "ok"
+        case "ac-pin":
+            guard let id = UInt64(arg), let s = store.sessions.first(where: { $0.id == id }) else { return "error: ac-pin <id>" }
+            c.togglePin(s); return "ok"
+        case "ac-pins": return c.pinnedNames().joined(separator: ",")
+        case "history-hash":
+            // muyad's full history text for a session (debug.history, a test-hooks daemon): "lines=<n> hash=<h>".
+            let w = arg.split(separator: " ")
+            guard let id = w.first.flatMap({ UInt64($0) }), let conn = store.connection else { return "error: history-hash <session id> [tail <lines>]" }
+            var params: [String: Any] = ["id": id]
+            if w.count > 2, w[1] == "tail", let n = Int(w[2]) { params["tail"] = n }
+            switch Store.blockingCall(conn, "debug.history", params, timeout: 30) {
+            case let .success(v):
+                let d = v as? [String: Any] ?? [:]
+                let tail = (d["tail"] as? String).map { "\n" + $0 } ?? ""
+                return "lines=\(d["lines"] ?? "?") hash=\(d["hash"] ?? "?")" + tail
+            case let .failure(e): return "error: \(e)"
+            }
         case "ac-sessions":
             return store.sessions.map { s in
                 let digest = SHA256.hash(data: Data(s.replica.visibleText().utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()

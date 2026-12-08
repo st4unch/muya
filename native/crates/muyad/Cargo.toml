@@ -18,12 +18,18 @@ muya-peer = { path = "../muya-peer" }
 muya-proto = { path = "../muya-proto" }
 muya-switchover = { path = "../muya-switchover" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync"] }
+# Session UUIDs (PRD update-keeps-sessions §2.1: the in-tree rand 0.9, no uuid crate).
+rand = "0.9"
 zeroize = "1"
 
 [features]
 # Test-only (native/scripts/e2e-self-update.sh): local manifest URL, test minisign key and download prefix
-# overrides via MUYA_SWITCHOVER_E2E_*. NEVER enabled in release builds.
-e2e = ["muya-switchover/e2e"]
+# overrides via MUYA_SWITCHOVER_E2E_*; plus the D17 namespace, explicit sockets and real-home guard. NEVER in a release.
+e2e = ["muya-switchover/e2e", "muya-peer/e2e", "muya-core/e2e"]
+# Compile-time handoff / park fault switches (PRD update-keeps-sessions D11). Only the self dev-dependency enables it,
+# so test builds have it and a release build carries none (AC58).
+test-hooks = ["muya-core/test-hooks"]
 
 [dev-dependencies]
 tempfile = "3"
+muyad = { path = ".", features = ["test-hooks"] }

@@ -34,6 +34,26 @@ func runServiceIdentityTests() {
         check(body.contains("~/.Trash/Muya Native.app") && body.contains("another copy") && body.contains("ends the 2 running sessions") && body.contains("“Later” keeps everything"), body)
         check(ServiceCopy.staleBody(s, kept: 0, home: "/Users/u").contains("nothing is lost"), "no sessions")
     }
+    test("stale-service dialog: the text says what the button does, per path (keeps on 1.4 and 1.3 muyad, ends when it must replace)") {
+        var s = StaleService(verdict: .otherCopy(running: "/Users/u/.Trash/Muya Native.app/Contents/MacOS/muyad"), program: "muyad", sessions: [])
+        let live = LiveSession(id: 1, pid: 10, cwd: "/Users/u")
+        s.sessions = [live, LiveSession(id: 2, pid: 11, cwd: "/Users/u")]
+        s.daemonMinor = 4
+        let keep = ServiceCopy.staleBody(s, kept: 2, home: "/Users/u")
+        check(keep.contains("Restarting keeps your 2 running sessions.") && !keep.contains("ends the") && keep.contains("“Later” keeps everything"), keep)
+        s.sessions = [live]
+        check(ServiceCopy.staleBody(s, kept: 1, home: "/Users/u").contains("Restarting keeps your 1 running session."), "singular")
+        s.sessions = [live, live]; s.daemonMinor = 3
+        check(ServiceCopy.staleBody(s, kept: 2, home: "/Users/u").contains("Restarting keeps your 2 running sessions."), "1.3 muyad: no Upgrade is sent, the sessions stay in ptyd")
+        s.daemonMinor = nil
+        check(ServiceCopy.staleBody(s, kept: 2, home: "/Users/u").contains("ends the 2 running sessions"), "unknown minor: the conservative text")
+        s.daemonMinor = 4; s.replaceRequired = true
+        check(ServiceCopy.staleBody(s, kept: 2, home: "/Users/u").contains("ends the 2 running sessions") && ServiceCopy.ptydReplaceBody(kept: 2).contains("ends the 2 running sessions"), "replace-required: the sessions end")
+        s.replaceRequired = false; s.skewActive = true
+        check(ServiceCopy.staleBody(s, kept: 2, home: "/Users/u").contains("ends the 2 running sessions"), "a version-skew restart takes the legacy path: it ends the sessions")
+        s.skewActive = false; s.program = "muya-ptyd"
+        check(ServiceCopy.staleBody(s, kept: 2, home: "/Users/u").contains("ends the 2 running sessions"), "a ptyd restart is never the keep path")
+    }
 }
 
 func runServiceTakeoverTests() {
@@ -157,5 +177,98 @@ func runBundleCopiesTests() {
         let r = BundleReport(copies: [BundleCopy(path: "/Applications/Muya.app", version: "5.0.2", isSelf: true, resolved: false), BundleCopy(path: "/Users/u/proj/Muya.app", version: "4.1.24", isSelf: false, resolved: true)], spawnFailed: true, failure: "still failing")
         let b = BundleCopies.dialogBody(r, home: "/Users/u")
         check(b.contains("/Applications/Muya.app (5.0.2) — this copy") && b.contains("~/proj/Muya.app (4.1.24) — macOS uses it for the service") && b.contains("could not (still failing)") && b.contains("Use this copy's service"), b)
+    }
+}
+
+func runTakeoverPolicyTests() {
+    let other = ServiceIdentity.Verdict.otherCopy(running: "/Users/u/.Trash/Muya.app/Contents/MacOS/muya-ptyd")
+    test("AC13: a ptyd of another copy with live sessions is kept; muyad of another copy is taken over; an idle ptyd is taken over") {
+        check(ServiceTakeover.decide(verdict: other, takeoverTried: false, program: "muya-ptyd", liveSessions: 2) == .keep, "ptyd + otherCopy + sessions -> keep")
+        check(ServiceTakeover.decide(verdict: other, takeoverTried: true, program: "muya-ptyd", liveSessions: 1) == .keep, "...also after a muyad takeover: never the dialog")
+        check(ServiceTakeover.decide(verdict: other, takeoverTried: false, autoEnabled: false, program: "muya-ptyd", liveSessions: 1) == .keep, "...also with the automatic takeover off")
+        check(ServiceTakeover.decide(verdict: .otherCopy(running: "/x/muyad"), takeoverTried: false, program: "muyad", liveSessions: 3) == .takeover, "muyad + otherCopy -> takeover, sessions or not")
+        check(ServiceTakeover.decide(verdict: other, takeoverTried: false, program: "muya-ptyd", liveSessions: 0) == .takeover, "ptyd + zero sessions -> takeover")
+        check(ServiceTakeover.decide(verdict: .replaced(path: "/A/muya-ptyd"), takeoverTried: false, program: "muya-ptyd", liveSessions: 1) == .keep, "replaced in place, sessions: keep")
+    }
+    test("D28: the input hold ends only for a different instance, linked to ptyd, listing every held session") {
+        func st(_ inst: String?, linked: Bool?, ids: [Int]) -> [String: Any] {
+            var d: [String: Any] = ["sessions": ids.map { ["id": $0] }]
+            if let inst { d["instance"] = inst }
+            if let linked { d["ptyd_linked"] = linked }
+            return d
+        }
+        check(InputRelease.decide(oldInstance: "a", status: st("b", linked: true, ids: [1, 2]), held: [1, 2]), "new instance, linked, all listed")
+        check(!InputRelease.decide(oldInstance: "a", status: st("a", linked: true, ids: [1, 2]), held: [1]), "the old muyad still answering")
+        check(!InputRelease.decide(oldInstance: "a", status: st("b", linked: false, ids: [1]), held: [1]), "not linked to ptyd")
+        check(!InputRelease.decide(oldInstance: "a", status: st("b", linked: nil, ids: [1]), held: [1]), "link unknown")
+        check(!InputRelease.decide(oldInstance: "a", status: st("b", linked: true, ids: [1]), held: [1, 3]), "a held session is not listed yet")
+        check(!InputRelease.decide(oldInstance: "a", status: st(nil, linked: true, ids: [1]), held: [1]), "no identity counts as the old one")
+        check(!InputRelease.decide(oldInstance: nil, status: nil, held: []), "no answer")
+        check(InputRelease.decide(oldInstance: nil, status: st("b", linked: true, ids: []), held: []), "a 1.3 predecessor: any reported instance is new")
+    }
+    test("AC53: ptyd_replace_required asks through the dialog, never takes over") {
+        for v in [ServiceIdentity.Verdict.current, .unknown, other, .replaced(path: "/A/muya-ptyd")] {
+            for n in [0, 2] {
+                let d = ServiceTakeover.decide(verdict: v, takeoverTried: false, program: "muya-ptyd", liveSessions: n, ptydReplaceRequired: true)
+                check(d == .dialog, "\(v) sessions=\(n): \(d)")
+            }
+        }
+        check(ServiceTakeover.plan(program: "muya-ptyd", daemonMinor: 4, liveSessions: 2, forcePtyd: true) == .fullRestart, "its button is the explicit restart")
+        check(ServiceCopy.ptydReplaceBody(kept: 2).contains("ends the 2 running sessions") && ServiceCopy.ptydReplaceBody(kept: 2).contains("“Later” keeps everything"), "the dialog says what Restart ends and that Later keeps them")
+    }
+    test("takeover plan: muyad alone, by protocol minor; a busy ptyd is never part of it") {
+        check(ServiceTakeover.plan(program: "muyad", daemonMinor: 4, liveSessions: 3) == .liveMuyad, "1.4: upgrade.begin + muyad only")
+        check(ServiceTakeover.plan(program: "muyad", daemonMinor: 3, liveSessions: 3) == .muyadOnlyNoUpgrade, "1.3: no Upgrade, muyad only")
+        check(ServiceTakeover.plan(program: "muyad", daemonMinor: 0, liveSessions: 0) == .muyadOnlyNoUpgrade, "older: the same")
+        check(ServiceTakeover.plan(program: "muya-ptyd", daemonMinor: 4, liveSessions: 0) == .requestPtydReplace, "idle ptyd, 1.4: muyad replaces it")
+        check(ServiceTakeover.plan(program: "muya-ptyd", daemonMinor: 3, liveSessions: 0) == .fullRestart, "idle ptyd, 1.3: the old restart ends nothing")
+        check(ServiceTakeover.plan(program: "muya-ptyd", daemonMinor: 4, liveSessions: 1) == .nothing, "busy ptyd: nothing")
+    }
+    test("re-registration never touches a ptyd that may hold sessions (bootout included)") {
+        let m = ServiceTakeover.muyadPlist, p = ServiceTakeover.ptydPlist
+        check(ServiceTakeover.agentsToReregister(requested: [m], ptydBusy: true) == [m], "muyad only")
+        check(ServiceTakeover.agentsToReregister(requested: nil, ptydBusy: true) == [m], "'all' drops the busy ptyd")
+        check(ServiceTakeover.agentsToReregister(requested: [p], ptydBusy: true).isEmpty, "a busy ptyd is never re-registered")
+        check(ServiceTakeover.agentsToReregister(requested: [p], ptydBusy: false) == [p] && ServiceTakeover.agentsToReregister(requested: nil, ptydBusy: false) == [m, p], "idle / dead ptyd: allowed")
+        check(ServiceTakeover.agentsToReregister(requested: ["x.plist"], ptydBusy: false).isEmpty, "unknown plists are ignored")
+        check(ServiceTakeover.bootoutLabels(foreign: ["com.staunch.muya.muyad", "com.staunch.muya.ptyd"], ptydBusy: true) == ["com.staunch.muya.muyad"], "no bootout of a busy ptyd label")
+        check(ServiceTakeover.bootoutLabels(foreign: ["com.staunch.muya.ptyd"], ptydBusy: false) == ["com.staunch.muya.ptyd"], "an idle foreign ptyd may go")
+        check(ServiceTakeover.ptydMayHoldSessions(ptydAlive: true, muyadConnected: false, liveSessions: 0), "muyad down: a live ptyd counts as busy")
+        check(ServiceTakeover.ptydMayHoldSessions(ptydAlive: true, muyadConnected: true, liveSessions: 1) && !ServiceTakeover.ptydMayHoldSessions(ptydAlive: true, muyadConnected: true, liveSessions: 0), "connected: the live count decides")
+        check(!ServiceTakeover.ptydMayHoldSessions(ptydAlive: false, muyadConnected: false, liveSessions: 4), "a dead ptyd holds nothing")
+    }
+    test("1.3 path: only the same socket peer is signalled") {
+        let t = Date(timeIntervalSince1970: 5)
+        check(ServiceTakeover.shouldSignal(peer: 400, startedBefore: t, startedNow: t), "same process")
+        check(!ServiceTakeover.shouldSignal(peer: 400, startedBefore: t, startedNow: t + 1), "pid reused by another process")
+        check(!ServiceTakeover.shouldSignal(peer: 400, startedBefore: t, startedNow: nil), "gone")
+        check(!ServiceTakeover.shouldSignal(peer: nil, startedBefore: t, startedNow: t) && !ServiceTakeover.shouldSignal(peer: 1, startedBefore: t, startedNow: t), "no peer / launchd")
+    }
+    test("upgrade.status: the 1.4 handoff fields, and their absence from an older muyad") {
+        let s = HandoffStatus.parse(["ptyd_linked": false, "ptyd_deferred": true, "ptyd_deferred_reason": "legacy", "ptyd_replace_required": false, "handoff_in_progress": "handoff", "last_handoff_refused": NSNull()])
+        check(s == HandoffStatus(linked: false, deferred: true, deferredReason: "legacy", inProgress: "handoff"), "\(String(describing: s))")
+        check(s?.linkBusy == true, "a handoff in progress is not 'not approved'")
+        check(HandoffStatus.parse(["ptyd_linked": true]) == HandoffStatus(linked: true), "older muyad: defaults")
+        check(HandoffStatus.parse("x") == nil, "garbage")
+        for r in ["legacy", "handoff_failed", "writer_denied", "handoff_retrying", "replace_timed_out", "something_new"] {
+            let t = ServiceCopy.deferredNote(reason: r)
+            check(!t.isEmpty && !t.contains("_"), "\(r): \(t)")
+        }
+        check(ServiceCopy.deferredNote(reason: "legacy").contains("keep running"), "legacy says the sessions keep running")
+    }
+    test("AC62 app half: input held across a muyad restart keeps its order, is bounded per session, refuses whole frames") {
+        var h = InputHold()
+        check(h.hold(1, .raw(Data("ab".utf8))) && h.hold(2, .paste("x")) && h.hold(1, .key(key: "enter", mods: 0, text: nil)), "held")
+        let big = String(repeating: "y", count: InputHold.maxPerSession)
+        check(!h.hold(1, .paste(big)), "over the bound: refused")
+        check(h.hold(2, .paste(String(big.dropFirst(1)))), "another session has its own bound")
+        check(!h.hold(2, .raw(Data("z".utf8))), "...which is now full")
+        let out = h.drain()
+        check(out.map(\.session) == [1, 2, 1, 2], "order kept: \(out.map(\.session))")
+        check(out.first?.item == .raw(Data("ab".utf8)) && out[2].item == .key(key: "enter", mods: 0, text: nil), "items kept")
+        check(h.isEmpty && h.bytes.isEmpty && h.hold(1, .paste(big)), "drained: bound reset")
+    }
+    test("the app announces protocol 1.4") {
+        check(protoMinor == minorHandoff && minorHandoff == 4 && protoMinor >= minorUpgrade, "minor \(protoMinor)")
     }
 }

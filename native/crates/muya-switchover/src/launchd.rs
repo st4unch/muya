@@ -7,19 +7,27 @@
 use std::process::Command;
 
 /// The two background services of the Native app (their labels carry no `.native`: the new bundle reuses them).
+#[cfg(not(feature = "e2e"))]
 pub const SERVICE_LABELS: [&str; 2] = ["com.staunch.muya.muyad", "com.staunch.muya.ptyd"];
 /// Classic's scheduler agent (`muya --scheduler`). Muya 5 does not ship it; a job left over from classic is booted out.
+#[cfg(not(feature = "e2e"))]
 pub const CLASSIC_SCHEDULER_LABEL: &str = "com.staunch.muya.scheduler";
+// D17: with no env override an e2e build falls back to its own jobs, never to the production ones.
+#[cfg(feature = "e2e")]
+pub const SERVICE_LABELS: [&str; 2] = ["com.staunch.muya.e2e.muyad", "com.staunch.muya.e2e.ptyd"];
+#[cfg(feature = "e2e")]
+pub const CLASSIC_SCHEDULER_LABEL: &str = "com.staunch.muya.e2e.scheduler";
 
 /// Labels in this build: the production list, or (feature `e2e`) `MUYA_SWITCHOVER_E2E_LABELS` (comma separated),
 /// so a test never touches the real jobs.
 pub fn service_labels() -> Vec<String> {
     #[cfg(feature = "e2e")]
     if let Ok(v) = std::env::var("MUYA_SWITCHOVER_E2E_LABELS") {
+        // A handover boots out every label: one outside the e2e namespace could name a production job.
         let l: Vec<String> = v
             .split(',')
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| crate::in_e2e_namespace(s))
             .map(String::from)
             .collect();
         if !l.is_empty() {

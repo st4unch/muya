@@ -1,8 +1,10 @@
 // e2e helper: `muyad_call <socket> <method> [params-json]` — one muya-proto v1 rpc call to muyad.
-// muyad only talks to apps signed by our team (peer gate), so the e2e script signs this binary with the
-// Native identifier. Test tool, not shipped.
+// muyad only talks to apps signed by our team (peer gate), so the e2e script signs this binary with the e2e app's
+// identifier (and once as e2e muyactl, for the caller-class check). Test tool, not shipped.
 // MUYAD_CALL_EVENTS_SECS=N: after the reply keep listening N seconds and print each pushed event
 // ("EVENT <name> <payload>"), then "CLOSED" if the daemon hung up (it exited) or "TIMEOUT".
+// MUYAD_CALL_ROLE=<role> sets the hello role (default app). Method "spawn" sends a Spawn frame instead of an rpc
+// (params: {"argv":[..],"cwd":".."}) and prints {"id":..,"pid":..}.
 import Foundation
 signal(SIGPIPE, SIG_IGN) // a refusal closes the socket right after its error frame: read it instead of dying on the next write
 
@@ -22,8 +24,14 @@ withUnsafeMutablePointer(to: &addr.sun_path) { $0.withMemoryRebound(to: CChar.se
 let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
 guard rc == 0 else { print("cannot connect: \(String(cString: strerror(errno)))"); exit(2) }
 func send(_ d: Data) { _ = d.withUnsafeBytes { write(fd, $0.baseAddress, d.count) } }
-send(frame(["type": "hello", "major": 1, "minor": 3, "role": "app", "build": "e2e"]))
-send(frame(["type": "rpc", "req": 1, "method": method, "params": params]))
+let role = ProcessInfo.processInfo.environment["MUYAD_CALL_ROLE"] ?? "app"
+send(frame(["type": "hello", "major": 1, "minor": 3, "role": role, "build": "e2e"]))
+if method == "spawn" {
+    let p = (try? JSONSerialization.jsonObject(with: Data(params.utf8))) as? [String: Any] ?? [:]
+    send(frame(["type": "spawn", "argv": p["argv"] ?? ["/bin/zsh"], "cwd": p["cwd"] ?? "/", "env": [String](), "cols": 80, "rows": 24]))
+} else {
+    send(frame(["type": "rpc", "req": 1, "method": method, "params": params]))
+}
 var tv = timeval(tv_sec: 120, tv_usec: 0); setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 var buf = Data()
 var chunk = [UInt8](repeating: 0, count: 65536)
@@ -37,8 +45,13 @@ while true {
         let body = buf.subdata(in: 4..<(4 + len)); buf = buf.subdata(in: (4 + len)..<buf.count)
         guard body.first == 1, let o = try? JSONSerialization.jsonObject(with: body.dropFirst()) as? [String: Any] else { continue }
         if o["type"] as? String == "error" { print("refused: \(o["message"] ?? "")"); exit(4) }
+        if o["type"] as? String == "spawned" { print("{\"id\":\(o["id"] ?? 0),\"pid\":\(o["pid"] ?? 0)}"); exit(0) }
         if o["type"] as? String == "rpc_reply", (o["req"] as? Int) == 1 {
-            print("{\"ok\":\(o["ok"] ?? false),\"result\":\(o["result"] ?? "null")}")
+            // `result` is JSON text when ok, a message otherwise; printed as one JSON line either way.
+            let text = o["result"] as? String ?? ""
+            let parsed = (try? JSONSerialization.jsonObject(with: Data(text.utf8), options: [.fragmentsAllowed])) ?? text
+            let out = ["ok": (o["ok"] as? Bool) == true, "result": parsed] as [String: Any]
+            print(String(decoding: (try? JSONSerialization.data(withJSONObject: out, options: [.fragmentsAllowed, .sortedKeys])) ?? Data("{}".utf8), as: UTF8.self))
             fflush(stdout)
             let ok = (o["ok"] as? Bool) == true
             let secs = Int(ProcessInfo.processInfo.environment["MUYAD_CALL_EVENTS_SECS"] ?? "") ?? 0

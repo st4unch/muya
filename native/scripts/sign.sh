@@ -19,17 +19,20 @@ if [ "$ID" = "-" ]; then sign+=(-s -); log "AD-HOC signing (no Team ID: the peer
 else sign+=(--timestamp -s "$ID"); fi
 
 M=$APP/Contents/MacOS
-"${sign[@]}" --identifier com.staunch.muya.ptyd    --entitlements "$HERE/bundle/daemon.entitlements" "$M/muya-ptyd"
-"${sign[@]}" --identifier com.staunch.muya.muyad   --entitlements "$HERE/bundle/daemon.entitlements" "$M/muyad"
-"${sign[@]}" --identifier com.staunch.muya.muyactl --entitlements "$HERE/bundle/daemon.entitlements" "$M/muyactl"
-"${sign[@]}" --identifier com.staunch.muya.mcp     --entitlements "$HERE/bundle/daemon.entitlements" "$M/muya-ssh-mcp"
+APP_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist")   # com.staunch.muya for Muya 5: the same designated requirement as classic
+# D17: an e2e bundle (bundle.sh MUYA_E2E_ID) is signed with the e2e identifiers its peer gate expects, never the real ones.
+NS=com.staunch.muya
+case "$APP_ID" in com.staunch.muya.e2e|com.staunch.muya.e2e.*) NS=com.staunch.muya.e2e ;; esac
+"${sign[@]}" --identifier $NS.ptyd    --entitlements "$HERE/bundle/daemon.entitlements" "$M/muya-ptyd"
+"${sign[@]}" --identifier $NS.muyad   --entitlements "$HERE/bundle/daemon.entitlements" "$M/muyad"
+"${sign[@]}" --identifier $NS.muyactl --entitlements "$HERE/bundle/daemon.entitlements" "$M/muyactl"
+"${sign[@]}" --identifier $NS.mcp     --entitlements "$HERE/bundle/daemon.entitlements" "$M/muya-ssh-mcp"
 # Sparkle (Faz 5): sign Sparkle.framework's XPC services / Autoupdate / Updater.app here, deepest first.
 for nested in $(find "$APP/Contents/Frameworks" -name '*.xpc' -o -name 'Autoupdate' -o -name 'Updater.app' 2>/dev/null); do
   "${sign[@]}" "$nested"
 done
 # The notifier helper (Contents/Helpers): its own bundle id, no entitlements; the app signature seals it.
-[ -d "$APP/Contents/Helpers/MuyaNotifier.app" ] && "${sign[@]}" --identifier com.staunch.muya.notifier "$APP/Contents/Helpers/MuyaNotifier.app"
-APP_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist")   # com.staunch.muya for Muya 5: the same designated requirement as classic
+[ -d "$APP/Contents/Helpers/MuyaNotifier.app" ] && "${sign[@]}" --identifier $NS.notifier "$APP/Contents/Helpers/MuyaNotifier.app"
 "${sign[@]}" --identifier "$APP_ID" --entitlements "$HERE/bundle/app.entitlements" "$M/MuyaNative"   # the real app: the bundle identifier, so the designated requirement is the same
 "${sign[@]}" --identifier "$APP_ID" --entitlements "$HERE/bundle/app.entitlements" "$APP"
 

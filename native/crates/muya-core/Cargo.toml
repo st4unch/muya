@@ -42,3 +42,9 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 wiremock = "0.6"
 serde_json = "1.0.150"
 tempfile = "3"
+
+[features]
+# Test seams (scrollback write faults, injectable key rotation); muyad's test-hooks forwards it. Never in a release build.
+test-hooks = []
+# D17 e2e variant: the Keychain services and scheduler label of the throwaway namespace (muyad's e2e forwards it).
+e2e = []

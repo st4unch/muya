@@ -109,8 +109,13 @@ final class ResumeService: @unchecked Sendable {
 /// register anything with the real user's login items.
 enum LoginItem {
     static func isRealHome(_ home: String) -> Bool {
+        #if MUYA_E2E
+        // D17: the e2e app only ever runs on its redirected root (main refuses the real one) and manages its own jobs there.
+        return !MuyaNamespace.refusesHome(home, passwdHome: MuyaNamespace.passwdHome())
+        #else
         guard let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir else { return false }
         return String(cString: dir) == home
+        #endif
     }
 
     /// Applies the stored preference; returns a message when it could not be applied.

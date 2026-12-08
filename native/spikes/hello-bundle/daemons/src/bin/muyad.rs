@@ -10,6 +10,12 @@ use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
+/// Distinguishes the "old" and "new" spike bundles (AC46); the relaunch check reads it.
+const MARKER: &str = match option_env!("SPIKE_BUILD_MARKER") {
+    Some(m) => m,
+    None => "dev",
+};
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(code) = probe_main(&args) {
@@ -26,7 +32,7 @@ fn main() {
     log(
         "muyad",
         &format!(
-            "listening after {} us, team={:?}",
+            "marker={MARKER} listening after {} us, team={:?}",
             started.elapsed().as_micros(),
             own_team()
         ),
@@ -81,7 +87,7 @@ fn handle(mut stream: UnixStream) {
                 let t = Instant::now();
                 let ptyd = request("ptyd", "hello").unwrap_or_else(|e| format!(r#""error: {e}""#));
                 format!(
-                    r#"{{"who":"muyad","version":"{VERSION}","pid":{},"peer_pid":{},"peer_check_us":{},"peak_rss_kb":{},"ptyd_roundtrip_us":{},"ptyd":{ptyd}}}"#,
+                    r#"{{"who":"muyad","version":"{VERSION}","marker":"{MARKER}","pid":{},"peer_pid":{},"peer_check_us":{},"peak_rss_kb":{},"ptyd_roundtrip_us":{},"ptyd":{ptyd}}}"#,
                     std::process::id(),
                     peer.pid,
                     peer.check_us,

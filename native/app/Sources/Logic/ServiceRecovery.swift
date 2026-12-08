@@ -40,8 +40,8 @@ public enum ServiceRecovery {
     /// The agents whose socket answers nothing: only those are registered again (a live ptyd holds the user's sessions).
     public static func deadAgents(muyadSocket: String, ptydSocket: String) -> [String] {
         var out: [String] = []
-        if StaleSocket.state(ptydSocket) != .alive { out.append("com.staunch.muya.ptyd.plist") }
-        if StaleSocket.state(muyadSocket) != .alive { out.append("com.staunch.muya.muyad.plist") }
+        if StaleSocket.state(ptydSocket) != .alive { out.append(ServiceTakeover.ptydPlist) }
+        if StaleSocket.state(muyadSocket) != .alive { out.append(ServiceTakeover.muyadPlist) }
         return out
     }
 }

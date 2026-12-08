@@ -67,7 +67,7 @@ wait_state() { for _ in $(seq "${3:-100}"); do [ "$(state "$1")" = "$2" ] && ret
 echo "== 1 the job was booted out: dead sockets, no daemon"
 mk yes start
 mksock "$W/muyad.sock"; mksock "$W/ptyd.sock"
-launch_app no
+launch_app no MUYA_TEST_EXPECT_MUYAD="$NEW/muyad" MUYA_TEST_EXPECT_PTYD="$NEW/muya-ptyd"
 dbg "ssh-section vault" >/dev/null
 s=$(dbg ssh-state); lacks "before it is up the page never says 'connection closed'" "$s" "connection closed"
 wait_state connected true 150 && ok "the app connected without any help from the operator" || bad "never connected: $(dbg ac-status)"
@@ -79,7 +79,7 @@ down
 
 echo "== 2 macOS refuses, then the operator fixes it and presses Retry"
 mk yes flag
-launch_app no
+launch_app no MUYA_TEST_EXPECT_MUYAD="$NEW/muyad" MUYA_TEST_EXPECT_PTYD="$NEW/muya-ptyd"
 for _ in $(seq 160); do case "$(state problem)" in unreachable*Login*) break ;; esac; sleep 0.25; done
 p=$(dbg ac-state); has "a precise message names Login Items and Retry" "$p" "Login Items"
 has "...with Retry" "$p" "Retry"
@@ -101,7 +101,7 @@ for _ in $(seq 50); do [ -S "$W/ptyd.sock" ] && break; sleep 0.1; done
 nohup "$OLD/muyad" --socket "$W/muyad.sock" --ptyd "$W/ptyd.sock" >/dev/null 2>&1 &
 for _ in $(seq 50); do [ -S "$W/muyad.sock" ] && break; sleep 0.1; done
 mv "$W/A/Muya Old.app" "$W/Trash/Muya Old.app"   # what Finder's "Move to Trash" does while the daemon runs
-launch_app no MUYA_TEST_EXPECT_MUYAD="$NEW/muyad" MUYA_TEST_EXPECT_PTYD="$NEW/muya-ptyd"
+launch_app no MUYA_TEST_AUTOTAKEOVER=0 MUYA_TEST_EXPECT_MUYAD="$NEW/muyad" MUYA_TEST_EXPECT_PTYD="$NEW/muya-ptyd"
 wait_state restart shown 150 && ok "the restart dialog appeared for a daemon running from the Trash" || bad "no dialog: $(dbg ac-state)"
 d=$(dbg ac-dialog); has "the dialog names the Trash copy" "$d" "Trash/Muya Old.app"
 has "the verdict is another copy" "$(dbg ac-state)" "otherCopy"
@@ -113,8 +113,8 @@ nohup "$W/job.sh" ptyd >/dev/null 2>&1 &
 for _ in $(seq 50); do [ -S "$W/ptyd.sock" ] && break; sleep 0.1; done
 nohup "$W/job.sh" muyad >/dev/null 2>&1 &
 for _ in $(seq 50); do [ -S "$W/muyad.sock" ] && break; sleep 0.1; done
-# no MUYA_TEST_EXPECT_MUYAD: the path has nothing to compare with; the app claims release 9.9.9, the daemon announces its own
-launch_app no MUYA_TEST_EXPECT_PRODUCT=9.9.9
+# the path matches, so only the release can decide: the app claims 9.9.9, the daemon announces its own
+launch_app no MUYA_TEST_AUTOTAKEOVER=0 MUYA_TEST_EXPECT_MUYAD="$NEW/muyad" MUYA_TEST_EXPECT_PTYD="$NEW/muya-ptyd" MUYA_TEST_EXPECT_PRODUCT=9.9.9
 wait_state restart shown 100 && ok "an older release is flagged without a path" || bad "no dialog: $(dbg ac-state)"
 has "...as a different build" "$(dbg ac-state)" "differentBuild"
 has "...naming the releases" "$(dbg ac-dialog)" "9.9.9"

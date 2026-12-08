@@ -379,8 +379,9 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
                 self.status.stringValue = "Codex CLI was not found."
                 return
             }
-            let base = NewAgentCommand.codexBase(path: bin, mode: self.store.prefs.string("codexPermissionMode"), subcommand: "resume")
-            self.store.openShell(cwd: cwd, name: row.name, typing: "\(base) \(NewAgentCommand.singleQuote(row.sessionId))", agent: "codex")
+            let mode = self.store.prefs.string("codexPermissionMode")
+            let base = NewAgentCommand.codexBase(path: bin, mode: mode, subcommand: "resume")
+            self.store.openShell(cwd: cwd, name: row.name, typing: "\(base) \(NewAgentCommand.singleQuote(row.sessionId))", agent: "codex", launch: .codex(mode: mode, resume: row.sessionId))
             self.onClose?()
         }
     }
@@ -436,7 +437,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     func resume(_ e: HistoryEntry) {
         guard let cmd = SessionsLogic.resumeCommand(e.sessionId, mode: store.permissionMode) else { status.stringValue = "This session id cannot be resumed safely."; return }
         let cwd = FileManager.default.fileExists(atPath: e.cwd) ? e.cwd : store.home
-        store.openShell(cwd: cwd, name: "↻ \(e.displayName)", typing: cmd)
+        store.openShell(cwd: cwd, name: "↻ \(e.displayName)", typing: cmd, launch: .claude(mode: store.permissionMode, resume: e.sessionId))
         onResume?(e)
     }
 

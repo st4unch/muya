@@ -39,13 +39,18 @@ pub fn ids() -> Ids {
         std::env::var("MUYA_SWITCHOVER_E2E_RELEASE_ID"),
         std::env::var("MUYA_SWITCHOVER_E2E_LEGACY_ID"),
     ) {
-        if !r.is_empty() && !l.is_empty() {
+        // Both inside the e2e namespace or neither is used: a production id here would let a test swap a real app.
+        if crate::in_e2e_namespace(&r) && crate::in_e2e_namespace(&l) {
             return Ids {
                 release: r,
                 legacy: l,
             };
         }
     }
+    // D17: without the override an e2e build is the e2e app's own, never the production one.
+    #[cfg(feature = "e2e")]
+    return Ids { release: "com.staunch.muya.e2e".into(), legacy: "com.staunch.muya.e2e.native".into() };
+    #[cfg(not(feature = "e2e"))]
     Ids::production()
 }
 

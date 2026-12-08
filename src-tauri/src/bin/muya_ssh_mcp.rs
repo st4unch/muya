@@ -2196,7 +2196,35 @@ fn run_channel_subscription(session_id: String) {
     }
 }
 
+/// D17 guard of the Muya 5 e2e bundle, same rule as `muya_peer::real_home_refusal` (this crate does not link it):
+/// HOME unset, relative, or equal to the passwd home after resolving symlinks -> exit 78 before anything is created.
+#[cfg(feature = "e2e-sidecar")]
+fn refuse_real_home() {
+    let passwd = unsafe {
+        let mut pw: libc::passwd = std::mem::zeroed();
+        let mut out: *mut libc::passwd = std::ptr::null_mut();
+        let mut buf = vec![0 as libc::c_char; 16 * 1024];
+        let rc = libc::getpwuid_r(libc::getuid(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut out);
+        (rc == 0 && !out.is_null() && !pw.pw_dir.is_null())
+            .then(|| PathBuf::from(std::ffi::CStr::from_ptr(pw.pw_dir).to_string_lossy().into_owned()))
+            .filter(|p| !p.as_os_str().is_empty())
+    };
+    let norm = |p: &std::path::Path| fs::canonicalize(p).unwrap_or_else(|_| p.components().collect());
+    let why = match (std::env::var_os("HOME").filter(|h| !h.is_empty()), passwd) {
+        (None, _) => Some("HOME is not set".to_string()),
+        (Some(h), _) if !std::path::Path::new(&h).is_absolute() => Some("HOME is not absolute".into()),
+        (Some(_), None) => Some("the passwd home cannot be read".into()),
+        (Some(h), Some(p)) => (norm(std::path::Path::new(&h)) == norm(&p)).then(|| "HOME is the real home".into()),
+    };
+    if let Some(why) = why {
+        eprintln!("muya-ssh-mcp: test build refuses to run: {why}");
+        std::process::exit(78);
+    }
+}
+
 fn main() {
+    #[cfg(feature = "e2e-sidecar")]
+    refuse_real_home();
     if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
         println!("{SERVER_NAME} {}", server_version());
         return;

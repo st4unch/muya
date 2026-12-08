@@ -1,0 +1,1020 @@
+--- a/native/app/.gitignore
++++ b/native/app/.gitignore
+@@ -1 +1,3 @@
+ build/
++build-e2e/
++build-e2e-hooks/
+--- a/native/app/Sources/App/Onboarding.swift
++++ b/native/app/Sources/App/Onboarding.swift
+@@ -147,7 +147,7 @@
+ 
+ /// What the system says about the two background services (only meaningful in a real, installed app bundle).
+ enum ServiceApproval {
+-    static let plists = ["com.staunch.muya.muyad.plist", "com.staunch.muya.ptyd.plist"]
++    static let plists = [ServiceTakeover.muyadPlist, ServiceTakeover.ptydPlist]
+ 
+     /// True when the bundle carries the services and the system lists one of them as waiting for approval. Never true
+     /// for a dev build or a fake HOME: nothing is registered there, so the answer is a plain "no".
+@@ -219,7 +219,7 @@
+         return problems.isEmpty ? nil : problems.joined(separator: "; ")
+     }
+ 
+-    static let bundleLabel = "com.staunch.muya.muyad"
++    static let bundleLabel = ServiceTakeover.muyadLabel
+ 
+     /// The copies of this app and the job state (nil = a dev build or a fake HOME: nothing registered there).
+     static func bundleReport(home: String) -> BundleReport? {
+@@ -240,7 +240,7 @@
+         guard LoginItem.isRealHome(home) else { return nil }
+         let p = Process()
+         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+-        p.arguments = ["print", "gui/\(getuid())/com.staunch.muya.muyad"]
++        p.arguments = ["print", "gui/\(getuid())/\(ServiceTakeover.muyadLabel)"]
+         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+         do { try p.run(); p.waitUntilExit() } catch { return nil }
+         return p.terminationStatus == 0
+--- a/native/app/Sources/App/RestartDialog.swift
++++ b/native/app/Sources/App/RestartDialog.swift
+@@ -375,7 +375,7 @@
+                 return
+             }
+             if let st = self.service.staleAfterRestart, case let .otherCopy(running) = st.verdict {
+-                self.progress(.failed("The service came back from the same other copy of Muya (\(KeptSession.abbreviate(running, home: self.home))). Your sessions were opened again, but the old program still runs. Quit Muya, move that old copy out of the way, then sign out of macOS and in again (or run: launchctl bootout gui/$(id -u)/com.staunch.muya.muyad)." + (self.service.reregisterError.map { " Registering this copy said: \($0)." } ?? "")))
++                self.progress(.failed("The service came back from the same other copy of Muya (\(KeptSession.abbreviate(running, home: self.home))). Your sessions were opened again, but the old program still runs. Quit Muya, move that old copy out of the way, then sign out of macOS and in again (or run: launchctl bootout gui/$(id -u)/\(MuyaNamespace.muyadLabel))." + (self.service.reregisterError.map { " Registering this copy said: \($0)." } ?? "")))
+                 return
+             }
+             self.service.staleDismissed = false; self.service.lastStale = nil; self.service.staleAfterRestart = nil; self.service.takeoverFailure = nil
+--- a/native/app/Sources/App/Services.swift
++++ b/native/app/Sources/App/Services.swift
+@@ -109,8 +109,13 @@
+ /// register anything with the real user's login items.
+ enum LoginItem {
+     static func isRealHome(_ home: String) -> Bool {
++        #if MUYA_E2E
++        // D17: the e2e app only ever runs on its redirected root (main refuses the real one) and manages its own jobs there.
++        return !MuyaNamespace.refusesHome(home, passwdHome: MuyaNamespace.passwdHome())
++        #else
+         guard let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir else { return false }
+         return String(cString: dir) == home
++        #endif
+     }
+ 
+     /// Applies the stored preference; returns a message when it could not be applied.
+--- a/native/app/Sources/App/SessionsRail.swift
++++ b/native/app/Sources/App/SessionsRail.swift
+@@ -28,7 +28,8 @@
+         chevron(left, -1, page == .menu); chevron(right, 1, page == .sessions)   // the arrow that goes somewhere is the bright one
+         for (i, p) in [RailPage.sessions, .menu].enumerated() {
+             Theme.dynamic(p == page ? .text : .textFaint).setFill()
+-            NSBezierPath(ovalIn: NSRect(x: 32 - 8 + CGFloat(i) * 11 - 2.5 + 2.5, y: 13.5, width: 5, height: 5)).fill()
++            let x: CGFloat = 24 + CGFloat(i) * 11
++            NSBezierPath(ovalIn: NSRect(x: x, y: 13.5, width: 5, height: 5)).fill()
+         }
+     }
+     override func mouseDown(with event: NSEvent) {
+--- a/native/app/Sources/App/main.swift
++++ b/native/app/Sources/App/main.swift
+@@ -1,7 +1,32 @@
+ import AppKit
+ import Foundation
++import ServiceManagement
+ 
+ signal(SIGPIPE, SIG_IGN)
++#if MUYA_E2E
++// D17 guard, before AppKit or any of our code can write into a home.
++if MuyaNamespace.refusesHome(ProcessInfo.processInfo.environment["HOME"], passwdHome: MuyaNamespace.passwdHome()) {
++    FileHandle.standardError.write(Data("Muya: test build refuses to run: HOME is unset or the real home\n".utf8))
++    exit(78)
++}
++// Signed e2e runs only (native/scripts/e2e-self-update.sh). SMAppService answers only to the bundle that registered,
++// so cleanup and the AC45 control (the pre-fix "re-register every agent") must run as this executable.
++if let mode = CommandLine.arguments.dropFirst().first, mode == "--e2e-unregister-agents" || mode == "--e2e-reregister-all" {
++    var failed = false
++    var services: [(String, SMAppService)] = [MuyaNamespace.muyadLabel, MuyaNamespace.ptydLabel].map { ($0, SMAppService.agent(plistName: MuyaNamespace.plist($0))) }
++    if mode == "--e2e-unregister-agents" { services.append(("login item", SMAppService.mainApp)) }
++    for (name, svc) in services {
++        if svc.status != .notRegistered && svc.status != .notFound {
++            do { try svc.unregister() } catch { failed = true; print("\(name): unregister failed: \(error.localizedDescription)") }
++        }
++        if mode == "--e2e-reregister-all" {
++            do { try svc.register() } catch { failed = true; print("\(name): register failed: \(error.localizedDescription)") }
++        }
++        print("\(name): status \(svc.status.rawValue)")
++    }
++    exit(failed ? 1 : 0)
++}
++#endif
+ 
+ final class AppDelegate: NSObject, NSApplicationDelegate {
+     var controller: MainController!
+@@ -22,7 +47,7 @@
+         let hiddenStart = SwitchTakeover.startsHidden(args: Array(CommandLine.arguments.dropFirst()))
+         if hiddenStart { NSApp.setActivationPolicy(.accessory) }
+         LaunchHandshake.acknowledge(args: Array(CommandLine.arguments.dropFirst()), home: home) // classic waits for this file after a switch
+-        let fixedSocket = home + "/Library/Application Support/Muya/muyad.sock"
++        let fixedSocket = MuyaNamespace.socketPath(home: home)
+         #if MUYA_TEST_HOOKS
+         let socket = env["MUYA_SOCKET"] ?? fixedSocket // tests only: the shipping app always uses the fixed path (an env var must not redirect it)
+         #else
+--- a/native/app/Sources/Logic/Namespace.swift
++++ b/native/app/Sources/Logic/Namespace.swift
+@@ -0,0 +1,42 @@
++// D17 (PRD update-keeps-sessions): the e2e variant (`-D MUYA_E2E`, scripts/bundle.sh only) has its own launchd namespace
++// at compile time, so a test build can never name, register or boot out a production job.
++
++import Foundation
++
++public enum MuyaNamespace {
++    #if MUYA_E2E
++    public static let muyadLabel = "com.staunch.muya.e2e.muyad", ptydLabel = "com.staunch.muya.e2e.ptyd"
++    public static let schedulerLabel = "com.staunch.muya.e2e.scheduler"
++    #else
++    public static let muyadLabel = "com.staunch.muya.muyad", ptydLabel = "com.staunch.muya.ptyd"
++    public static let schedulerLabel = "com.staunch.muya.scheduler"
++    #endif
++
++    public static func plist(_ label: String) -> String { label + ".plist" }
++
++    /// The app's muyad socket. The e2e root is too deep for `sockaddr_un` under `Library/…`, so its sockets sit in `run/`.
++    public static func socketPath(home: String) -> String {
++        #if MUYA_E2E
++        return home + "/run/muyad.sock"
++        #else
++        return home + "/Library/Application Support/Muya/muyad.sock"
++        #endif
++    }
++
++    public static func passwdHome() -> String? {
++        guard let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir else { return nil }
++        let s = String(cString: dir)
++        return s.isEmpty ? nil : s
++    }
++
++    /// Same rule as `muya_peer::real_home_refusal`: equality after resolving symlinks, never a prefix (the root is under it).
++    public static func refusesHome(_ home: String?, passwdHome: String?) -> Bool {
++        guard let home, !home.isEmpty, home.hasPrefix("/"), let passwdHome else { return true }
++        func norm(_ p: String) -> String {
++            guard let r = realpath(p, nil) else { return (p as NSString).standardizingPath }
++            defer { free(r) }
++            return String(cString: r)
++        }
++        return norm(home) == norm(passwdHome)
++    }
++}
+--- a/native/app/Sources/Logic/ServiceIdentity.swift
++++ b/native/app/Sources/Logic/ServiceIdentity.swift
+@@ -100,6 +100,8 @@
+ /// What the app does when the background service it is connected to is not its own (another bundle path, or another release).
+ /// It never just carries on with it: it takes the service over once by itself, and asks only when that did not work.
+ public enum ServiceTakeover {
++    public static let muyadPlist = MuyaNamespace.plist(MuyaNamespace.muyadLabel), ptydPlist = MuyaNamespace.plist(MuyaNamespace.ptydLabel)
++    public static let muyadLabel = MuyaNamespace.muyadLabel, ptydLabel = MuyaNamespace.ptydLabel
+     public enum Decision: Equatable, Sendable {
+         /// The service is this copy's (or there is nothing to compare): use it.
+         case use
+--- a/native/app/Sources/Logic/ServiceRecovery.swift
++++ b/native/app/Sources/Logic/ServiceRecovery.swift
+@@ -40,8 +40,8 @@
+     /// The agents whose socket answers nothing: only those are registered again (a live ptyd holds the user's sessions).
+     public static func deadAgents(muyadSocket: String, ptydSocket: String) -> [String] {
+         var out: [String] = []
+-        if StaleSocket.state(ptydSocket) != .alive { out.append("com.staunch.muya.ptyd.plist") }
+-        if StaleSocket.state(muyadSocket) != .alive { out.append("com.staunch.muya.muyad.plist") }
++        if StaleSocket.state(ptydSocket) != .alive { out.append(ServiceTakeover.ptydPlist) }
++        if StaleSocket.state(muyadSocket) != .alive { out.append(ServiceTakeover.muyadPlist) }
+         return out
+     }
+ }
+--- a/native/app/Sources/Logic/V5Logic.swift
++++ b/native/app/Sources/Logic/V5Logic.swift
+@@ -86,9 +86,9 @@
+ 
+ /// Which launchd jobs of the old apps must go before this app registers its own.
+ public enum LegacyJobs {
+-    public static let schedulerLabel = "com.staunch.muya.scheduler"
+-    public static let schedulerPlist = "com.staunch.muya.scheduler.plist"
+-    public static let serviceLabels = ["com.staunch.muya.muyad", "com.staunch.muya.ptyd"]
++    public static let schedulerLabel = MuyaNamespace.schedulerLabel
++    public static let schedulerPlist = MuyaNamespace.plist(MuyaNamespace.schedulerLabel)
++    public static let serviceLabels = [MuyaNamespace.muyadLabel, MuyaNamespace.ptydLabel]
+ 
+     /// Classic's scheduler job runs `Contents/MacOS/muya --scheduler`. Muya 5 does not ship that plist and has no such
+     /// executable: a loaded job would fail and be retried for ever, so it is booted out.
+--- a/native/app/build.sh
++++ b/native/app/build.sh
+@@ -4,11 +4,20 @@
+ #
+ #   native/app/build.sh            build the app -> build/MuyaNative.app
+ #   native/app/build.sh test       build and run the client unit tests
++#   MUYA_E2E=1 native/app/build.sh the D17 e2e variant (com.staunch.muya.e2e, -D MUYA_E2E) -> build-e2e/; with
++#                                  MUYA_E2E_HOOKS=1 also the test hooks -> build-e2e-hooks/. scripts/bundle.sh only.
+ set -euo pipefail
+ cd "$(dirname "$0")"
+ HERE=$PWD
+ OUT=$HERE/build
+ [ "${MUYA_RELEASE:-}" = "1" ] && OUT=$HERE/build-release   # never overwrite the dev build the verify scripts use
++E2E=${MUYA_E2E:-}
++if [ -n "$E2E" ]; then
++  [ "$E2E" = "1" ] || { echo "build: MUYA_E2E must be 1" >&2; exit 2; }
++  [ "${MUYA_RELEASE:-}" != "1" ] || { echo "build: MUYA_E2E and MUYA_RELEASE are exclusive" >&2; exit 2; }
++  # Own output dir: an e2e binary must never be the one a release bundle picks up from build-release.
++  OUT=$HERE/build-e2e${MUYA_E2E_HOOKS:+-hooks}
++fi
+ 
+ # libghostty-vt: the reproducible build from native/scripts/ghostty-env.sh (installed under a
+ # fixed, user-independent prefix).
+@@ -19,6 +28,10 @@
+ # (scripts/bundle.sh sets MUYA_RELEASE=1) leaves them out entirely.
+ HOOKS=(-D MUYA_TEST_HOOKS)
+ [ "${MUYA_RELEASE:-}" = "1" ] && HOOKS=()
++if [ -n "$E2E" ]; then
++  HOOKS=(-D MUYA_E2E)
++  [ -z "${MUYA_E2E_HOOKS:-}" ] || HOOKS+=(-D MUYA_TEST_HOOKS)
++fi
+ SWIFTC=(swiftc -swift-version 5 -target arm64-apple-macos14.0 -file-prefix-map "$HERE=/src" -warnings-as-errors ${HOOKS[@]+"${HOOKS[@]}"})
+ CLIENT=(Sources/Client/*.swift Sources/Logic/*.swift Sources/Inspector/InspectorLogic.swift Sources/Inspector/InspectorSource.swift Sources/Queue/QueueLogic.swift Sources/Queue/QueueSource.swift Sources/SSH/SSHLogic.swift Sources/SSH/SSHService.swift Sources/Bridge/BridgeLogic.swift Sources/Bridge/BridgeService.swift Sources/Resources/ResourcesLogic.swift Sources/Resources/ResourcesService.swift Sources/Resources/SlashBuiltins.swift Sources/Vault/VaultLogic.swift)
+ 
+@@ -55,6 +68,9 @@
+ if [ "${MUYA_RELEASE:-}" = "1" ]; then
+   BUNDLE_ID=com.staunch.muya
+   NAME=Muya
++elif [ -n "$E2E" ]; then
++  BUNDLE_ID=com.staunch.muya.e2e
++  NAME="Muya E2E"
+ fi
+ /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" -c "Set :CFBundleDisplayName $NAME" -c "Set :CFBundleName $NAME" "$APP/Contents/Info.plist"
+ mkdir -p "$APP/Contents/Resources/Fonts"
+@@ -73,6 +89,18 @@
+   if grep -qE "DebugServer|debug-socket|MUYA_SOCKET" <<<"$SYMS"; then
+     echo "build: the release binary still contains the debug socket or the MUYA_SOCKET override" >&2; exit 1
+   fi
++  if grep -qE "com\.staunch\.muya\.e2e|MuyaE2E" <<<"$SYMS"; then
++    echo "build: the release binary names the e2e namespace (D17)" >&2; exit 1
++  fi
++fi
++if [ -n "$E2E" ]; then
++  # D17 both ways: the e2e binary must name no production launchd label, and must carry its own.
++  SYMS=$(strings "$APP/Contents/MacOS/MuyaNative")
++  if grep -qE "com\.staunch\.muya\.(muyad|ptyd|scheduler|scrollback|vault|mcp|muyactl)" <<<"$SYMS"; then
++    echo "build: the e2e binary names a production id:" >&2
++    grep -oE "com\.staunch\.muya\.(muyad|ptyd|scheduler|scrollback|vault|mcp|muyactl)[A-Za-z0-9.]*" <<<"$SYMS" | sort -u | head -5 >&2; exit 1
++  fi
++  grep -q "com.staunch.muya.e2e.muyad" <<<"$SYMS" || { echo "build: the e2e binary lacks its own labels" >&2; exit 1; }
+ fi
+ codesign --force --sign - --identifier "$BUNDLE_ID" "$APP"
+ codesign --verify --strict "$APP"
+--- a/native/crates/muya-core/Cargo.toml
++++ b/native/crates/muya-core/Cargo.toml
+@@ -38,6 +38,10 @@
+ objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSFileManager", "NSURL", "NSError"] }
+ 
+ 
++[features]
++# D17 e2e variant: the Keychain services and scheduler label of the throwaway namespace (muyad's e2e forwards it).
++e2e = []
++
+ [dev-dependencies]
+ wiremock = "0.6"
+ serde_json = "1.0.150"
+--- a/native/crates/muya-core/src/bg_service.rs
++++ b/native/crates/muya-core/src/bg_service.rs
+@@ -16,7 +16,7 @@
+ 
+ use crate::schedules;
+ 
+-pub const PLIST: &str = "com.staunch.muya.scheduler.plist";
++pub const PLIST: &str = schedules::SCHEDULER_AGENT_PLIST;
+ 
+ /// What the Schedules page shows next to the switch.
+ #[derive(Serialize, Debug, PartialEq)]
+--- a/native/crates/muya-core/src/credstore.rs
++++ b/native/crates/muya-core/src/credstore.rs
+@@ -355,7 +355,10 @@
+ /// so an agent holding a placeholder can hit it; say who can fix it and how.
+ pub const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes idle";
+ 
++#[cfg(not(feature = "e2e"))]
+ const KEYCHAIN_SERVICE: &str = "com.staunch.muya.vault";
++#[cfg(feature = "e2e")]
++const KEYCHAIN_SERVICE: &str = "com.staunch.muya.e2e.vault";
+ const KEYCHAIN_ACCOUNT: &str = "master-key";
+ 
+ /// Bit flags proven against the `security-framework` 3.7.0 source
+@@ -365,11 +368,21 @@
+     F::BIOMETRY_CURRENT_SET | F::DEVICE_PASSCODE | F::OR
+ }
+ 
++// D17: an e2e build runs with HOME redirected, and these calls go through the default keychain lookup (this item
++// lives in the data-protection keychain, which has no path to name), so the e2e vault never touches a keychain.
++fn e2e_no_keychain() -> Result<(), String> {
++    if cfg!(feature = "e2e") {
++        return Err("Touch ID unlock is not available in this test build".into());
++    }
++    Ok(())
++}
++
+ /// Write `key` to the Keychain under the biometry-or-passcode gate. Deletes any
+ /// existing item first — access-control attributes are safest set on a fresh
+ /// insert rather than relying on `SecItemUpdate`'s partial-attribute semantics
+ /// (see PRD §2 "Re-key uyumu").
+ fn keychain_store_key(key: &[u8; KEY_LEN]) -> Result<(), String> {
++    e2e_no_keychain()?;
+     use security_framework::passwords::{
+         delete_generic_password_options, set_generic_password_options, PasswordOptions,
+     };
+@@ -386,6 +399,7 @@
+ /// Read the cached key back. This is the call that triggers the OS Touch
+ /// ID/passcode prompt (nothing on our side drives biometry directly).
+ fn keychain_load_key() -> Result<[u8; KEY_LEN], String> {
++    e2e_no_keychain()?;
+     use security_framework::passwords::{generic_password, PasswordOptions};
+     let mut opts = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
+     opts.use_protected_keychain();
+@@ -399,6 +413,7 @@
+ }
+ 
+ fn keychain_delete_key() -> Result<(), String> {
++    e2e_no_keychain()?;
+     use security_framework::passwords::{delete_generic_password_options, PasswordOptions};
+     delete_generic_password_options(PasswordOptions::new_generic_password(
+         KEYCHAIN_SERVICE,
+@@ -457,6 +472,7 @@
+ /// classic's own keychain access group, so Native normally cannot see it until the user unlocks once with the master
+ /// password and Native writes its own (unlock itself is not wired in this build: S6).
+ pub fn keychain_item_visible() -> Result<bool, String> {
++    e2e_no_keychain()?;
+     use security_framework::item::{ItemClass, ItemSearchOptions};
+     let mut q = ItemSearchOptions::new();
+     q.class(ItemClass::generic_password())
+--- a/native/crates/muya-core/src/schedules.rs
++++ b/native/crates/muya-core/src/schedules.rs
+@@ -1994,9 +1994,16 @@
+ // ── Migration: the `muya --scheduler` SMAppService agent → muyad (PRD AC22, D8) ───────
+ 
+ /// The bundled agent's launchd label (src-tauri/launchd/com.staunch.muya.scheduler.plist).
++#[cfg(not(feature = "e2e"))]
+ pub const SCHEDULER_AGENT_LABEL: &str = "com.staunch.muya.scheduler";
+ /// The plist name `SMAppService.agent` registers it under.
++#[cfg(not(feature = "e2e"))]
+ pub const SCHEDULER_AGENT_PLIST: &str = "com.staunch.muya.scheduler.plist";
++// D17: an e2e build must never query or boot out the real scheduler job.
++#[cfg(feature = "e2e")]
++pub const SCHEDULER_AGENT_LABEL: &str = "com.staunch.muya.e2e.scheduler";
++#[cfg(feature = "e2e")]
++pub const SCHEDULER_AGENT_PLIST: &str = "com.staunch.muya.e2e.scheduler.plist";
+ 
+ /// What to do about the old background agent before muyad owns the timers.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+--- a/native/crates/muya-peer/Cargo.toml
++++ b/native/crates/muya-peer/Cargo.toml
+@@ -9,3 +9,8 @@
+ core-foundation = "0.10"
+ libc.workspace = true
+ security-framework = "3.7"
++
++[features]
++# D17 (PRD update-keeps-sessions): the throwaway e2e namespace and the real-home guard. Only scripts/bundle.sh's e2e
++# flavour enables it; a release build carries neither.
++e2e = []
+--- a/native/crates/muya-peer/src/lib.rs
++++ b/native/crates/muya-peer/src/lib.rs
+@@ -21,14 +21,34 @@
+ use std::sync::OnceLock;
+ use std::time::Instant;
+ 
++#[cfg(not(feature = "e2e"))]
+ pub const APP_ID: &str = "com.staunch.muya";
+ /// The beta / bridge app's id. Muya 5 itself connects as `APP_ID` (it has classic's identity); this one stays accepted for the published beta apps.
++#[cfg(not(feature = "e2e"))]
+ pub const APP_NATIVE_ID: &str = "com.staunch.muya.native";
++#[cfg(not(feature = "e2e"))]
+ pub const PTYD_ID: &str = "com.staunch.muya.ptyd";
++#[cfg(not(feature = "e2e"))]
+ pub const MUYAD_ID: &str = "com.staunch.muya.muyad";
++#[cfg(not(feature = "e2e"))]
+ pub const SIDECAR_ID: &str = "com.staunch.muya.mcp";
++#[cfg(not(feature = "e2e"))]
+ pub const MUYACTL_ID: &str = "com.staunch.muya.muyactl";
+ 
++// D17: whole literals, not prefix + suffix, so `strings` on either build shows which namespace it carries.
++#[cfg(feature = "e2e")]
++pub const APP_ID: &str = "com.staunch.muya.e2e";
++#[cfg(feature = "e2e")]
++pub const APP_NATIVE_ID: &str = "com.staunch.muya.e2e.native";
++#[cfg(feature = "e2e")]
++pub const PTYD_ID: &str = "com.staunch.muya.e2e.ptyd";
++#[cfg(feature = "e2e")]
++pub const MUYAD_ID: &str = "com.staunch.muya.e2e.muyad";
++#[cfg(feature = "e2e")]
++pub const SIDECAR_ID: &str = "com.staunch.muya.e2e.mcp";
++#[cfg(feature = "e2e")]
++pub const MUYACTL_ID: &str = "com.staunch.muya.e2e.muyactl";
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum Trust {
+     /// Signature verified against our Team ID and the expected identifier.
+@@ -276,6 +296,7 @@
+ /// The directory for Muya's sockets: `~/Library/Application Support/Muya`, or the per-user
+ /// temporary directory when that path would not fit `sockaddr_un` (103 bytes) for the longest
+ /// socket name. Created 0700 and checked to be ours.
++#[cfg(not(feature = "e2e"))]
+ pub fn socket_dir() -> std::io::Result<std::path::PathBuf> {
+     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+     let longest = "/muyad-broker.sock".len();
+@@ -293,7 +314,52 @@
+     Ok(dir)
+ }
+ 
++/// D17: an e2e build has no default socket and no temp-dir fallback; every socket path is passed explicitly.
++#[cfg(feature = "e2e")]
++pub fn socket_dir() -> std::io::Result<std::path::PathBuf> {
++    Err(std::io::Error::other("this test build has no default socket directory: pass --socket"))
++}
++
++/// The passwd-database home of this user (`getpwuid_r`); `None` when the lookup fails.
++#[cfg(any(test, feature = "e2e"))]
++pub fn passwd_home() -> Option<std::path::PathBuf> {
++    use std::os::unix::ffi::OsStrExt;
++    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
++    let mut out: *mut libc::passwd = std::ptr::null_mut();
++    let mut buf = vec![0 as libc::c_char; 16 * 1024];
++    let rc = unsafe { libc::getpwuid_r(libc::getuid(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) };
++    if rc != 0 || out.is_null() || pw.pw_dir.is_null() {
++        return None;
++    }
++    let dir = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) };
++    (!dir.to_bytes().is_empty()).then(|| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
++}
++
++/// Why `home` must be refused (D17 guard), `None` for a redirected state root. Equality after resolving symlinks,
++/// never a prefix test: the state root itself lives under the real home.
++#[cfg(any(test, feature = "e2e"))]
++pub fn real_home_refusal(home: Option<&std::ffi::OsStr>, passwd: Option<&std::path::Path>) -> Option<String> {
++    let Some(home) = home.filter(|h| !h.is_empty()) else { return Some("HOME is not set".into()) };
++    let home = std::path::Path::new(home);
++    if !home.is_absolute() {
++        return Some(format!("HOME {} is not absolute", home.display()));
++    }
++    let Some(passwd) = passwd else { return Some("the passwd home cannot be read".into()) };
++    let norm = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.components().collect());
++    (norm(home) == norm(passwd)).then(|| format!("HOME {} is the real home", home.display()))
++}
++
++/// D17: every e2e daemon and helper calls this before it creates or binds anything.
++#[cfg(feature = "e2e")]
++pub fn refuse_real_home(program: &str) {
++    if let Some(why) = real_home_refusal(std::env::var_os("HOME").as_deref(), passwd_home().as_deref()) {
++        eprintln!("{program}: test build refuses to run: {why}");
++        std::process::exit(78);
++    }
++}
++
+ /// `confstr(_CS_DARWIN_USER_TEMP_DIR)`: per-user, 0700, short (/var/folders/..../T/).
++#[cfg(not(feature = "e2e"))]
+ fn user_temp_dir() -> std::io::Result<std::path::PathBuf> {
+     const CS_DARWIN_USER_TEMP_DIR: libc::c_int = 65537;
+     let mut buf = vec![0u8; 1024];
+@@ -320,6 +386,57 @@
+         assert!(err.contains("inside PTY session"), "{err}");
+     }
+ 
++    const PRODUCTION_IDS: [&str; 6] =
++        ["com.staunch.muya", "com.staunch.muya.native", "com.staunch.muya.ptyd", "com.staunch.muya.muyad", "com.staunch.muya.mcp", "com.staunch.muya.muyactl"];
++
++    #[test]
++    fn identifiers_belong_to_exactly_one_namespace() {
++        let ids = [APP_ID, APP_NATIVE_ID, PTYD_ID, MUYAD_ID, SIDECAR_ID, MUYACTL_ID];
++        #[cfg(not(feature = "e2e"))]
++        {
++            assert_eq!(ids, PRODUCTION_IDS);
++            assert!(ids.iter().all(|i| !i.contains(".e2e")), "a production id names the e2e namespace");
++        }
++        #[cfg(feature = "e2e")]
++        {
++            assert_eq!(APP_ID, "com.staunch.muya.e2e");
++            assert!(ids[1..].iter().all(|i| i.starts_with("com.staunch.muya.e2e.")), "{ids:?}");
++            assert!(ids.iter().all(|i| !PRODUCTION_IDS.contains(i)), "an e2e id equals a production id");
++            assert!(socket_dir().is_err(), "an e2e build has no default socket directory");
++        }
++        let mut uniq = ids.to_vec();
++        uniq.sort();
++        uniq.dedup();
++        assert_eq!(uniq.len(), ids.len());
++    }
++
++    #[test]
++    fn the_real_home_is_refused_and_a_state_root_is_not() {
++        let base = std::env::temp_dir().join(format!("muya-peer-home-{}", std::process::id()));
++        let real = base.join("real");
++        let root = real.join("Library/Application Support/MuyaE2E/home");
++        std::fs::create_dir_all(&root).unwrap();
++        let link = base.join("link");
++        let _ = std::fs::remove_file(&link);
++        std::os::unix::fs::symlink(&real, &link).unwrap();
++        let refused = |h: &std::path::Path| real_home_refusal(Some(h.as_os_str()), Some(&real));
++        // Negative controls: the real home in every spelling, an unset / empty / relative HOME, an unreadable passwd entry.
++        assert!(refused(&real).is_some());
++        assert!(refused(std::path::Path::new(&format!("{}/", real.display()))).is_some());
++        assert!(refused(&real.join("Library/..")).is_some());
++        assert!(refused(&link).is_some(), "a symlink to the real home is the real home");
++        assert!(real_home_refusal(None, Some(&real)).is_some());
++        assert!(real_home_refusal(Some(std::ffi::OsStr::new("")), Some(&real)).is_some());
++        assert!(real_home_refusal(Some(std::ffi::OsStr::new("rel/home")), Some(&real)).is_some());
++        assert!(real_home_refusal(Some(root.as_os_str()), None).is_some());
++        // Accepted: the state root under the real home (no prefix rule) and an unrelated directory.
++        assert_eq!(refused(&root), None);
++        assert_eq!(refused(&base), None);
++        assert!(passwd_home().is_some_and(|p| p.is_absolute()));
++        std::fs::remove_dir_all(&base).unwrap();
++    }
++
++    #[cfg(not(feature = "e2e"))]
+     #[test]
+     fn socket_dir_is_private_and_fits_sun_path() {
+         use std::os::unix::fs::PermissionsExt;
+--- a/native/crates/muya-ptyd/Cargo.toml
++++ b/native/crates/muya-ptyd/Cargo.toml
+@@ -10,6 +10,10 @@
+ muya-peer = { path = "../muya-peer" }
+ muya-proto = { path = "../muya-proto" }
+ 
++[features]
++# D17 e2e variant (scripts/bundle.sh MUYA_E2E_ID): e2e peer ids, explicit socket only, real-home guard. Never released.
++e2e = ["muya-peer/e2e"]
++
+ [dev-dependencies]
+ libghostty-vt = "0.2.2"
+ # Link the pinned, reproducible build from native/scripts/ghostty-env.sh via pkg-config.
+--- a/native/crates/muya-ptyd/build.rs
++++ b/native/crates/muya-ptyd/build.rs
+@@ -1,7 +1,15 @@
+ //! Embeds info.plist into the daemon executable (__TEXT,__info_plist): ptyd is the responsible process for the shells
+ //! and Claude sessions it spawns, so macOS needs its usage strings to ask once ("Muya ... Documents") and remember.
+ fn main() {
+-    let plist = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("info.plist");
++    let mut plist = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("info.plist");
+     println!("cargo:rerun-if-changed={}", plist.display());
++    // D17: the e2e daemon's embedded identity is the e2e one, so no e2e binary names a production id.
++    if std::env::var_os("CARGO_FEATURE_E2E").is_some() {
++        let text = std::fs::read_to_string(&plist).unwrap();
++        let e2e = text.replace("<string>com.staunch.muya.", "<string>com.staunch.muya.e2e.");
++        assert_ne!(text, e2e, "info.plist has no com.staunch.muya identifier to rename");
++        plist = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("info.plist");
++        std::fs::write(&plist, e2e).unwrap();
++    }
+     println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
+ }
+--- a/native/crates/muya-ptyd/src/main.rs
++++ b/native/crates/muya-ptyd/src/main.rs
+@@ -24,6 +24,11 @@
+ 
+ fn main() {
+     let args: Vec<String> = std::env::args().collect();
++    // D17 guard; not for --exec-with-ctty, which creates nothing and runs with the session's own HOME.
++    #[cfg(feature = "e2e")]
++    if args.get(1).map(String::as_str) != Some("--exec-with-ctty") {
++        muya_peer::refuse_real_home("muya-ptyd");
++    }
+     if args.get(1).map(String::as_str) == Some("--exec-with-ctty") {
+         exec_with_ctty(&args[2..]);
+     }
+--- a/native/crates/muya-switchover/src/launchd.rs
++++ b/native/crates/muya-switchover/src/launchd.rs
+@@ -7,9 +7,16 @@
+ use std::process::Command;
+ 
+ /// The two background services of the Native app (their labels carry no `.native`: the new bundle reuses them).
++#[cfg(not(feature = "e2e"))]
+ pub const SERVICE_LABELS: [&str; 2] = ["com.staunch.muya.muyad", "com.staunch.muya.ptyd"];
+ /// Classic's scheduler agent (`muya --scheduler`). Muya 5 does not ship it; a job left over from classic is booted out.
++#[cfg(not(feature = "e2e"))]
+ pub const CLASSIC_SCHEDULER_LABEL: &str = "com.staunch.muya.scheduler";
++// D17: with no env override an e2e build falls back to its own jobs, never to the production ones.
++#[cfg(feature = "e2e")]
++pub const SERVICE_LABELS: [&str; 2] = ["com.staunch.muya.e2e.muyad", "com.staunch.muya.e2e.ptyd"];
++#[cfg(feature = "e2e")]
++pub const CLASSIC_SCHEDULER_LABEL: &str = "com.staunch.muya.e2e.scheduler";
+ 
+ /// Labels in this build: the production list, or (feature `e2e`) `MUYA_SWITCHOVER_E2E_LABELS` (comma separated),
+ /// so a test never touches the real jobs.
+--- a/native/crates/muya-switchover/src/v5.rs
++++ b/native/crates/muya-switchover/src/v5.rs
+@@ -46,6 +46,10 @@
+             };
+         }
+     }
++    // D17: without the override an e2e build is the e2e app's own, never the production one.
++    #[cfg(feature = "e2e")]
++    return Ids { release: "com.staunch.muya.e2e".into(), legacy: "com.staunch.muya.e2e.native".into() };
++    #[cfg(not(feature = "e2e"))]
+     Ids::production()
+ }
+ 
+--- a/native/crates/muyactl/Cargo.toml
++++ b/native/crates/muyactl/Cargo.toml
+@@ -9,3 +9,7 @@
+ muya-peer = { path = "../muya-peer" }
+ muya-proto = { path = "../muya-proto" }
+ serde_json.workspace = true
++
++[features]
++# D17 e2e variant: e2e peer ids, explicit --socket only, real-home guard. Never released.
++e2e = ["muya-peer/e2e"]
+--- a/native/crates/muyactl/src/main.rs
++++ b/native/crates/muyactl/src/main.rs
+@@ -33,6 +33,8 @@
+ }
+ 
+ fn main() {
++    #[cfg(feature = "e2e")]
++    muya_peer::refuse_real_home("muyactl");
+     let args: Vec<String> = std::env::args().collect();
+     let sock = args
+         .iter()
+--- a/native/crates/muyad/Cargo.toml
++++ b/native/crates/muyad/Cargo.toml
+@@ -22,8 +22,8 @@
+ 
+ [features]
+ # Test-only (native/scripts/e2e-self-update.sh): local manifest URL, test minisign key and download prefix
+-# overrides via MUYA_SWITCHOVER_E2E_*. NEVER enabled in release builds.
+-e2e = ["muya-switchover/e2e"]
++# overrides via MUYA_SWITCHOVER_E2E_*; plus the D17 namespace, explicit sockets and real-home guard. NEVER in a release.
++e2e = ["muya-switchover/e2e", "muya-peer/e2e", "muya-core/e2e"]
+ 
+ [dev-dependencies]
+ tempfile = "3"
+--- a/native/crates/muyad/build.rs
++++ b/native/crates/muyad/build.rs
+@@ -19,7 +19,15 @@
+ /// touch: without usage strings the Documents/Desktop/Downloads access of those children fails with "Operation not
+ /// permitted" and no readable prompt. See docs/prd-native-beta.progress.md.
+ fn embed_info_plist() {
+-    let plist = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("info.plist");
++    let mut plist = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("info.plist");
+     println!("cargo:rerun-if-changed={}", plist.display());
++    // D17: the e2e daemon's embedded identity is the e2e one, so no e2e binary names a production id.
++    if std::env::var_os("CARGO_FEATURE_E2E").is_some() {
++        let text = std::fs::read_to_string(&plist).unwrap();
++        let e2e = text.replace("<string>com.staunch.muya.", "<string>com.staunch.muya.e2e.");
++        assert_ne!(text, e2e, "info.plist has no com.staunch.muya identifier to rename");
++        plist = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("info.plist");
++        std::fs::write(&plist, e2e).unwrap();
++    }
+     println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
+ }
+--- a/native/crates/muyad/src/main.rs
++++ b/native/crates/muyad/src/main.rs
+@@ -21,6 +21,9 @@
+ }
+ 
+ fn main() {
++    // D17: first, before `--return-classic` or the MCP-helper refresh can write into a home.
++    #[cfg(feature = "e2e")]
++    muya_peer::refuse_real_home("muyad");
+     let args: Vec<String> = std::env::args().collect();
+     // One-shot mode, handled before anything binds a socket: the launcher restores classic when macOS is too old for Muya 5.
+     if let Some(i) = args.iter().position(|a| a == "--return-classic") {
+@@ -142,8 +145,12 @@
+     #[cfg(feature = "e2e")]
+     {
+         let ids = muya_switchover::v5::ids();
+-        accepted.push(ids.release);
+-        accepted.push(ids.legacy);
++        // Only ids of the build's own namespace: an env override must not admit a production app.
++        for id in [ids.release, ids.legacy] {
++            if id.starts_with(muya_peer::APP_ID) && !accepted.contains(&id) {
++                accepted.push(id);
++            }
++        }
+     }
+     let accepted: Vec<&str> = accepted.iter().map(String::as_str).collect();
+     for stream in listener.incoming().flatten() {
+--- a/native/helpers/notifier/build.sh
++++ b/native/helpers/notifier/build.sh
+@@ -11,8 +11,9 @@
+ rm -rf "$APP"
+ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+ sed -e "s/@VERSION@/$VERSION/" -e "s/@BUILD@/$BUILD/" "$HERE/Info.plist" > "$APP/Contents/Info.plist"
++# MUYA_NOTIFIER_E2E=1: the D17 e2e bundle's helper, with the real-home guard (never a shipping build).
+ swiftc -swift-version 5 -target arm64-apple-macos14.0 -O -warnings-as-errors -file-prefix-map "$HERE=/src" \
+-  "$HERE/main.swift" -o "$APP/Contents/MacOS/MuyaNotifier"
++  ${MUYA_NOTIFIER_E2E:+-D MUYA_E2E} "$HERE/main.swift" -o "$APP/Contents/MacOS/MuyaNotifier"
+ cp "$REPO/src-tauri/icons/icon.icns" "$APP/Contents/Resources/Muya.icns"
+ plutil -lint "$APP/Contents/Info.plist" >/dev/null
+ if strings "$APP/Contents/MacOS/MuyaNotifier" | grep -q "/Users/"; then echo "notifier: a home path leaked into the binary" >&2; exit 1; fi
+--- a/native/helpers/notifier/main.swift
++++ b/native/helpers/notifier/main.swift
+@@ -15,6 +15,18 @@
+ 
+ setvbuf(stdout, nil, _IOLBF, 0)
+ let env = ProcessInfo.processInfo.environment
++#if MUYA_E2E
++// D17 guard of the e2e bundle, the rule of muya_peer::real_home_refusal: equality after resolving symlinks.
++do {
++    let home = env["HOME"] ?? ""
++    let pwHome = getpwuid(getuid()).flatMap { $0.pointee.pw_dir.map { String(cString: $0) } } ?? ""
++    let norm = { (p: String) in URL(fileURLWithPath: p).resolvingSymlinksInPath().standardizedFileURL.path }
++    var why: String?
++    if home.isEmpty { why = "HOME is not set" } else if !home.hasPrefix("/") { why = "HOME is not absolute" }
++    else if pwHome.isEmpty { why = "the passwd home cannot be read" } else if norm(home) == norm(pwHome) { why = "HOME is the real home" }
++    if let why { FileHandle.standardError.write(Data("MuyaNotifier: test build refuses to run: \(why)\n".utf8)); exit(78) }
++}
++#endif
+ let args = CommandLine.arguments
+ 
+ func flagValue(_ flag: String) -> String? {
+--- a/native/launcher/launcher.c
++++ b/native/launcher/launcher.c
+@@ -45,8 +45,32 @@
+     if (p > 0) { int st; waitpid(p, &st, 0); }
+ }
+ 
++#ifdef MUYA_E2E
++#include <pwd.h>
++#include <stdlib.h>
++// D17 guard of the e2e bundle, the rule of muya_peer::real_home_refusal: equality after realpath, never a prefix.
++static void refuse_real_home(void) {
++    const char *home = getenv("HOME");
++    struct passwd *pw = getpwuid(getuid());
++    const char *why = NULL;
++    char a[PATH_MAX], b[PATH_MAX];
++    if (!home || !*home) why = "HOME is not set";
++    else if (home[0] != '/') why = "HOME is not absolute";
++    else if (!pw || !pw->pw_dir || !*pw->pw_dir) why = "the passwd home cannot be read";
++    else {
++        if (!realpath(home, a)) strlcpy(a, home, sizeof a);
++        if (!realpath(pw->pw_dir, b)) strlcpy(b, pw->pw_dir, sizeof b);
++        if (strcmp(a, b) == 0) why = "HOME is the real home";
++    }
++    if (why) { fprintf(stderr, "muya launcher: test build refuses to run: %s\n", why); exit(78); }
++}
++#endif
++
+ int main(int argc, char **argv) {
+     (void)argc;
++#ifdef MUYA_E2E
++    refuse_real_home();
++#endif
+     char self[PATH_MAX];
+     uint32_t sz = sizeof self;
+     if (_NSGetExecutablePath(self, &sz) != 0) return 70;
+--- a/native/scripts/bundle.sh
++++ b/native/scripts/bundle.sh
+@@ -4,7 +4,11 @@
+ #
+ #   native/scripts/bundle.sh                    -> native/target-release/bundle/release/Muya.app
+ #   MUYA_FLAVOR=bridge native/scripts/bundle.sh -> native/target-release/bundle/bridge/"Muya Native.app"
+-#   MUYA_E2E_ID=com.staunch.muya.e2e ...        -> a throwaway copy under that id (bundle/e2e-<flavor>/); never the real id
++#   MUYA_E2E_ID=com.staunch.muya.e2e ...        -> the D17 e2e variant (target-release-e2e/bundle/<flavor>/); never the real id
++#                                               (e2e ids, real-home guard, LaunchAgents with HOME=<root>, sockets in <root>/run)
++#     MUYA_E2E_HOME=<abs path>                  the state root [~/Library/Application Support/MuyaE2E/home]
++#     MUYA_E2E_HOOKS=1                          also compile the test hooks (bundle/<flavor>-hooks/); never shipped
++#     MUYA_E2E_KEYCHAIN=<abs path>              the keychain file the e2e muyad keeps its scrollback key in [none: no key]
+ #   MUYA_SKIP_APP_BUILD=1 ...                   reuse native/app/build-release as it is (throwaway e2e runs only; a
+ #                                               release always rebuilds, and the binary must be newer than the sources)
+ #   MUYA_SIDECAR=<path> ...                     ship this muya-ssh-mcp instead of building it
+@@ -27,14 +31,38 @@
+   *) log "MUYA_FLAVOR must be release or bridge (got '$FLAVOR')"; exit 2 ;;
+ esac
+ # A throwaway id must be visibly not the real one: the real id is only ever produced without MUYA_E2E_ID.
++APP_BUILD_ENV=(MUYA_RELEASE=1)
++APP_BUILD_DIR=build-release
+ if [ -n "${MUYA_E2E_ID:-}" ]; then
+-  case "$MUYA_E2E_ID" in com.staunch.muya.e2e*) ;; *) log "MUYA_E2E_ID must start with com.staunch.muya.e2e"; exit 2 ;; esac
+-  OUT=$TARGET/bundle/e2e-$FLAVOR
+-  RUST_FEATURES=(--features muyad/e2e)
+-  RELEASE_TARGET=$NATIVE/target-release-e2e   # an e2e muyad is never mixed into the shipping build directory
++  # Exactly the namespace the binaries are compiled with (D17); any other value would not match their labels.
++  [ "$MUYA_E2E_ID" = com.staunch.muya.e2e ] || { log "MUYA_E2E_ID must be com.staunch.muya.e2e"; exit 2; }
++  HOOKS=${MUYA_E2E_HOOKS:+-hooks}
++  RELEASE_TARGET=$NATIVE/target-release-e2e   # an e2e build is never mixed into the shipping build directory
++  OUT=$RELEASE_TARGET/bundle/$FLAVOR$HOOKS
++  # One cargo run per package with a plain --features: muyad and muya-ptyd have a self dev-dependency, so `muyad/e2e`
++  # names that dependency's feature and is silently dropped (the e2e daemons were once built without it).
++  RUST_BUILDS=("muyad e2e${HOOKS:+,test-hooks}" "muya-ptyd e2e${HOOKS:+,test-hooks}" "muyactl e2e")
++  APP_BUILD_ENV=(MUYA_E2E=1 ${HOOKS:+MUYA_E2E_HOOKS=1})
++  APP_BUILD_DIR=build-e2e$HOOKS
++  # The state root: launchd does not expand `~`, so the absolute path goes into the generated plists (never committed).
++  REAL_HOME=$(perl -e 'print((getpwuid($<))[7])')
++  E2E_HOME=${MUYA_E2E_HOME:-$REAL_HOME/Library/Application Support/MuyaE2E/home}
++  case "$E2E_HOME" in /*) ;; *) log "MUYA_E2E_HOME must be absolute"; exit 2 ;; esac
++  E2E_HOME=${E2E_HOME%/}
++  [ -n "$REAL_HOME" ] && [ "$E2E_HOME" != "${REAL_HOME%/}" ] || { log "the e2e state root must not be the real home"; exit 2; }
++  E2E_RUN=$E2E_HOME/run
++  E2E_LOGS=$(dirname "$E2E_HOME")/logs
++  # D17: the e2e muyad opens one keychain file by this path (never the search list); unset = no scrollback key.
++  E2E_KEYCHAIN=${MUYA_E2E_KEYCHAIN:-}
++  case "$E2E_KEYCHAIN" in ""|/*) ;; *) log "MUYA_E2E_KEYCHAIN must be absolute"; exit 2 ;; esac
++  # sockaddr_un holds 103 bytes; there is no temp-dir fallback in an e2e build, so every socket must fit here.
++  for s in "$E2E_RUN/muyad.sock" "$E2E_RUN/ptyd.sock" "$E2E_RUN/muyad-broker.sock" "$E2E_HOME/.claude/muya-ssh-broker.sock"; do
++    n=$(printf '%s' "$s" | wc -c | tr -d ' ')
++    [ "$n" -le 103 ] || { log "socket path is $n bytes (> 103): $s; set a shorter MUYA_E2E_HOME"; exit 2; }
++  done
+ else
+   OUT=$TARGET/bundle/$FLAVOR
+-  RUST_FEATURES=()
++  RUST_BUILDS=()
+   RELEASE_TARGET=$TARGET
+ fi
+ APP="$OUT/$APPFILE"
+@@ -51,15 +79,21 @@
+ # Remap source, cargo and target paths so no home directory ends up in a binary.
+ export CARGO_INCREMENTAL=0
+ export RUSTFLAGS="--remap-path-prefix=$REPO=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$RELEASE_TARGET=/target"
+-(cd "$NATIVE" && cargo build --release --locked --target-dir "$RELEASE_TARGET" -p muya-ptyd -p muyad -p muyactl ${RUST_FEATURES[@]+"${RUST_FEATURES[@]}"})
++if [ ${#RUST_BUILDS[@]} -eq 0 ]; then
++  (cd "$NATIVE" && cargo build --release --locked --target-dir "$RELEASE_TARGET" -p muya-ptyd -p muyad -p muyactl)
++else
++  for b in "${RUST_BUILDS[@]}"; do
++    (cd "$NATIVE" && cargo build --release --locked --target-dir "$RELEASE_TARGET" -p "${b% *}" --features "${b#* }")
++  done
++fi
+ 
+-APP_BIN=$NATIVE/app/build-release/MuyaNative.app/Contents/MacOS/MuyaNative
++APP_BIN=$NATIVE/app/$APP_BUILD_DIR/MuyaNative.app/Contents/MacOS/MuyaNative
+ # ALWAYS build the Swift app. This was once "only if the binary is missing", and 5.0.7 shipped 5.0.6's app
+ # binary: the Rust daemons and Info.plist were fresh, so the package said 5.0.7 and notarized clean while
+ # none of that release's Swift work (⌘T split fix, update takeover) was in it (L105). MUYA_SKIP_APP_BUILD is
+ # for throwaway e2e runs only, never for a release: the gate below refuses a binary older than the sources.
+ if [ -z "${MUYA_SKIP_APP_BUILD:-}" ]; then
+-  log "building the Swift app"; MUYA_RELEASE=1 bash "$NATIVE/app/build.sh"
++  log "building the Swift app"; env "${APP_BUILD_ENV[@]}" bash "$NATIVE/app/build.sh"
+ fi
+ [ -x "$APP_BIN" ] || { log "the Swift app was not built: $APP_BIN"; exit 1; }
+ # Freshness gate: the binary that goes into the bundle must be newer than every Swift source and than HEAD.
+@@ -73,11 +107,14 @@
+ [ "$BIN_EPOCH" -ge "$HEAD_EPOCH" ] || { log "the app binary ($(date -r "$BIN_EPOCH" '+%F %T')) is older than HEAD ($(date -r "$HEAD_EPOCH" '+%F %T')): stale build (L105)"; exit 1; }
+ # The sidecar lives in the Tauri crate (its own target dir; builds the whole lib, ~3 min cold). The prebuilt
+ # src-tauri/binaries copy is NOT used: it carries cargo-registry paths (the leak gate below caught it).
++SIDECAR_TARGET=$TARGET/sidecar; SIDECAR_FEATURES=()
++# D17: the e2e sidecar carries the real-home guard, so it is its own build (never the shipping one).
++[ -z "${MUYA_E2E_ID:-}" ] || { SIDECAR_TARGET=$RELEASE_TARGET/sidecar; SIDECAR_FEATURES=(--features e2e-sidecar); }
+ if [ -z "${MUYA_SIDECAR:-}" ]; then
+-  (cd "$REPO/src-tauri" && RUSTFLAGS="--remap-path-prefix=$REPO=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$TARGET/sidecar=/target" \
+-    cargo build --release --locked --bin muya-ssh-mcp --target-dir "$TARGET/sidecar")
++  (cd "$REPO/src-tauri" && RUSTFLAGS="--remap-path-prefix=$REPO=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$SIDECAR_TARGET=/target" \
++    cargo build --release --locked --bin muya-ssh-mcp --target-dir "$SIDECAR_TARGET" ${SIDECAR_FEATURES[@]+"${SIDECAR_FEATURES[@]}"})
+ fi
+-SIDECAR=${MUYA_SIDECAR:-$TARGET/sidecar/release/muya-ssh-mcp}
++SIDECAR=${MUYA_SIDECAR:-$SIDECAR_TARGET/release/muya-ssh-mcp}
+ [ -x "$SIDECAR" ] || { log "sidecar not found: $SIDECAR"; exit 1; }
+ 
+ BUILD=$(git -C "$REPO" rev-list --count HEAD 2>/dev/null || echo 1)
+@@ -89,19 +126,47 @@
+ # The main executable is a tiny launcher (native/launcher): on macOS 14+ it execs MuyaNative, below that it restores Muya Classic.
+ # Named `muya` like classic's executable. The e2e flavour gets the test build (fake-OS override), a shipping flavour never.
+ LAUNCHER_FLAGS=()
+-[ -z "${MUYA_E2E_ID:-}" ] || LAUNCHER_FLAGS=(-DMUYA_LAUNCHER_TEST)
++[ -z "${MUYA_E2E_ID:-}" ] || LAUNCHER_FLAGS=(-DMUYA_LAUNCHER_TEST -DMUYA_E2E)
+ clang -arch arm64 -mmacosx-version-min=11.0 -O2 -Wall -Werror ${LAUNCHER_FLAGS[@]+"${LAUNCHER_FLAGS[@]}"} -I "$NATIVE/launcher" -o "$APP/Contents/MacOS/muya" "$NATIVE/launcher/launcher.c"
+ cp "$RELEASE_TARGET/release/muya-ptyd" "$RELEASE_TARGET/release/muyad" "$RELEASE_TARGET/release/muyactl" "$APP/Contents/MacOS/"
+ cp "$SIDECAR" "$APP/Contents/MacOS/muya-ssh-mcp"
+ # Only the two Native services. Classic's scheduler agent (com.staunch.muya.scheduler) is NOT shipped: its program
+ # (Contents/MacOS/muya) does not exist here, and the app boots a leftover job out at first launch.
+ for p in "$HERE"/bundle/LaunchAgents/*.plist; do
+-  sed -e "s|@BUNDLE_ID@|$BUNDLE_ID|g" "$p" > "$APP/Contents/Library/LaunchAgents/$(basename "$p")"
++  if [ -z "${MUYA_E2E_ID:-}" ]; then
++    sed -e "s|@BUNDLE_ID@|$BUNDLE_ID|g" "$p" > "$APP/Contents/Library/LaunchAgents/$(basename "$p")"
++    continue
++  fi
++  # D17: e2e label and plist name, HOME = the state root, explicit sockets (the e2e daemons have no default socket).
++  svc=$(basename "$p" .plist); svc=${svc#com.staunch.muya.}
++  q="$APP/Contents/Library/LaunchAgents/com.staunch.muya.e2e.$svc.plist"
++  sed -e "s|@BUNDLE_ID@|$BUNDLE_ID|g" "$p" > "$q"
++  plutil -replace Label -string "com.staunch.muya.e2e.$svc" "$q"
++  plutil -insert EnvironmentVariables -dictionary "$q"
++  plutil -insert EnvironmentVariables.HOME -string "$E2E_HOME" "$q"
++  case "$svc" in
++    # `open` would start the relaunched app with the real home, which the e2e app refuses; this passes HOME on.
++    muyad) args=(--socket "$E2E_RUN/muyad.sock" --ptyd "$E2E_RUN/ptyd.sock")
++           plutil -insert EnvironmentVariables.MUYA_SWITCHOVER_PASS_ENV -string 1 "$q"
++           [ -z "$E2E_KEYCHAIN" ] || plutil -insert EnvironmentVariables.MUYA_E2E_KEYCHAIN -string "$E2E_KEYCHAIN" "$q" ;;
++    ptyd)  args=(--socket "$E2E_RUN/ptyd.sock"); plutil -insert ProgramArguments -array "$q"
++           plutil -insert ProgramArguments -string Contents/MacOS/muya-ptyd -append "$q" ;;
++    *) log "no e2e mapping for LaunchAgent $svc"; exit 1 ;;
++  esac
++  for a in "${args[@]}"; do plutil -insert ProgramArguments -string "$a" -append "$q"; done
++  # The signed scenarios read the daemons' own lines; next to the state root, which must end empty.
++  plutil -insert StandardErrorPath -string "$E2E_LOGS/$svc.log" "$q"
+ done
+ # The notifier helper: muyad launches it for permission-prompt notifications while no Muya window runs (it posts through
+ # UNUserNotificationCenter, so the banner carries Muya's icon). Ad-hoc signed here; sign.sh re-signs it for release.
+-bash "$NATIVE/helpers/notifier/build.sh" "$RELEASE_TARGET/helper" "$VERSION" "$BUILD" >/dev/null
++MUYA_NOTIFIER_E2E=${MUYA_E2E_ID:+1} bash "$NATIVE/helpers/notifier/build.sh" "$RELEASE_TARGET/helper" "$VERSION" "$BUILD" >/dev/null
+ cp -R "$RELEASE_TARGET/helper/MuyaNotifier.app" "$APP/Contents/Helpers/"
++if [ -n "${MUYA_E2E_ID:-}" ]; then
++  # D17: no second bundle on disk with a production id; muyad finds the notifier by path, not by id.
++  N="$APP/Contents/Helpers/MuyaNotifier.app"
++  plutil -replace CFBundleIdentifier -string com.staunch.muya.e2e.notifier "$N/Contents/Info.plist"
++  codesign --force --sign - --identifier com.staunch.muya.e2e.notifier "$N" 2>/dev/null
++fi
+ cp "$REPO/src-tauri/icons/icon.icns" "$APP/Contents/Resources/Muya.icns"
+ # The Swift app's OWN resources. The shipping bundle is assembled from scratch and only the binary is taken from the
+ # app build, so anything in its Resources has to be carried over by hand. Without MenuBarIcon.png the menu bar item
+@@ -127,5 +192,27 @@
+   [ -z "$lh" ] || { log "the shipping launcher contains test overrides:"; echo "$lh" >&2; exit 1; }
+   hooks=$(strings "$APP/Contents/MacOS/muyad" | grep -E "MUYA_SWITCHOVER_E2E" | head -3 || true)
+   [ -z "$hooks" ] || { log "the shipping muyad contains e2e overrides:"; echo "$hooks" >&2; exit 1; }
++  # Nor the handoff / park fault switches and debug RPCs (D11, AC58).
++  bash "$HERE/check-no-test-hooks.sh" "$APP" >&2 || { log "the shipping bundle carries test hooks"; exit 1; }
++  # Nor the D17 e2e namespace or its real-home guard, in any binary or LaunchAgent.
++  e2e=$({ strings -a "$APP"/Contents/MacOS/* "$APP"/Contents/Helpers/*/Contents/MacOS/*; cat "$APP"/Contents/Library/LaunchAgents/*.plist; } | grep -E "com\.staunch\.muya\.e2e|MuyaE2E|test build refuses" | sort -u | head -3 || true)
++  [ -z "$e2e" ] || { log "the shipping bundle names the e2e variant:"; echo "$e2e" >&2; exit 1; }
++else
++  # D17 the other way: no e2e binary or LaunchAgent may name a production id (AC44(a)), and each daemon has its own.
++  prod=$({ strings -a "$APP"/Contents/MacOS/* "$APP"/Contents/Helpers/*/Contents/MacOS/*; cat "$APP"/Contents/Library/LaunchAgents/*.plist; } | grep -oE "com\.staunch\.muya\.(muyad|ptyd|scrollback|vault|scheduler|mcp|muyactl)([^A-Za-z0-9_-]|$)" | sort -u | head -5 || true)
++  [ -z "$prod" ] || { log "the e2e bundle names a production id:"; echo "$prod" >&2; exit 1; }
++  for b in muyad muya-ptyd muyactl MuyaNative; do
++    s=$(strings -a "$APP/Contents/MacOS/$b")
++    # muyactl names no peer id of its own; it only needs the guard.
++    [ "$b" = muyactl ] || grep -q "com\.staunch\.muya\.e2e" <<<"$s" || { log "$b does not carry the e2e namespace"; exit 1; }
++    grep -q "test build refuses" <<<"$s" || { log "$b has no real-home guard"; exit 1; }
++  done
++  # AC44(e): the helpers too (launcher, sidecar, notifier).
++  for f in "$APP/Contents/MacOS/muya" "$APP/Contents/MacOS/muya-ssh-mcp" "$APP/Contents/Helpers/MuyaNotifier.app/Contents/MacOS/MuyaNotifier"; do
++    strings -a "$f" | grep -q "test build refuses" || { log "$(basename "$f") has no real-home guard"; exit 1; }
++  done
++  for q in "$APP"/Contents/Library/LaunchAgents/*.plist; do
++    case "$(basename "$q")" in com.staunch.muya.e2e.*) ;; *) log "an e2e LaunchAgent has a production name: $q"; exit 1 ;; esac
++  done
+ fi
+ log "assembled $APP ($BUNDLE_ID $VERSION)"
+--- a/native/scripts/sign.sh
++++ b/native/scripts/sign.sh
+@@ -19,17 +19,20 @@
+ else sign+=(--timestamp -s "$ID"); fi
+ 
+ M=$APP/Contents/MacOS
+-"${sign[@]}" --identifier com.staunch.muya.ptyd    --entitlements "$HERE/bundle/daemon.entitlements" "$M/muya-ptyd"
+-"${sign[@]}" --identifier com.staunch.muya.muyad   --entitlements "$HERE/bundle/daemon.entitlements" "$M/muyad"
+-"${sign[@]}" --identifier com.staunch.muya.muyactl --entitlements "$HERE/bundle/daemon.entitlements" "$M/muyactl"
+-"${sign[@]}" --identifier com.staunch.muya.mcp     --entitlements "$HERE/bundle/daemon.entitlements" "$M/muya-ssh-mcp"
++APP_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist")   # com.staunch.muya for Muya 5: the same designated requirement as classic
++# D17: an e2e bundle (bundle.sh MUYA_E2E_ID) is signed with the e2e identifiers its peer gate expects, never the real ones.
++NS=com.staunch.muya
++case "$APP_ID" in com.staunch.muya.e2e|com.staunch.muya.e2e.*) NS=com.staunch.muya.e2e ;; esac
++"${sign[@]}" --identifier $NS.ptyd    --entitlements "$HERE/bundle/daemon.entitlements" "$M/muya-ptyd"
++"${sign[@]}" --identifier $NS.muyad   --entitlements "$HERE/bundle/daemon.entitlements" "$M/muyad"
++"${sign[@]}" --identifier $NS.muyactl --entitlements "$HERE/bundle/daemon.entitlements" "$M/muyactl"
++"${sign[@]}" --identifier $NS.mcp     --entitlements "$HERE/bundle/daemon.entitlements" "$M/muya-ssh-mcp"
+ # Sparkle (Faz 5): sign Sparkle.framework's XPC services / Autoupdate / Updater.app here, deepest first.
+ for nested in $(find "$APP/Contents/Frameworks" -name '*.xpc' -o -name 'Autoupdate' -o -name 'Updater.app' 2>/dev/null); do
+   "${sign[@]}" "$nested"
+ done
+ # The notifier helper (Contents/Helpers): its own bundle id, no entitlements; the app signature seals it.
+-[ -d "$APP/Contents/Helpers/MuyaNotifier.app" ] && "${sign[@]}" --identifier com.staunch.muya.notifier "$APP/Contents/Helpers/MuyaNotifier.app"
+-APP_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist")   # com.staunch.muya for Muya 5: the same designated requirement as classic
++[ -d "$APP/Contents/Helpers/MuyaNotifier.app" ] && "${sign[@]}" --identifier $NS.notifier "$APP/Contents/Helpers/MuyaNotifier.app"
+ "${sign[@]}" --identifier "$APP_ID" --entitlements "$HERE/bundle/app.entitlements" "$M/MuyaNative"   # the real app: the bundle identifier, so the designated requirement is the same
+ "${sign[@]}" --identifier "$APP_ID" --entitlements "$HERE/bundle/app.entitlements" "$APP"
+ 
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -33,6 +33,8 @@
+ [features]
+ # Test-only build for the synthetic-user end-to-end run (local http manifest, test key).
+ e2e = ["muya-switchover/e2e"]
++# The sidecar inside the Muya 5 e2e bundle (native/scripts/bundle.sh MUYA_E2E_ID): real-home guard only.
++e2e-sidecar = []
+ 
+ [build-dependencies]
+ tauri-build = { version = "2", features = [] }
+--- a/src-tauri/src/bin/muya_ssh_mcp.rs
++++ b/src-tauri/src/bin/muya_ssh_mcp.rs
+@@ -2196,7 +2196,35 @@
+     }
+ }
+ 
++/// D17 guard of the Muya 5 e2e bundle, same rule as `muya_peer::real_home_refusal` (this crate does not link it):
++/// HOME unset, relative, or equal to the passwd home after resolving symlinks -> exit 78 before anything is created.
++#[cfg(feature = "e2e-sidecar")]
++fn refuse_real_home() {
++    let passwd = unsafe {
++        let mut pw: libc::passwd = std::mem::zeroed();
++        let mut out: *mut libc::passwd = std::ptr::null_mut();
++        let mut buf = vec![0 as libc::c_char; 16 * 1024];
++        let rc = libc::getpwuid_r(libc::getuid(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut out);
++        (rc == 0 && !out.is_null() && !pw.pw_dir.is_null())
++            .then(|| PathBuf::from(std::ffi::CStr::from_ptr(pw.pw_dir).to_string_lossy().into_owned()))
++            .filter(|p| !p.as_os_str().is_empty())
++    };
++    let norm = |p: &std::path::Path| fs::canonicalize(p).unwrap_or_else(|_| p.components().collect());
++    let why = match (std::env::var_os("HOME").filter(|h| !h.is_empty()), passwd) {
++        (None, _) => Some("HOME is not set".to_string()),
++        (Some(h), _) if !std::path::Path::new(&h).is_absolute() => Some("HOME is not absolute".into()),
++        (Some(_), None) => Some("the passwd home cannot be read".into()),
++        (Some(h), Some(p)) => (norm(std::path::Path::new(&h)) == norm(&p)).then(|| "HOME is the real home".into()),
++    };
++    if let Some(why) = why {
++        eprintln!("muya-ssh-mcp: test build refuses to run: {why}");
++        std::process::exit(78);
++    }
++}
++
+ fn main() {
++    #[cfg(feature = "e2e-sidecar")]
++    refuse_real_home();
+     if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
+         println!("{SERVER_NAME} {}", server_version());
+         return;

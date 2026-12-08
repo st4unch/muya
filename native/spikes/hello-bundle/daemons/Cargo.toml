@@ -6,8 +6,13 @@ edition = "2024"
 [dependencies]
 core-foundation = "0.10"
 libc = "0.2"
+# AC46 (PRD update-keeps-sessions): the handed-off ptyd checks peers with the production gate.
+muya-peer = { path = "../../../crates/muya-peer" }
 security-framework = "3.7"
 
 [profile.release]
 # Function names stay for crash reports; DWARF would embed build paths.
 strip = "debuginfo"
+
+# Standalone: kept out of the native/ workspace (it has its own lockfile).
+[workspace]

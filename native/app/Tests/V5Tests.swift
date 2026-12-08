@@ -2,6 +2,23 @@
 
 import Foundation
 
+/// An in-memory preferences store: a real suite writes through cfprefsd, which ignores HOME and puts the file in the
+/// account's own ~/Library/Preferences (removing the domain still leaves an empty plist there).
+final class MemoryDefaults: UserDefaults {
+    var domains: [String: [String: Any]] = [:]
+    let written: String
+    init?(writing domain: String) {
+        written = domain
+        super.init(suiteName: nil)
+    }
+    override func persistentDomain(forName name: String) -> [String: Any]? { domains[name] }
+    override func setPersistentDomain(_ d: [String: Any], forName name: String) { domains[name] = d }
+    override func removePersistentDomain(forName name: String) { domains[name] = nil }
+    override func set(_ value: Any?, forKey key: String) { domains[written, default: [:]][key] = value }
+    override func set(_ value: Bool, forKey key: String) { set(value as Any?, forKey: key) }
+    override func set(_ value: Int, forKey key: String) { set(value as Any?, forKey: key) }
+}
+
 func runV5Tests() {
     func facts(pid: Int32 = 500, ppid: Int32, parent: String? = nil, resp: Int32?, again: Bool = false, release: Bool = true) -> StartupRelaunch.Facts {
         .init(pid: pid, ppid: ppid, parentName: parent, responsible: resp, alreadyRelaunched: again, installedRelease: release)
@@ -57,22 +74,22 @@ func runV5Tests() {
         check(Set(add.keys) == ["NSWindow Frame main", "a"] && add["mine"] == nil, "never over an existing key, got \(add)")
         check(LegacyDomain.keysToCopy(legacy: [LegacyDomain.doneKey: true], current: [:]).isEmpty, "the marker is not copied")
     }
-    test("v5: the real UserDefaults of the .native domain are carried over once, never over an existing key") {
+    test("v5: the .native domain is carried over once, never over an existing key (in-memory store)") {
         let own = "com.staunch.muya.e2e.v5unit", legacy = own + ".native"
-        let std = UserDefaults.standard
-        defer { std.removePersistentDomain(forName: own); std.removePersistentDomain(forName: legacy) }
-        std.removePersistentDomain(forName: own); std.removePersistentDomain(forName: legacy)
+        let std = MemoryDefaults(writing: own)!
         std.setPersistentDomain(["NSWindow Frame main": "10 20 800 600", "mine": "legacy-value", "onlyOld": 7], forName: legacy)
-        let w = UserDefaults(suiteName: own)!
+        let w = std
         w.set("kept", forKey: "mine")
-        check(LegacyDomain.migrate(ownDomain: own, writer: w) == 2, "two missing keys copied")
+        check(LegacyDomain.migrate(ownDomain: own, writer: w, reader: std) == 2, "two missing keys copied")
         let after = std.persistentDomain(forName: own) ?? [:]
         check(after["NSWindow Frame main"] as? String == "10 20 800 600" && after["onlyOld"] as? Int == 7, "copied, got \(after)")
         check(after["mine"] as? String == "kept", "an existing key wins")
+        check(after[LegacyDomain.doneKey] as? Bool == true, "the marker is written")
         check(std.persistentDomain(forName: legacy)?["mine"] as? String == "legacy-value", "the legacy domain is untouched")
         w.set("later", forKey: "onlyOld")
-        check(LegacyDomain.migrate(ownDomain: own, writer: w) == 0 && (std.persistentDomain(forName: own)?["onlyOld"] as? String) == "later", "second run does nothing")
-        check(LegacyDomain.migrate(ownDomain: "com.staunch.muya.native", writer: w) == 0, "a legacy app has nothing to migrate")
+        check(LegacyDomain.migrate(ownDomain: own, writer: w, reader: std) == 0 && (std.persistentDomain(forName: own)?["onlyOld"] as? String) == "later", "second run does nothing")
+        check(LegacyDomain.migrate(ownDomain: "com.staunch.muya.native", writer: w, reader: std) == 0, "a legacy app has nothing to migrate")
+        check(UserDefaults.standard.persistentDomain(forName: own) == nil && UserDefaults.standard.persistentDomain(forName: legacy) == nil, "nothing reached the real store")
     }
     test("v5: Return to Muya Classic wording") {
         check(ReturnWording.rowTitle == "Return to Muya Classic (4.1.22)" && ReturnWording.menuTitle.hasSuffix("…"), "titles")

@@ -6,10 +6,15 @@ import AppKit
 
 extension MainController {
     func wireSplit() {
-        splitModel.load(store.legacy)
+        splitModel.load(store)
+        store.onUIGroupsChanged = { [weak self] in
+            guard let self else { return }
+            self.splitModel.groups = self.store.loadGroups()
+            self.agentsPanel.reload(); self.refreshTiles()
+        }
         splitModel.onChange = { [weak self] in
             guard let self else { return }
-            self.splitModel.save(self.store.legacy)
+            self.splitModel.save(self.store)
             self.agentsPanel.reload()
             self.refreshTiles()
         }
@@ -22,7 +27,7 @@ extension MainController {
             self.splitModel.fractions[g.id] = f
         }
         sessionBar.onSplit = { [weak self] in self?.addSplitPane() }
-        agentsPanel.splitGroups = { [weak self] in self?.splitModel.groups ?? [] }
+        agentsPanel.splitGroups = { [weak self] in self.map { $0.splitModel.live($0.store.sessions) } ?? [] }
         agentsPanel.splitCollapsed = { [weak self] in self?.splitModel.collapsed ?? [] }
         agentsPanel.onToggleGroup = { [weak self] id in
             guard let m = self?.splitModel else { return }
@@ -60,7 +65,7 @@ extension MainController {
             let spec = SplitLogic.cloneSpec(name: src.name, agent: agent, sessionId: sid, sessionCwd: scwd.flatMap { $0 == cwd ? nil : $0 }, mode: self.store.permissionMode, codexPath: codexPath, codexMode: self.store.prefs.string("codexPermissionMode"))
             self.splitModel.pendingAnchor = SplitModel.key(src)
             self.splitModel.pendingKnownIds = Set(self.store.sessions.map(\.id))
-            if let c = spec.command { self.store.openShell(cwd: cwd, name: spec.name, typing: c, agent: agent == "codex" ? agent : nil) } else { self.store.spawn(cwd: cwd, name: spec.name) }
+            if let c = spec.command { self.store.openShell(cwd: cwd, name: spec.name, typing: c, agent: agent == "codex" ? agent : nil, launch: spec.launch) } else { self.store.spawn(cwd: cwd, name: spec.name) }
             if self.splitModel.pendingAnchor != nil { self.splitAdoptPending() }   // spawn failed or came back without a delegate call
             self.splitModel.pendingAnchor = nil
         }
@@ -102,7 +107,7 @@ extension MainController {
         splitModel.pendingAnchor = nil
         if let next = SplitLogic.addToGroup(splitModel.groups, source: anchor, clone: SplitModel.key(new), newId: "split-group-\(new.id)-\(Int(Date().timeIntervalSince1970))") {
             splitModel.groups = next
-            splitModel.save(store.legacy)
+            splitModel.save(store)
         }
     }
 
@@ -112,7 +117,7 @@ extension MainController {
         let nb = SplitLogic.neighbourAfterClose(g.keys, closed: SplitModel.key(s))
         splitModel.groups = SplitLogic.removeFromGroups(splitModel.groups, SplitModel.key(s))
         splitModel.zoom = nil
-        splitModel.save(store.legacy)
+        splitModel.save(store)
         if s === store.selected, let nb, let n = store.sessions.first(where: { SplitModel.key($0) == nb }) { store.select(n) } else { agentsPanel.reload(); refreshTiles() }
     }
 
@@ -127,7 +132,7 @@ extension MainController {
         guard let f = store.sessions.first(where: { $0.id == from }), let t = store.sessions.first(where: { $0.id == to }),
               let next = SplitLogic.joinGroup(splitModel.groups, from: SplitModel.key(f), to: SplitModel.key(t), newId: "split-group-\(from)-\(to)") else { return }
         splitModel.groups = next
-        splitModel.save(store.legacy)
+        splitModel.save(store)
         if t === store.selected { agentsPanel.reload(); refreshTiles() } else { store.select(t) }
     }
 
@@ -142,7 +147,7 @@ extension MainController {
         guard let s = store.sessions.first(where: { $0.id == id }), splitModel.group(of: s) != nil else { return }
         splitModel.groups = SplitLogic.removeFromGroups(splitModel.groups, SplitModel.key(s))
         splitModel.zoom = nil
-        splitModel.save(store.legacy)
+        splitModel.save(store)
         agentsPanel.reload(); refreshTiles()
     }
 
@@ -204,7 +209,9 @@ extension MainController {
             }
             showPage(nil)
             let known = Set(store.sessions.map(\.id))
-            store.openShell(cwd: dir, name: req.name, typing: req.command(openerName: opener, mode: store.permissionMode, codexPath: codexPath, codexMode: store.prefs.string("codexPermissionMode")), agent: req.agent == "codex" ? "codex" : nil)
+            let codexMode = store.prefs.string("codexPermissionMode")
+            store.openShell(cwd: dir, name: req.name, typing: req.command(openerName: opener, mode: store.permissionMode, codexPath: codexPath, codexMode: codexMode),
+                            agent: req.agent == "codex" ? "codex" : nil, launch: req.launch(mode: store.permissionMode, codexMode: codexMode))
             if let s = store.sessions.last(where: { !known.contains($0.id) }) { store.markOpened(s, by: opener ?? "another session") }
             splitAdoptPending(); splitModel.pendingAnchor = nil
         }

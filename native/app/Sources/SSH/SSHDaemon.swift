@@ -54,9 +54,14 @@ enum SSHPageFactory {
     nonisolated(unsafe) private static var bridge: VaultIdleBridge?
     /// The page wired to the running app: rpc over the Store, Connect opens a terminal session that runs `ssh`.
     /// Called from MainController (main thread, not annotated), hence assumeIsolated.
-    static func make(store: Store) -> SSHHubPage {
+    /// `showTerminal` brings the Control page up: a Connect that only selected the tab left the operator on the SSH page,
+    /// thinking nothing opened (classic switched to the terminal, App.tsx openSshServer).
+    static func make(store: Store, showTerminal: @escaping () -> Void = {}) -> SSHHubPage {
         return MainActor.assumeIsolated {
-            let hub = SSHHubPage(rpc: StoreSSHRpc(store: store), terminalSize: { (store.grid.cols, store.grid.rows) }, focusSession: { id in store.selectWhenAdopted(id) })
+            let hub = SSHHubPage(rpc: StoreSSHRpc(store: store), terminalSize: { (store.grid.cols, store.grid.rows) }, focusSession: { id in
+                store.selectWhenAdopted(id)
+                showTerminal()
+            })
             bridge = VaultIdleBridge(store: store, hub: hub)
             return hub
         }

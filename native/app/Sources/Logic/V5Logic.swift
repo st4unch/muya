@@ -86,9 +86,9 @@ public enum LaunchctlPrint {
 
 /// Which launchd jobs of the old apps must go before this app registers its own.
 public enum LegacyJobs {
-    public static let schedulerLabel = "com.staunch.muya.scheduler"
-    public static let schedulerPlist = "com.staunch.muya.scheduler.plist"
-    public static let serviceLabels = ["com.staunch.muya.muyad", "com.staunch.muya.ptyd"]
+    public static let schedulerLabel = MuyaNamespace.schedulerLabel
+    public static let schedulerPlist = MuyaNamespace.plist(MuyaNamespace.schedulerLabel)
+    public static let serviceLabels = [MuyaNamespace.muyadLabel, MuyaNamespace.ptydLabel]
 
     /// Classic's scheduler job runs `Contents/MacOS/muya --scheduler`. Muya 5 does not ship that plist and has no such
     /// executable: a loaded job would fail and be retried for ever, so it is booted out.

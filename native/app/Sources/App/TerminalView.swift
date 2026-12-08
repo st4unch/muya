@@ -225,14 +225,27 @@ final class TerminalView: MTKView, NSTextInputClient {
         switch a {
         case .write(let s): store.sendText(s)
         case .copyOrInterrupt: if copySelection() == nil { store.sendText("\u{03}") }
-        case .launchClaude: store.sendText("claude \(NewAgentCommand.flag(for: store.permissionMode))\r")
+        case .launchClaude:
+            let cmd = "claude \(NewAgentCommand.flag(for: store.permissionMode))"
+            // Typed into whatever runs in the tab: only a shell at its prompt turns the line into a Claude launch.
+            let g = store.selected.flatMap { $0.exited == nil ? Store.ttyGroups($0.pid) : nil }
+            let atPrompt = AgentLiveness.atPrompt(shellGroup: g?.shell, foreground: g?.foreground)
+            store.sendText(cmd + "\r")
+            if atPrompt, let s = store.selected { store.noteAgentLaunch(s, launch: .claude(mode: store.permissionMode), command: cmd) }
         case .font(let d): Self.onFontStep?(d)
         case .search: showFind()
         }
         return true
     }
 
+    #if MUYA_TEST_HOOKS
+    // A test copy activated on an attended Mac would take the operator's keystrokes into its sessions; verify scripts type via `type`.
+    static let ignoreKeys = ProcessInfo.processInfo.environment["MUYA_TEST_IGNORE_KEYS"] == "1"
+    #endif
     override func keyDown(with event: NSEvent) {
+        #if MUYA_TEST_HOOKS
+        if Self.ignoreKeys { return }
+        #endif
         if !hasMarkedText(), performKeyAction(Self.chord(event)) { return }
         let m = Self.mods(event.modifierFlags)
         if event.modifierFlags.contains(.command) { return } // menu shortcuts are handled by performKeyEquivalent

@@ -570,7 +570,7 @@ fn sessions_archive_and_restore_only_move_files_and_refuse_running_ones() {
 fn send_command_reports_one_result_per_terminal_and_never_types_into_a_shell() {
     let env = start("sendcmd");
     let mut app = App::connect(&env.dir.join("m.sock"));
-    app.send(Control::Spawn { argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()], cwd: "/tmp".into(), env: vec![], cols: 80, rows: 24 });
+    app.send(Control::Spawn { argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()], cwd: "/tmp".into(), env: vec![], cols: 80, rows: 24, uuid: None });
     let shell = loop {
         if let Control::Spawned { id, .. } = app.read_control() {
             break id;
@@ -609,7 +609,7 @@ fn connect_retry(p: impl AsRef<std::path::Path>) -> std::os::unix::net::UnixStre
 fn the_last_lines_stay_readable_after_the_process_exited() {
     let env = start("tail");
     let mut app = App::connect(&env.dir.join("m.sock"));
-    app.send(Control::Spawn { argv: vec!["/bin/sh".into(), "-c".into(), "echo first; echo 'boom: library missing'; exit 3".into()], cwd: "/tmp".into(), env: vec![], cols: 80, rows: 24 });
+    app.send(Control::Spawn { argv: vec!["/bin/sh".into(), "-c".into(), "echo first; echo 'boom: library missing'; exit 3".into()], cwd: "/tmp".into(), env: vec![], cols: 80, rows: 24, uuid: None });
     let id = loop {
         if let Control::Spawned { id, .. } = app.read_control() {
             break id;

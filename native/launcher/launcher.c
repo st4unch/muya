@@ -45,8 +45,32 @@ static void notice(const char *text) {
     if (p > 0) { int st; waitpid(p, &st, 0); }
 }
 
+#ifdef MUYA_E2E
+#include <pwd.h>
+#include <stdlib.h>
+// D17 guard of the e2e bundle, the rule of muya_peer::real_home_refusal: equality after realpath, never a prefix.
+static void refuse_real_home(void) {
+    const char *home = getenv("HOME");
+    struct passwd *pw = getpwuid(getuid());
+    const char *why = NULL;
+    char a[PATH_MAX], b[PATH_MAX];
+    if (!home || !*home) why = "HOME is not set";
+    else if (home[0] != '/') why = "HOME is not absolute";
+    else if (!pw || !pw->pw_dir || !*pw->pw_dir) why = "the passwd home cannot be read";
+    else {
+        if (!realpath(home, a)) strlcpy(a, home, sizeof a);
+        if (!realpath(pw->pw_dir, b)) strlcpy(b, pw->pw_dir, sizeof b);
+        if (strcmp(a, b) == 0) why = "HOME is the real home";
+    }
+    if (why) { fprintf(stderr, "muya launcher: test build refuses to run: %s\n", why); exit(78); }
+}
+#endif
+
 int main(int argc, char **argv) {
     (void)argc;
+#ifdef MUYA_E2E
+    refuse_real_home();
+#endif
     char self[PATH_MAX];
     uint32_t sz = sizeof self;
     if (_NSGetExecutablePath(self, &sz) != 0) return 70;

@@ -45,3 +45,84 @@ No GPL/AGPL/LGPL in the cargo graph (cargo metadata, all platforms, 348 crates);
 - Sparkle EdDSA key and appcast; then add the framework and sign its helpers (step 5 of the order).
 - STTextView / licence decision.
 - Bundle id is `com.staunch.muya` (matches `muya-peer`); the app's `Info.plist` in `native/scripts/bundle/` is the release one, `native/app/Info.plist` stays the dev one.
+
+## Runbook: updates that keep sessions
+
+Specification: `docs/prd-update-keeps-sessions.md`. Lifecycle: `docs/SYSTEM.md` §15. Code: `native/crates/muyad/src/{lib,handoff,registry,restore,scrollback_host}.rs`.
+
+### Where the state lives
+
+The muyad state directory is the socket directory: `~/Library/Application Support/Muya`, or `$TMPDIR/muya` when that path would make a socket path longer than 103 bytes (`muya_peer::socket_dir`). `muyactl doctor` prints it on its `socket dir` line. A dev stack can move it with `muyad --state-dir <dir>`.
+
+| File | What it holds | When it is damaged |
+|---|---|---|
+| `session-registry.json` | schema 1; one entry per session (uuid, state, resume facts) | unparsable: moved aside to `session-registry.json.corrupt-<ms>` at start and an empty registry is used; higher schema: left untouched, never written, `registry_unreadable: true` |
+| `handoff-attempts.json` | schema 1; `attempts[]` (`pair`, `kind` = `handoff`/`idle`, `state` = `started`/`ok`/`refused`/`failed`, `pid`, `at_ms`, `detail`, `tries`) and `deaths[]` (ms) | unparsable or another schema: never overwritten; ptyd stays deferred with `handoff_failed` and detail `attempt latch unreadable: ...` |
+| `scrollback/<uuid>.bin` | encrypted terminal output of one session (format D24) | a file that cannot be read is logged as `stored output unreadable` and the session is restored without its old output |
+| `scrollback-key.json` | key id and write counter (no key bytes) | newer schema: persistence stays off for that start |
+| `scrollback.key` | the key, only for dev-signed builds (no Team ID), mode 0600 | signed builds keep the key in the login Keychain instead: service `com.staunch.muya.scrollback`, account `scrollback-key` |
+
+muyad writes its diagnostics ("logged" below) to stderr. The shipped LaunchAgent plist sets no `StandardErrorPath`, so on a release build those lines are not kept in any file; they are visible on dev stacks, which capture stderr.
+
+These are plain files; read them with `jq` (for example `jq '.attempts' handoff-attempts.json`). Do not edit them while muyad runs, except for the moves described below.
+
+### Read `upgrade.status`
+
+A shipped build has no command-line client for it: `muyactl` speaks only `status`, `sessions`, `doctor` and `secret exec`, and the app reads `upgrade.status` for its restart dialog. On a release build, read the state files above. On a test-hooks dev stack (`bash app/build.sh`, never a release build), ask the app over its debug socket:
+
+```bash
+printf 'ac-upgrade-status\n' | nc -U -w 40 "$MUYA_DEBUG_SOCKET"     # upgrade.status, raw JSON
+printf 'ac-rpc restore.status\n' | nc -U -w 8 "$MUYA_DEBUG_SOCKET"  # also sessions.registry
+printf 'state restore\n' | nc -U -w 8 "$MUYA_DEBUG_SOCKET"          # the restore line the window shows
+```
+
+| Field | Meaning |
+|---|---|
+| `ptyd_linked` | muyad reaches ptyd now (the call tries the link) |
+| `ptyd_deferred`, `ptyd_deferred_reason` | ptyd runs an image other than muyad's sibling and is kept: `legacy` (a protocol 1.3 ptyd, no handoff possible), `writer_denied` (this release's handoff policy declines that ptyd build), `handoff_retrying` (a transient refusal; retried after 30 s, at most 3 tries), `handoff_failed` (the latch says this image pair failed, or the latch file is unreadable), `disabled` (test-hooks builds only) |
+| `ptyd_replace_required` | this release's policy requires the running ptyd build to be replaced (D23): never automatic and no `Handoff`; the app's restart dialog asks, and its Restart ends the sessions |
+| `last_handoff_refused` | the detail of the last refusal or failure (ptyd's `HandoffRefused` reason, or the latch detail) |
+| `handoff_in_progress` | a handoff is running; the link is held for up to 15 s |
+| `ptyd_unverified` | the ptyd on the socket could not be verified as ours; muyad did not link |
+| `registry_unreadable` | `session-registry.json` is from a newer build; nothing is written, nothing is restored |
+| `registry_stale` | the last registry write failed (for example a full disk); the previous file is kept |
+| `restart_needed`, `ptyd_compat`, `ptyd_required` | protocol skew between muyad and ptyd (the restart dialog's case) |
+
+`restore.status` adds `pending`, `done`, `total`, `failed[]`, `output` (`restored` / `unavailable`), `suspended`, `offered`, `cause` (`reboot` / `ptyd_lost` / `handoff_failed`), `opted_out`, `running`, `in_flight`.
+
+### Force the restore path
+
+Sessions are restored from `session-registry.json` whenever muyad's link finds that ptyd lost them.
+
+- **Release build:** `launchctl kickstart -k gui/$(id -u)/com.staunch.muya.ptyd` restarts ptyd. This ends every session process. When the app is connected it sees `pending > 0` and calls `restore.begin`, and muyad restores each entry (cause `ptyd_lost`), resuming Claude and Codex conversations from the registry; without a connected app nothing is restored until one connects. Each such kill counts as a ptyd death, so three within 10 minutes suspend automatic restore (next point). Only do this on purpose.
+- **Restore paused:** after 3 ptyd deaths within 10 minutes automatic restore stops (`suspended: true`) and the window shows `Restore paused — N sessions` with **Restore now**. That button calls `restore.now`, which lifts the suspension and the reboot opt-out for this pass and retries the failed entries.
+- **Test-hooks dev stack only** (compiled out of release builds, AC58): `MUYA_TEST_RESTORE_CAUSE=reboot|ptyd_lost|handoff_failed` on muyad forces the cause; `MUYA_TEST_DISABLE_DURABLE_RESTORE=1` is the negative control; `MUYA_TEST_HANDOFF_CRASH_AFTER_EXEC=1` on ptyd makes a handoff fail after the exec. `native/app/verify-durable-restore.sh` drives all of them on a throwaway stack.
+
+### Clear a failed-handoff latch
+
+A failed image pair never gets `Handoff` again; ptyd stays deferred (`handoff_failed`) until it holds no sessions.
+
+1. Preferred (latch file readable): let the built-in path finish. When the last session is closed and an app speaking protocol 1.4 or newer is connected, muyad replaces ptyd once (`idle` record). A new release forms a new pair, so the latch does not block it.
+   An unreadable latch file also blocks this idle replacement (muyad logs `no idle replacement: ...`), so step 2 is then the only route.
+2. Manual, only after the cause is understood (read `last_handoff_refused` and `jq '.attempts' handoff-attempts.json`): move the file aside, `mv handoff-attempts.json handoff-attempts.json.cleared-$(date +%s)`. muyad re-reads it on every check, so a missing file counts as an empty latch at once: the next check (within about 2 s) may send `Handoff` again while sessions run. The same file holds the `deaths` used for the restore suspension and the `idle` records, so both reset too. If the retried handoff fails the same way, the session processes are lost and restored from the registry, and the pair is latched `failed` again.
+
+### Recover a damaged or unreadable session registry
+
+- **Unparsable file:** muyad already moved it to `session-registry.json.corrupt-<ms>` and started empty. Running sessions keep running and are entered again on the next link as plain shell entries (resume facts that lived only in the old file are gone). Keep the `.corrupt-` file for diagnosis; it is never read again.
+- **`registry_unreadable: true` (written by a newer build, usually after a downgrade):** the file is left untouched on purpose. Reinstall the newer build, or move the file aside (`mv session-registry.json session-registry.json.aside-$(date +%s)`) and restart muyad with `launchctl kill SIGTERM gui/$(id -u)/com.staunch.muya.muyad` (KeepAlive starts it again; on `SIGTERM` muyad records `teardown_at` before it exits). A muyad restart keeps the sessions; the new muyad enters the running ones again as plain shell entries. Entries that were only in the moved file (sessions not running) are not restored.
+- **Stored output of moved entries:** at its next start muyad deletes every `scrollback/<uuid>.bin` that no entry of a readable registry names. While the registry is missing or unreadable that cleanup is skipped.
+
+### Recover an unusable scrollback key
+
+The key is fetched off the start path with retries after 1 s, 5 s and 30 s. If it stays unavailable, persistence is off until the next muyad start: `restore.status.output` is `unavailable`, sessions are still restored, without their old output.
+
+- **Signed build:** the key is in the login Keychain (`com.staunch.muya.scrollback`). The operator checks it with `security find-generic-password -s com.staunch.muya.scrollback` (read-only). If the item is gone, muyad creates a new key at the next start; files written under the old key cannot be read and their sessions come back without old output.
+- **Dev-signed build:** move `scrollback.key` aside; the next start creates a new key. A key found without a matching `scrollback-key.json` is retired and replaced (its write count is unknown).
+
+### Signed end-to-end run
+
+`native/scripts/e2e-self-update.sh <happy|badsha|wrongsigner|readonly>` runs today's updater test under a throwaway `HOME`. Inputs (env, see the script header): `NATIVE_ZIP`, `E2E_KEY` / `E2E_PUB`, `TAURI_CLI_DIR`, `SIGN_IDENTITY` (required); `WORK`, `E2E_MUYAD` (`cargo build -p muyad --features e2e`), `APP_FOLDER` / `APP_NAME`, `OLD_VERSION` (optional). An e2e bundle is built with `MUYA_E2E_ID=com.staunch.muya.e2e bash native/scripts/bundle.sh` into `native/target-release/bundle/e2e-<flavour>/`, never the shipping path. Pin `SIGN_IDENTITY` by its SHA-1 when the keychain holds two identical identities.
+
+The PRD's launchd scenarios in the `com.staunch.muya.e2e.*` namespace (`happy` under real launchd, `reregister-all`, `crash-after-exec`, `from-1.3`, `impostor`, `keychain`) are added by Phase 4 part C; this section lists their flags once that lands.
+
+Before publishing, `bash native/scripts/check-no-test-hooks.sh <Muya.app>` must print `check-no-test-hooks: N binaries clean` (AC58); `bundle.sh` runs it on every shipping flavour.

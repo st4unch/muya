@@ -148,6 +148,8 @@ public enum SplitLogic {
         public var name: String
         public var command: String?
         public var forked: Bool
+        // A fork gets a new conversation id, so the source's id is never the clone's.
+        public var launch: AgentLaunch? = nil
     }
     public static func claudeBase(mode: String? = nil) -> String { "claude \(NewAgentCommand.flag(for: mode))" }
     public static let opencodeBase = "opencode --auto"
@@ -158,15 +160,15 @@ public enum SplitLogic {
         guard let agent else { return SplitClone(name: name, command: nil, forked: false) }
         if agent == "codex" {
             let bin = NewAgentCommand.codexBase(path: codexPath, mode: codexMode)
-            guard let id = sessionId, UUID(uuidString: id) != nil else { return SplitClone(name: name, command: bin, forked: false) }
+            guard let id = sessionId, UUID(uuidString: id) != nil else { return SplitClone(name: name, command: bin, forked: false, launch: .codex(mode: codexMode)) }
             let cmd = "\(NewAgentCommand.codexBase(path: codexPath, mode: codexMode, subcommand: "fork")) \(OpenAgentSession.quote(id))"
-            return SplitClone(name: "\(name) (fork)", command: cmd, forked: true)
+            return SplitClone(name: "\(name) (fork)", command: cmd, forked: true, launch: .codex(mode: codexMode))
         }
         if agent == "claude", let id = sessionId, isSafeSessionId(id) {
             let fork = "claude --resume \(OpenAgentSession.quote(id)) --fork-session \(NewAgentCommand.flag(for: mode))"
-            return SplitClone(name: "\(name) (fork)", command: sessionCwd.map { "cd \(OpenAgentSession.quote($0)) && \(fork)" } ?? fork, forked: true)
+            return SplitClone(name: "\(name) (fork)", command: sessionCwd.map { "cd \(OpenAgentSession.quote($0)) && \(fork)" } ?? fork, forked: true, launch: .claude(mode: mode))
         }
-        return SplitClone(name: name, command: agent == "opencode" ? opencodeBase : claudeBase(mode: mode), forked: false)
+        return SplitClone(name: name, command: agent == "opencode" ? opencodeBase : claudeBase(mode: mode), forked: false, launch: agent == "opencode" ? nil : .claude(mode: mode))
     }
 
     /// Pane widths as fractions that sum to 1: the divider between pane i and i+1 moved by `delta` (fraction of the width), each pane >= `minFraction`.
@@ -199,6 +201,11 @@ public struct OpenAgentSession: Equatable, Sendable {
 
     static func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
+    /// What `command` starts, from the same inputs: the payload's name and message never reach these facts.
+    public func launch(mode: String? = nil, codexMode: String = "default") -> AgentLaunch? {
+        agent == "codex" ? .codex(mode: codexMode) : agent == "claude" ? .claude(mode: mode) : nil
+    }
+
     /// The shell command of the new session. `openerName`: the opener's tab name, when known.
     public func command(openerName: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default") -> String {
         if agent == "codex" {
@@ -222,6 +229,7 @@ public struct OpenAgentSession: Equatable, Sendable {
         let msg = (initialMessage ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let text = headless && !msg.isEmpty ? "[Opened by \(openerName.map { "session \"\($0)\"" } ?? "another session"). If anything goes wrong, ask \(openerName.map { "session \"\($0)\"" } ?? "another session"), not the operator.] \(msg)" : msg
         if text.isEmpty { return base }
-        return agent == "opencode" ? "\(base) --prompt \(Self.quote(text))" : "\(base) \(Self.quote(text))"
+        // `--` so a message that looks like a flag (e.g. a bypass flag) stays a prompt.
+        return agent == "opencode" ? "\(base) --prompt \(Self.quote(text))" : "\(base) -- \(Self.quote(text))"
     }
 }

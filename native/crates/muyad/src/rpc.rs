@@ -411,15 +411,16 @@ impl Rpc {
     }
 
     /// Runs one call on the calling thread (the connection spawns one thread per call). `cancel` is
-    /// polled by the long ones.
-    pub fn call(&self, method: &str, params: &str, cancel: &AtomicBool) -> Result<Value, String> {
-        // The control socket is the app's own connection (muyactl is read-only and agents use the broker).
-        self.call_as(crate::rpc_bridge::Caller::Operator, method, params, cancel)
-    }
-
+    /// polled by the long ones. `caller` comes from the connection's verified peer (`crate::caller_for`).
     pub fn call_as(&self, caller: crate::rpc_bridge::Caller, method: &str, params: &str, cancel: &AtomicBool) -> Result<Value, String> {
         if vault_operator_only(method) && caller != crate::rpc_bridge::Caller::Operator {
             return Err("the Password Store's reveal / edit / export / import are operator-only: use the Password Store tab".into());
+        }
+        // Resume facts decide what runs at the next login (D22): an agent must not set its own resume flags.
+        if matches!(method, "sessions.annotate" | "sessions.close" | "sessions.registry" | "restore.begin" | "restore.now" | "restore.status")
+            && caller != crate::rpc_bridge::Caller::Operator
+        {
+            return Err(format!("BadRequest: {method} is app-only"));
         }
         if let Some(bridge) = &self.bridge {
             if let Some(r) = crate::rpc_bridge::call(bridge, method, caller, || parse_or_default::<Value>(params)) {
@@ -528,11 +529,49 @@ impl Rpc {
                 // Also the app's probe for AC21: trying the link here is what makes an approved ptyd get adopted while
                 // the onboarding screen polls, and `ptyd_linked` is how the app learns that it is still not approved.
                 let m = self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?;
-                let linked = m.ensure_link().is_ok();
+                // A handoff holds the link for up to 15 s: report it instead of waiting for it.
+                let linked = if m.phase() == crate::Phase::Normal { m.probe_link() } else { m.is_linked() };
                 let mut v = m.upgrade_status();
                 v["ptyd_linked"] = json!(linked);
                 Ok(v)
             }
+            "upgrade.begin" => self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.upgrade_begin(),
+            "sessions.annotate" => {
+                let p: crate::registry::Annotate = serde_json::from_str(params).map_err(|e| format!("BadRequest: {e}"))?;
+                self.on_muyad(|m| m.annotate(&p))
+            }
+            "sessions.registry" => self.on_muyad(|m| Ok(m.registry_wire())),
+            "restore.status" => self.on_muyad(|m| Ok(m.restore_status())),
+            "restore.begin" => self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.restore_begin(false),
+            "restore.now" => self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.restore_begin(true),
+            "sessions.close" => {
+                let p: Value = parse_or_default(params)?;
+                let uuid = p.get("uuid").and_then(Value::as_str).ok_or("BadRequest: uuid is required")?.to_owned();
+                self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.close_by_uuid(&uuid)
+            }
+            "ptyd.job_replaced" => self.on_muyad(|m| m.job_replaced().map(|()| json!({ "ok": true }))),
+            "ptyd.request_replace" => {
+                let p: Value = parse_or_default(params)?;
+                if p.get("reason").and_then(Value::as_str) != Some("job_stale") {
+                    return Err("reason must be \"job_stale\"".into());
+                }
+                self.on_muyad(|m| m.request_replace().map(|started| json!({ "started": started })))
+            }
+            #[cfg(feature = "test-hooks")]
+            "debug.history" => {
+                let p: Value = parse_or_default(params)?;
+                let id = p.get("id").and_then(Value::as_u64).ok_or("id is required")?;
+                let text = self.muyad.upgrade().and_then(|m| m.screen_text(id)).ok_or("no such session")?;
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&text, &mut h);
+                let tail = p.get("tail").and_then(Value::as_u64).map(|n| {
+                    let all: Vec<&str> = text.lines().collect();
+                    all[all.len().saturating_sub(n as usize)..].join("\n")
+                });
+                Ok(json!({ "lines": text.lines().count(), "hash": format!("{:016x}", std::hash::Hasher::finish(&h)), "tail": tail }))
+            }
+            #[cfg(feature = "test-hooks")]
+            "debug.updater_exit" => self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.planned_exit(),
             "upgrade.resume_plan" => self.on_muyad(|m| Ok(m.resume_plan())),
             "upgrade.resume_done" => self.on_muyad(|m| m.resume_done().map(|()| json!({ "ok": true })).map_err(|e| format!("could not forget the plan: {e}"))),
             // The operator's "Command" dialog: the broker's tracked delivery for several terminals at once.

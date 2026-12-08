@@ -147,7 +147,7 @@ final class OnboardingView: ModalOverlay {
 
 /// What the system says about the two background services (only meaningful in a real, installed app bundle).
 enum ServiceApproval {
-    static let plists = ["com.staunch.muya.muyad.plist", "com.staunch.muya.ptyd.plist"]
+    static let plists = [ServiceTakeover.muyadPlist, ServiceTakeover.ptydPlist]
 
     /// True when the bundle carries the services and the system lists one of them as waiting for approval. Never true
     /// for a dev build or a fake HOME: nothing is registered there, so the answer is a plain "no".
@@ -205,13 +205,16 @@ enum ServiceApproval {
     /// Points launchd's jobs at THIS bundle: unregister then register every bundled agent (what a moved or replaced app needs; the old job keeps
     /// its old program path otherwise). Meant to run just after the service asked to be restarted, so no live session is cut. nil = done / not
     /// applicable (dev build, fake HOME); otherwise what macOS said.
-    static func reregister(home: String, only: [String]? = nil) -> String? {
+    /// `keepPtyd`: ptyd may hold live sessions; its job is neither booted out nor registered again (unregistering it makes
+    /// launchd kill the process, and every terminal with it).
+    static func reregister(home: String, only: [String]? = nil, keepPtyd: Bool) -> String? {
         guard LoginItem.isRealHome(home) else { return nil }
-        // The user already agreed to restart (RestartDialog says live sessions end): jobs of another bundle id go first.
-        for label in V5Startup.foreignServices() { V5Startup.bootout(label) }
+        // Jobs of another bundle id go first; a busy ptyd's label stays.
+        for label in ServiceTakeover.bootoutLabels(foreign: V5Startup.foreignServices(), ptydBusy: keepPtyd) { V5Startup.bootout(label) }
         let dir = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents")
         var problems: [String] = []
-        for name in plists where (only?.contains(name) ?? true) && FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path) {
+        let allowed = ServiceTakeover.agentsToReregister(requested: only, ptydBusy: keepPtyd, all: plists)
+        for name in plists where allowed.contains(name) && FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path) {
             let svc = SMAppService.agent(plistName: name)
             do { try svc.unregister() } catch { problems.append("\(name) unregister: \(error.localizedDescription)") }
             do { try svc.register() } catch { if svc.status != .requiresApproval && svc.status != .enabled { problems.append("\(name) register: \(error.localizedDescription)") } }
@@ -219,7 +222,7 @@ enum ServiceApproval {
         return problems.isEmpty ? nil : problems.joined(separator: "; ")
     }
 
-    static let bundleLabel = "com.staunch.muya.muyad"
+    static let bundleLabel = ServiceTakeover.muyadLabel
 
     /// The copies of this app and the job state (nil = a dev build or a fake HOME: nothing registered there).
     static func bundleReport(home: String) -> BundleReport? {
@@ -240,7 +243,7 @@ enum ServiceApproval {
         guard LoginItem.isRealHome(home) else { return nil }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = ["print", "gui/\(getuid())/com.staunch.muya.muyad"]
+        p.arguments = ["print", "gui/\(getuid())/\(ServiceTakeover.muyadLabel)"]
         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
         do { try p.run(); p.waitUntilExit() } catch { return nil }
         return p.terminationStatus == 0
@@ -267,14 +270,15 @@ final class ServiceGate {
         self.store = store; host = window
         let home = store.home
         store.service.waitsForApproval = { ServiceApproval.waitsForApproval(home: home) }
-        store.service.reregister = { ServiceApproval.reregister(home: home) }
+        store.service.reregister = { ServiceApproval.reregister(home: home, keepPtyd: $0) }
         // Recovery of a service that is not running although Login Items says it is on (see ServiceRecovery).
         let muyadSock = store.socketPath, ptydSock = (store.socketPath as NSString).deletingLastPathComponent + "/ptyd.sock"
         store.service.jobLoaded = { ServiceApproval.muyadJobLoaded(home: home) }
         store.service.managedInstall = ServiceTakeover.isManagedInstall(realHome: LoginItem.isRealHome(home), appBundle: Bundle.main.bundleURL.pathExtension == "app", testSaysSo: false)
         store.service.sweepSockets = { [weak store] in guard store?.service.managedInstall == true else { return }; StaleSocket.sweep(muyadSock); StaleSocket.sweep(ptydSock) }
         store.service.deadAgents = { ServiceRecovery.deadAgents(muyadSocket: muyadSock, ptydSocket: ptydSock) }
-        store.service.reregisterAgents = { ServiceApproval.reregister(home: home, only: $0) }
+        store.service.reregisterAgents = { ServiceApproval.reregister(home: home, only: $0, keepPtyd: $1) }
+        store.service.ptydSocketAlive = { StaleSocket.state(ptydSock) == .alive }
         store.service.bundleReport = { ServiceApproval.bundleReport(home: home) }
         store.service.fixBundles = { ServiceApproval.fixBundles(home: home) }
         #if MUYA_TEST_HOOKS
@@ -302,9 +306,12 @@ final class ServiceGate {
                 var e = ProcessInfo.processInfo.environment; e["MUYA_TEST_AGENTS"] = agents.joined(separator: " "); p.environment = e
                 do { try p.run(); p.waitUntilExit(); return p.terminationStatus == 0 ? nil : "exit \(p.terminationStatus)" } catch { return "\(error)" }
             }
-            store.service.reregister = { run([]) }
-            store.service.reregisterAgents = { run($0) }
+            store.service.reregister = { keepPtyd in run(keepPtyd ? [ServiceTakeover.muyadPlist] : []) }
+            store.service.reregisterAgents = { list, _ in run(list) }
         }
+        // PRD update-keeps-sessions AC12: the Phase 0 branch-2 behaviour, and an idle replacement whose ack never comes.
+        if env["MUYA_TEST_NO_REREGISTER_WITH_SESSIONS"] == "1" { store.service.noReregisterWithSessions = true }
+        if env["MUYA_TEST_WITHHOLD_REPLACE_ACK"] == "1" { store.service.withholdReplaceAck = true }
         #endif
         store.service.onProblem = { [weak self] p in MainActor.assumeIsolated { self?.problemChanged(p) } }
         NotificationCenter.default.addObserver(forName: FDAModel.changedNotification, object: nil, queue: .main) { [weak self] _ in

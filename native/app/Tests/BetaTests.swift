@@ -14,6 +14,11 @@ func runBetaTests() {
         check(SwitchTakeover.shouldTakeOver(otherInstances: 1, waited: SwitchTakeover.waitLimit), "a copy that will not quit never leaves the user without a window")
         check(SwitchTakeover.stepAsideAfter > 0 && SwitchTakeover.stepAsideAfter < 1.5, "the old copy steps aside faster than 5.0.6's 1.5 s")
     }
+    test("a copy that started hidden sizes no session until it took over (its first layout is not the real window)") {
+        check(!SwitchTakeover.pushesViewSizes(startedHidden: true, tookOver: false), "hidden update copy: no resize")
+        check(SwitchTakeover.pushesViewSizes(startedHidden: true, tookOver: true), "after the takeover it sizes the sessions it shows")
+        check(SwitchTakeover.pushesViewSizes(startedHidden: false, tookOver: false), "an ordinary launch is unchanged")
+    }
     test("switchover event: download progress, result and rejects") {
         let d = SwitchoverEvent(payload: "{\"kind\":\"switch_back\",\"phase\":\"downloading\",\"downloaded\":5242880,\"total\":10485760,\"version\":\"4.1.20\"}")
         check(d?.kind == .switchBack && d?.phase == "downloading" && d?.downloaded == 5_242_880 && d?.total == 10_485_760, "fields")

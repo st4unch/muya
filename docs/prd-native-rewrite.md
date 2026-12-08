@@ -253,10 +253,12 @@ native app; machine: M4 Pro, macOS 26, on power, display awake unless stated.
 - AC17: clean macOS 26 user: last Tauri release → native app via its updater; Sparkle then updates the native app; sessions alive across that update; then `kill -9 ptyd` → new ptyd binary, correct handshake.
 - AC18: first native launch copies tabs, settings and terminal prefs from a captured real Tauri data set with no prompt; the Tauri data files are byte-identical afterwards.
 - AC19: protocol-incompatible update shows "restart sessions now / later"; "later" leaves sessions running; "now" restarts them and resumes each Claude conversation.
+  - Extended for Muya 5 by `docs/prd-update-keeps-sessions.md`: an update keeps running sessions, and the restart dialog says what its button does (D30).
 - AC20: `spctl -a -vv` accepts the bundle on a second user; 7-day dogfood with ≥13 sessions daily: 0 session losses in muyad logs and 0 crash reports for ptyd/muyad/Muya in `~/Library/Logs/DiagnosticReports`.
 - AC21: ptyd/muyad not approved in Login Items → onboarding screen shown, session start returns the typed error, approving resumes without relaunch.
 - AC22: after migration exactly one scheduler owner exists (`launchctl print` shows no `muya --scheduler` agent) and a test schedule fires exactly once.
 - AC23: no terminal content on disk: after 25 sessions × 10 min, `grep` for a canary string printed in a session finds nothing under `~/Library` and `$TMPDIR`.
+  - Changed by `docs/prd-update-keeps-sessions.md` (D8): terminal output is now stored on disk, encrypted and bounded per session, so restored sessions keep their output.
 - AC24: window occluded with 25 streaming sessions: UI CPU ≤5 %; sleep/wake cycle: 0 sessions lost, statuses correct within 5 s.
 - AC25: a `deliver-message` retried with the same idempotency key types its text once, also when the app was killed between the two attempts (test).
 - AC26: Accessibility Inspector audit of the 8 views + dialogs: 0 unlabelled controls; full keyboard navigation of list, dialogs, tree.

@@ -1,7 +1,32 @@
 import AppKit
 import Foundation
+import ServiceManagement
 
 signal(SIGPIPE, SIG_IGN)
+#if MUYA_E2E
+// D17 guard, before AppKit or any of our code can write into a home.
+if MuyaNamespace.refusesHome(ProcessInfo.processInfo.environment["HOME"], passwdHome: MuyaNamespace.passwdHome()) {
+    FileHandle.standardError.write(Data("Muya: test build refuses to run: HOME is unset or the real home\n".utf8))
+    exit(78)
+}
+// Signed e2e runs only (native/scripts/e2e-self-update.sh). SMAppService answers only to the bundle that registered,
+// so cleanup and the AC45 control (the pre-fix "re-register every agent") must run as this executable.
+if let mode = CommandLine.arguments.dropFirst().first, mode == "--e2e-unregister-agents" || mode == "--e2e-reregister-all" {
+    var failed = false
+    var services: [(String, SMAppService)] = [MuyaNamespace.muyadLabel, MuyaNamespace.ptydLabel].map { ($0, SMAppService.agent(plistName: MuyaNamespace.plist($0))) }
+    if mode == "--e2e-unregister-agents" { services.append(("login item", SMAppService.mainApp)) }
+    for (name, svc) in services {
+        if svc.status != .notRegistered && svc.status != .notFound {
+            do { try svc.unregister() } catch { failed = true; print("\(name): unregister failed: \(error.localizedDescription)") }
+        }
+        if mode == "--e2e-reregister-all" {
+            do { try svc.register() } catch { failed = true; print("\(name): register failed: \(error.localizedDescription)") }
+        }
+        print("\(name): status \(svc.status.rawValue)")
+    }
+    exit(failed ? 1 : 0)
+}
+#endif
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var controller: MainController!
@@ -22,13 +47,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let hiddenStart = SwitchTakeover.startsHidden(args: Array(CommandLine.arguments.dropFirst()))
         if hiddenStart { NSApp.setActivationPolicy(.accessory) }
         LaunchHandshake.acknowledge(args: Array(CommandLine.arguments.dropFirst()), home: home) // classic waits for this file after a switch
-        let fixedSocket = home + "/Library/Application Support/Muya/muyad.sock"
+        let fixedSocket = MuyaNamespace.socketPath(home: home)
         #if MUYA_TEST_HOOKS
         let socket = env["MUYA_SOCKET"] ?? fixedSocket // tests only: the shipping app always uses the fixed path (an env var must not redirect it)
         #else
         let socket = fixedSocket
         #endif
         let store = Store(socketPath: socket, home: home)
+        store.viewSizesHeld = !SwitchTakeover.pushesViewSizes(startedHidden: hiddenStart, tookOver: false)
         V5Startup.cleanUpClassicScheduler(home: home) // a leftover classic scheduler job would retry a missing program for ever
         V5Startup.migrateLegacyDomain(home: home) // the .native beta id's preferences
         ServiceApproval.ensureRegistered(home: home) // first launch: the system must know the two background agents before anything can connect

@@ -4,7 +4,26 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [5.0.13] - 2026-12-08
+
+### Added
+
+- **Your sessions come back after a restart or a crash.** If your Mac reboots or Muya's terminal service stops,
+  Muya reopens your sessions in their folders with their earlier output, and resumes agent conversations. Programs
+  that were running do not survive a reboot. The stored output is encrypted, with the key in your Keychain.
+
+### Changed
+
+- **Updating from 5.0.12 or earlier keeps your sessions, but may trim older scrollback.** Your sessions and
+  their programs keep running through the update, along with their recent output (the last 1 MiB). Until you
+  have closed all your sessions once, older output may be cut whenever Muya's background service restarts;
+  after that, the full scrollback is kept.
+
+### Fixed
+
+- **Connecting to a server from the SSH page now takes you to the new terminal.** The tab used to open in the
+  background while the SSH page stayed in front, so it looked as if nothing had happened. Connect now switches
+  to the Control page with the new session selected, as classic Muya did.
 
 ## [5.0.12] - 2026-12-05
 

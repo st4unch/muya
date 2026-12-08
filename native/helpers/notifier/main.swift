@@ -15,6 +15,18 @@ import UserNotifications
 
 setvbuf(stdout, nil, _IOLBF, 0)
 let env = ProcessInfo.processInfo.environment
+#if MUYA_E2E
+// D17 guard of the e2e bundle, the rule of muya_peer::real_home_refusal: equality after resolving symlinks.
+do {
+    let home = env["HOME"] ?? ""
+    let pwHome = getpwuid(getuid()).flatMap { $0.pointee.pw_dir.map { String(cString: $0) } } ?? ""
+    let norm = { (p: String) in URL(fileURLWithPath: p).resolvingSymlinksInPath().standardizedFileURL.path }
+    var why: String?
+    if home.isEmpty { why = "HOME is not set" } else if !home.hasPrefix("/") { why = "HOME is not absolute" }
+    else if pwHome.isEmpty { why = "the passwd home cannot be read" } else if norm(home) == norm(pwHome) { why = "HOME is the real home" }
+    if let why { FileHandle.standardError.write(Data("MuyaNotifier: test build refuses to run: \(why)\n".utf8)); exit(78) }
+}
+#endif
 let args = CommandLine.arguments
 
 func flagValue(_ flag: String) -> String? {

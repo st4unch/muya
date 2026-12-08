@@ -77,7 +77,7 @@ fn detach_stops_output_and_reattach_resumes_with_snapshot() {
     let mut dec = Decoder::default();
     s.write_all(&Frame::Control(muya_proto::hello(Role::App, "ac24b")).encode()).unwrap();
     let script = "i=0; while :; do echo line-$i; i=$((i+1)); sleep 0.05; done".to_string();
-    s.write_all(&Frame::Control(Control::Spawn { argv: vec!["/bin/sh".into(), "-c".into(), script], cwd: "/tmp".into(), env: vec![], cols: 80, rows: 24 }).encode()).unwrap();
+    s.write_all(&Frame::Control(Control::Spawn { argv: vec!["/bin/sh".into(), "-c".into(), script], cwd: "/tmp".into(), env: vec![], cols: 80, rows: 24, uuid: None }).encode()).unwrap();
     let mut id = None;
     let end = Instant::now() + Duration::from_secs(5);
     while id.is_none() && Instant::now() < end {

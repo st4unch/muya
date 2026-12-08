@@ -178,6 +178,15 @@ final class NewAgentSheet: NSObject {
         return NewAgentCommand.build(kind: kind, mode: m.value, agentsManager: (kind == 3 ? codexManager : manager).state == .on, branch: branch.stringValue, prompt: prompt.string, files: files, channels: channels.state == .on && channelsOk == true, claudePath: bins?.claude, opencodePath: bins?.opencode, codexPath: codexPath, codexWorktree: codexWorktree.state == .on)
     }
 
+    /// The facts of `command`, from the same selections (a manager line carries no mode flag).
+    var agentLaunch: AgentLaunch? {
+        switch kind {
+        case 0: return manager.state == .on ? AgentLaunch(kind: "claude", mode: nil, agentId: nil) : .claude(mode: pickedMode.value)
+        case 3: return .codex(mode: codexManager.state == .on ? nil : NewAgentCommand.codexModes[codexMode.selected].value)
+        default: return nil
+        }
+    }
+
     func present(on window: NSWindow) {
         parent = window
         panel.contentView?.layoutSubtreeIfNeeded()
@@ -228,10 +237,11 @@ final class NewAgentSheet: NSObject {
         let title = name.stringValue.trimmingCharacters(in: .whitespaces)
         if kind == 3 {
             let fallback = URL(fileURLWithPath: ws).lastPathComponent
-            store.openShell(cwd: ws, name: title.isEmpty ? fallback : title, typing: cmd, agent: "codex")
+            store.openShell(cwd: ws, name: title.isEmpty ? fallback : title, typing: cmd, agent: "codex", launch: agentLaunch)
         } else {
-            store.spawn(cwd: ws, name: title.isEmpty ? nil : title)
+            let s = store.spawn(cwd: ws, name: title.isEmpty ? nil : title)
             if !cmd.isEmpty { store.sendText(cmd + "\n") }
+            if let s, kind == 0 { store.noteAgentLaunch(s, launch: agentLaunch, command: cmd) }
         }
         close()
     }

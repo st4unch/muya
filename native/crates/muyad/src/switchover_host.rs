@@ -417,6 +417,11 @@ fn run_job(job: Job, muyad: Weak<Muyad>) {
             // starts the one inside the new bundle, the app reconnects on its own and ptyd keeps the sessions (re-adopted).
             std::thread::sleep(RESTART_AFTER_UPDATE);
             eprintln!("muyad: update installed; exiting so launchd starts the new build");
+            // Same path as upgrade.begin (D27): parks the terminals first. The exit hook ends the process; the fallback is for no hook.
+            if let Some(m) = muyad.upgrade() {
+                let _ = m.planned_exit();
+                std::thread::sleep(Duration::from_secs(5));
+            }
             std::process::exit(0);
         }
         Post::HandOver => {

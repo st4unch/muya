@@ -63,7 +63,7 @@ extension MainController {
             if m.items.isEmpty { let none = NSMenuItem(title: "No other sessions", action: nil, keyEquivalent: ""); none.isEnabled = false; m.addItem(none) }
             m.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 4), in: anchor)
         }
-        agentsPanel.pinned = { [unowned self] in Set(pinnedNames()) }
+        agentsPanel.isPinned = { [unowned self] s in store.isPinned(s) }
         Tile.sessionMenuProvider = { [weak self] s in self?.sessionMenu(for: s) ?? NSMenu() }
         f.footer.onAppearance = { [weak self] rect in self?.appearancePopover(rect) }
         f.footer.onComposer = { [weak self] in guard let self else { return }; self.store.prefs.set("muya.composerOpen", !(((self.store.prefs.get("muya.composerOpen") as? Bool) ?? true))); self.refreshFrame(); self.refreshTiles() }
@@ -85,6 +85,14 @@ extension MainController {
         f.rail.onPickSession = { [weak self] id in self?.railPick(id) }
         f.rail.onFlip = { [weak self] p in self?.railFlip(p) }
         agentsPanel.onClose = { [weak self] s in self?.store.close(s) }
+        agentsPanel.placeholders = { [unowned self] in store.restorePlaceholders.filter { p in store.selectedRoot.map { WorkspaceScope.inScope(cwd: p.cwd, scope: $0) } ?? true } }
+        agentsPanel.restoreLine = { [unowned self] in store.restore.line }
+        agentsPanel.restoreOffered = { [unowned self] in store.restore.offered }
+        agentsPanel.onRestoreNow = { [weak self] in self?.store.restoreNow() }
+        agentsPanel.onClosePlaceholder = { [weak self] uuid in self?.store.closePlaceholder(uuid) }
+        store.claudeAgentRows = { [weak self] done in
+            self?.agents.refresh { r in if case let .success(rows) = r { done(rows) } }
+        }
         agentsPanel.onNew = { [weak self] in self?.newSession() }
         agentsPanel.onRename = { [weak self] s in self?.renameDialog(s) }
         agentsPanel.menuFor = { [weak self] s in self?.sessionMenu(for: s) ?? NSMenu() }
@@ -226,7 +234,7 @@ extension MainController {
         let sessions = store.sessions
         let working = sessions.filter { $0.exited == nil && $0.screen?.working == true }.count
         let waiting = sessions.filter { $0.screen?.permission == true }.count
-        var parts = ["\(sessions.count) session\(sessions.count == 1 ? "" : "s")"]
+        var parts = [store.restore.line ?? "\(sessions.count) session\(sessions.count == 1 ? "" : "s")"]
         if working > 0 { parts.append("\(working) working") }
         if waiting > 0 { parts.append("\(waiting) waiting") }
         f.footer.left = parts.joined(separator: " · ")
@@ -295,7 +303,7 @@ extension MainController {
             if red { i.attributedTitle = NSAttributedString(string: title, attributes: [.foregroundColor: Theme.dynamic(.dangerText)]) }
             m.addItem(i)
         }
-        let pinnedNow = pinnedNames().contains(s.name)
+        let pinnedNow = store.isPinned(s)
         item(pinnedNow ? "Unpin" : "Pin") { [weak self] in self?.togglePin(s) }
         item("Rename…") { [weak self] in self?.renameDialog(s) }
         item("Duplicate") { [weak self] in self?.store.spawn(cwd: s.cwd, name: "\(s.name) (copy)") }
@@ -331,12 +339,9 @@ final class BlockMenuItem: NSMenuItem {
 enum Toasts { nonisolated(unsafe) static var center: ToastCenter! }
 
 extension MainController {
-    func pinnedNames() -> [String] { (store.prefs.get("pinnedAgents") as? [String]) ?? [] }
-    func togglePin(_ s: SessionModel) {
-        var p = pinnedNames()
-        if let i = p.firstIndex(of: s.name) { p.remove(at: i) } else { p.append(s.name) }
-        store.prefs.set("pinnedAgents", p); refreshFrame()
-    }
+    func pinnedNames() -> [String] { store.pinnedNames() }
+    // A pin belongs to the session (uuid), so a rename keeps it and a twin of the same name is not pinned with it (AC33).
+    func togglePin(_ s: SessionModel) { store.togglePin(s); refreshFrame() }
 
     /// The pinned footer fields as ids (today's muya.footer.statusFields); labels from the first native build are mapped.
     func chosenFields() -> [String] { StatusFieldCatalog.normalize((store.prefs.get("statusFields") as? [String]) ?? []) }

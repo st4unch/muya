@@ -1492,6 +1492,7 @@ dependencies = [
  "libghostty-vt-sys",
  "muya-peer",
  "muya-proto",
+ "muya-ptyd",
 ]
 
 [[package]]
@@ -1527,6 +1528,8 @@ dependencies = [
  "muya-peer",
  "muya-proto",
  "muya-switchover",
+ "muyad",
+ "rand 0.9.5",
  "serde",
  "serde_json",
  "tempfile",

@@ -142,14 +142,14 @@ fn twenty_five_sessions_survive_kill_9_of_muyad_with_modes_intact() {
     // every input byte as hex.
     let modes_then_echo = r#"printf '\033[?2004h\033[?1000h\033[?1006h\033[>1u'; head -c 12000000 /dev/zero | tr '\0' x; printf '\r\nFLOOD-DONE\r\n'; stty raw -echo; exec /usr/bin/python3 -u -c 'import os,sys
 while True: sys.stdout.write("IN:" + os.read(0, 256).hex() + "\r\n")'"#;
-    let Control::Spawned { id: s0, .. } = app.request(Control::Spawn { argv: sh(modes_then_echo), cwd: "/tmp".into(), env: vec![], cols: 100, rows: 30 }) else { panic!() };
+    let Control::Spawned { id: s0, .. } = app.request(Control::Spawn { argv: sh(modes_then_echo), cwd: "/tmp".into(), env: vec![], cols: 100, rows: 30, uuid: None }) else { panic!() };
     // Session 1 shows a Claude footer: after the restart the screen parser must see the mode again
     // within 5 s (Faz 0 S4 criterion "status parser recovers").
     let footer = r#"printf '\033[2J\033[30;1H  \342\217\265\342\217\265 accept edits on (shift+tab to cycle)'; sleep 600"#;
-    let Control::Spawned { id: s1, .. } = app.request(Control::Spawn { argv: sh(footer), cwd: "/tmp".into(), env: vec![], cols: 100, rows: 30 }) else { panic!() };
+    let Control::Spawned { id: s1, .. } = app.request(Control::Spawn { argv: sh(footer), cwd: "/tmp".into(), env: vec![], cols: 100, rows: 30, uuid: None }) else { panic!() };
     for i in 2..25 {
         let script = format!("i=0; while :; do printf 'session {i} line %d\\r\\n' $i; i=$((i+1)); sleep 0.05; done");
-        assert!(matches!(app.request(Control::Spawn { argv: sh(&script), cwd: "/tmp".into(), env: vec![], cols: 100, rows: 30 }), Control::Spawned { .. }));
+        assert!(matches!(app.request(Control::Spawn { argv: sh(&script), cwd: "/tmp".into(), env: vec![], cols: 100, rows: 30, uuid: None }), Control::Spawned { .. }));
     }
     let deadline = Instant::now() + Duration::from_secs(60);
     while app.list().iter().find(|s| s.id == s0).unwrap().end_seq < 12_000_000 {

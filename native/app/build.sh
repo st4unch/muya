@@ -4,11 +4,20 @@
 #
 #   native/app/build.sh            build the app -> build/MuyaNative.app
 #   native/app/build.sh test       build and run the client unit tests
+#   MUYA_E2E=1 native/app/build.sh the D17 e2e variant (com.staunch.muya.e2e, -D MUYA_E2E) -> build-e2e/; with
+#                                  MUYA_E2E_HOOKS=1 also the test hooks -> build-e2e-hooks/. scripts/bundle.sh only.
 set -euo pipefail
 cd "$(dirname "$0")"
 HERE=$PWD
 OUT=$HERE/build
 [ "${MUYA_RELEASE:-}" = "1" ] && OUT=$HERE/build-release   # never overwrite the dev build the verify scripts use
+E2E=${MUYA_E2E:-}
+if [ -n "$E2E" ]; then
+  [ "$E2E" = "1" ] || { echo "build: MUYA_E2E must be 1" >&2; exit 2; }
+  [ "${MUYA_RELEASE:-}" != "1" ] || { echo "build: MUYA_E2E and MUYA_RELEASE are exclusive" >&2; exit 2; }
+  # Own output dir: an e2e binary must never be the one a release bundle picks up from build-release.
+  OUT=$HERE/build-e2e${MUYA_E2E_HOOKS:+-hooks}
+fi
 
 # libghostty-vt: the reproducible build from native/scripts/ghostty-env.sh (installed under a
 # fixed, user-independent prefix).
@@ -19,6 +28,10 @@ GHOSTTY=$(bash "$HERE/../scripts/ghostty-env.sh" | sed -n 's|^export PKG_CONFIG_
 # (scripts/bundle.sh sets MUYA_RELEASE=1) leaves them out entirely.
 HOOKS=(-D MUYA_TEST_HOOKS)
 [ "${MUYA_RELEASE:-}" = "1" ] && HOOKS=()
+if [ -n "$E2E" ]; then
+  HOOKS=(-D MUYA_E2E)
+  [ -z "${MUYA_E2E_HOOKS:-}" ] || HOOKS+=(-D MUYA_TEST_HOOKS)
+fi
 SWIFTC=(swiftc -swift-version 5 -target arm64-apple-macos14.0 -file-prefix-map "$HERE=/src" -warnings-as-errors ${HOOKS[@]+"${HOOKS[@]}"})
 CLIENT=(Sources/Client/*.swift Sources/Logic/*.swift Sources/Inspector/InspectorLogic.swift Sources/Inspector/InspectorSource.swift Sources/Queue/QueueLogic.swift Sources/Queue/QueueSource.swift Sources/SSH/SSHLogic.swift Sources/SSH/SSHService.swift Sources/Bridge/BridgeLogic.swift Sources/Bridge/BridgeService.swift Sources/Resources/ResourcesLogic.swift Sources/Resources/ResourcesService.swift Sources/Resources/SlashBuiltins.swift Sources/Vault/VaultLogic.swift)
 
@@ -55,6 +68,9 @@ NAME="Muya (dev)"
 if [ "${MUYA_RELEASE:-}" = "1" ]; then
   BUNDLE_ID=com.staunch.muya
   NAME=Muya
+elif [ -n "$E2E" ]; then
+  BUNDLE_ID=com.staunch.muya.e2e
+  NAME="Muya E2E"
 fi
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" -c "Set :CFBundleDisplayName $NAME" -c "Set :CFBundleName $NAME" "$APP/Contents/Info.plist"
 mkdir -p "$APP/Contents/Resources/Fonts"
@@ -73,6 +89,18 @@ if [ "${MUYA_RELEASE:-}" = "1" ]; then
   if grep -qE "DebugServer|debug-socket|MUYA_SOCKET" <<<"$SYMS"; then
     echo "build: the release binary still contains the debug socket or the MUYA_SOCKET override" >&2; exit 1
   fi
+  if grep -qE "com\.staunch\.muya\.e2e|MuyaE2E|MUYA_SWITCHOVER_PASS_ENV" <<<"$SYMS"; then
+    echo "build: the release binary names the e2e namespace (D17)" >&2; exit 1
+  fi
+fi
+if [ -n "$E2E" ]; then
+  # D17 both ways: the e2e binary must name no production launchd label, and must carry its own.
+  SYMS=$(strings "$APP/Contents/MacOS/MuyaNative")
+  if grep -qE "com\.staunch\.muya\.(muyad|ptyd|scheduler|scrollback|vault|mcp|muyactl)" <<<"$SYMS"; then
+    echo "build: the e2e binary names a production id:" >&2
+    grep -oE "com\.staunch\.muya\.(muyad|ptyd|scheduler|scrollback|vault|mcp|muyactl)[A-Za-z0-9.]*" <<<"$SYMS" | sort -u | head -5 >&2; exit 1
+  fi
+  grep -q "com.staunch.muya.e2e.muyad" <<<"$SYMS" || { echo "build: the e2e binary lacks its own labels" >&2; exit 1; }
 fi
 codesign --force --sign - --identifier "$BUNDLE_ID" "$APP"
 codesign --verify --strict "$APP"

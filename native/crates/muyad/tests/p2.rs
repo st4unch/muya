@@ -155,6 +155,12 @@ impl App {
     fn event(&mut self, name: &str) -> Value {
         let end = Instant::now() + Duration::from_secs(10);
         loop {
+            // An event can already sit in the decoder behind the RpcReply that `rpc` returned on.
+            while let Ok(Some(f)) = self.dec.next_frame() {
+                if let Frame::Control(Control::Event { name, payload }) = f {
+                    self.events.push((name, serde_json::from_str(&payload).unwrap()));
+                }
+            }
             if let Some((_, p)) = self.events.iter().find(|(n, _)| n == name) {
                 return p.clone();
             }
@@ -171,12 +177,6 @@ impl App {
             if let Ok(n) = self.s.read(&mut buf) {
                 assert!(n > 0, "muyad closed");
                 self.dec.push(&buf[..n]);
-                while let Ok(Some(Frame::Control(Control::Event { name, payload }))) =
-                    self.dec.next_frame()
-                {
-                    self.events
-                        .push((name, serde_json::from_str(&payload).unwrap()));
-                }
             }
         }
     }
@@ -342,6 +342,7 @@ fn p2_metrics_get_shape_and_cost() {
         env: vec![],
         cols: 80,
         rows: 24,
+        uuid: None,
     });
     let session_pid = match app.read_control() {
         Control::Spawned { pid, .. } => pid as u64,

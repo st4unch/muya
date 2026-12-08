@@ -222,6 +222,103 @@ impl ModeTracker {
     }
 }
 
+/// Carried, not re-derived, including a half-read sequence: a sequence may be split across the handoff (P1.2).
+impl ModeTracker {
+    const WIRE_VERSION: u8 = 1;
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut o = vec![Self::WIRE_VERSION];
+        for map in [&self.dec, &self.saved] {
+            o.extend((map.len() as u16).to_be_bytes());
+            for (k, v) in map {
+                o.extend(k.to_be_bytes());
+                o.push(*v as u8);
+            }
+        }
+        for stack in [&self.kitty_main, &self.kitty_alt] {
+            o.push(stack.len() as u8);
+            for f in stack {
+                o.extend(f.to_be_bytes());
+            }
+        }
+        match self.region {
+            Some((t, b)) => {
+                o.push(1);
+                o.extend(t.to_be_bytes());
+                o.extend(b.to_be_bytes());
+            }
+            None => o.push(0),
+        }
+        o.push(match self.state {
+            State::Ground => 0,
+            State::Esc => 1,
+            State::Csi => 2,
+            State::Str => 3,
+            State::StrEsc => 4,
+        });
+        o.push(self.params.len() as u8);
+        o.extend(&self.params);
+        o
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = b;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let (h, t) = (r.get(..n)?, r.get(n..)?);
+            r = t;
+            Some(h)
+        };
+        if take(1)? != [Self::WIRE_VERSION] {
+            return None;
+        }
+        let mut t = Self::default();
+        for which in 0..2 {
+            let n = u16::from_be_bytes(take(2)?.try_into().ok()?);
+            if n as usize > TRACKED.len() * 4 {
+                return None;
+            }
+            for _ in 0..n {
+                let k = u16::from_be_bytes(take(2)?.try_into().ok()?);
+                let v = match take(1)?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                if which == 0 { t.dec.insert(k, v) } else { t.saved.insert(k, v) };
+            }
+        }
+        for which in 0..2 {
+            let n = take(1)?[0] as usize;
+            if n > KITTY_STACK_MAX {
+                return None;
+            }
+            for _ in 0..n {
+                let f = u32::from_be_bytes(take(4)?.try_into().ok()?);
+                if which == 0 { t.kitty_main.push(f) } else { t.kitty_alt.push(f) };
+            }
+        }
+        t.region = match take(1)?[0] {
+            0 => None,
+            1 => Some((u16::from_be_bytes(take(2)?.try_into().ok()?), u16::from_be_bytes(take(2)?.try_into().ok()?))),
+            _ => return None,
+        };
+        t.state = match take(1)?[0] {
+            0 => State::Ground,
+            1 => State::Esc,
+            2 => State::Csi,
+            3 => State::Str,
+            4 => State::StrEsc,
+            _ => return None,
+        };
+        let n = take(1)?[0] as usize;
+        if n > 64 {
+            return None;
+        }
+        t.params = take(n)?.to_vec();
+        r.is_empty().then_some(t)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,5 +452,27 @@ mod tests {
                 "kitty flags: {ctx:?}"
             );
         }
+    }
+
+    /// Handoff: a tracker survives serialization exactly, including a sequence split across the cut.
+    #[test]
+    fn serialized_tracker_round_trips_mid_sequence() {
+        let mut t = ModeTracker::default();
+        t.feed(b"\x1b[?1049h\x1b[>5u\x1b[?2004h\x1b[?2004s\x1b[3;20r\x1b[?100");
+        let bytes = t.to_bytes();
+        let mut back = ModeTracker::from_bytes(&bytes).expect("parses");
+        assert_eq!(back, t);
+        // The rest of the split sequence takes effect after the round trip.
+        back.feed(b"0h");
+        t.feed(b"0h");
+        assert_eq!(back, t);
+        assert_eq!(back.mode(1000), Some(true));
+        assert_eq!(ModeTracker::from_bytes(&ModeTracker::default().to_bytes()), Some(ModeTracker::default()));
+        for cut in 0..bytes.len() {
+            assert_eq!(ModeTracker::from_bytes(&bytes[..cut]), None, "truncated at {cut}");
+        }
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert_eq!(ModeTracker::from_bytes(&extra), None);
     }
 }

@@ -15,6 +15,8 @@ final class FakeDaemon: @unchecked Sendable {
     var hellos: [(UInt16, UInt16)] { lock.lock(); defer { lock.unlock() }; return _hellos }
     var upgrades: Int { lock.lock(); defer { lock.unlock() }; return _upgrades }
     let sessions: [LiveSession]
+    /// `upgrade.begin` is answered this long after it arrives, as muyad does while a handoff holds it (D27); nil = never.
+    var beginDelay: TimeInterval?
 
     init?(daemonMajor: UInt16, daemonMinor: UInt16, sessions: [LiveSession]) {
         self.sessions = sessions
@@ -65,6 +67,10 @@ final class FakeDaemon: @unchecked Sendable {
                 case "upgrade":
                     lock.lock(); _upgrades += 1; lock.unlock()
                     send(c, .upgrading(plan: sessions, ptydRestarting: true))
+                case "rpc" where obj["method"] as? String == "upgrade.begin":
+                    guard let wait = beginDelay, let req = (obj["req"] as? NSNumber)?.uint64Value else { break }
+                    let me = self
+                    DispatchQueue.global().asyncAfter(deadline: .now() + wait) { me.send(c, .rpcReply(req: req, ok: true, result: #"{"instance":"old-1","mode":"live"}"#)) }
                 default: break
                 }
             }
@@ -107,7 +113,7 @@ func runAC1921Tests() {
         let without = try? Control.parse(Data(#"{"type":"sessions","sessions":[{"id":1,"pid":2,"cols":80,"rows":24,"end_seq":0,"exited":null}]}"#.utf8))
         check(withCwd == .sessions([SessionInfo(id: 1, pid: 2, cols: 80, rows: 24, endSeq: 0, exited: nil, cwd: "/p")]), "cwd parsed")
         check(without == .sessions([SessionInfo(id: 1, pid: 2, cols: 80, rows: 24, endSeq: 0, exited: nil)]), "cwd optional")
-        check(protoMinor == minorUpgrade, "the app announces the minor that has Upgrade")
+        check(protoMinor >= minorUpgrade, "the app announces a minor that has Upgrade")
     }
 
     test("a failed connection is classified: needs approval / version skew / unreachable") {
@@ -140,7 +146,7 @@ func runAC1921Tests() {
                     LiveSession(id: 7, pid: 7, cwd: "/w", exited: 1)]
         let steps = ResumeStep.steps(plan, home: "/h") { $0 == "/w" }
         check(steps.count == 4, "exited one skipped")
-        check(steps[0] == ResumeStep(cwd: "/w", name: "↻ w", command: "claude --resume 'c-1' --permission-mode auto"), "claude session resumes in place \(steps[0])")
+        check(steps[0] == ResumeStep(cwd: "/w", name: "↻ w", command: "claude --resume 'c-1' --permission-mode auto", launch: AgentLaunch(kind: "claude", mode: "auto", agentId: "c-1")), "claude session resumes in place \(steps[0])")
         check(steps[1] == ResumeStep(cwd: "/w", name: "w", command: nil), "plain shell")
         check(steps[2].cwd == "/h" && steps[2].name == "↻ Shell", "missing folder -> home \(steps[2])")
         check(steps[3].command == nil, "an id that could break out of the quotes is never typed")
@@ -154,6 +160,49 @@ func runAC1921Tests() {
         check(ReconnectPolicy.delay(onboarding: false, restarting: true) == 0.5, "restart")
         check(ReconnectPolicy.delay(onboarding: false, restarting: false) == 1, "plain")
         check(RestartPhase.resuming(done: 1, total: 3).text == "Opening your sessions again (1 of 3)…" && RestartPhase.restarting.busy && !RestartPhase.finished(resumed: 3).busy, "phases")
+    }
+
+    test("restart start: one at a time, settled exactly once, a stale token changes nothing") {
+        var st = RestartStart()
+        check(!st.pending, "idle")
+        guard let t1 = st.begin() else { check(false, "first start"); return }
+        check(st.pending && st.current(t1), "pending")
+        check(st.begin() == nil, "a second Restart while the first waits starts nothing")
+        check(st.settle(t1), "the answer settles it")
+        check(!st.settle(t1) && !st.pending, "a late timeout after the answer changes nothing")
+        guard let t2 = st.begin() else { check(false, "a new start after the first settled"); return }
+        check(t2 != t1 && !st.current(t1) && !st.settle(t1) && st.current(t2), "the old start's late answer cannot settle the new one")
+    }
+
+    test("upgrade.begin is waited for without blocking: answer, timeout and a late answer each reach the caller once") {
+        guard let d = FakeDaemon(daemonMajor: UInt16(protoMajor), daemonMinor: UInt16(protoMinor), sessions: []) else { check(false, "fake daemon"); return }
+        defer { d.stop() }
+        let q = DispatchQueue(label: "restart-test")
+        func ask(_ conn: MuyadConnection, timeout: TimeInterval) -> (sync: TimeInterval, wait: () -> [Result<Any, ClientError>]) {
+            let lock = NSLock(); nonisolated(unsafe) var got: [Result<Any, ClientError>] = []
+            let t0 = Date()
+            answerWithin(timeout, on: q, { conn.call("upgrade.begin", completion: $0) }) { r in lock.lock(); got.append(r); lock.unlock() }
+            let sync = Date().timeIntervalSince(t0)
+            return (sync, { Thread.sleep(forTimeInterval: 1.6); lock.lock(); defer { lock.unlock() }; return got })
+        }
+        do {
+            let c = try MuyadConnection(path: d.path, build: "t", peer: .sameUser)
+            c.start()
+            d.beginDelay = 0.5   // the daemon waits for a handoff: the caller must not
+            let a = ask(c, timeout: 1.2)
+            check(a.sync < 0.1, "the call returns at once, it took \(a.sync) s")
+            let ra = a.wait()
+            if ra.count == 1, case let .success(v) = ra[0] { check((v as? [String: Any])?["instance"] as? String == "old-1", "answer \(v)") } else { check(false, "one answer, got \(ra)") }
+            d.beginDelay = 1.0
+            let b = ask(c, timeout: 0.3)
+            let rb = b.wait()   // the answer comes at 1.0 s, after the timeout: ignored
+            if rb.count == 1, case .failure(.timeout) = rb[0] {} else { check(false, "one timeout, got \(rb)") }
+            d.beginDelay = nil
+            c.close()
+            let cl = ask(c, timeout: 0.5)
+            let rc = cl.wait()
+            if rc.count == 1, case .failure(.closed) = rc[0] {} else { check(false, "a closed link fails once, got \(rc)") }
+        } catch { check(false, "connect threw \(error)") }
     }
 
     test("client against a daemon of another major: refused with the detail, 'later' hello works, Upgrade returns the plan") {

@@ -171,7 +171,7 @@ test("parses the JSON the Rust daemon produces") {
 
 test("hello keeps the v1 wire shape (sorted keys, role snake_case)") {
     let body = Frame.control(.hello(role: "app", build: "b")).encoded().dropFirst(5)
-    check(String(decoding: body, as: UTF8.self) == #"{"build":"b","major":1,"minor":3,"role":"app","type":"hello"}"#, "got \(String(decoding: body, as: UTF8.self))")
+    check(String(decoding: body, as: UTF8.self) == #"{"build":"b","major":1,"minor":4,"role":"app","type":"hello"}"#, "got \(String(decoding: body, as: UTF8.self))")
 }
 
 test("snapshot repair re-applies the cursor position that tab stops moved") {
@@ -437,6 +437,7 @@ runSplitTests()
 runCommandTests()
 runServiceIdentityTests()
 runServiceTakeoverTests()
+runTakeoverPolicyTests()
 runBundleCopiesTests()
 runServiceRecoveryTests()
 runStartedTerminalTests()
@@ -469,6 +470,7 @@ runThemeTests()
 runSafetyTests()
 runNewAgentTests()
 runV5Tests()
+runNamespaceTests()
 runUpdateStatusTests()
 runNotifyTests()
 runPaletteFilesTests()
@@ -477,6 +479,8 @@ runP3Tests()
 runTerminalTests()
 runTerminalPathLinksTests()
 runExitDiagTests()
+runRestoreTests()
+runSessionUIStoreTests()
 runPromptAnswerTests()
 
 print("\(ran) tests, \(failures) failures")
