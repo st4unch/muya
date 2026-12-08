@@ -10,6 +10,7 @@ BIN=${MUYA_BIN_DIR:-$NATIVE/target/debug}
 APP=${MUYA_APP_BIN:-$PWD/build/MuyaNative.app/Contents/MacOS/MuyaNative}
 RUN=${SCENARIOS:-unit annotate-facts ptyd-crash singular at-rest app-closes-mid-restore second-app-completes control-durable-off reboot failed-handoff crash-after-exec shutdown-order no-key suspension reboot-optout muyad-dies-mid-restore}
 [ -x "$BIN/muyad" ] && [ -x "$BIN/muya-ptyd" ] && [ -x "$APP" ] || { echo "build first: (cd native && cargo build -p muyad -p muya-ptyd --features test-hooks) && native/app/build.sh"; exit 1; }
+. "$PWD/lib-hooks-daemons.sh"; ensure_hooks_daemons "$BIN" "$NATIVE" || exit 1
 fails=0; skips=0; passes=0; ALLW=""; W=""; ORIG_HOME=$HOME
 ok() { echo "PASS $1"; passes=$((passes + 1)); }
 bad() { echo "FAIL $1"; fails=$((fails + 1)); }

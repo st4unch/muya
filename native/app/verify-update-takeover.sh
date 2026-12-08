@@ -41,7 +41,8 @@ for a in NSRunningApplication.runningApplications(withBundleIdentifier: id) {
 }
 SWIFT
 swiftc -O "$WORK/policies.swift" -o "$WORK/policies" 2>/dev/null || { bad "could not build the probe"; exit 1; }
-policies() { "$WORK/policies" com.staunch.muya.dev; }
+# Only our own two copies count: the bundle id is machine-wide, so a dev stack of another run would otherwise show up here.
+policies() { "$WORK/policies" com.staunch.muya.dev | awk -v a="${A:-0}" -v b="${BPID:-0}" '$1==a || $1==b'; }
 visible_count() { policies | grep -c regular; }
 
 ./run-dev.sh start >/dev/null 2>&1 || { bad "the dev stack did not start"; exit 1; }

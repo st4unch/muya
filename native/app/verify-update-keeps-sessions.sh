@@ -12,6 +12,7 @@ APP=${MUYA_APP_BIN:-$PWD/build/MuyaNative.app/Contents/MacOS/MuyaNative}
 OLD_BIN=${MUYA_OLD_BIN_DIR:-}
 RUN=${SCENARIOS:-main main-hidden main-late-app ptyd-only-swap updater-exit nopark nohandoff pause muyad-restart begin-wait-auto begin-wait-dialog rollback crash-after-exec from-5.0.12 idle-gate idle-timeout idle-abandon idle-both}
 [ -x "$BIN/muyad" ] && [ -x "$BIN/muya-ptyd" ] && [ -x "$APP" ] || { echo "build first: (cd native && cargo build -p muyad -p muya-ptyd --features test-hooks) && native/app/build.sh"; exit 1; }
+. "$PWD/lib-hooks-daemons.sh"; ensure_hooks_daemons "$BIN" "$NATIVE" || exit 1
 fails=0; ALLW=""; ORIG_HOME=$HOME
 ok() { echo "PASS $1"; }
 bad() { echo "FAIL $1"; fails=$((fails + 1)); }
@@ -231,7 +232,8 @@ run_update_scenario() {
   local name=$1 control=${2:-} sessions=${3:-idle count full scroll}
   echo "== $name"
   stack "$name"
-  [ "$control" = nopark ] && echo "MUYA_TEST_DISABLE_PARK=1" | tee "$W/muyad.env" > "$W/ptyd.env"
+  # Without a scrollback key nothing reaches the durable store (Phase 2), so only parking can keep deep history here.
+  [ "$control" = nopark ] && { echo "MUYA_TEST_DISABLE_PARK=1 MUYA_TEST_NO_SCROLLBACK_KEY=1" > "$W/muyad.env"; echo "MUYA_TEST_DISABLE_PARK=1" > "$W/ptyd.env"; }
   [ "$control" = nohandoff ] && muyad_env MUYA_TEST_DISABLE_HANDOFF=1
   [ -n "${MUYAD_ENV:-}" ] && muyad_env "$MUYAD_ENV"
   [ -n "${PTYD_ENV:-}" ] && echo "$PTYD_ENV" >> "$W/ptyd.env"
