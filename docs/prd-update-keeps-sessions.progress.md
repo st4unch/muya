@@ -1,5 +1,7 @@
 ---
-status: active
+status: done
+completed: "2026-12-08"
+operator_owed: "AC43 Keychain half (one read-only security query on the real login keychain); AC58 literal signed+notarized release-v5.sh run (needs notary credentials); download/Gatekeeper install path of AC36"
 prd: docs/prd-update-keeps-sessions.md
 started: 2026-12-06
 intent_locked: 2026-12-06
@@ -10,7 +12,8 @@ phases:
   phase-0: {status: done, checkpoint: "98358d39d94ea68a91a146266a75b9badb4cb554", retries: 0, subcase: "exec=ok reregister=isolated relaunch=new"}
   phase-1: {status: done, checkpoint: "98358d39d94ea68a91a146266a75b9badb4cb554", retries: 1, rulings: "D26-D30"}
   phase-2: {status: done, checkpoint: "87b322e", commits: "72eb300 cd25a57", retries: 0}
-  phase-3: {status: in_progress, checkpoint: "cd25a57", commits: "496ccb3 (daemon half)", wall_clock_started_at: "2026-12-07", retries: 0}
+  phase-3: {status: done, checkpoint: "cd25a57", commits: "496ccb3 26eb855 ec82840 128aaba 806a737", retries: 1}
+  phase-4: {status: done, checkpoint: "26eb855", commits: "a6eb274 380a2ca c7edb5d 3a7e832 41ef21b ee9b719 45a5871 e9a089d", retries: 1}
 ---
 
 ## Review log
@@ -28,8 +31,8 @@ phases:
 | 0 — signed spike gate | done | AC46 | `native/spikes/hello-bundle` |
 | 1 — live handoff | done (23/23 ACs; AC58 final signed run owed to Phase 4) | AC1-AC14, AC42, AC48, AC38a, AC52, AC53, AC55, AC58, AC62, AC64 | `native/app/verify-update-keeps-sessions.sh` |
 | 2 — durable restore | done (verify-durable-restore.sh 74 PASS / 0 FAIL / 1 SKIP x3 runs at 496ccb3; AC43 Keychain half owed to the Phase 4 signed run; M3 signed caller mapping owed to Phase 4) | AC15-AC27, AC43, AC47, AC48b, AC56, AC57, AC60, AC61, AC63 | `native/app/verify-durable-restore.sh` |
-| 3 — identity, migration, GC | in progress (daemon half 496ccb3) | AC28-AC35 | `native/app/verify-session-identity.sh` |
-| 4 — verification and document sync | not started | AC36-AC41, AC44, AC45, AC49, AC50, AC51, AC58 (final run), AC59, AC59b | `native/scripts/e2e-self-update.sh` (signed) |
+| 3 — identity, migration, GC | done (verify-session-identity.sh 59 PASS incl. early-rename gap; security review 5+2 findings fixed) | AC28-AC35 | `native/app/verify-session-identity.sh` |
+| 4 — verification and document sync | done (signed e2e 7 scenarios 114 PASS; final verification at e9a089d all suites green, see docs/prd-verify/final-regression.md; operator-owed: AC43 Keychain half, AC58 notarized run) | AC36-AC41, AC44, AC45, AC49, AC50, AC51, AC58 (final run), AC59, AC59b | `native/scripts/e2e-self-update.sh` (signed) |
 
 ## Changes
 
