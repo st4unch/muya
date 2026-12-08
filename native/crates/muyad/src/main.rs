@@ -115,6 +115,7 @@ fn main() {
             no_self_stale: std::env::var_os("MUYA_TEST_NO_SELF_STALE").is_some(),
             begin_skips_supervise: std::env::var_os("MUYA_TEST_BEGIN_SKIPS_SUPERVISE").is_some(),
             begin_exit_delay: ms("MUYA_TEST_BEGIN_EXIT_DELAY_MS"),
+            upgrade_begin_delay: ms("MUYA_TEST_UPGRADE_BEGIN_DELAY_MS"),
             no_scrollback_key: std::env::var_os("MUYA_TEST_NO_SCROLLBACK_KEY").is_some(),
             disable_durable_restore: std::env::var_os("MUYA_TEST_DISABLE_DURABLE_RESTORE").is_some(),
             restore_cause: std::env::var("MUYA_TEST_RESTORE_CAUSE").ok(),

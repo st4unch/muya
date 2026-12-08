@@ -111,6 +111,8 @@ pub struct TestHooks {
     pub begin_skips_supervise: bool,
     /// `MUYA_TEST_BEGIN_EXIT_DELAY_MS`: keeps the old muyad answering after `upgrade.begin` (D28 window).
     pub begin_exit_delay: Duration,
+    /// `MUYA_TEST_UPGRADE_BEGIN_DELAY_MS`: `upgrade.begin` answers this much later, as when it waits for a handoff (D27).
+    pub upgrade_begin_delay: Duration,
     /// `MUYA_TEST_NO_SCROLLBACK_KEY` (AC27): no key, so nothing is written under `scrollback/`.
     pub no_scrollback_key: bool,
     /// `MUYA_TEST_DISABLE_DURABLE_RESTORE` (AC25 negative control): `restore.begin` / `restore.now` spawn nothing.
@@ -1207,6 +1209,13 @@ impl Muyad {
         Duration::ZERO
     }
 
+    fn hook_upgrade_begin_delay(&self) -> Duration {
+        #[cfg(feature = "test-hooks")]
+        return self.hooks.lock().unwrap().upgrade_begin_delay;
+        #[cfg(not(feature = "test-hooks"))]
+        Duration::ZERO
+    }
+
     fn hook_disable_handoff(&self) -> bool {
         #[cfg(feature = "test-hooks")]
         return self.hooks.lock().unwrap().disable_handoff;
@@ -1622,6 +1631,11 @@ impl Muyad {
 
     /// `upgrade.begin` (§2.1, P1.7): park every terminal in ptyd and exit so launchd starts the new muyad.
     pub fn upgrade_begin(self: &Arc<Self>) -> Result<serde_json::Value, String> {
+        let wait = self.hook_upgrade_begin_delay();
+        if !wait.is_zero() {
+            eprintln!("muyad: test hook: upgrade.begin waits {} ms", wait.as_millis());
+            std::thread::sleep(wait);
+        }
         self.planned_exit()
     }
 

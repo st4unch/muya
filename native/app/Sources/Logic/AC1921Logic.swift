@@ -196,6 +196,57 @@ public enum RestartPhase: Equatable, Sendable {
     public var busy: Bool { if case .restarting = self { return true }; if case .resuming = self { return true }; return false }
 }
 
+/// The start of a restart (`upgrade.begin` / `Upgrade`): asked without blocking the main thread, one at a time. Its answer,
+/// its timeout or a lost link settles it exactly once; whatever comes later (a late answer) is ignored.
+public struct RestartStart: Equatable, Sendable {
+    public private(set) var inFlight: UInt64?
+    private var last: UInt64 = 0
+    public init() {}
+    public var pending: Bool { inFlight != nil }
+    /// A token for a new start, or nil while one is still under way (a second "Restart service" starts nothing).
+    public mutating func begin() -> UInt64? {
+        guard inFlight == nil else { return nil }
+        last += 1
+        inFlight = last
+        return last
+    }
+    /// May a chained step of this start go on?
+    public func current(_ token: UInt64) -> Bool { inFlight == token }
+    /// True only for the first settlement of the start under way.
+    public mutating func settle(_ token: UInt64) -> Bool {
+        guard inFlight == token else { return false }
+        inFlight = nil
+        return true
+    }
+}
+
+/// The first of several racing outcomes (an answer, its timeout) wins; it may be claimed from any thread.
+public final class FirstOutcome: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taken = false
+    public init() {}
+    public func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if taken { return false }
+        taken = true
+        return true
+    }
+}
+
+/// A daemon request whose answer is waited for without blocking anybody: `done` runs once on `queue`, with the answer
+/// or `.timeout`, whichever comes first. `send` hands its completion to the connection (it may run on any thread).
+public func answerWithin<T>(_ timeout: TimeInterval, on queue: DispatchQueue = .main,
+                            _ send: (@escaping @Sendable (Result<T, ClientError>) -> Void) -> Void,
+                            done: @escaping (Result<T, ClientError>) -> Void) {
+    let first = FirstOutcome()
+    nonisolated(unsafe) let finish = done
+    send { r in
+        nonisolated(unsafe) let r = r
+        queue.async { if first.claim() { finish(r) } }
+    }
+    queue.asyncAfter(deadline: .now() + timeout) { if first.claim() { finish(.failure(.timeout)) } }
+}
+
 /// How the app reconnects: the pace, and what a failure means in each state.
 public struct ReconnectPolicy: Equatable, Sendable {
     /// Seconds until the next try. Onboarding polls slowly (every 2 s) and a restart quickly (every 0.5 s); a plain

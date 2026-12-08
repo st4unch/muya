@@ -30,6 +30,8 @@ final class ServiceState: @unchecked Sendable {
     var takeoverRunning = false
     var takeoverStale: StaleService?
     var takeoverFailure: String?
+    /// What the automatic takeover in progress replaces: a start that fails later (asynchronously) opens the dialog for it.
+    var takeoverTarget: StaleService?
     /// Starts this copy's own services in place of the stale ones (SMAppService unregister + register); nil result = fine, else why not.
     var reregister: (Bool) -> String? = { _ in nil }
     /// Duplicate bundles with this app's identifier / a job that cannot spawn (BundleCopies). nil = not applicable (dev build, fake HOME).
@@ -52,6 +54,8 @@ final class ServiceState: @unchecked Sendable {
     /// Cleared by a successful "Restart service", because the restarted daemons are then the new build.
     var simulatedAppMajor: UInt16?
     var restarting = false
+    /// The restart's first request to the old daemon is out and not answered yet (`restarting` is set only after it).
+    var start = RestartStart()
     var restartPlan: [LiveSession] = []
     var restartDeadline = Date.distantPast
     var waitsForApproval: () -> Bool = { false }
@@ -213,6 +217,20 @@ extension Store {
         return service.reregisterAgents(list, busy)
     }
 
+    /// The automatic takeover could not start (old service too old, or it refused): ask, with what the restart said.
+    private func takeoverNotStarted() {
+        guard service.takeoverRunning, let st = service.takeoverTarget else { return }
+        service.takeoverRunning = false
+        var failed = st; failed.takeoverFailure = service.phase.text; service.takeoverFailure = service.phase.text
+        showTakeoverDialog(failed)
+    }
+
+    /// The restart's start failed: the dialog says why, or (automatic takeover) the dialog for the takeover opens.
+    private func startFailed(_ text: String) {
+        progress(.failed(text))
+        takeoverNotStarted()
+    }
+
     /// The automatic takeover did not work: the dialog with the one-click "Use this copy's service" (and the reason).
     private func showTakeoverDialog(_ st: StaleService) {
         var s = st; s.takeoverFailure = service.takeoverFailure
@@ -233,6 +251,8 @@ extension Store {
             service.onCompat?(false)
             return
         }
+        // The restart's start is out: its answer decides what follows. Deciding again now (takeover tried) would open the dialog.
+        if service.start.pending { NSLog("muya: service status while the restart start waits: left to its answer"); return }
         if service.restarting, service.takeoverPlan == .liveMuyad || service.takeoverPlan == .muyadOnlyNoUpgrade, !restartProven(status) {
             if Date() < service.restartDeadline { detachForRestart(); return }   // still the old muyad, or not whole yet: keep holding
             service.restarting = false
@@ -254,14 +274,10 @@ extension Store {
         }
         if service.managedInstall, !service.staleDismissed, let (st, decision) = serviceDecision(sessions: sessions, takeoverTried: service.takeoverTried, autoEnabled: service.autoTakeover) {
             if decision == .takeover {
-                service.takeoverTried = true; service.takeoverRunning = true
+                service.takeoverTried = true; service.takeoverRunning = true; service.takeoverTarget = st
                 restartService(target: st)
                 if service.takeoverPlan == .requestPtydReplace { service.takeoverRunning = false; setProblem(nil); return }   // muyad replaces the idle ptyd
-                if !service.restarting {   // the restart could not even start (old service too old, or it refused): ask
-                    service.takeoverRunning = false
-                    var failed = st; failed.takeoverFailure = service.phase.text; service.takeoverFailure = service.phase.text
-                    showTakeoverDialog(failed)
-                }
+                if !service.restarting && !service.start.pending { takeoverNotStarted() }   // could not even start (too old, nothing to do)
                 return
             }
             var shown = st
@@ -405,6 +421,7 @@ extension Store {
     /// "Restart service" and the automatic takeover (`target` nil = the service the dialog shows). muyad restarts alone and every
     /// session stays; only a version skew or a ptyd the release must replace takes the legacy restart (ServiceTakeover.plan).
     func restartService(target: StaleService? = nil) {
+        guard !service.start.pending else { NSLog("muya: restart not started again: the previous start still waits for the service"); return }
         if !connected {
             if case let .versionSkew(info)? = service.problem { service.speak = Self.compatVersion(info) }
             else if let info = service.lastSkew { service.speak = Self.compatVersion(info) }
@@ -436,15 +453,26 @@ extension Store {
     private func liveRestart(_ conn: MuyadConnection, live: Int) {
         progress(.restarting)
         service.holdingInput = true
-        // Barrier: muyad answers `list` on the worker that delivers input, so everything typed before this is in ptyd.
-        _ = try? conn.request(.list, timeout: 5)
+        guard let token = service.start.begin() else { return }
         let peer = conn.peerPID
+        // Barrier: muyad answers `list` on the worker that delivers input, so everything typed before this is in ptyd.
+        answerWithin(5, { conn.send(.list, completion: $0) }) { [weak self] _ in
+            guard let self, self.service.start.current(token) else { return }
+            // D27: upgrade.begin first waits for a running handoff (its timeouts, ~22 s), so the main thread never waits for it.
+            answerWithin(30, { conn.call("upgrade.begin", completion: $0) }) { [weak self] r in
+                guard let self, self.service.start.settle(token) else { return }
+                self.beginAnswered(r, peer: peer, live: live)
+            }
+        }
+    }
+
+    private func beginAnswered(_ r: Result<Any, ClientError>, peer: Int32?, live: Int) {
         let begin: [String: Any]
-        switch Self.blockingCall(conn, "upgrade.begin", timeout: 30) {
+        switch r {
         case let .success(v): begin = v as? [String: Any] ?? [:]
         case let .failure(e):
             drainHeldInput()
-            progress(.failed("The service did not accept the restart (\(e)). Nothing was changed."))
+            startFailed("The service did not accept the restart (\(e)). Nothing was changed.")
             return
         }
         service.beginReply = begin
@@ -464,17 +492,20 @@ extension Store {
     private func muyadOnlyRestart(_ conn: MuyadConnection) {
         progress(.restarting)
         service.holdingInput = true
-        _ = try? conn.request(.list, timeout: 5)
+        guard let token = service.start.begin() else { return }
         let peer = conn.peerPID, born = peer.flatMap(ServiceIdentity.startTime(of:))
-        service.beginReply = nil
-        service.oldInstance = nil
-        awaitRestartedService(oldPeer: peer)
-        if let why = reregisterOnly([ServiceTakeover.muyadPlist]) { service.reregisterError = why }
-        detachForRestart()
-        if ServiceTakeover.shouldSignal(peer: peer, startedBefore: born, startedNow: peer.flatMap(ServiceIdentity.startTime(of:))), let p = peer {
-            kill(p, SIGTERM)
-            service.signalled = p
-            NSLog("muya: sent SIGTERM to the 1.3 muyad pid \(p) (no Upgrade: its sessions stay in ptyd)")
+        answerWithin(5, { conn.send(.list, completion: $0) }) { [weak self] _ in
+            guard let self, self.service.start.settle(token) else { return }
+            self.service.beginReply = nil
+            self.service.oldInstance = nil
+            self.awaitRestartedService(oldPeer: peer)
+            if let why = self.reregisterOnly([ServiceTakeover.muyadPlist]) { self.service.reregisterError = why }
+            self.detachForRestart()
+            if ServiceTakeover.shouldSignal(peer: peer, startedBefore: born, startedNow: peer.flatMap(ServiceIdentity.startTime(of:))), let p = peer {
+                kill(p, SIGTERM)
+                self.service.signalled = p
+                NSLog("muya: sent SIGTERM to the 1.3 muyad pid \(p) (no Upgrade: its sessions stay in ptyd)")
+            }
         }
     }
 
@@ -499,16 +530,30 @@ extension Store {
     /// The legacy restart (needs `Upgrade`, minor 3): it ends every session; the resume plan opens them again.
     private func legacyRestart(_ conn: MuyadConnection) {
         guard conn.serverMinor >= minorUpgrade else {
-            progress(.failed("The running background service is too old to be restarted from here. Quit Muya, then sign out and in again, or restart the Mac."))
+            startFailed("The running background service is too old to be restarted from here. Quit Muya, then sign out and in again, or restart the Mac.")
             return
         }
         progress(.restarting)
+        guard let token = service.start.begin() else { return }
+        // muyad tells ptyd under its request lock, which a running handoff holds: the main thread never waits for it.
+        answerWithin(15, { conn.send(.upgrade, completion: $0) }) { [weak self] r in
+            guard let self, self.service.start.settle(token) else { return }
+            self.upgradeAnswered(r)
+        }
+    }
+
+    private func upgradeAnswered(_ r: Result<Control, ClientError>) {
         let reply: Control
-        do { reply = try conn.request(.upgrade, timeout: 15) } catch {
-            progress(.failed("The service did not accept the restart (\(error)). Nothing was changed."))
+        switch r {
+        case let .success(.error(code, message)):
+            startFailed("The service did not accept the restart (\(ClientError.server(code: code, message: message))). Nothing was changed.")
+            return
+        case let .success(c): reply = c
+        case let .failure(e):
+            startFailed("The service did not accept the restart (\(e)). Nothing was changed.")
             return
         }
-        guard case let .upgrading(plan, _) = reply else { progress(.failed("The service answered something unexpected. Nothing was changed.")); return }
+        guard case let .upgrading(plan, _) = reply else { startFailed("The service answered something unexpected. Nothing was changed."); return }
         service.restartPlan = plan
         service.restarting = true
         service.restartDeadline = Date().addingTimeInterval(ReconnectPolicy.restartTimeout)

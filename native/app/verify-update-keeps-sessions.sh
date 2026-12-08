@@ -10,7 +10,7 @@ NATIVE=$(cd .. && pwd)
 BIN=${MUYA_BIN_DIR:-$NATIVE/target/debug}
 APP=${MUYA_APP_BIN:-$PWD/build/MuyaNative.app/Contents/MacOS/MuyaNative}
 OLD_BIN=${MUYA_OLD_BIN_DIR:-}
-RUN=${SCENARIOS:-main main-hidden main-late-app ptyd-only-swap updater-exit nopark nohandoff pause muyad-restart rollback crash-after-exec from-5.0.12 idle-gate idle-timeout idle-abandon idle-both}
+RUN=${SCENARIOS:-main main-hidden main-late-app ptyd-only-swap updater-exit nopark nohandoff pause muyad-restart begin-wait-auto begin-wait-dialog rollback crash-after-exec from-5.0.12 idle-gate idle-timeout idle-abandon idle-both}
 [ -x "$BIN/muyad" ] && [ -x "$BIN/muya-ptyd" ] && [ -x "$APP" ] || { echo "build first: (cd native && cargo build -p muyad -p muya-ptyd --features test-hooks) && native/app/build.sh"; exit 1; }
 fails=0; ALLW=""; ORIG_HOME=$HOME
 ok() { echo "PASS $1"; }
@@ -67,6 +67,15 @@ let list = (CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], id) as? [[S
 for w in list { let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
   print("\(w[kCGWindowOwnerName as String] ?? "?") layer=\(w[kCGWindowLayer as String] ?? "?") \(b["X"] ?? "") \(b["Y"] ?? "") \(b["Width"] ?? "")x\(b["Height"] ?? "")") }
 SW
+cat > "$TOOLS/lat.py" <<'PY'
+# lat.py <socket> <command>: milliseconds until the app's debug socket answers (commands without "probe-" run on its main thread).
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.settimeout(45); t = time.monotonic()
+try:
+    s.connect(sys.argv[1]); s.sendall((sys.argv[2] + "\n").encode()); got = s.recv(65536)
+except OSError: got = b""
+print(int((time.monotonic() - t) * 1000) if got else 99999)   # no answer is never "fast"
+PY
 pidpath() { python3 -I "$TOOLS/pidpath.py" "$1" 2>/dev/null; }
 jget() { python3 -I "$TOOLS/jget.py" "$1"; }
 export PATH="$TOOLS/bin:$PATH"
@@ -445,6 +454,47 @@ scenario_muyad_restart() {
   down
 }
 
+# ---- scenario: begin-wait (D27 on the app side) -------------------------------------------------------------------------------------
+# upgrade.begin answers 6 s late, as when it waits for a running handoff: the app's main thread must keep answering meanwhile.
+# Negative control: the synchronous upgrade.begin (5.0.12's RestartDialog) must FAIL "main thread answers".
+scenario_begin_wait() {   # <auto|dialog>
+  local how=$1
+  echo "== begin-wait-$how: upgrade.begin takes 6 s; the app stays responsive and the update completes"
+  stack "bw$how"; muyad_env MUYA_TEST_UPGRADE_BEGIN_DELAY_MS=6000; launch_jobs; app_start 0
+  open_idle; local c; c=$(new_session)
+  local pids_before muyad_before; pids_before=$(spids); muyad_before=$(muyad_pid)
+  app_stop; swap_in_new
+  if [ "$how" = auto ]; then app_start 1 --switched-from=update
+  else
+    app_start 0 --switched-from=update
+    wait_for restart shown 150 || bad "no restart dialog: $(dbg ac-state)"
+    ( dbg 'ac-click restart' > "$W/click.out" ) &   # the old app blocks inside this click
+  fi
+  wait_log "$W/muyad.log" "upgrade.begin waits" 150 || bad "upgrade.begin never reached muyad: $(dbg ac-state)"
+  local worst=0 n=0 inside=0 ms st t
+  for _ in $(seq 16); do
+    ms=$(python3 -I "$TOOLS/lat.py" "$W/app.sock" ac-state); n=$((n + 1)); [ "$ms" -gt "$worst" ] && worst=$ms
+    grep -q "upgrade.begin: " "$W/muyad.log" || inside=$((inside + 1))
+    sleep 0.25
+  done
+  st=$(dbg ac-state); t=$(dbg ac-takeover)
+  echo "   $n samples ($inside inside the wait), slowest ${worst} ms; $(echo "$st" | cut -c1-160)"
+  yes "the samples fell inside upgrade.begin's wait" "$([ "$inside" -ge 5 ] && echo yes)"
+  yes "the main thread answers within 1 s while upgrade.begin waits (slowest ${worst} ms)" "$([ "$worst" -lt 1000 ] && echo yes)"
+  if [ "$how" = dialog ]; then
+    has "...the dialog shows the restart in progress" "$st" "phase=Restarting the service"
+    dbg 'ac-click restart' >/dev/null   # pressed again while it waits: ignored
+  fi
+  wait_steady "$muyad_before" 2 || bad "the new muyad did not come up: $(dbg ac-state)"
+  sleep 2; echo "   $(dbg ac-takeover | cut -c1-200)"
+  check "one upgrade.begin reached muyad (a second press started nothing)" "$(grep -c "upgrade.begin waits" "$W/muyad.log")" "1"
+  check "...the update finished" "$(state phase)" "Done."
+  check "...the session processes are the same" "$(spids)" "$pids_before"
+  check "...nothing was reported as not delivered" "$(tk notDelivered)" "0"
+  [ -n "${UKS_DUMP:-}" ] && cp "$W"/app2.log "$UKS_DUMP/bw-$how-app2.log"
+  down
+}
+
 scenario_crash_after_exec() {
   echo "== crash-after-exec: one Handoff per image pair, deferred as handoff_failed"
   stack crash; old_acts; echo "MUYA_TEST_HANDOFF_CRASH_AFTER_EXEC=1" > "$W/ptyd.env"; launch_jobs; app_start 0
@@ -583,6 +633,8 @@ for sc in $RUN; do
     rollback) LATE_APP=1 ROLLBACK=1 run_update_scenario rollback "" "idle scroll" ;;
     pause) scenario_pause ;;
     muyad-restart) scenario_muyad_restart ;;
+    begin-wait-auto) scenario_begin_wait auto ;;
+    begin-wait-dialog) scenario_begin_wait dialog ;;
     crash-after-exec) scenario_crash_after_exec ;;
     from-5.0.12) scenario_from_5012 ;;
     idle-gate) scenario_idle_gate ;;
