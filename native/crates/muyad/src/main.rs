@@ -120,6 +120,10 @@ fn main() {
             restore_cause: std::env::var("MUYA_TEST_RESTORE_CAUSE").ok(),
             restore_spawn_pause: ms("MUYA_TEST_RESTORE_SPAWN_PAUSE_MS"),
         });
+        // O4 test: an unsigned test build verifies any same-user peer, so an impostor is simulated by refusing while a file exists.
+        if let Some(gate) = std::env::var_os("MUYA_TEST_PTYD_REFUSE_WHILE").map(std::path::PathBuf::from) {
+            muyad.set_ptyd_verifier(Box::new(move |s| if gate.exists() { Err("test hook: refused while the gate file exists".into()) } else { muyad::handoff_policy::verify_ptyd_peer(s) }));
+        }
     }
     // AS8: the reboot opt-out is read from the app's preferences at each `restore.begin`.
     if let Some(home) = std::env::var_os("HOME") {
@@ -137,6 +141,12 @@ fn main() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
+            }
+            // Exiting here let launchd restart muyad every second while the peer stayed: serve unlinked and retry instead.
+            Err(e) if muyad::is_ptyd_unverified(&e) => {
+                eprintln!("muyad: ptyd at {}: {e}; serving unlinked, retrying with backoff", ptyd.display());
+                muyad.retry_link_backoff();
+                break;
             }
             Err(e) => fail(format!("ptyd at {}: {e}", ptyd.display())),
         }

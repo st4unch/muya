@@ -102,3 +102,83 @@ unchanged (checked 8 times per run). The real login keychain was never queried; 
 | 12 | Info | Rule-6 checklist: injection (labels guarded to `com.staunch.muya.e2e.*`, variables quoted, JSON parsed with `python3 -I`), XSS/SSRF n/a (no web surface, local sockets only), authZ (M3 caller class + ledger, e2e-only additions), secrets (none committed; keychain password random, single-use), crypto unchanged, deserialization (serde/JSON only), no new dependency, input validation (absolute keychain path, label guard), no PII or secrets in logs | no further finding |
 
 Security-Review: done (Claude) - 13 findings, 3 fixed
+
+## Follow-up fixes
+
+**Date:** 2026-12-08 · **Subagent:** hot-fix (model claude-opus-5-5) · **Base:** 3a7e832. The PRD is unchanged.
+
+| Issue | Root cause | Fix |
+|---|---|---|
+| O2 / AC49 | `upgrade.status` named a failed handoff only through `ptyd_deferred_reason`. Under real launchd the crashed ptyd restarts from the new image, so nothing is deferred and the field stays `null` | New additive field `upgrade.status.handoff_failed: bool`, read from `handoff-attempts.json` on each call (`Latch::last_handoff_failed`): true when the newest `handoff` record is `failed` (idle records ignored, `started` is not failed, an unreadable file counts as failed, no state dir = false). A later successful handoff clears it. `ptyd_deferred*` unchanged. The e2e script now prints the AC's `PASS no handoff loop under launchd` (`handoff_failed == true` and one handoff record); the `PRD DEVIATION AC49` branch is gone |
+| O4 | `main.rs` start loop sent `PtydUnverified` to `fail()` (exit 1); launchd (ThrottleInterval 1) restarted muyad every second while the listener stayed | At start an unverified peer is refused and logged (`serving unlinked, retrying with backoff`); muyad serves and `Muyad::retry_link_backoff` retries through `ensure_link` (verification before the first byte, AC59b unchanged) every 1, 2, 4 … s, capped at 30 s, until linked; it pauses during a handoff/replacement/upgrade. `upgrade.status` reports `ptyd_unverified: true`, `ptyd_linked: false`. Other start errors still exit as before |
+| O6 | `V5Tests.swift` used real suites; cfprefsd ignores HOME, writes into the account's `~/Library/Preferences`, and `removePersistentDomain` leaves an empty 42-byte plist | The test uses an in-memory `UserDefaults` subclass as reader and writer, and checks that the real store has no such domain. An in-process `removePersistentDomain` + `CFPreferencesAppSynchronize` + file delete was tried first and lost the race: cfprefsd wrote both files again 20 s later |
+
+No `tasks/lessons.md` exists in the repo or globally (checked).
+
+**Tests (new):** `cargo test -p muyad --test handoff_daemon handoff_crash_after_exec_relaunched_new_reports_handoff_failed` (AC48's stand-in launchd, restarted from the **new** image; three muyads on one state dir; `upgrade.status` read through the rpc after `restore.status`: `handoff_failed: true`, `ptyd_deferred: false`; a later `ok` record clears it). `handoff::tests::handoff_latch_reports_the_newest_handoff_failure`. `cargo test -p muyad --test ptyd_unverified_start` runs the real `muyad` binary against a recording stand-in ptyd, refused through the test-hooks-only `MUYA_TEST_PTYD_REFUSE_WHILE` gate (an unsigned build verifies any same-user peer): alive after start + 5 s, `ptyd_unverified: true`, 2-8 connects, 0 bytes received; gate removed → linked by the background retry with no request asking, `ptyd_unverified: false`.
+
+**Negative controls** (`hotfix-negative-control.sh`, tests committed first as a temporary WIP, then squashed; the wrapper touches the crate sources so cargo rebuilds after the script restores old mtimes):
+- AC49, fix files `handoff.rs`, `lib.rs`: RED `left: Null` at the `handoff_failed` assertion → GREEN ok → `NEGATIVE-CONTROL: PROVEN`.
+- O4, fix files `lib.rs`, `main.rs`: RED `muyad exited at start instead of serving` (exit status 1) → GREEN ok → `PROVEN`. Mutation: the start branch kept, `retry_link_backoff()` dropped → FAILS `muyad never re-linked after the impostor left`.
+- O4 again (manual, after the test hardening below): start branch removed from `main.rs` → RED `muyad exited at start instead of serving` (0.75 s) → restored byte-identical → GREEN (7.94 s).
+- Test hardening: 2 of 13 looped runs timed out on the second `upgrade.status`. After the relink, D15 sent `Handoff` to the stand-in (the sibling `target/debug/muya-ptyd` is another image), which never answers, and the status call waited out the 20 s reply window. The test now sets the existing `MUYA_TEST_DISABLE_HANDOFF`: 8/8 green, 0 `Handoff` sent.
+- O6 (manual): the earlier removal-based variant ran, then `ls` 20 s later showed both `v5unit` plists again (02:34). With the in-memory store, 0 files at +10/+30/+60/+90 s after `build.sh test`.
+
+**Runs:** `cargo test --workspace --no-fail-fast` 941 passed, 0 failed. `bash app/build.sh test` 454 tests, 0 failures (twice). `SCENARIOS=main bash app/verify-update-keeps-sessions.sh` RESULT: PASS (21 PASS). `bash app/verify-durable-restore.sh` 74 PASS, 0 FAIL, 1 SKIP (AC43 real-keychain half, by design). Fresh e2e bundles (plain, hooks); `muyad` of both carries the fix; `MUYA_TEST_PTYD_REFUSE_WHILE` only in the hooks build. Signed (identity `4E168557…`) `e2e-self-update.sh crash-after-exec impostor happy` twice: run 1 and run 2 `RESULT: PASS`, 48 PASS, 0 FAIL each.
+- AC49: `upgrade.status handoff_failed=true ptyd_deferred=false ptyd_deferred_reason=null; restore.status cause=handoff_failed`, one handoff record (`failed`), `Handoff` sent once, restored 2 / 2 / 0, `PASS no handoff loop under launchd`, `PASS wrong identifier refused`.
+- O4 (`impostor`): `kickstart -k` of the e2e muyad with the unlinked ad-hoc listener on the socket → new muyad keeps its pid for 12 s, launchd `runs` 2 → 3 (only the kickstart), `ptyd_unverified: true`, `ptyd_linked: false`, listener `frame` lines 0, 6 accepts in 12 s (start, backoff retries, status polls). AC59b `PASS unlinked impostor refused` still passes before it.
+
+**Isolation:** production `com.staunch.muya.muyad pid=53937`, `.ptyd pid=53942`, app 54230, sockets dev/inode `16777230 110487050` / `16777230 114487214` identical at the start, before the e2e runs, after each run and at the end (6 `PASS production untouched` in the e2e runs). No `e2e` launchd label, `MuyaE2E` root gone, search list identical. The real login keychain was not queried (`security find-identity` listed signing identities only). Preferences: the two leftover files `com.staunch.muya.e2e.v5unit{,.native}.plist` (42 bytes, empty) were listed and deleted. They came back once (02:37:39) as cfprefsd's delayed flush of the cached removal-based attempt, were deleted again, and stayed gone through a 90 s idle wait and a 90 s wait after the final test run. Name diff of `~/Library/Preferences` against the start of this work: only those two removed, none added.
+
+### Candidates weighed
+
+O4 (trust boundary):
+
+| # | Candidate | Eliminated because |
+|---|---|---|
+| 1 | Treat `PtydUnverified` at start like "unavailable": serve unlinked, retry through `ensure_link` with a capped backoff (mirrors the AC21 "serving without it" branch) | **Chosen**: every try re-verifies before the first byte; nothing new is trusted |
+| 2 | Keep exiting but with a delay (sleep before `fail`) | still a restart loop, only slower; muyad stays unreachable for the app, and the condition cannot be reported |
+| 3 | Treat an unverified peer as "unavailable" inside `ensure_link` (same error type) | the app would show "approve the Login Item" for an impostor and the `PtydUnverified` / `PtydUnavailable` split of AC55 would be lost; widens the change to every caller |
+| 4 | Remove the stale socket / signal the listener so launchd's ptyd can bind | acts on a process muyad has not verified, and on a genuine ptyd whose cdhash is missing from the ledger it would cut live sessions (D25: never signalled) |
+| 5 | Set the launchd job's `ThrottleInterval` higher | the loop stays (only slower), the plist is the app's registration, and it slows every legitimate restart (update, crash) |
+| 6 | Retry without a cap (fixed 100 ms) | unbounded connects to an unverified process for as long as it stays; the e2e bound (≤ 12 accepts in 12 s) would fail |
+
+AC49 clearing rule:
+
+| # | Candidate | Eliminated because |
+|---|---|---|
+| 1 | Newest `handoff` record is `failed` | **Chosen**: survives restarts (file), clears after a later successful handoff |
+| 2 | Report `ptyd_deferred_reason: handoff_failed` although ptyd is current | changes a field the app acts on (`deferred` note, idle replacement) for a ptyd that needs nothing |
+| 3 | Any `failed` record in the file (`handoff_failed_since(0)`) | stays true after a later successful update until the record ages out of the bounded list |
+| 4 | The failed pair matches the running ptyd | false in exactly the AC49 case: ptyd already runs the new image, so no pair matches |
+| 5 | In-memory `handoff_failed_at_start` | consumed by the first restore classification and lost on the next muyad start; AC49 asks after two restarts |
+
+### Caller classes (O4)
+
+| Caller class | Reaches the change? | Before | After | Intended? |
+|---|---|---|---|---|
+| Impostor on ptyd's socket at muyad start | yes | refused, 0 bytes, muyad exits 1, launchd restarts every second | refused, 0 bytes, muyad serves; a connect + verify every 1-30 s (plus app status polls) | yes |
+| Genuine ptyd with live sessions failing verification (D25 ledger miss) | yes | same loop; ptyd untouched; app cannot reach muyad | ptyd untouched, sent nothing, never signalled; muyad serves unlinked; `restore.begin` fails at `ensure_link`, so no duplicate restore | yes |
+| Verified ptyd | no (links in the first branch) | linked | linked | — |
+| No ptyd listening | no | serves after 2 s, links lazily | same | — |
+| App (verified on muyad's socket) | indirectly | muyad unreachable → `recoverIfNeeded`: after the grace it may re-register **muyad** (ptyd's socket answers, so `deadAgents` never lists ptyd) | reaches muyad, `ptyd_linked: false` → `.needsApproval` card, polled every 2 s; no automatic re-register or bootout on this path | yes (less automatic action than before) |
+| muyactl / operator | indirectly | unreachable | status readable, `ptyd_unverified: true` | yes |
+| Unauthenticated / another user | no | muyad's socket verifies the peer as before; socket dir 0700 | same | — |
+
+Now allowed: muyad serving its own socket while an unverified process holds ptyd's socket. Now denied: nothing. No row is more permissive toward the unverified peer.
+
+### Self-review (org rule 6)
+
+| # | Severity | Finding | State |
+|---|---|---|---|
+| 1 | Info | O4 caller classes: app / muyactl on muyad's socket (verified as before), impostor on ptyd's socket (verified on every connect, 0 bytes, only accepts), background retry (only `ensure_link`, never trusts an error), verified ptyd (linked as before). Nothing becomes more permissive; serving unlinked was already the state when no ptyd listens | checked |
+| 2 | Low | With the impostor present, the app sees `ptyd_linked: false` and shows the "needs approval" onboarding text (`RestartDialog.swift`); `ptyd_unverified` is parsed but not shown. This screen was already reachable when a running muyad met an impostor (AC59b); before O4 the app saw no muyad at all | reported, not changed (app UI outside this fix). Low: `.needsApproval` only shows the card and polls; Open Settings needs a click; nothing re-registers or boots out ptyd on this path (`RestartDialog.swift` `serviceConnected`, `ServiceRecovery.deadAgents` lists ptyd only when its socket answers nothing) |
+| 3 | Low | `ptyd_unverified` stays true after the impostor leaves while nothing listens, until a verified link | accepted: it is the last verdict; a refusal is never cleared without a successful verification |
+| 4 | Low | `handoff_failed` reports true for an unreadable latch file | accepted: status only, same rule as the trigger (unreadable latch → `handoff_failed` defer) |
+| 5 | Info | `MUYA_TEST_PTYD_REFUSE_WHILE` is compiled only with `test-hooks`; release e2e muyad has 0 hits for the string | checked |
+| 6 | Info | Perf: `upgrade.status` reads one small bounded JSON file per call; at most one connect + verification per 30 s from the retry thread. With the app open, its 2 s onboarding poll also makes one verify-connect to the impostor per poll, for as long as it stays (pre-existing path of AC21's poll) | no finding |
+| 7 | Info | Rule-6 checklist: no injection surface added (no shell, no SQL), no new dependency, no secret or PII in logs (peer pid and socket path only), crypto unchanged, no deserialization of untrusted input added (latch file is muyad's own, 0600) | no finding |
+
+| 8 | Low | Pre-existing, not changed: `run_handoff` takes `link_lock` + `request_lock`, writes the fsync'd latch record, then sets `Phase::Handoff`. An `upgrade.status` arriving in that window sees `Normal`, calls `ensure_link` and waits out the handoff (up to the 20 s reply window), although the handler's comment means to answer during a handoff. Found by the O4 test loop | reported |
+
+Security-Review: done (Claude) - 8 findings, 0 fixed (3 Low reported, 2 Low accepted, 3 Info)

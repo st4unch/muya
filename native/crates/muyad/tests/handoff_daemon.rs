@@ -196,6 +196,53 @@ fn handoff_crash_after_exec_latches_one_attempt_per_pair() {
     assert_eq!(m5.handoffs_sent(), 1);
 }
 
+/// AC49 (daemon half): real launchd restarts the crashed job from the bundle path, i.e. the NEW image, so nothing is
+/// deferred; `upgrade.status` still reports `handoff_failed` after two further muyad starts, read through the rpc.
+#[test]
+fn handoff_crash_after_exec_relaunched_new_reports_handoff_failed() {
+    let b = Bundle::new("crashnew");
+    let first = Ptyd::start(&b.old, &b.sock, &[("MUYA_TEST_HANDOFF_CRASH_AFTER_EXEC", "1")]);
+    let first_pid = first.pid();
+    let restarted = Arc::new(std::sync::Mutex::new(None::<Ptyd>));
+    let launchd = {
+        let (new, sock, restarted) = (b.new.clone(), b.sock.clone(), restarted.clone());
+        let mut first = first;
+        std::thread::spawn(move || {
+            let st = first.child.wait().unwrap();
+            *restarted.lock().unwrap() = Some(Ptyd::start(&new, &sock, &[]));
+            st.code()
+        })
+    };
+    let (m1, _) = b.muyad("0.1.0+5.0.99");
+    let mut app = App::connect(&m1, muya_proto::PROTO_MINOR);
+    assert_ne!(app.rpc("upgrade.status", "{}").unwrap()["handoff_failed"], true, "control: no attempt yet");
+    app.spawn(&[SH], &b.work());
+    assert_eq!(m1.evaluate(), Some("handoff_failed"));
+    let exited = (0..200).any(|_| launchd.is_finished() || { std::thread::sleep(Duration::from_millis(100)); false });
+    assert!(exited, "the first ptyd never exited: {}", status(&m1));
+    assert_eq!(launchd.join().unwrap(), Some(70), "the new image exited without serving");
+    let new_pid = restarted.lock().unwrap().as_ref().unwrap().pid();
+    assert_ne!(new_pid, first_pid);
+    let mut sent = m1.handoffs_sent();
+    let mut last = None;
+    for _ in 0..2 {
+        let (m, _) = b.muyad("0.1.0+5.0.99");
+        assert_eq!(m.ptyd_pid(), Some(new_pid));
+        assert_eq!(m.evaluate(), Some("current"), "ptyd already runs the new image");
+        sent += m.handoffs_sent();
+        last = Some(m);
+    }
+    assert_eq!(sent, 1, "one handoff attempt per pair");
+    let mut app = App::connect(last.as_ref().unwrap(), muya_proto::PROTO_MINOR);
+    let _ = app.rpc("restore.status", "{}");
+    let st = app.rpc("upgrade.status", "{}").unwrap();
+    assert_eq!((st["ptyd_deferred"].clone(), st["ptyd_deferred_reason"].clone()), (false.into(), serde_json::Value::Null), "nothing deferred: {st}");
+    assert_eq!(st["handoff_failed"], true, "handoff_failed in upgrade.status after two restarts: {st}");
+    // A newer handoff that succeeded clears it: the field reports the newest attempt, not any attempt ever made.
+    muyad::handoff::Latch::in_dir(&b.state).record("another-pair", "handoff", "ok", new_pid, "").unwrap();
+    assert_eq!(app.rpc("upgrade.status", "{}").unwrap()["handoff_failed"], false);
+}
+
 /// D19: a `started` record left by a muyad that died mid-attempt is failed by the next start, which sends nothing.
 #[test]
 fn handoff_started_record_is_failed_by_the_next_muyad() {

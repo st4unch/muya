@@ -154,6 +154,15 @@ pub fn is_ptyd_unavailable(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<PtydUnavailable>())
 }
 
+/// True when `e` is a [`PtydUnverified`]: the socket's process failed verification and was sent nothing.
+pub fn is_ptyd_unverified(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<PtydUnverified>())
+}
+
+/// After a start that refused an unverified ptyd peer: the first retry, doubled up to the cap, never given up.
+pub const UNVERIFIED_RETRY_FIRST: Duration = Duration::from_secs(1);
+pub const UNVERIFIED_RETRY_CAP: Duration = Duration::from_secs(30);
+
 fn unavailable(why: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, PtydUnavailable(why.to_string()))
 }
@@ -332,6 +341,32 @@ impl Muyad {
 
     pub fn ptyd_unverified(&self) -> bool {
         self.ptyd_unverified.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Retries the link in the background with a capped backoff; each try goes through [`Muyad::ensure_link`], so the
+    /// peer is verified again before any byte is written. Ends once linked.
+    pub fn retry_link_backoff(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("ptyd-relink".into()).spawn(move || {
+            let mut wait = UNVERIFIED_RETRY_FIRST;
+            loop {
+                std::thread::sleep(wait);
+                let Some(m) = weak.upgrade() else { return };
+                if m.is_linked() {
+                    return;
+                }
+                if m.phase() != Phase::Normal || m.upgrading.load(Ordering::SeqCst) {
+                    continue;
+                }
+                match m.ensure_link() {
+                    Ok(()) => {
+                        eprintln!("muyad: linked to a verified ptyd (retry interval was {} s)", wait.as_secs());
+                        return;
+                    }
+                    Err(_) => wait = (wait * 2).min(UNVERIFIED_RETRY_CAP),
+                }
+            }
+        });
     }
 
     /// Whether the ptyd link is up.
@@ -1967,6 +2002,7 @@ impl Muyad {
             "ptyd_deferred_reason": st.deferred,
             "ptyd_replace_required": st.replace_required,
             "last_handoff_refused": st.last_refused,
+            "handoff_failed": self.latch().is_some_and(|l| l.last_handoff_failed()),
             "handoff_in_progress": st.in_progress,
             "registry_unreadable": self.registry().is_some_and(|r| r.unreadable()),
             "registry_stale": self.registry().is_some_and(|r| r.stale()),

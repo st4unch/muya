@@ -6,9 +6,9 @@
 #   native/scripts/e2e-self-update.sh [scenario ...]
 #     happy             AC36 sessions kept, AC37 ptyd job untouched, AC44 isolation (a)-(e)
 #     reregister-all    AC45 negative control (every e2e agent unregistered and registered -> another ptyd pid)
-#     crash-after-exec  AC49 one handoff attempt under launchd, handoff_failed; a listener signed as e2e muyactl refused
+#     crash-after-exec  AC49 one handoff attempt under launchd, upgrade.status handoff_failed; a listener signed as e2e muyactl refused
 #     keychain          AC50 scrollback key in a throwaway file keychain; MUYA_TEST_NO_SCROLLBACK_KEY -> unavailable
-#     impostor          AC59b an ad-hoc, unlinked "ptyd" at the e2e ptyd socket is not linked
+#     impostor          AC59b an ad-hoc, unlinked "ptyd" at the e2e ptyd socket is not linked; a muyad started against it stays up (O4)
 #     caller-class      M3 the app identity is answered on sessions.registry / restore.status, e2e muyactl as App is not
 #     from-1.3          AC51 + AC59 from a v5.0.12 e2e re-cut (E2E_OLD), Trash emptied before the sessions close
 #   default: every scenario but from-1.3 (it needs E2E_OLD).
@@ -295,7 +295,7 @@ sc_reregister_all() {
 impostor_at_ptyd() { # <tool> <unlink yes|no>: real e2e ptyd stopped, the listener in its place
   app_quit
   # muyad exits when its ptyd link ends; launchd starts it again and, with no ptyd, it serves without one after 2 s.
-  # Only such a running, unlinked muyad can be asked: one that meets the listener at start exits (main.rs, fatal).
+  # The listener goes in after that; a muyad that meets it at start is covered by impostor_start_checks.
   local m0; m0=$(jobpid $L_MUYAD)
   lctl bootout $L_PTYD 2>/dev/null; for _ in $(seq 40); do [ "$(loaded $L_PTYD)" = no ] && break; sleep 0.25; done
   rm -f "$RUN/ptyd.sock"
@@ -348,13 +348,11 @@ sc_crash_after_exec() {
   check "exactly one handoff attempt for the image pair (latch, and Handoff sent once)" "${nh:-?}:$(dlog muyad | grep -c 'sending Handoff')" "1:1"
   # spawn_attempts counts this muyad's restore spawns: 2 in the muyad that restored, 0 in the two started after it.
   check "sessions restored once (done, spawns by the first muyad, spawns after two restarts)" "$(echo "$rs" | jget result.done):$first_spawns:$(echo "$rs" | jget result.spawn_attempts)" "2:2:0"
-  say_t "upgrade.status ptyd_deferred_reason=$(echo "$st" | jget ptyd_deferred_reason); restore.status cause=$(echo "$rs" | jget result.cause)"
-  if [ "$(echo "$st" | jget ptyd_deferred_reason)" = handoff_failed ]; then ok "no handoff loop under launchd"
-  elif [ "$(echo "$rs" | jget result.cause)" = handoff_failed ] && [ "${nh:-}" = 1 ]; then
-    # launchd restarted the job from the bundle path, so ptyd already runs the new image and nothing is deferred.
-    ok "one handoff attempt, handoff_failed in restore.status only"
-    say_t "PRD DEVIATION AC49: upgrade.status ptyd_deferred_reason is not handoff_failed (ptyd is current, nothing deferred)"
-  else bad "no handoff loop under launchd: handoff_failed reported nowhere"; fi
+  say_t "upgrade.status handoff_failed=$(echo "$st" | jget handoff_failed) ptyd_deferred=$(echo "$st" | jget ptyd_deferred) ptyd_deferred_reason=$(echo "$st" | jget ptyd_deferred_reason); restore.status cause=$(echo "$rs" | jget result.cause)"
+  check "restore.status cause after the failed handoff" "$(echo "$rs" | jget result.cause)" "handoff_failed"
+  # launchd restarted the job from the bundle path (the new image), so nothing is deferred; the latch still reports it.
+  if [ "$(echo "$st" | jget handoff_failed)" = true ] && [ "${nh:-}" = 1 ]; then ok "no handoff loop under launchd"
+  else bad "no handoff loop under launchd (upgrade.status handoff_failed=$(echo "$st" | jget handoff_failed), handoff records ${nh:-?})"; fi
   impostor_at_ptyd imp-ctl no
   impostor_checks "wrong identifier refused"
   end
@@ -399,7 +397,25 @@ sc_impostor() {
   sleep 2
   impostor_at_ptyd imp-adhoc yes
   impostor_checks "unlinked impostor refused"
+  impostor_start_checks
   end
+}
+
+jobruns() { e2e_label "$1"; launchctl print "gui/$UIDN/$1" 2>/dev/null | awk '$1 == "runs" && $2 == "=" {print $3; exit}'; }
+impostor_start_checks() { # O4: a muyad started while the listener holds the socket stays up, refuses it, reports it
+  local m0 r0 a0 m1 r1 a1 st stable=yes
+  m0=$(jobpid $L_MUYAD); r0=$(jobruns $L_MUYAD); a0=$(grep -c '^accept' "$W/impostor.log")
+  lctl kickstart $L_MUYAD -k
+  for _ in $(seq 60); do m1=$(jobpid $L_MUYAD); [ -n "$m1" ] && [ "$m1" != "$m0" ] && break; sleep 0.25; done
+  for _ in $(seq 40); do [ -S "$RUN/muyad.sock" ] && rpc upgrade.status | grep -q '"ok":true' && break; sleep 0.25; done
+  for _ in $(seq 12); do [ "$(jobpid $L_MUYAD)" = "$m1" ] || stable=no; sleep 1; done
+  st=$(ustat); r1=$(jobruns $L_MUYAD); a1=$(grep -c '^accept' "$W/impostor.log")
+  say_t "muyad $m0 -> $m1 started against the listener; launchd runs $r0 -> $r1; listener accepts $a0 -> $a1; log: $(dlog muyad | grep 'serving unlinked' | tail -1 | cut -c1-200)"
+  say_t "upgrade.status: $(echo "$st" | cut -c1-300)"
+  check "muyad started against the impostor keeps its pid for 12 s (one launchd run: the kickstart)" "$stable:$(jobpid $L_MUYAD):$((r1 - r0))" "yes:$m1:1"
+  check "...reports ptyd_unverified, not linked" "$(echo "$st" | jget ptyd_unverified):$(echo "$st" | jget ptyd_linked)" "true:false"
+  check "...the listener received no frame" "$(grep -c '^frame' "$W/impostor.log")" "0"
+  check "...link retries are backed off (accepts in 12 s <= 12)" "$([ $((a1 - a0)) -ge 1 ] && [ $((a1 - a0)) -le 12 ] && echo bounded)" "bounded"
 }
 
 sc_caller_class() {

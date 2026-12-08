@@ -226,6 +226,12 @@ impl Latch {
         self.load().is_ok_and(|f| f.attempts.iter().any(|r| r.kind == "handoff" && r.state == "failed" && r.at_ms >= since_ms))
     }
 
+    /// AC49: the newest handoff record is `failed`. Kept by the file, so a muyad started after the failure still reports
+    /// it although launchd restarted ptyd from the new image and nothing is deferred; an unreadable file counts as failed.
+    pub fn last_handoff_failed(&self) -> bool {
+        self.load().map_or(true, |f| f.attempts.iter().rev().find(|r| r.kind == "handoff").is_some_and(|r| r.state == "failed"))
+    }
+
     /// A `started` record found by a starting muyad means the previous one died during the attempt (D19).
     pub fn fail_started(&self) -> io::Result<usize> {
         let mut f = self.load().map_err(io::Error::other)?;
@@ -276,6 +282,25 @@ mod tests {
         assert_eq!(l.load().unwrap().deaths, vec![t - 100_000, t]);
         assert_eq!(l.load().unwrap().attempts.len(), 1);
         assert!(l.handoff_failed_since(0) && !l.handoff_failed_since(u64::MAX));
+    }
+
+    /// AC49: the newest handoff record decides; idle records do not count; an unreadable file reports failed.
+    #[test]
+    fn handoff_latch_reports_the_newest_handoff_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Latch::in_dir(dir.path());
+        assert!(!l.last_handoff_failed(), "no file");
+        l.record("a", "handoff", "failed", 1, "").unwrap();
+        l.record("a", "idle", "ok", 1, "").unwrap();
+        assert!(l.last_handoff_failed());
+        l.record("b", "handoff", "ok", 2, "").unwrap();
+        assert!(!l.last_handoff_failed());
+        l.record("c", "handoff", "started", 3, "").unwrap();
+        assert!(!l.last_handoff_failed(), "in flight is not failed");
+        l.fail_started().unwrap();
+        assert!(l.last_handoff_failed());
+        std::fs::write(&l.path, b"{not json").unwrap();
+        assert!(l.last_handoff_failed());
     }
 
     #[test]
