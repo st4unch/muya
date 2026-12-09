@@ -16,6 +16,15 @@ use std::time::{Duration, Instant};
 pub const CLI_STDOUT_CAP: usize = 4 * 1024 * 1024;
 pub const SHELL_STDOUT_CAP: usize = 64 * 1024;
 
+fn exited_nowait(pid: i32) -> bool {
+    // SAFETY: waitid with WNOWAIT only observes our own child; the zeroed siginfo is plain data.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let r = libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT);
+        r == 0 && info.si_pid != 0
+    }
+}
+
 pub enum RunEnd {
     Exited(Option<i32>),
     TimedOut,
@@ -88,22 +97,28 @@ pub fn run_bounded(spec: &Spec) -> Run {
             let _ = tx.send(());
         });
     }
-    let end = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break RunEnd::Exited(status.code()),
-            Ok(None) => {}
-            Err(_) => break RunEnd::SpawnFailed,
+    // Exit is detected without reaping, so the pid (and its group) cannot be reused before the kill.
+    let timed_out = loop {
+        if exited_nowait(pid) {
+            break false;
         }
         if Instant::now() >= spec.deadline {
-            crate::schedules::kill_group(pid, libc::SIGKILL);
-            let _ = child.wait();
-            return Run { end: RunEnd::TimedOut, stdout: Vec::new() };
+            break true;
         }
         std::thread::sleep(Duration::from_millis(5));
     };
+    if timed_out {
+        crate::schedules::kill_group(pid, libc::SIGKILL);
+        let _ = child.wait();
+        return Run { end: RunEnd::TimedOut, stdout: Vec::new() };
+    }
     let grace = spec.deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(300));
     let _ = rx.recv_timeout(grace);
     crate::schedules::kill_group(pid, libc::SIGKILL);
+    let end = match child.wait() {
+        Ok(status) => RunEnd::Exited(status.code()),
+        Err(_) => RunEnd::SpawnFailed,
+    };
     let stdout = buf.lock().unwrap().clone();
     Run { end, stdout }
 }
