@@ -23,7 +23,10 @@ phases:
     depends_on: [P1-core-scanner]
   P3-app-live:
     acs: [AC22-AC32, AC39]
-    status: pending
+    status: in_progress
+    checkpoint: "61aacad"
+    retries: 0
+    previous_strategy_hashes: []
     depends_on: [P2-daemon-rpc]
 ---
 
@@ -34,6 +37,11 @@ phases:
 **Concrete checks:** 22/22 AC filters ≥1 test 0 failed; muya-core 590 passed 0 failed. Retry 1 strengthened 5 tests (AC2, AC35, AC37, AC44, AC45) that asserted less than the AC text; no impl change.
 **Decisions:** D12 resources.list reduction + list_mcps rewire deferred to P2 (owned by AC19/AC40). Resolver has no bare-name candidate (absolute PATH entries cover it; avoids host-tool leak in unit tests).
 PRD drafted 2026-12-09 (mini-prd, scope gate: operator override). Next: prd-review, then prd-run.
+
+### P2-daemon-rpc ✅ — 2026-12-09
+**Changed files:** muyad/src/inventory_host.rs (new), muyad/src/rpc.rs, muya-core/src/codex.rs (list_mcps only), muya-core/src/fs.rs (D12 command reduction + sanctioned test update), muya-core/src/inventory/tools.rs (run_command split), muyad/tests/inventory_{rpc,proc,legacy,cli_limits}.rs
+**Concrete checks:** 11/11 AC filters 1 test 0 failed; workspace 987 passed 0 failed (with CARGO_HOME/RUSTUP_HOME exported — handoff/park/restore test helpers rebuild under a temp HOME and need them).
+**Decisions:** inventory host hangs off Rpc via with_inventory; app-only gate in call_as; Muyad::state_dir() for the cache; list_mcps uses Resolver::shared() (separate memo from the scanner's — a Refresh does not clear the legacy list's absent memo; clears after 60 s).
 
 ## Changes
 | Date | File | What changed | AC |
