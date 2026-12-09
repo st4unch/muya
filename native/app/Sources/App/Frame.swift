@@ -54,11 +54,8 @@ final class FrameIconButton: NSControl {
     }
     override func mouseDown(with event: NSEvent) {
         pressed = true; needsDisplay = true
-        while let e = window?.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
-            pressed = bounds.contains(convert(e.locationInWindow, from: nil)); needsDisplay = true
-            if e.type == .leftMouseUp { break }
-        }
-        let fire = pressed; pressed = false; needsDisplay = true
+        let fire = trackClick { pressed = $0; needsDisplay = true }
+        pressed = false; needsDisplay = true
         if fire { onClick?() }
     }
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }

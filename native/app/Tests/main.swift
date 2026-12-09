@@ -442,6 +442,7 @@ runBundleCopiesTests()
 runServiceRecoveryTests()
 runStartedTerminalTests()
 runAgentCloseTests()
+MainActor.assumeIsolated { runMouseTrackingTests() }
 runSidebarTests()
 runOpenFilesLayoutTests()
 runSidebarControlFilesTests()
