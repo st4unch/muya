@@ -17,6 +17,41 @@ final class ResourcesService {
         }
     }
 
+    /// `resources.inventory`: the cached snapshot. The reply is parsed off the main thread (up to 20 000 items).
+    func inventory(_ done: @escaping @MainActor (Result<InventorySnapshot, RpcFailure>) -> Void) {
+        rpc.call("resources.inventory", [:]) { r in
+            switch r {
+            case let .success(v):
+                nonisolated(unsafe) let value = v
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let snap = InventorySnapshot(json: value)
+                    DispatchQueue.main.async { MainActor.assumeIsolated { done(snap.map { .success($0) } ?? .failure(RpcFailure(message: "unexpected answer"))) } }
+                }
+            case let .failure(e): done(.failure(e))
+            }
+        }
+    }
+
+    /// `resources.inventory_refresh`: a manual scan; the answer is the generation held at the call.
+    func inventoryRefresh(_ done: @escaping @MainActor (Result<UInt64, RpcFailure>) -> Void) {
+        rpc.call("resources.inventory_refresh", [:]) { r in
+            switch r {
+            case let .success(v): done(.success(((v as? [String: Any])?["generation"] as? NSNumber)?.uint64Value ?? 0))
+            case let .failure(e): done(.failure(e))
+            }
+        }
+    }
+
+    /// The raw JSON text of any answer (live checks only).
+    func raw(_ method: String, _ done: @escaping @MainActor (Result<String, RpcFailure>) -> Void) {
+        rpc.call(method, [:]) { r in
+            switch r {
+            case let .success(v): done(.success(String(decoding: (try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed])) ?? Data(), as: UTF8.self)))
+            case let .failure(e): done(.failure(e))
+            }
+        }
+    }
+
     func marketSkills(_ query: String, _ done: @escaping @MainActor (Result<[MarketSkill], RpcFailure>) -> Void) {
         rpc.call("resources.skills_market", ["query": query]) { done($0.map { (($0 as? [[String: Any]]) ?? []).compactMap(MarketSkill.init(json:)) }) }
     }

@@ -10,14 +10,17 @@ final class ResourceRow: NSView {
     var onSelect: (() -> Void)?
     private let stack: NSStackView
     let button: ThemedButton?
+    let titleText: String
 
-    init(icon: String, iconColor: NSColor, title: String, lines: [(String, Bool)], install: String? = nil, onInstall: (() -> Void)? = nil, installEnabled: Bool = true) {
+    init(icon: String, iconColor: NSColor, title: String, lines: [(String, Bool)], install: String? = nil, onInstall: (() -> Void)? = nil, installEnabled: Bool = true, badge: String? = nil) {
+        titleText = title
         let t = NSTextField(labelWithString: title)
         t.font = .systemFont(ofSize: 12, weight: .medium); t.textColor = Theme.dynamic(.text); t.lineBreakMode = .byTruncatingTail
         t.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let dot = NSTextField(labelWithString: icon)
         dot.font = .systemFont(ofSize: 11); dot.textColor = iconColor
         var head: [NSView] = [dot, t]
+        if let badge { head.append(ThemedPill(badge, fg: Theme.dynamic(.textMuted), border: Theme.dynamic(.border))) }
         if let install {
             let b = ThemedButton(install, style: .ghost)
             b.onClick = { onInstall?() }
@@ -106,6 +109,29 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private var generation = 0
     private var marketTimer: Timer?
 
+    // The inventory model (D16): a second model next to `resources`, loaded from `resources.inventory`.
+    private(set) var inventory: InventorySnapshot?
+    private(set) var inventoryMode: InventoryMode = .inventory
+    private(set) var inventoryLoading = false
+    private(set) var inventoryError: String?
+    private(set) var workspace: String?
+    private(set) var comparing = false
+    private(set) var renderedRows: [RenderedRow] = []
+    private var shown = false
+    private var inventorySeq = 0
+    /// The raw answers `inv-raw` fetched (debug only reads them).
+    var rawReplies: [String: String] = [:]
+    private let workspaceButton = ThemedButton("Workspace: All  ⌄", style: .ghost)
+    private let viewMode = ThemedSegmented(options: ["List", "Compare"])
+    private let statusLine = NSTextField(labelWithString: "")
+    private let barStack = NSStackView()
+    private let barTools = NSStackView()
+
+    struct RenderedRow: Equatable { var key: String, tool: String, kind: String, name: String, origin: String, state: String }
+
+    /// Tabs on the segmented bar: the Plugins tab exists only in inventory mode (D15, §5).
+    private var visibleTabs: [ResourceTab] { inventoryMode == .inventory ? ResourceTab.allCases : ResourceTab.allCases.filter { $0 != .plugins } }
+
     private let search = NSSearchField()
     private let refresh = ThemedButton("Refresh", style: .ghost)
     private let create = ThemedButton("Create with agent", style: .primary)
@@ -121,6 +147,11 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         super.init(title: "Claude Resources")
         buildUI()
         reload()
+        loadInventory()
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(daemonEvent(_:)), name: Store.eventNotification, object: nil)
+        nc.addObserver(self, selector: #selector(daemonConnected), name: InventoryLogic.connectedNotification, object: nil)
+        nc.addObserver(self, selector: #selector(windowFocused), name: NSWindow.didBecomeKeyNotification, object: nil)
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -129,13 +160,23 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private func buildUI() {
         search.placeholderString = "Search…"; search.setSpokenLabel("Search resources"); search.delegate = self
         search.widthAnchor.constraint(equalToConstant: 190).isActive = true
-        refresh.onClick = { [weak self] in self?.reload() }; refresh.setAccessibilityLabel("Refresh resources")
+        refresh.onClick = { [weak self] in self?.reload(); self?.refreshInventory() }; refresh.setAccessibilityLabel("Refresh resources")
         create.onClick = { [weak self] in self?.showCreate() }; create.setAccessibilityLabel("Create with agent")
         for v in [search, refresh, create] as [NSView] { accessory.addArrangedSubview(v) }
-        tabs.onChange = { [weak self] i in self?.select(tab: ResourceTab(rawValue: i) ?? .skills) }
+        tabs.onChange = { [weak self] i in guard let self else { return }; self.select(tab: self.visibleTabs[safe: i] ?? .skills) }
         kinds.onChange = { [weak self] i in self?.marketKind = i; self?.selectedKey = nil; self?.scheduleMarket(immediately: true); self?.render() }
         tabs.setAccessibilityLabel("Resource type"); kinds.setAccessibilityLabel("Marketplace section")
-        let bar = Kit.hstack([tabs, kinds, NSView()], spacing: 12)
+        workspaceButton.onClick = { [weak self] in self?.showWorkspaceMenu() }; workspaceButton.setAccessibilityLabel("Workspace")
+        viewMode.onChange = { [weak self] i in self?.setComparing(i == 1) }; viewMode.setAccessibilityLabel("List or Compare")
+        statusLine.font = .systemFont(ofSize: 11); statusLine.textColor = Theme.dynamic(.textMuted); statusLine.lineBreakMode = .byTruncatingTail
+        statusLine.setAccessibilityLabel("Inventory status")
+        statusLine.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let tabsRow = Kit.hstack([tabs, kinds, NSView()], spacing: 12)
+        barTools.setViews([workspaceButton, viewMode, NSView(), statusLine], in: .leading); barTools.orientation = .horizontal; barTools.spacing = 12; barTools.alignment = .centerY
+        barStack.setViews([tabsRow, barTools], in: .leading); barStack.orientation = .vertical; barStack.alignment = .leading; barStack.spacing = 6
+        tabsRow.translatesAutoresizingMaskIntoConstraints = false; barTools.translatesAutoresizingMaskIntoConstraints = false
+        tabsRow.widthAnchor.constraint(equalTo: barStack.widthAnchor).isActive = true; barTools.widthAnchor.constraint(equalTo: barStack.widthAnchor).isActive = true
+        let bar = barStack
         bar.translatesAutoresizingMaskIntoConstraints = false
         listStack.orientation = .vertical; listStack.alignment = .leading; listStack.spacing = 0
         let flipped = FlippedView(); flipped.translatesAutoresizingMaskIntoConstraints = false
@@ -158,7 +199,8 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         render()
     }
 
-    override func didShow() { reload() }
+    override func didShow() { shown = true; reload(); loadInventory() }
+    override func didHide() { shown = false }
 
     // MARK: Data
 
@@ -175,9 +217,83 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         }
     }
 
+    // MARK: Inventory (D16, D27)
+
+    /// Loads `resources.inventory`; the legacy `reload()` above is untouched. A reply replaces the model whatever its generation.
+    func loadInventory() {
+        inventorySeq += 1; let seq = inventorySeq
+        inventoryLoading = inventory == nil
+        service.inventory { [weak self] r in
+            guard let self, seq == self.inventorySeq else { return }
+            self.inventoryLoading = false
+            switch r {
+            case let .success(snap):
+                self.inventoryMode = InventoryLogic.mode(errorMessage: nil, enabled: snap.enabled)
+                self.inventoryError = nil
+                self.inventory = self.inventoryMode == .inventory ? snap : nil
+            case let .failure(e):
+                self.inventoryMode = InventoryLogic.mode(errorMessage: e.message, enabled: nil)
+                if self.inventoryMode == .inventory { self.inventoryError = e.message } else { self.inventory = nil }
+            }
+            if self.inventoryMode == .fallback, self.tab == .plugins { self.tab = .skills; self.selectedKey = nil }
+            self.render()
+        }
+    }
+
+    /// The Refresh button: a manual scan; the change event (or this reply's number) brings the new rows.
+    func refreshInventory() {
+        guard inventoryMode == .inventory else { loadInventory(); return }
+        service.inventoryRefresh { [weak self] r in
+            guard let self else { return }
+            switch r {
+            case let .success(g): if !InventoryLogic.skipsReload(refreshReply: g, held: self.inventory?.generation) { self.loadInventory() }
+            case let .failure(e): self.inventoryMode = InventoryLogic.mode(errorMessage: e.message, enabled: nil); self.loadInventory()
+            }
+        }
+    }
+
+    @objc private func daemonEvent(_ n: Notification) {
+        guard let name = n.userInfo?["name"] as? String, InventoryLogic.reloads(onEvent: name) else { return }
+        loadInventory()
+    }
+
+    @objc private func daemonConnected() { loadInventory() }
+
+    /// Window focus while the page is up asks for one revalidation (the daemon defers it by its floor).
+    @objc func windowFocused() { if shown { loadInventory() } }
+
+    func fetchRaw(_ name: String) {
+        rawReplies[name] = nil
+        service.raw(name == "list" ? "resources.list" : "resources.inventory") { [weak self] r in
+            switch r { case let .success(t): self?.rawReplies[name] = t; case let .failure(e): self?.rawReplies[name] = "error: \(e.message)" }
+        }
+    }
+
+    func setWorkspace(_ root: String?) { workspace = root; selectedKey = nil; fileText = nil; fileError = nil; render() }
+    func setComparing(_ on: Bool) { comparing = on; viewMode.selected = on ? 1 : 0; selectedKey = nil; fileText = nil; fileError = nil; render() }
+
+    private func showWorkspaceMenu() {
+        let m = NSMenu()
+        let all = NSMenuItem(title: "All workspaces", action: #selector(workspaceMenuPicked(_:)), keyEquivalent: ""); all.target = self; all.state = workspace == nil ? .on : .off
+        m.addItem(all)
+        for r in inventory?.roots ?? [] {
+            let name = (r as NSString).lastPathComponent
+            let it = NSMenuItem(title: name.isEmpty ? r : name, action: #selector(workspaceMenuPicked(_:)), keyEquivalent: ""); it.target = self
+            it.representedObject = r; it.toolTip = r; it.state = workspace == r ? .on : .off
+            m.addItem(it)
+        }
+        m.popUp(positioning: nil, at: NSPoint(x: 0, y: workspaceButton.bounds.height), in: workspaceButton)
+    }
+
+    @objc private func workspaceMenuPicked(_ sender: NSMenuItem) { setWorkspace(sender.representedObject as? String) }
+
+    /// The inventory item behind the selected row key (D25: keys are item ids).
+    var selectedItem: InventoryItem? { selectedKey.flatMap { k in inventory?.items.first { $0.id == k } } }
+
     func select(tab t: ResourceTab) {
+        guard visibleTabs.contains(t) else { return }
         tab = t; selectedKey = nil; fileText = nil; fileError = nil
-        tabs.selected = t.rawValue
+        tabs.selected = visibleTabs.firstIndex(of: t) ?? 0
         if t == .marketplace { scheduleMarket(immediately: true) }
         render()
     }
@@ -263,6 +379,11 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
 
     func select(key: String) {
         selectedKey = key; fileText = nil; fileError = nil
+        if inventoryMode == .inventory, tab != .marketplace {
+            // D25: never the key as a path; only the scanner-set `file` of a file-backed row is read.
+            if let it = selectedItem, case let .file(path) = InventoryLogic.detail(for: it) { openFile(path) }
+            render(); return
+        }
         let f = ResourcesLogic.filtered(resources, tab: tab, query: query)
         if tab == .skills, let s = f.skills.first(where: { $0.path == key }) { openSkill(s) }
         else if tab == .agents || tab == .hooks { openFile(key) }
@@ -281,17 +402,54 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
 
     // MARK: Render
 
+    private var nowSecs: UInt64 { UInt64(Date().timeIntervalSince1970) }
+
+    private func count(_ t: ResourceTab, _ legacy: (skills: [ResourceItem], agents: [ResourceItem], hooks: [ResourceItem], mcps: [ResourceMcp])) -> Int {
+        if inventoryMode == .inventory { return inventory.map { InventoryLogic.items($0, tab: t, root: workspace, query: query).count } ?? 0 }
+        switch t { case .skills: return legacy.skills.count; case .agents: return legacy.agents.count; case .hooks: return legacy.hooks.count; case .mcps: return legacy.mcps.count; default: return 0 }
+    }
+
     private func render() {
         let counts = ResourcesLogic.filtered(resources, tab: tab, query: query)
-        let n = [counts.skills.count, counts.agents.count, counts.hooks.count, counts.mcps.count]
-        tabs.options = ResourceTab.allCases.map { t in t == .marketplace ? t.title : (tab == .marketplace ? t.title : "\(t.title)  \(n[t.rawValue])") }
+        tabs.options = visibleTabs.map { t in t == .marketplace ? t.title : (tab == .marketplace ? t.title : "\(t.title)  \(count(t, counts))") }
+        tabs.selected = visibleTabs.firstIndex(of: tab) ?? 0
         kinds.isHidden = tab != .marketplace; kinds.selected = marketKind
         search.placeholderString = tab == .marketplace ? "Search the marketplace…" : "Search…"
-        refresh.isEnabled = !loading
+        refresh.isEnabled = inventoryMode == .inventory ? !inventoryLoading : !loading
+        barTools.isHidden = inventoryMode != .inventory || tab == .marketplace
+        workspaceButton.title = "Workspace: " + (workspace.map { ($0 as NSString).lastPathComponent } ?? "All") + "  ⌄"
+        viewMode.selected = comparing ? 1 : 0
+        statusLine.stringValue = inventory.map { s in
+            InventoryLogic.snapshotLabel(s, now: nowSecs) + (s.refreshing ? " · Refreshing…" : "") + (s.warnings.isEmpty ? "" : " · \(s.warnings.count) warning\(s.warnings.count == 1 ? "" : "s")")
+        } ?? ""
         listStack.arrangedSubviews.forEach { listStack.removeArrangedSubview($0); $0.removeFromSuperview() }
-        rows = [:]
-        if tab == .marketplace { renderMarketList() } else { renderLocalList(counts) }
+        rows = [:]; renderedRows = []
+        if tab == .marketplace { renderMarketList() } else if inventoryMode == .inventory { renderInventoryList() } else { renderLocalList(counts) }
         renderDetail()
+    }
+
+    private func renderInventoryList() {
+        guard let snap = inventory else {
+            if let inventoryError { add(note(inventoryError, color: Theme.dynamic(.dangerText))) } else { add(note("Loading…", center: true, pad: 40)) }
+            return
+        }
+        if snap.state != "ready" && snap.items.isEmpty { add(note(InventoryLogic.snapshotLabel(snap, now: nowSecs), center: true, pad: 40)); return }
+        let items = InventoryLogic.items(snap, tab: tab, root: workspace, query: query)
+        if items.isEmpty { add(note("No results")) }
+        for it in items {
+            let (icon, color): (String, NSColor) = {
+                switch it.kind {
+                case "agent": return ("●", .systemGreen)
+                case "hook": return ("ϟ", .systemYellow)
+                case "mcp": return ("⏚", .systemTeal)
+                case "plugin": return ("▣", .systemOrange)
+                default: return ("◆", .systemPurple)
+                }
+            }()
+            let origin = InventoryLogic.originLabel(it), state = InventoryLogic.stateLabel(InventoryLogic.effectiveState(it, in: workspace))
+            let row = ResourceRow(icon: icon, iconColor: color, title: InventoryLogic.title(it), lines: [(InventoryLogic.subtitle(it, root: workspace), false), (InventoryLogic.detailLine(it), true)], badge: it.kind == "command" ? "Command" : nil)
+            addRow(key: it.id, row, meta: RenderedRow(key: it.id, tool: it.tool, kind: it.kind, name: it.name, origin: origin, state: state))
+        }
     }
 
     private func add(_ v: NSView) {
@@ -307,10 +465,15 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         return box
     }
 
-    private func addRow(key: String, _ row: ResourceRow) {
+    private func addRow(key: String, _ row: ResourceRow, meta: RenderedRow? = nil) {
         row.selected = selectedKey == key
         row.onSelect = { [weak self] in self?.select(key: key) }
         rows[key] = row; add(row)
+        guard tab != .marketplace else { return }
+        // Legacy rows carry no origin or state: the dash keeps "rendered rows" one shape in both modes.
+        let kind = ["skill", "agent", "hook", "mcp"][min(tab.rawValue, 3)]
+        let tool = tab == .mcps ? String(key.split(separator: ":", maxSplits: 1).first ?? "") : "claude"
+        renderedRows.append(meta ?? RenderedRow(key: key, tool: tool, kind: kind, name: row.titleText, origin: "-", state: "-"))
     }
 
     private func renderLocalList(_ f: (skills: [ResourceItem], agents: [ResourceItem], hooks: [ResourceItem], mcps: [ResourceMcp])) {
@@ -323,7 +486,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         case .mcps:
             if f.mcps.isEmpty { add(note("No results")) }
             for m in f.mcps { addRow(key: "\(m.agent):\(m.name)", ResourceRow(icon: "⏚", iconColor: .systemTeal, title: m.agent == "claude" ? m.name : "\(m.name)  · \(m.agent == "codex" ? "Codex" : m.agent)", lines: [(m.description, false), (m.command, true)])) }
-        case .marketplace: break
+        case .plugins, .marketplace: break
         }
     }
 
@@ -384,6 +547,8 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
             if let key = selectedKey, marketKind == 0, let s = marketSkills.first(where: { $0.name == key }) { v = skillDetail(s) }
             else if let key = selectedKey, marketKind == 1, let m = marketMcps.first(where: { $0.name == key }) { v = mcpDetail(m) }
             else { v = emptyDetail() }
+        } else if inventoryMode == .inventory {
+            v = inventoryDetail()
         } else if let key = selectedKey {
             if tab == .mcps { if let m = resources.mcps.first(where: { "\($0.agent):\($0.name)" == key }) { v = localMcpDetail(m) } else { v = emptyDetail() } }
             else { v = fileDetail(path: key) }
@@ -391,6 +556,70 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         v.translatesAutoresizingMaskIntoConstraints = false
         detail.addSubview(v)
         NSLayoutConstraint.activate([v.leadingAnchor.constraint(equalTo: detail.leadingAnchor), v.trailingAnchor.constraint(equalTo: detail.trailingAnchor), v.topAnchor.constraint(equalTo: detail.topAnchor), v.bottomAnchor.constraint(equalTo: detail.bottomAnchor)])
+    }
+
+    private func inventoryDetail() -> NSView {
+        if comparing { return compareView() }
+        guard let it = selectedItem else { return statusPanel() }
+        switch InventoryLogic.detail(for: it) {
+        case let .file(path): return fileDetail(path: path)
+        case .fields:
+            var v: [NSView] = [heading(it.name, InventoryLogic.originLabel(it))]
+            for (k, val) in InventoryLogic.fields(it, root: workspace) where k != "Name" { v.append(box(k, val, mono: false)) }
+            return panel(v)
+        }
+    }
+
+    /// Nothing selected: the scan's own status (tools, sources that need attention, warnings).
+    private func statusPanel() -> NSView {
+        guard let s = inventory else { return emptyDetail() }
+        var v: [NSView] = [heading("Inventory", InventoryLogic.snapshotLabel(s, now: nowSecs))]
+        let tools = s.tools.map { t in "\(t.tool): " + (t.installed ? "installed" + (t.version.isEmpty ? "" : ", \(t.version)") : (t.lookup == "timed-out" ? "lookup timed out" : "not installed")) }
+        if !tools.isEmpty { v.append(box("Tools", tools.joined(separator: "\n"), mono: false)) }
+        let lookup = Dictionary(uniqueKeysWithValues: s.tools.map { ($0.tool, $0.lookup) })
+        let attention = s.sources.filter { $0.status != "ok" }.map { src in
+            "\(src.id)\(src.root.isEmpty ? "" : " (\((src.root as NSString).lastPathComponent))"): " + InventoryLogic.sourceLabel(status: src.status, code: src.code, toolLookup: lookup[src.tool] ?? "")
+        }
+        if !attention.isEmpty { v.append(box("Sources", attention.joined(separator: "\n"), mono: false)) }
+        if !s.warnings.isEmpty { v.append(box("Warnings", s.warnings.map { "\(InventoryLogic.warningLabel($0.code)): \($0.path)" }.joined(separator: "\n"), mono: false)) }
+        return panel(v)
+    }
+
+    /// Item x workspace: a filled dot when active there, a hollow dot (state label as tooltip) when present but not active, a dash when it does not apply.
+    private func compareView() -> NSView {
+        guard let s = inventory else { return emptyDetail() }
+        let roots = s.roots
+        let matrix = InventoryLogic.compare(InventoryLogic.items(s, tab: tab, root: nil, query: query), roots: roots)
+        let grid = NSStackView(); grid.orientation = .vertical; grid.alignment = .leading; grid.spacing = 6
+        func cellLabel(_ text: String, width: CGFloat, color: NSColor, tip: String? = nil, center: Bool = true) -> NSTextField {
+            let l = NSTextField(labelWithString: text); l.font = .systemFont(ofSize: 12); l.textColor = color; l.alignment = center ? .center : .left
+            l.lineBreakMode = .byTruncatingTail; l.toolTip = tip
+            l.translatesAutoresizingMaskIntoConstraints = false; l.widthAnchor.constraint(equalToConstant: width).isActive = true
+            return l
+        }
+        let head = NSStackView(views: [cellLabel("Item", width: 240, color: Theme.dynamic(.textMuted), center: false)] + roots.map { cellLabel(($0 as NSString).lastPathComponent, width: 90, color: Theme.dynamic(.textMuted), tip: $0) })
+        head.spacing = 8; grid.addArrangedSubview(head)
+        if matrix.isEmpty { grid.addArrangedSubview(cellLabel("No results", width: 240, color: Theme.dynamic(.textFaint), center: false)) }
+        for (it, cells) in matrix {
+            var views: [NSView] = [cellLabel("\(it.name)  · \(InventoryLogic.originLabel(it))", width: 240, color: Theme.dynamic(.text), tip: it.sourcePath, center: false)]
+            for (i, c) in cells.enumerated() {
+                let tip: String, text: String, color: NSColor
+                switch InventoryLogic.cell(c) {
+                case .filled: text = "●"; color = Theme.dynamic(.successText); tip = InventoryLogic.stateLabel("active")
+                case let .hollow(label): text = "○"; color = Theme.dynamic(.textMuted); tip = label
+                case .dash: text = "–"; color = Theme.dynamic(.textFaint); tip = "Does not apply"
+                }
+                let l = cellLabel(text, width: 90, color: color, tip: tip)
+                l.setAccessibilityLabel("\(it.name) in \((roots[i] as NSString).lastPathComponent): \(tip)")
+                views.append(l)
+            }
+            let r = NSStackView(views: views); r.spacing = 8; grid.addArrangedSubview(r)
+        }
+        let flipped = FlippedView(); grid.translatesAutoresizingMaskIntoConstraints = false; flipped.addSubview(grid)
+        NSLayoutConstraint.activate([grid.leadingAnchor.constraint(equalTo: flipped.leadingAnchor, constant: 20), grid.topAnchor.constraint(equalTo: flipped.topAnchor, constant: 16), grid.bottomAnchor.constraint(equalTo: flipped.bottomAnchor, constant: -16), flipped.trailingAnchor.constraint(greaterThanOrEqualTo: grid.trailingAnchor, constant: 20)])
+        let sc = NSScrollView(); sc.documentView = flipped; sc.hasVerticalScroller = true; sc.hasHorizontalScroller = true; sc.drawsBackground = false; sc.borderType = .noBorder
+        sc.setAccessibilityLabel("Compare matrix")
+        return sc
     }
 
     private func emptyDetail() -> NSView {
@@ -535,3 +764,5 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
 }
 
 private final class FlippedView: NSView { override var isFlipped: Bool { true } }
+
+private extension Array { subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil } }
