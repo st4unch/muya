@@ -59,3 +59,12 @@ D12 is assigned to `muya-core` (`fs.rs`, `codex.rs`) but its required change to 
 
 ### Attribution note
 The task text asked for `Co-Authored-By: Claude Opus 5.5`; the harness attribution reminder for this session names `Claude Sonnet 5.5`, which is the model that did the work, so that line is used.
+
+## Retry 1
+Strengthened tests only; no implementation change.
+- AC2 (tests_claude.rs): `par/child` is now pushed as a root; asserts no item has root == child and no project/local item attaches to it.
+- AC35 (tests_codex.rs): no-binary and from_cache cases assert exactly 2 rows, all stale, with equal (name, origin, state) to the last good list.
+- AC37 (tests_plugins.rs): second half changes only `.claude.json`; asserts `rescanned == [("claude:config", "")]` and the plugin MCP row becomes disabled for the root; settings.json change is revalidated beforehand.
+- AC44 (tests_plugins.rs): asserts `ce@mk` has no skill rows and no `own` skill item when the catalog entry has `skills`.
+- AC45 (tests_resolver.rs, new test `inventory_tool_resolution_bounded_shell_streams`): fd 2 of the interactive shell is /dev/null (samestat) and stderr text is never read; stdout is capped at 64 KiB (valid path inside the cap, bogus last line beyond it => Found; 60000 bytes padding under the cap => still Found). Negative controls: cap raised to 4 MiB and stderr inherited each make the new test fail.
+Results: all five filters pass; AC45 filter 5/5 runs green; `cargo test -p muya-core`: 578 passed, 0 failed, 17 ignored.

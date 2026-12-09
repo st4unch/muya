@@ -262,3 +262,38 @@ fn inventory_tool_resolution_bounded_hostile() {
     let d = ResolverConfig::with_defaults(fx.home.clone(), vec![], None, vec![]);
     assert_eq!((d.budget, d.step_cut, d.absent_life, d.interactive_pause), (Duration::from_secs(4), Duration::from_secs(2), Duration::from_secs(60), Duration::from_secs(60)));
 }
+
+#[test]
+fn inventory_tool_resolution_bounded_shell_streams() {
+    // The interactive shell's stderr goes to /dev/null, not to a pipe or the parent's stderr.
+    let fx = Fx::new();
+    let proof = fx.base.join("stderr-proof");
+    let elsewhere = fx.base.join("elsewhere");
+    script(&elsewhere.join("codex"), "echo codex-cli 1.0.0");
+    let shell = script(&fx.base.join("sh-err"), &format!(
+        "case \"$*\" in *\" -i \"*) python3 -c 'import os; print(os.path.samestat(os.fstat(2), os.stat(\"/dev/null\")))' > {p}\necho {c} >&2\necho /nope ;; *) exit 0 ;; esac",
+        p = proof.display(), c = elsewhere.join("codex").display()));
+    let r = Resolver::new(cfg_roomy(&fx, vec![], Some(shell), vec![]));
+    assert_eq!(r.resolve("codex").outcome, Outcome::Absent, "stderr text must never be read as the answer");
+    assert_eq!(std::fs::read_to_string(&proof).unwrap().trim(), "True", "fd 2 is /dev/null");
+
+    // Output past 64 KiB is dropped: the valid path sits inside the cap, a bogus last line beyond it.
+    let fx = Fx::new();
+    let elsewhere = fx.base.join("elsewhere");
+    let tool = script(&elsewhere.join("codex"), "echo codex-cli 1.0.0");
+    let shell = script(&fx.base.join("sh-cap"), &format!(
+        "case \"$*\" in *\" -i \"*) echo {t}\nhead -c 100000 /dev/zero | tr '\\0' '\\n'\necho /nope/past-cap ;; *) exit 0 ;; esac",
+        t = tool.display()));
+    let r = Resolver::new(cfg_roomy(&fx, vec![], Some(shell), vec![]));
+    assert_eq!(r.resolve("codex").outcome, Outcome::Found(tool), "bytes beyond 64 KiB are not kept");
+
+    // Just under the cap the last line is still seen.
+    let fx = Fx::new();
+    let elsewhere = fx.base.join("elsewhere");
+    let tool = script(&elsewhere.join("codex"), "echo codex-cli 1.0.0");
+    let shell = script(&fx.base.join("sh-under"), &format!(
+        "case \"$*\" in *\" -i \"*) head -c 60000 /dev/zero | tr '\\0' '\\n'\necho {t} ;; *) exit 0 ;; esac",
+        t = tool.display()));
+    let r = Resolver::new(cfg_roomy(&fx, vec![], Some(shell), vec![]));
+    assert_eq!(r.resolve("codex").outcome, Outcome::Found(tool));
+}
