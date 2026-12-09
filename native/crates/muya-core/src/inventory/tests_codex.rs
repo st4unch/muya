@@ -128,13 +128,21 @@ fn inventory_codex_last_good() {
     std::fs::remove_file(fx.bin.join("codex")).unwrap();
     sc.refresh(Some(&[]));
     let snap = sc.snapshot().unwrap();
-    assert_eq!(items(snap, "codex", "mcp").len(), 2);
+    let rows = items(snap, "codex", "mcp");
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.stale));
+    let now: Vec<_> = rows.iter().map(|i| (i.name.clone(), i.origin.clone(), i.state.clone())).collect();
+    assert_eq!(now, good, "cli-missing");
     let st = status(snap, "codex:mcp:global", "");
     assert_eq!((st.status.as_str(), st.code.as_str()), ("stale", "cli-missing"));
     // A new instance built from the cache still serves them.
     let cache = sc.to_cache();
     let sc2 = Scanner::from_cache(fx.config(), Arc::new(runner.clone()), &cache).unwrap();
-    assert!(items(sc2.snapshot().unwrap(), "codex", "mcp").iter().all(|r| r.stale));
+    let cached: Vec<_> = items(sc2.snapshot().unwrap(), "codex", "mcp");
+    assert_eq!(cached.len(), 2);
+    assert!(cached.iter().all(|r| r.stale));
+    let cached_keys: Vec<_> = cached.iter().map(|i| (i.name.clone(), i.origin.clone(), i.state.clone())).collect();
+    assert_eq!(cached_keys, good);
     // A timed-out source is retried by the next revalidation without any file change.
     fx.shim("codex", 0);
     runner.set(|_, _, _| CliResult::TimedOut);
