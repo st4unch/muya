@@ -26,6 +26,7 @@ pub mod fs;
 pub mod fsutil;
 pub mod history;
 pub mod inject;
+pub mod inventory;
 pub mod local_guard;
 pub mod login_item;
 pub mod metrics;

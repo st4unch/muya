@@ -113,7 +113,9 @@ final class SplitDivider: NSView {
     override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
     override func mouseDown(with event: NSEvent) {
         var last = event.locationInWindow.x
-        while let e = window?.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
+        guard let win = window else { return }
+        while let e = win.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
+            guard window === win else { return }
             let x = e.locationInWindow.x
             if e.type == .leftMouseDragged { onDrag?(index, x - last); last = x } else { break }
         }

@@ -1067,6 +1067,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func store(_ store: Store, connectionChanged connected: Bool, message: String) {
         if connected {
             MainActor.assumeIsolated { sshPage.serviceCameBack() }
+            NotificationCenter.default.post(name: InventoryLogic.connectedNotification, object: nil)
             runLaunchTasks()
             banner.stringValue = emptyBanner
         } else {

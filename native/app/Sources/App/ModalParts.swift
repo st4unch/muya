@@ -371,11 +371,8 @@ final class ModalButton: NSControl {
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         pressed = true; needsDisplay = true
-        while let e = window?.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
-            pressed = bounds.contains(convert(e.locationInWindow, from: nil)); needsDisplay = true
-            if e.type == .leftMouseUp { break }
-        }
-        let fire = pressed; pressed = false; needsDisplay = true
+        let fire = trackClick { pressed = $0; needsDisplay = true }
+        pressed = false; needsDisplay = true
         if fire { onClick?(); sendAction(action, to: target) }
     }
     override func keyDown(with event: NSEvent) {

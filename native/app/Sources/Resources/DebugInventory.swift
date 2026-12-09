@@ -1,0 +1,67 @@
+#if MUYA_TEST_HOOKS
+// Test-hook commands of the unified Resources inventory (PRD §5): they read the page's own model and rendered rows.
+// A handler never waits for an RPC (the debug thread runs on the main queue): the fetching commands return at once.
+
+import AppKit
+
+extension DebugServer {
+    func runInventory(_ cmd: String, _ arg: String) -> String? {
+        MainActor.assumeIsolated { runInventoryMain(cmd, arg) }
+    }
+
+    @MainActor
+    private func runInventoryMain(_ cmd: String, _ arg: String) -> String? {
+        let p = controller.resourcesPage
+        func clean(_ s: String) -> String { s.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: "⏎") }
+        func tab(_ name: String) -> ResourceTab? { ResourceTab.allCases.first { $0.title.lowercased() == name.lowercased() } }
+        switch cmd {
+        case "ping": return "pong"
+        case "inv-state":
+            let s = p.inventory
+            var out = ["mode=\(p.inventoryMode == .inventory ? "inventory" : "fallback") state=\(s?.state ?? "-") generation=\(s.map { String($0.generation) } ?? "-") refreshing=\(s?.refreshing ?? false) enabled=\(s?.enabled ?? false) roots=\(s?.roots.count ?? 0) items=\(s?.items.count ?? 0) warnings=\(s?.warnings.count ?? 0) loading=\(p.inventoryLoading) error=\(p.inventoryError ?? "-") tab=\(p.tab.title) workspace=\(p.workspace ?? "all") view=\(p.comparing ? "compare" : "list")"]
+            for r in s?.roots ?? [] { out.append("root \(r)") }
+            let lookup = Dictionary(uniqueKeysWithValues: (s?.tools ?? []).map { ($0.tool, $0.lookup) })
+            for t in s?.tools ?? [] { out.append("tool \(t.tool) installed=\(t.installed ? "yes" : "no") version=\(t.version.isEmpty ? "-" : clean(t.version)) lookup=\(t.lookup)") }
+            for x in s?.sources ?? [] { out.append("source \(x.id) root=\(x.root.isEmpty ? "-" : x.root) status=\(x.status) code=\(x.code.isEmpty ? "-" : x.code) label=\(InventoryLogic.sourceLabel(status: x.status, code: x.code, toolLookup: lookup[x.tool] ?? ""))") }
+            for w in s?.warnings ?? [] { out.append("warning \(w.code) path=\(clean(w.path)) source=\(w.source)") }
+            return out.joined(separator: "\n")
+        case "inv-rows":
+            // inv-rows <skills|agents|hooks|mcps|plugins>: the rows the page renders for that tab now
+            guard let t = tab(arg) else { return "error: inv-rows skills|agents|hooks|mcps|plugins" }
+            if t == .plugins && p.inventoryMode == .fallback { return "count=0 tab=Plugins hidden=yes" }
+            p.select(tab: t)
+            let rows = p.renderedRows
+            return (["count=\(rows.count) tab=\(t.title) mode=\(p.inventoryMode == .inventory ? "inventory" : "fallback")"] + rows.map { "tool=\($0.tool)\tkind=\($0.kind)\tname=\(clean($0.name))\torigin=\($0.origin)\tstate=\($0.state)\tkey=\(clean($0.key))" }).joined(separator: "\n")
+        case "inv-workspace":
+            p.setWorkspace(arg.isEmpty || arg == "all" ? nil : arg); return "ok workspace=\(p.workspace ?? "all")"
+        case "inv-view":
+            p.setComparing(arg == "compare"); return "ok"
+        case "inv-compare":
+            guard let t = tab(arg), let s = p.inventory else { return "error: no inventory or tab" }
+            let roots = s.roots
+            let m = InventoryLogic.compare(InventoryLogic.items(s, tab: t, root: nil, query: p.query), roots: roots)
+            return (["roots " + roots.map { ($0 as NSString).lastPathComponent }.joined(separator: " ")] + m.map { "\(clean($0.item.name)) (\($0.item.origin)) | " + $0.cells.map { $0 ?? "-" }.joined(separator: " | ") }).joined(separator: "\n")
+        case "inv-refresh": p.refreshInventory(); return "ok"
+        case "inv-focus": p.windowFocused(); return "ok"
+        case "inv-dump":
+            let s = p.inventory
+            return (s?.items ?? []).map { i in
+                ["id=\(i.id)", "tool=\(i.tool)", "kind=\(i.kind)", "name=\(clean(i.name))", "origin=\(i.origin)", "state=\(i.state)", "root=\(i.root)", "rootStates=\(i.rootStates.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ","))",
+                 "stale=\(i.stale)", "diag=\(i.diagnostics.joined(separator: ","))", "file=\(i.file)", "desc=\(clean(i.description))", "pluginScope=\(i.pluginScope)", "pluginId=\(i.pluginId)", "command=\(clean(i.command))", "urlHost=\(i.urlHost)", "script=\(i.script)",
+                 "originLabel=\(InventoryLogic.originLabel(i))", "stateLabel=\(InventoryLogic.stateLabel(i.state))"].joined(separator: "\t")
+            }.joined(separator: "\n")
+        case "inv-detail":
+            guard let it = p.selectedItem, p.tab != .marketplace else { return "kind=none" }
+            switch InventoryLogic.detail(for: it) {
+            case let .file(path): return "kind=file\nkey=\(it.id)\npath=\(path)\ntext:\n\(p.fileText ?? p.fileError ?? "")"
+            case .fields: return "kind=fields\nkey=\(it.id)\npath=-\ntext:\n\(InventoryLogic.fieldsText(it, root: p.workspace))"
+            }
+        case "inv-raw":
+            // inv-raw inventory|list: asks the daemon; inv-raw-show returns the answer once it has arrived
+            p.fetchRaw(arg == "list" ? "list" : "inventory"); return "ok"
+        case "inv-raw-show": return p.rawReplies[arg == "list" ? "list" : "inventory"] ?? "pending"
+        default: return nil
+        }
+    }
+}
+#endif

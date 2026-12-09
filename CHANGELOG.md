@@ -4,6 +4,24 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.14] - 2026-12-10
+
+### Added
+
+- **The Resources page now shows everything your agents can use, in one list.** Every MCP server, skill, agent,
+  hook and plugin that Claude Code, Codex and opencode find in their config files is listed with the tool it
+  belongs to, where it comes from (global, a project, a project file or a plugin) and whether it is active,
+  disabled, overridden or blocked. Pick a project in the new Workspace picker to see what applies there, or open
+  Compare to see the same item across tools and projects. Secret values (env values, headers, tokens) are never
+  shown. The scan runs in the background, so the window never freezes while it works.
+
+### Fixed
+
+- **Muya no longer crashes when a button disappears while you are still holding the mouse on it.** Closing a
+  card or pane mid-click used to crash the app.
+- **Updating from 5.0.13 keeps your sessions.** 5.0.13's terminal service was missing from the list of builds
+  a new version may take sessions over from, so an update from it would not have carried them across.
+
 ## [5.0.13] - 2026-12-08
 
 ### Added

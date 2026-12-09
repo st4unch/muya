@@ -191,7 +191,25 @@ fn main() {
     let cyberark = std::sync::Arc::new(muya_core::cyberark::CyberarkState::default());
     let idle = muyad::vault_idle::IdleClock::new();
     muyad::vault_idle::spawn(vault.clone(), idle.clone(), muyad::vault_idle::configured_idle(), std::sync::Arc::downgrade(&muyad));
-    muyad.set_rpc(muyad::rpc::Rpc::new(schedules.clone()).with_muyad(std::sync::Arc::downgrade(&muyad)).with_bridge(bridge.clone()).with_vault(vault.clone()).with_cyberark(cyberark.clone()).with_idle(idle));
+    let mut rpc = muyad::rpc::Rpc::new(schedules.clone()).with_muyad(std::sync::Arc::downgrade(&muyad)).with_bridge(bridge.clone()).with_vault(vault.clone()).with_cyberark(cyberark.clone()).with_idle(idle);
+    // A test-hooks build can make the two inventory methods unknown, to exercise the app's fallback.
+    let no_inventory = cfg!(feature = "test-hooks") && std::env::var_os("MUYA_TEST_NO_INVENTORY").is_some();
+    if !no_inventory {
+        let weak = std::sync::Arc::downgrade(&muyad);
+        let emit: muyad::inventory_host::Emit = std::sync::Arc::new(move |generation| {
+            if let Some(m) = weak.upgrade() {
+                let _ = m.emit_event(muyad::inventory_host::EVENT, &serde_json::json!({ "generation": generation }));
+            }
+        });
+        let prefs = std::env::var_os("HOME").map(|h| muyad::restore::prefs_path_in(std::path::Path::new(&h)));
+        if let Some(host) = muyad::inventory_host::InventoryHost::production(muyad.state_dir(), prefs, emit) {
+            rpc = rpc.with_inventory(host);
+        }
+    }
+    muyad.set_rpc(rpc);
+
+    // D15 trigger: hands ptyd off to the sibling binary, or replaces it when idle; after the rpc handler exists.
+    muyad.start_supervisor();
 
     // D15 trigger: hands ptyd off to the sibling binary, or replaces it when idle; after the rpc handler exists.
     muyad.start_supervisor();

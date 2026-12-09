@@ -1113,11 +1113,12 @@ pub fn list_claude_resources() -> Result<ClaudeResources, String> {
                             continue;
                         }
                         seen.insert(name.clone());
-                        let command = cfg["command"]
-                            .as_str()
-                            .or_else(|| cfg["url"].as_str())
-                            .unwrap_or("")
-                            .to_string();
+                        // D12: a row shows the program token or scheme + host, never arguments or a full URL.
+                        let command = match (cfg["command"].as_str(), cfg["url"].as_str()) {
+                            (Some(c), _) => crate::inventory::names::program_token(c),
+                            (None, Some(u)) => crate::inventory::names::url_host(u),
+                            (None, None) => String::new(),
+                        };
                         let description = cfg["description"].as_str().unwrap_or("").to_string();
                         mcps.push(ClaudeMcp {
                             name: name.clone(),
@@ -1173,17 +1174,16 @@ fn parse_opencode_mcps(content: &str) -> Vec<ClaudeMcp> {
     sorted
         .into_iter()
         .map(|(name, cfg)| {
-            // `command` is an array here; show it as the line that would be run.
-            let command = cfg["command"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .or_else(|| cfg["url"].as_str().map(str::to_string))
-                .unwrap_or_default();
+            // D12: `command` is an array here; only the program token of its first element is shown.
+            let command = match (cfg["command"].as_array(), cfg["url"].as_str()) {
+                (Some(a), _) => a
+                    .first()
+                    .and_then(|x| x.as_str())
+                    .map(crate::inventory::names::program_token)
+                    .unwrap_or_default(),
+                (None, Some(u)) => crate::inventory::names::url_host(u),
+                (None, None) => String::new(),
+            };
             let mut description = cfg["description"].as_str().unwrap_or("").to_string();
             // A disabled server still exists; hiding it would make it un-debuggable.
             if cfg["enabled"] == serde_json::Value::Bool(false) {
@@ -1893,11 +1893,11 @@ mod tests {
         assert_eq!(mcps.len(), 1);
         assert_eq!(mcps[0].name, "pencil");
         assert_eq!(mcps[0].agent, "opencode");
-        // The array is flattened to the line that would actually run — Claude's
-        // rows show a single command string, so both read the same way in the list.
+        // PRD resources-inventory D12: only the program token of the first array element is
+        // shown; the arguments (`--app ...`) never reach the list.
         assert_eq!(
             mcps[0].command,
-            "/Users/someone/.pencil/mcp/out/mcp-server-darwin-arm64 --app visual_studio_code"
+            "/Users/someone/.pencil/mcp/out/mcp-server-darwin-arm64"
         );
     }
 

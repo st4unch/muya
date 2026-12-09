@@ -146,13 +146,8 @@ public final class ThemedButton: NSControl {
     public override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         pressed = true; needsDisplay = true
-        let inside = { [self] in bounds.contains(convert(window!.mouseLocationOutsideOfEventStream, from: nil)) }
-        // Track until mouse up (no timers): the standard AppKit loop.
-        while let e = window?.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
-            pressed = inside(); needsDisplay = true
-            if e.type == .leftMouseUp { break }
-        }
-        let fire = pressed; pressed = false; needsDisplay = true
+        let fire = trackClick { pressed = $0; needsDisplay = true }
+        pressed = false; needsDisplay = true
         if fire { onClick?(); sendAction(action, to: target) }
     }
     public override func keyDown(with event: NSEvent) {

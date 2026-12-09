@@ -59,8 +59,8 @@ struct MarketMcpResult: Equatable {
 
 // MARK: Page rules
 
-enum ResourceTab: Int, CaseIterable { case skills, agents, hooks, mcps, marketplace
-    var title: String { ["Skills", "Agents", "Hooks", "MCPs", "Marketplace"][rawValue] }
+enum ResourceTab: Int, CaseIterable { case skills, agents, hooks, mcps, plugins, marketplace
+    var title: String { ["Skills", "Agents", "Hooks", "MCPs", "Plugins", "Marketplace"][rawValue] }
 }
 
 enum ResourcesLogic {
