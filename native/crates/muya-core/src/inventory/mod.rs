@@ -1,0 +1,22 @@
+//! Read-only inventory of Claude, Codex and opencode resources (PRD: resources-inventory).
+//! The scanner never writes a file; items carry names, hosts and fixed codes, never values.
+
+pub mod claude;
+pub mod codex_src;
+pub mod lenient;
+pub mod model;
+pub mod names;
+pub mod opencode_src;
+pub mod plugins;
+pub mod read;
+pub mod resolve;
+pub mod scanner;
+pub mod source;
+pub mod tol;
+pub mod tools;
+pub mod walk;
+
+#[cfg(test)]
+mod testkit;
+#[cfg(test)]
+mod tests_claude;
