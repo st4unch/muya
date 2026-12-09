@@ -215,10 +215,12 @@ fn inventory_state_post_pass() {
     assert_eq!(plugin(snap, "pp").state, "disabled");
     assert!(comps(snap, "pp@mk").iter().all(|c| c.state == "disabled"));
     fx.h(".claude/settings.json", &s(json!({"enabledPlugins": {"pp@mk": true}})));
+    sc.revalidate(Some(&[r.clone()]));
+    assert_eq!(plugin(sc.snapshot().unwrap(), "pp").state, "active");
+    std::thread::sleep(std::time::Duration::from_millis(20));
     fx.h(".claude.json", &s(json!({"projects": {r.clone(): {"disabledMcpServers": ["plugin:pp:srv"]}}})));
     let report = sc.revalidate(Some(&[r.clone()]));
-    let ids: Vec<_> = report.rescanned.iter().map(|x| x.0.as_str()).collect();
-    assert!(ids.contains(&"claude:config") && ids.contains(&"claude:settings:user") && !ids.contains(&"claude:plugins"), "{ids:?}");
+    assert_eq!(report.rescanned, [("claude:config".to_string(), String::new())]);
     let srv = find(sc.snapshot().unwrap(), "claude", "mcp", "plugin:pp:srv");
     assert_eq!(srv.root_states.get(&r).map(String::as_str), Some("disabled"));
 }
@@ -254,5 +256,7 @@ fn inventory_plugin_shapes() {
     assert!(!status.file.is_empty() && about.file.is_empty());
     assert!(!serde_json::to_string(&snap).unwrap().contains("SENTINEL"));
     assert!(plugin(&snap, "ce").diagnostics.contains(&"marketplace-entry-components".to_string()));
+    assert!(skills("ce@mk").is_empty(), "a catalog skills key replaces the plugin's own skills folder");
+    assert!(!snap.items.iter().any(|i| i.kind == "skill" && i.name == "own"));
     assert_eq!(find(&snap, "claude", "mcp", "plugin:ps:psrv").state, "unknown");
 }
