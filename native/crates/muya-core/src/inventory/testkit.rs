@@ -75,11 +75,15 @@ impl Fx {
         let p = self.w(&format!("bin/{tool}"), &format!("#!/bin/sh\necho \"{tool}-cli 1.2.3\"\nexit {code}\n"));
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The first start of a new executable can be slow; do it before a time limit applies.
+        let _ = std::process::Command::new(&p).stdin(std::process::Stdio::null()).output();
         p
     }
 
     pub fn config(&self) -> Config {
-        let resolver = ResolverConfig::with_defaults(self.home.clone(), Vec::new(), None, vec![self.bin.clone()]);
+        let mut resolver = ResolverConfig::with_defaults(self.home.clone(), Vec::new(), None, vec![self.bin.clone()]);
+        resolver.budget = std::time::Duration::from_secs(20);
+        resolver.step_cut = std::time::Duration::from_secs(10);
         Config::new(self.home.clone(), self.managed.clone(), resolver)
     }
 

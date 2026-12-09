@@ -33,4 +33,6 @@ mod tests_resolver;
 #[cfg(test)]
 mod tests_scan;
 #[cfg(test)]
+mod tests_secrets;
+#[cfg(test)]
 mod tests_synced;

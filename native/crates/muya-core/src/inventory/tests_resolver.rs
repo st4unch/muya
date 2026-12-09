@@ -6,11 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+/// The first start of a new executable can take long on macOS; start it once before the test measures time.
+fn warm(path: &Path) {
+    let _ = std::process::Command::new(path).env("WARM", "1").stdin(std::process::Stdio::null()).output();
+}
+
 fn script(path: &Path, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::write(path, format!("#!/bin/sh\n[ \"$WARM\" = 1 ] && exit 0\n{body}\n")).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    warm(path);
     path.to_path_buf()
 }
 
@@ -136,6 +142,7 @@ fn inventory_tool_resolution_paths() {
     std::fs::write(&cand, "#!/usr/bin/env inv-shim-run\n").unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&cand, std::fs::Permissions::from_mode(0o755)).unwrap();
+    warm(&cand);
     let r = Resolver::new(cfg_roomy(&fx, vec![dir.clone()], None, vec![]));
     let res = r.resolve("codex");
     assert_eq!(res.outcome, Outcome::Found(cand.clone()));
@@ -164,6 +171,7 @@ fn inventory_tool_resolution_paths() {
     std::fs::create_dir_all(&target).unwrap();
     std::fs::write(target.join("codex-real"), "#!/usr/bin/env inv-shim-run\n").unwrap();
     std::fs::set_permissions(target.join("codex-real"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    warm(&target.join("codex-real"));
     std::os::unix::fs::symlink(target.join("codex-real"), bin.join("codex")).unwrap();
     let r = Resolver::new(cfg_roomy(&fx, vec![bin.clone()], None, vec![]));
     assert_eq!(r.resolve("codex").outcome, Outcome::Found(bin.join("codex")));

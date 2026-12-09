@@ -186,8 +186,9 @@ pub fn hook_script(command: &str, base: &HookBase, touched: &mut Vec<PathBuf>) -
         } else {
             continue;
         };
-        touched.push(path.clone());
         if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+            // Only existing paths enter the fingerprint: a probed flag value must not reach the cache.
+            touched.push(path.clone());
             return Script {
                 name: safe_basename(&path.to_string_lossy()),
                 path: Some(path),
@@ -198,6 +199,7 @@ pub fn hook_script(command: &str, base: &HookBase, touched: &mut Vec<PathBuf>) -
     if let Some(first) = candidates.first().filter(|t| t.starts_with('/')) {
         let parent = Path::new(first).parent();
         if parent.is_some_and(|p| p.is_dir()) {
+            touched.push(PathBuf::from(first));
             return Script {
                 name: safe_basename(first),
                 path: Some(PathBuf::from(first)),
