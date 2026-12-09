@@ -10,6 +10,7 @@ pub mod bridge_host;
 pub mod broker_host;
 pub mod handoff;
 pub mod handoff_policy;
+pub mod inventory_host;
 pub mod prompt_watch;
 pub mod registry;
 pub mod restore;
@@ -1897,6 +1898,11 @@ impl Muyad {
 
 impl Muyad {
     /// Where the resume plan survives the restart (a private folder; the file holds folders and ids).
+    /// The private state directory, only once `set_state_dir` accepted it.
+    pub fn state_dir(&self) -> Option<std::path::PathBuf> {
+        self.state_dir.lock().unwrap().clone()
+    }
+
     pub fn set_state_dir(&self, dir: &std::path::Path) {
         if let Err(e) = ensure_private_dir(dir) {
             eprintln!("muyad: state dir {} refused ({e}): no registry, stored output or resume plan", dir.display());

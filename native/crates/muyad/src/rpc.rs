@@ -42,6 +42,8 @@ pub struct Rpc {
     bridge: Option<crate::bridge_host::MuyadBridgeHost>,
     /// Host of `sessions.send_command`, built on first use (it only needs the daemon's terminals).
     send_host: std::sync::OnceLock<crate::broker_host::MuyadBrokerHost>,
+    /// The resources inventory (`resources.inventory*`); None = this Rpc does not know those methods.
+    inventory: Option<std::sync::Arc<crate::inventory_host::InventoryHost>>,
 }
 
 #[derive(Deserialize)]
@@ -331,7 +333,7 @@ fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, String> {
 
 impl Rpc {
     pub fn new(schedules: schedules::ScheduleState) -> Self {
-        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new() }
+        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None }
     }
 
     /// Lets the git/plan methods see the folders of the sessions this daemon spawned.
@@ -355,6 +357,12 @@ impl Rpc {
     /// Count idle time on `clock` (shared with the `vault_idle` watcher).
     pub fn with_idle(mut self, clock: std::sync::Arc<crate::vault_idle::IdleClock>) -> Self {
         self.idle = clock;
+        self
+    }
+
+    /// Serve `resources.inventory` and `resources.inventory_refresh` from this host.
+    pub fn with_inventory(mut self, host: std::sync::Arc<crate::inventory_host::InventoryHost>) -> Self {
+        self.inventory = Some(host);
         self
     }
 
@@ -413,6 +421,23 @@ impl Rpc {
     /// Runs one call on the calling thread (the connection spawns one thread per call). `cancel` is
     /// polled by the long ones. `caller` comes from the connection's verified peer (`crate::caller_for`).
     pub fn call_as(&self, caller: crate::rpc_bridge::Caller, method: &str, params: &str, cancel: &AtomicBool) -> Result<Value, String> {
+        let Some(inventory) = &self.inventory else { return self.call_routed(caller, method, params, cancel) };
+        // Both methods spawn processes and list hosts of every project: the app only (PRD §5).
+        if matches!(method, "resources.inventory" | "resources.inventory_refresh") {
+            if caller != crate::rpc_bridge::Caller::Operator {
+                return Err(format!("BadRequest: {method} is app-only"));
+            }
+            return inventory.call(method);
+        }
+        let r = self.call_routed(caller, method, params, cancel);
+        // Observer only: the `workspace.set_roots` arm is untouched and this starts no scan.
+        if method == "workspace.set_roots" && r.is_ok() {
+            inventory.roots_pushed();
+        }
+        r
+    }
+
+    fn call_routed(&self, caller: crate::rpc_bridge::Caller, method: &str, params: &str, cancel: &AtomicBool) -> Result<Value, String> {
         if vault_operator_only(method) && caller != crate::rpc_bridge::Caller::Operator {
             return Err("the Password Store's reveal / edit / export / import are operator-only: use the Password Store tab".into());
         }
