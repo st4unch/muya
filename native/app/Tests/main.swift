@@ -483,6 +483,7 @@ runExitDiagTests()
 runRestoreTests()
 runSessionUIStoreTests()
 runPromptAnswerTests()
+runInventoryLogicTests()
 
 print("\(ran) tests, \(failures) failures")
 exit(failures == 0 ? 0 : 1)
