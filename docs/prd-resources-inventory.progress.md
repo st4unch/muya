@@ -9,13 +9,17 @@ worktree: feat/resources-inventory
 phases:
   P1-core-scanner:
     acs: [AC1-AC13, AC33-AC37, AC41, AC42, AC44, AC45]
-    status: in_progress
-    checkpoint: "e7f64dd"
-    retries: 0
+    status: done
+    checkpoint: "1c3856f"
+    final_commit: "c383569"
+    retries: 1
     previous_strategy_hashes: []
   P2-daemon-rpc:
     acs: [AC14-AC21, AC38, AC40, AC43]
-    status: pending
+    status: in_progress
+    checkpoint: "c383569"
+    retries: 0
+    previous_strategy_hashes: []
     depends_on: [P1-core-scanner]
   P3-app-live:
     acs: [AC22-AC32, AC39]
@@ -24,6 +28,11 @@ phases:
 ---
 
 ## Phase Outputs
+
+### P1-core-scanner ✅ — 2026-12-09
+**Changed files:** native/crates/muya-core/src/lib.rs (+mod), native/crates/muya-core/src/inventory/* (new)
+**Concrete checks:** 22/22 AC filters ≥1 test 0 failed; muya-core 590 passed 0 failed. Retry 1 strengthened 5 tests (AC2, AC35, AC37, AC44, AC45) that asserted less than the AC text; no impl change.
+**Decisions:** D12 resources.list reduction + list_mcps rewire deferred to P2 (owned by AC19/AC40). Resolver has no bare-name candidate (absolute PATH entries cover it; avoids host-tool leak in unit tests).
 PRD drafted 2026-12-09 (mini-prd, scope gate: operator override). Next: prd-review, then prd-run.
 
 ## Changes
