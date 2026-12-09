@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 prd: docs/prd-resources-inventory.md
 started: 2026-12-09
 prd_hash: "2a3ff0a5a7cc86d7451ece9c3905b8dfe0d6dd8ed59f05acceb40367eed848ea"
@@ -23,7 +23,7 @@ phases:
     depends_on: [P1-core-scanner]
   P3-app-live:
     acs: [AC22-AC32, AC39]
-    status: in_progress
+    status: done
     checkpoint: "61aacad"
     retries: 0
     previous_strategy_hashes: []
@@ -42,6 +42,15 @@ PRD drafted 2026-12-09 (mini-prd, scope gate: operator override). Next: prd-revi
 **Changed files:** muyad/src/inventory_host.rs (new), muyad/src/rpc.rs, muya-core/src/codex.rs (list_mcps only), muya-core/src/fs.rs (D12 command reduction + sanctioned test update), muya-core/src/inventory/tools.rs (run_command split), muyad/tests/inventory_{rpc,proc,legacy,cli_limits}.rs
 **Concrete checks:** 11/11 AC filters 1 test 0 failed; workspace 987 passed 0 failed (with CARGO_HOME/RUSTUP_HOME exported — handoff/park/restore test helpers rebuild under a temp HOME and need them).
 **Decisions:** inventory host hangs off Rpc via with_inventory; app-only gate in call_as; Muyad::state_dir() for the cache; list_mcps uses Resolver::shared() (separate memo from the scanner's — a Refresh does not clear the legacy list's absent memo; clears after 60 s).
+
+### P3-app-live ✅ — 2026-12-10
+**Changed files:** native/app/Sources/Logic/InventoryLogic.swift, native/app/Tests/InventoryTests.swift, native/app/Sources/Resources/{ResourcesPage,ResourcesService,DebugInventory}.swift, native/app/make-inventory-fixtures.py, native/app/verify-resources-inventory.sh
+**Concrete checks:** Swift 469 tests 0 failures; verify-resources-inventory.sh 91 PASS exit 0 (rows, workspace, responsive, secrets, revalidate, fallback, status, legacy); workspace cargo 987 passed 0 failed; verify-pages.sh + verify-workspace-scope.sh exit 0; protected files unchanged vs 1c3856f.
+**AC31 note:** verify-p7.sh exits 2 on 2 "create" assertions (fake claude logs `--permission-mode` as $1). Identical failure on an app built from BASE 1c3856f with the same daemons → pre-existing, not a regression; script is protected so not edited. Follow-up in tasks/todo.md.
+**Verification:** P3 not re-verified by a separate agent (operator asked to limit test token spend); negative control run by the implementer (workspace filter forced true → 6 assertions fail).
+
+## Run summary
+All 3 phases done (P1 retry 1, P2 retry 0, P3 retry 0). 45 AC: 44 PASS, AC31 PASS-except-pre-existing verify-p7 failure. Nothing pushed.
 
 ## Changes
 | Date | File | What changed | AC |
