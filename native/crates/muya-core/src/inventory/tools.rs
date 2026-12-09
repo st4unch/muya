@@ -49,10 +49,7 @@ pub struct Spec<'a> {
 /// reader thread is never joined, so a grandchild that keeps the pipe open cannot hold us.
 pub fn run_bounded(spec: &Spec) -> Run {
     let mut cmd = Command::new(spec.bin);
-    cmd.args(&spec.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.args(&spec.args);
     if let Some(cwd) = spec.cwd {
         cmd.current_dir(cwd);
     }
@@ -64,7 +61,14 @@ pub fn run_bounded(spec: &Spec) -> Run {
             cmd.env("PATH", path);
         }
     }
-    if spec.new_session {
+    run_command(cmd, spec.deadline, spec.cap, spec.new_session)
+}
+
+/// The bounded run of a prepared command (arguments, environment and working folder already
+/// set); stdin, stdout and stderr are set here. `codex::list_mcps` passes its own `command()`.
+pub fn run_command(mut cmd: Command, deadline: Instant, cap: usize, new_session: bool) -> Run {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    if new_session {
         // SAFETY: setsid(2) is async-signal-safe and runs in the forked child before exec.
         unsafe {
             cmd.pre_exec(|| {
@@ -83,7 +87,6 @@ pub fn run_bounded(spec: &Spec) -> Run {
     let (tx, rx) = mpsc::channel::<()>();
     if let Some(mut out) = child.stdout.take() {
         let sink = buf.clone();
-        let cap = spec.cap;
         std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
             while let Ok(n) = out.read(&mut chunk) {
@@ -102,7 +105,7 @@ pub fn run_bounded(spec: &Spec) -> Run {
         if exited_nowait(pid) {
             break false;
         }
-        if Instant::now() >= spec.deadline {
+        if Instant::now() >= deadline {
             break true;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -112,7 +115,7 @@ pub fn run_bounded(spec: &Spec) -> Run {
         let _ = child.wait();
         return Run { end: RunEnd::TimedOut, stdout: Vec::new() };
     }
-    let grace = spec.deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(300));
+    let grace = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(300));
     let _ = rx.recv_timeout(grace);
     crate::schedules::kill_group(pid, libc::SIGKILL);
     let end = match child.wait() {

@@ -213,20 +213,18 @@ pub fn transcript(id: &str) -> Result<String, String> {
 }
 
 pub fn list_mcps() -> Vec<crate::fs::ClaudeMcp> {
-    let Some(bin) = usable() else {
+    use crate::inventory::tools::{run_command, Outcome, Resolver, RunEnd, CLI_STDOUT_CAP};
+    // D21/D22: a bounded lookup and a bounded call; a timeout or any failure is "no Codex rows".
+    let Outcome::Found(bin) = Resolver::shared().resolve("codex").outcome else {
         return Vec::new();
     };
-    let Ok(out) = command(bin)
-        .args(["mcp", "list", "--json"])
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
+    let mut cmd = command(&bin.to_string_lossy());
+    cmd.args(["mcp", "list", "--json"]);
+    let run = run_command(cmd, Instant::now() + Duration::from_secs(4), CLI_STDOUT_CAP, false);
+    if !matches!(run.end, RunEnd::Exited(Some(0))) {
         return Vec::new();
     }
-    serde_json::from_slice::<Vec<Value>>(&out.stdout)
+    serde_json::from_slice::<Vec<Value>>(&run.stdout)
         .unwrap_or_default()
         .iter()
         .filter_map(|row| {
@@ -234,11 +232,12 @@ pub fn list_mcps() -> Vec<crate::fs::ClaudeMcp> {
             let transport = &row["transport"];
             Some(crate::fs::ClaudeMcp {
                 name: name.to_string(),
-                command: transport["command"]
-                    .as_str()
-                    .or_else(|| transport["url"].as_str())
-                    .unwrap_or_default()
-                    .to_string(),
+                // D12: program token or scheme + host only.
+                command: match (transport["command"].as_str(), transport["url"].as_str()) {
+                    (Some(c), _) => crate::inventory::names::program_token(c),
+                    (None, Some(u)) => crate::inventory::names::url_host(u),
+                    (None, None) => String::new(),
+                },
                 description: if row["enabled"] == false {
                     "Disabled".into()
                 } else {
