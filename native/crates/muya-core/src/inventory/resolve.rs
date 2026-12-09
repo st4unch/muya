@@ -315,8 +315,14 @@ pub fn resolve(roots: &[String], sources: &[&SourceResult]) -> Resolved {
         .filter(|r| r.kind == "hook" && r.base != "file-hook" && !r.script_path.is_empty())
         .map(|r| r.script_path.as_str())
         .collect();
-    let rows: Vec<&Raw> = raws.into_iter()
+    // A per-root Codex reply only adds the servers the global reply lacks (PRD D18).
+    let global_codex: HashSet<&str> = raws.iter()
+        .filter(|r| r.source_id == "codex:mcp:global")
+        .map(|r| r.name.as_str())
+        .collect();
+    let rows: Vec<&Raw> = raws.iter().copied()
         .filter(|r| !(r.base == "file-hook" && !r.script_path.is_empty() && referenced.contains(r.script_path.as_str())))
+        .filter(|r| !(r.source_id == "codex:mcp:root" && global_codex.contains(r.name.as_str())))
         .collect();
     let plugins: HashMap<String, &Raw> = rows.iter().filter(|r| r.kind == "plugin").map(|r| (r.plugin_key.clone(), *r)).collect();
     let mut installed_by_name: HashMap<String, Vec<&Raw>> = HashMap::new();

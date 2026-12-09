@@ -21,6 +21,8 @@ mod testkit;
 #[cfg(test)]
 mod tests_claude;
 #[cfg(test)]
+mod tests_codex;
+#[cfg(test)]
 mod tests_files;
 #[cfg(test)]
 mod tests_parent;
