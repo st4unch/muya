@@ -20,3 +20,11 @@ pub mod walk;
 mod testkit;
 #[cfg(test)]
 mod tests_claude;
+#[cfg(test)]
+mod tests_files;
+#[cfg(test)]
+mod tests_parent;
+#[cfg(test)]
+mod tests_plugins;
+#[cfg(test)]
+mod tests_synced;
