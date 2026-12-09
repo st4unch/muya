@@ -110,7 +110,7 @@ fn inventory_claude_scope_state() {
         let runner = Canned::new(|_, _, _| super::tools::CliResult::Failed);
         (super::scanner::Scanner::new(cfg, std::sync::Arc::new(runner.clone())), runner)
     };
-    sc.refresh(Some(&[r1.clone(), r2.clone()]));
+    sc.refresh(Some(&[r1.clone(), r2.clone(), child.clone()]));
     let snap = sc.snapshot().unwrap().clone();
     let user_u1 = snap.items.iter().find(|i| i.name == "u1" && i.origin == "user").unwrap();
     assert_eq!(user_u1.state, "active");
@@ -137,7 +137,9 @@ fn inventory_claude_scope_state() {
     assert_ne!(ps.state, "overridden");
     let pk = find(&snap, "claude", "mcp", "pk");
     assert_eq!(pk.root, parent);
-    assert!(snap.items.iter().all(|i| i.root != child));
+    assert!(snap.items.iter().all(|i| i.root != child), "a parent's projects key attaches nothing to a pushed child root");
+    assert!(snap.items.iter().all(|i| i.name != "pk" || i.root == parent));
+    assert!(snap.items.iter().filter(|i| i.origin == "project" || i.origin == "local").all(|i| i.root != child));
     // enableAllProjectMcpServers approves every project-file server.
     fx.h(".claude/settings.json", &s(json!({"enableAllProjectMcpServers": true})));
     let snap2 = fx.scan(&[r1.clone()]);
