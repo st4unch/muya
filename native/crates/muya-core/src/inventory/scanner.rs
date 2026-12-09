@@ -601,7 +601,8 @@ impl Scanner {
 
     fn finish(&mut self, mode: Mode, roots_truncated: bool, report: &mut ScanReport) {
         let first = self.snapshot.is_none();
-        if report.rescanned.is_empty() && !first && mode != Mode::Refresh && !roots_truncated {
+        let roots_changed = self.snapshot.as_ref().is_some_and(|s| s.roots != self.roots);
+        if report.rescanned.is_empty() && !first && mode != Mode::Refresh && !roots_truncated && !roots_changed {
             report.generation = self.generation;
             return;
         }

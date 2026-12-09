@@ -1,6 +1,6 @@
 //! The bounded tool resolver (PRD D22, D28) and the CLI runner of the scanner. Neither calls
-//! `codex::usable()` or `agents::bin_via_login_shell`; every child runs in its own process
-//! group (or session) and is killed as a group when its time is up.
+//! the shared Codex probe or the shared login-shell lookup of other modules; every child runs
+//! in its own process group (or session) and is killed as a group when its time is up.
 
 use super::walk::stat_sig;
 use std::collections::HashMap;
@@ -178,6 +178,7 @@ impl ResolverConfig {
             .filter(|d| d.is_absolute())
             .collect();
         let shell = std::env::var_os("SHELL").filter(|s| !s.is_empty()).map(PathBuf::from);
+        #[allow(unused_mut)]
         let mut fixed = vec![
             home.join(".local/bin"),
             PathBuf::from("/opt/homebrew/bin"),

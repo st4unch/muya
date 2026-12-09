@@ -133,7 +133,7 @@ fn inventory_tool_resolution_bounded() {
 }
 
 #[test]
-fn inventory_tool_resolution_paths() {
+fn inventory_tool_resolution_bounded_paths() {
     // A script whose interpreter exists only in its own folder; the CLI runner starts it too.
     let fx = Fx::new();
     let dir = fx.base.join("vm");
@@ -211,7 +211,7 @@ fn inventory_tool_resolution_paths() {
 }
 
 #[test]
-fn inventory_tool_resolution_hostile() {
+fn inventory_tool_resolution_bounded_hostile() {
     // A grandchild in its own session keeps stdout open after its parent is killed.
     let fx = Fx::new();
     let cand = fx.base.join("cand");

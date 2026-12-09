@@ -109,3 +109,78 @@ fn inventory_generation_rule() {
         assert!(!text.contains("\"state\"") && !text.contains("rootStates"), "{text}");
     }
 }
+
+#[test]
+fn inventory_scan_isolation() {
+    // One panicking source leaves the others served and is retried by the next revalidation.
+    let fx = Fx::new();
+    fx.h(".claude.json", &json!({"mcpServers": {"u": {"command": "x"}}}).to_string());
+    fx.h(".claude/agents/a.md", "x");
+    let mut cfg = fx.config();
+    cfg.panic_source = Some("claude:config".into());
+    let mut sc = Scanner::new(cfg, Arc::new(Canned::new(|_, _, _| CliResult::Failed)));
+    sc.refresh(Some(&[]));
+    let snap = sc.snapshot().unwrap();
+    let st = snap.sources.iter().find(|x| x.id == "claude:config").unwrap();
+    assert_eq!((st.status.as_str(), st.code.as_str()), ("error", "scanner-panic"));
+    assert!(snap.items.iter().any(|i| i.name == "a") && !snap.items.iter().any(|i| i.name == "u"));
+    let r = sc.revalidate(Some(&[]));
+    assert!(r.rescanned.iter().any(|x| x.0 == "claude:config"), "scanner-panic is retried");
+    // A dropped root is gone from the snapshot even when nothing else was rescanned.
+    let fx = Fx::new();
+    let r1 = fx.root("r1");
+    fx.w("r1/.mcp.json", &json!({"mcpServers": {"p": {"command": "x"}}}).to_string());
+    let (mut sc, _) = fx.scanner();
+    sc.refresh(Some(&[r1.clone()]));
+    assert!(sc.snapshot().unwrap().items.iter().any(|i| i.name == "p"));
+    let r = sc.revalidate(Some(&[]));
+    assert!(r.rescanned.iter().all(|x| x.0 == "tools") && r.changed);
+    assert!(!sc.snapshot().unwrap().items.iter().any(|i| i.name == "p"));
+}
+
+#[test]
+fn inventory_cli_limits_core() {
+    // At most 2 calls at once; calls not started within the budget are skipped.
+    let fx = Fx::new();
+    fx.shim("codex", 0);
+    let mut roots = Vec::new();
+    for i in 0..12 {
+        fx.w(&format!("r{i:02}/.codex/config.toml"), "");
+        roots.push(fx.base.join(format!("r{i:02}")).to_string_lossy().into_owned());
+    }
+    let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (l, p) = (live.clone(), peak.clone());
+    let runner = Canned::new(move |_, _, _| {
+        let now = l.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        p.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        l.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        CliResult::Ok(b"[]".to_vec())
+    });
+    let mut cfg = fx.config();
+    cfg.limits.cli_budget = Duration::from_millis(450);
+    let mut sc = Scanner::new(cfg, Arc::new(runner.clone()));
+    sc.refresh(Some(&roots));
+    assert!(peak.load(std::sync::atomic::Ordering::SeqCst) <= 2);
+    let snap = sc.snapshot().unwrap();
+    let skipped = snap.sources.iter().filter(|x| x.status == "skipped" && x.code == "budget-exhausted").count();
+    assert!(skipped >= 1 && skipped < 14, "{skipped}");
+    assert_eq!(runner.count() + skipped, 14, "every call either ran or was skipped");
+    let d = super::scanner::Limits::default();
+    assert_eq!((d.cli_timeout, d.cli_concurrency, d.cli_budget), (Duration::from_secs(4), 2, Duration::from_secs(20)));
+    // The cap on roots and items.
+    let fx = Fx::new();
+    let many: Vec<String> = (0..70).map(|i| fx.root(&format!("m{i:02}"))).collect();
+    fx.h(".claude/agents/a.md", "x");
+    fx.h(".claude/agents/b.md", "x");
+    let mut cfg = fx.config();
+    cfg.limits.max_items = 1;
+    let mut sc = Scanner::new(cfg, Arc::new(Canned::new(|_, _, _| CliResult::Failed)));
+    sc.refresh(Some(&many));
+    let snap = sc.snapshot().unwrap();
+    assert_eq!(snap.roots.len(), 64);
+    let codes = warn_codes(snap);
+    assert!(codes.contains(&"roots-truncated".to_string()) && codes.contains(&"items-truncated".to_string()));
+    assert_eq!(snap.items.len(), 1);
+}

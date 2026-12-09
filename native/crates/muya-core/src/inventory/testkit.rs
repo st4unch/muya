@@ -37,6 +37,8 @@ impl CliRunner for Arc<Canned> {
 }
 
 pub struct Fx {
+    /// Held to keep the temp dir alive.
+    #[allow(dead_code)]
     pub dir: tempfile::TempDir,
     pub base: PathBuf,
     pub home: PathBuf,
