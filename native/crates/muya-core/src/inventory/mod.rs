@@ -29,4 +29,8 @@ mod tests_parent;
 #[cfg(test)]
 mod tests_plugins;
 #[cfg(test)]
+mod tests_resolver;
+#[cfg(test)]
+mod tests_scan;
+#[cfg(test)]
 mod tests_synced;
