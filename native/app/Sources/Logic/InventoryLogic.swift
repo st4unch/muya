@@ -273,6 +273,8 @@ enum InventoryLogic {
 
     static func subtitle(_ it: InventoryItem, root: String?) -> String {
         var parts = [originLabel(it), stateLabel(effectiveState(it, in: root))]
+        if root == nil, !it.root.isEmpty { parts.append((it.root as NSString).lastPathComponent) }
+        parts += it.diagnostics.map(diagnosticLabel)
         if it.stale { parts.append("Last known") }
         return parts.joined(separator: " · ")
     }

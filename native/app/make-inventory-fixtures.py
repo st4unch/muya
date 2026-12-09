@@ -39,8 +39,6 @@ S = {
         "dotenv",
         "badmcp",
         "badhooks",
-        "uenv",
-        "uhdr",
     ]
 }
 BASE_ENV = "SENT_baseenv_Zq7"

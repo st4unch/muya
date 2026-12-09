@@ -619,6 +619,8 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         NSLayoutConstraint.activate([grid.leadingAnchor.constraint(equalTo: flipped.leadingAnchor, constant: 20), grid.topAnchor.constraint(equalTo: flipped.topAnchor, constant: 16), grid.bottomAnchor.constraint(equalTo: flipped.bottomAnchor, constant: -16), flipped.trailingAnchor.constraint(greaterThanOrEqualTo: grid.trailingAnchor, constant: 20)])
         let sc = NSScrollView(); sc.documentView = flipped; sc.hasVerticalScroller = true; sc.hasHorizontalScroller = true; sc.drawsBackground = false; sc.borderType = .noBorder
         sc.setAccessibilityLabel("Compare matrix")
+        flipped.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([flipped.topAnchor.constraint(equalTo: sc.contentView.topAnchor), flipped.leadingAnchor.constraint(equalTo: sc.contentView.leadingAnchor), flipped.widthAnchor.constraint(greaterThanOrEqualTo: sc.contentView.widthAnchor)])
         return sc
     }
 

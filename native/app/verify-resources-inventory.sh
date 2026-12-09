@@ -24,6 +24,7 @@ lacks() { case "$2" in *"$3"*) fail "$1: found [$3]";; *) pass "$1";; esac; }
 
 dbg() { printf '%s\n' "$1" | nc -U -w 20 "$DEV/app-debug.sock"; }
 field() { printf '%s\n' "$2" | head -1 | tr ' ' '\n' | sed -n "s/^$1=//p" | head -1; }   # field <name> <inv-state text>
+tf() { awk -F'\t' -v k="$1" '{ for (i = 1; i <= NF; i++) if (index($i, k "=") == 1) { print substr($i, length(k) + 2) } }'; }   # tf <name>: that field of tab-separated key=value lines
 state_line() { dbg inv-state | head -1; }
 gen() { field generation "$(state_line)"; }
 
@@ -106,20 +107,26 @@ step_base() {
       bad=$(printf '%s\n' "$out" | tail -n +2 | awk -F'\t' '{ for (i = 1; i <= 4; i++) { split($i, kv, "="); if (kv[2] == "" || kv[2] == "-") { print $0; break } } }' | wc -l | tr -d ' ')
       eq "rows: every $t row has tool, kind, origin label and state label" "$bad" 0
     done
-    if [ -n "${INV_SHOTS:-}" ]; then
-      mkdir -p "$INV_SHOTS"; W1=$(dbg windowid)
-      dbg "resources-open skills" >/dev/null; dbg "appearance dark" >/dev/null; sleep 1; screencapture -x -o -l "$W1" "$INV_SHOTS/inventory-skills-dark.png"
-      dbg "appearance light" >/dev/null; sleep 1; screencapture -x -o -l "$W1" "$INV_SHOTS/inventory-skills-light.png"
+    if [ -n "${INV_SHOTS:-}" ]; then   # visual check only: dark and light shots of the list, a file detail, a fields detail and Compare
+      mkdir -p "$INV_SHOTS"
+      for mode in dark light; do
+        dbg "appearance $mode" >/dev/null
+        dbg "inv-rows skills" >/dev/null; sleep 0.6; dbg "snap $INV_SHOTS/inv-status-$mode.png" >/dev/null
+        dbg "resources-select 0" >/dev/null; sleep 0.6; dbg "snap $INV_SHOTS/inv-skill-$mode.png" >/dev/null
+        dbg "inv-rows hooks" >/dev/null; dbg "resources-select 0" >/dev/null; sleep 0.6; dbg "snap $INV_SHOTS/inv-hook-$mode.png" >/dev/null
+        dbg "inv-rows mcps" >/dev/null; dbg "inv-view compare" >/dev/null; sleep 0.6; dbg "snap $INV_SHOTS/inv-compare-$mode.png" >/dev/null
+        dbg "inv-view list" >/dev/null
+      done
     fi
   fi
 
   if [[ "$steps" == *" workspace "* ]]; then
     echo "== workspace (AC24)"
     for spec in "$R1:13 4 5 10 3" "$R2:13 4 5 7 3"; do
-      root=${spec%%:*}; want=(${spec#*:})
+      root=${spec%%:*}; counts_want=(${spec#*:})
       dbg "inv-workspace $root" >/dev/null
       i=0
-      for t in skills agents hooks mcps plugins; do eq "workspace $(basename "$root"): $t" "$(count_of $t)" "${want[$i]}"; i=$((i + 1)); done
+      for t in skills agents hooks mcps plugins; do eq "workspace $(basename "$root"): $t" "$(count_of $t)" "${counts_want[$i]}"; i=$((i + 1)); done
     done
     dbg "inv-workspace all" >/dev/null
     got=$(dbg "inv-compare mcps")
@@ -277,7 +284,7 @@ $d"
     wl=$(printf '%s\n' "$st" | grep '^warning ' | awk '{print $2}' | sort | paste -sd, -)
     eq "the warnings are exactly parse-error and wrong-type" "$wl" "parse-error,wrong-type"
     dump=$(dbg inv-dump)
-    mg=$(printf '%s\n' "$dump" | grep -F "origin=managed" | sed -n 's/.*\tname=\([^\t]*\)\t.*/\1/p' | sort | paste -sd, -)
+    mg=$(printf '%s\n' "$dump" | grep -F "origin=managed" | tf name | sort | paste -sd, -)
     eq "the only managed rows are the fixture's marker server and skill" "$mg" "m1,ms"
     has "opencode:config:project for R1 reads: Not installed or no config found" "$(printf '%s\n' "$st" | grep "^source opencode:config:project root=$R1 ")" "label=Not installed or no config found"
   fi
@@ -295,10 +302,10 @@ step_fallback() {
     if [ $variant = prefsoff ]; then has "prefs.json keeps its key after the app started" "$(cat "$H/Library/Application Support/MuyaNative/prefs.json")" resourcesInventory; fi
     dbg "inv-raw list" >/dev/null; sleep 2
     raw=$(dbg "inv-raw-show list")
-    want=$(python3 -I -c 'import json,sys; print(sorted(m["name"] for m in json.loads(sys.argv[1])["mcps"]))' "$raw") || want=bad
+    fb_want=$(python3 -I -c 'import json,sys; print(sorted(m["name"] for m in json.loads(sys.argv[1])["mcps"]))' "$raw") || fb_want=bad
     out=$(dbg "inv-rows mcps")
-    got=$(printf '%s\n' "$out" | tail -n +2 | sed -n 's/.*\tname=\([^\t]*\)\t.*/\1/p' | python3 -I -c 'import sys; print(sorted(l.rstrip("\n").split("  ")[0] for l in sys.stdin))')
-    eq "$variant: inv-rows mcps returns the rows of resources.list" "$got" "$want"
+    got=$(printf '%s\n' "$out" | tail -n +2 | tf name | python3 -I -c 'import sys; print(sorted(l.rstrip("\n").split("  ")[0] for l in sys.stdin))')
+    eq "$variant: inv-rows mcps returns the rows of resources.list" "$got" "$fb_want"
     [ "$(count_of mcps)" -gt 0 ] && pass "$variant: the list is not empty" || fail "$variant: no rows"
     has "$variant: the Plugins tab is hidden" "$(dbg 'inv-rows plugins')" "hidden=yes"
     stack_down
@@ -330,12 +337,12 @@ PY
   stack_down
 }
 
-want=" ${*:-rows workspace legacy responsive secrets status fallback revalidate} "
-base=""; for s in rows workspace legacy; do [[ "$want" == *" $s "* ]] && base="$base $s"; done
+selected=" ${*:-rows workspace legacy responsive secrets status fallback revalidate} "
+base=""; for s in rows workspace legacy; do [[ "$selected" == *" $s "* ]] && base="$base $s"; done
 [ -n "$base" ] && step_base $base
-[[ "$want" == *" responsive "* ]] && step_responsive
-ss=""; for s in secrets status; do [[ "$want" == *" $s "* ]] && ss="$ss $s"; done
+[[ "$selected" == *" responsive "* ]] && step_responsive
+ss=""; for s in secrets status; do [[ "$selected" == *" $s "* ]] && ss="$ss $s"; done
 [ -n "$ss" ] && step_secrets_status $ss
-[[ "$want" == *" fallback "* ]] && step_fallback
-[[ "$want" == *" revalidate "* ]] && step_revalidate
+[[ "$selected" == *" fallback "* ]] && step_fallback
+[[ "$selected" == *" revalidate "* ]] && step_revalidate
 echo "fails=$FAILS"; exit $FAILS
