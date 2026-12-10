@@ -1,0 +1,21 @@
+# The agent-facing stdio MCP sidecar (PRD docs/prd-mcp-gateway.md). Source copied verbatim from classic's
+# sidecar; the version comes from the repo-root package.json (build.rs).
+[package]
+name = "muya-mcp"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "muya-ssh-mcp"
+path = "src/main.rs"
+
+[features]
+# The sidecar inside the Muya 5 e2e bundle (native/scripts/bundle.sh MUYA_E2E_ID): real-home guard only.
+e2e-sidecar = []
+
+[dependencies]
+# preserve_order fixes the key order of the tools/list literal (and so the version hash).
+serde_json = { workspace = true, features = ["preserve_order"] }
+libc = { workspace = true }
