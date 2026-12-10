@@ -64,6 +64,11 @@ fn start_with_idle(tag: &str, idle: &str) -> Env {
     std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
     std::fs::write(&fake, "#!/bin/sh\nif [ \"$1\" = agents ]; then echo '[]'; exit 0; fi\necho '{\"result\":\"ok\",\"is_error\":false,\"total_cost_usd\":0}'\n").unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A stand-in opencode where the daemon looks before the host's fixed install paths: a real opencode can
+    // take 20 s to fail under a throwaway HOME (longer than these tests wait for an answer).
+    let opencode = home.join(".local/bin/opencode");
+    std::fs::write(&opencode, "#!/bin/sh\necho '[]'\n").unwrap();
+    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
     let ptyd = Command::new(Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name("muya-ptyd"))
         .env("MUYA_PTYD_EXIT_WITH_PARENT", "1")
         .arg("--socket")
@@ -633,4 +638,60 @@ fn the_last_lines_stay_readable_after_the_process_exited() {
     let r = app.rpc("sessions.tail", json!({ "id": id, "lines": 1 })).unwrap();
     assert_eq!(r["lines"].as_array().unwrap().len(), 1);
     assert!(app.rpc("sessions.tail", json!({ "id": 987654 })).is_err());
+}
+
+#[test]
+fn prefs_keep_the_mcp_tool_mode() {
+    let env = start("toolmode");
+    let mut app = App::connect(&env.dir.join("m.sock"));
+    assert_eq!(app.rpc("prefs.get", json!({})).unwrap()["mcpToolMode"], "full");
+    std::fs::write(env.home.join(".claude/muya-app.json"), r#"{"keepRunningInBackground":true,"mcpToolMode":"compact"}"#).unwrap();
+    let p = app.rpc("prefs.set", json!({ "keepRunningInBackground": false })).unwrap();
+    assert_eq!((&p["keepRunningInBackground"], &p["mcpToolMode"]), (&json!(false), &json!("compact")));
+    let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(env.home.join(".claude/muya-app.json")).unwrap()).unwrap();
+    assert_eq!((&on_disk["keepRunningInBackground"], &on_disk["mcpToolMode"]), (&json!(false), &json!("compact")));
+}
+
+#[test]
+fn prefs_set_validates_and_saves_the_mcp_tool_mode() {
+    let env = start("setmode");
+    let mut app = App::connect(&env.dir.join("m.sock"));
+    let file = env.home.join(".claude/muya-app.json");
+    std::fs::write(&file, r#"{"keepRunningInBackground":false,"claudeStatusInFooter":false}"#).unwrap();
+    let p = app.rpc("prefs.set", json!({ "mcpToolMode": "compact" })).unwrap();
+    assert_eq!(p["mcpToolMode"], "compact");
+    let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!((&on_disk["mcpToolMode"], &on_disk["keepRunningInBackground"], &on_disk["claudeStatusInFooter"]), (&json!("compact"), &json!(false), &json!(false)));
+    let before = std::fs::read(&file).unwrap();
+    for bad in [json!("COMPACT"), json!(5)] {
+        let e = app.rpc("prefs.set", json!({ "mcpToolMode": bad, "keepRunningInBackground": true })).unwrap_err();
+        assert!(e.contains("mcpToolMode must be"), "{e}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "nothing written");
+    }
+    std::fs::write(&file, "not json {").unwrap();
+    app.rpc("prefs.set", json!({ "mcpToolMode": "compact" })).unwrap();
+    let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(on_disk["mcpToolMode"], "compact");
+    assert_eq!(std::fs::read_to_string(env.home.join(".claude/muya-app.json.bak")).unwrap(), "not json {");
+}
+
+#[test]
+fn gateway_audit_tail_lists_the_newest_records() {
+    let env = start("audittail");
+    let mut app = App::connect(&env.dir.join("m.sock"));
+    assert_eq!(app.rpc("gateway.audit_tail", json!({})).unwrap(), json!({ "records": [] }));
+    let dir = env.home.join(".claude/muya-audit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rec = |ts: &str| format!(r#"{{"v":1,"ts":"{ts}","session":"abc","sessionVerified":true,"via":"run_tool","tool":"ssh_run","outcome":"ok","argsSummary":{{}}}}"#);
+    std::fs::write(dir.join("2026-12-09.jsonl"), format!("{}\n{}\n", rec("2026-12-09T08:00:00.000Z"), rec("2026-12-09T09:00:00.000Z"))).unwrap();
+    let all = app.rpc("gateway.audit_tail", json!({})).unwrap();
+    let recs = all["records"].as_array().unwrap();
+    assert_eq!(recs.len(), 2);
+    assert_eq!((&recs[0]["ts"], &recs[1]["ts"]), (&json!("2026-12-09T09:00:00.000Z"), &json!("2026-12-09T08:00:00.000Z")));
+    for r in recs {
+        assert_eq!(r.as_object().unwrap().len(), 6, "{r}");
+    }
+    let one = app.rpc("gateway.audit_tail", json!({ "limit": 1 })).unwrap();
+    assert_eq!(one["records"].as_array().unwrap().len(), 1);
+    assert_eq!(one["records"][0]["ts"], "2026-12-09T09:00:00.000Z");
 }

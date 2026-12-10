@@ -9,9 +9,10 @@
 # (native/crates/muyad/tests/broker.rs does the same with the full tools/call round trips.)
 set -eu
 cd "$(dirname "$0")/../.."
-(cd src-tauri && cargo build -q --bin muya-ssh-mcp)
+# The native sidecar, built on its own into a target directory of its own (never a --workspace artifact).
+(cd native && cargo build -q --locked -p muya-mcp --bin muya-ssh-mcp --target-dir target/sidecar-test)
 got=$(printf '%s\n%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-  | MUYA_SSH_BROKER_SOCK="${1:-/tmp/muya-no-broker.sock}" src-tauri/target/debug/muya-ssh-mcp 2>/dev/null | sed -n 2p)
+  | MUYA_SSH_BROKER_SOCK="${1:-/tmp/muya-no-broker.sock}" native/target/sidecar-test/debug/muya-ssh-mcp 2>/dev/null | sed -n 2p)
 if [ "$got" = "$(cat native/crates/muya-core/tests/snapshots/tools-list.json)" ]; then
   echo "AC4 tools/list: byte-identical ($(printf '%s' "$got" | wc -c | tr -d ' ') bytes)"
 else

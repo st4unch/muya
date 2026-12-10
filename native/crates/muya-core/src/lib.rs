@@ -24,6 +24,7 @@ pub mod delivery_keys;
 pub mod file_history;
 pub mod fs;
 pub mod fsutil;
+pub mod gateway;
 pub mod history;
 pub mod inject;
 pub mod inventory;

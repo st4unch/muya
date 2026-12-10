@@ -93,9 +93,17 @@ fn muyad_start_with_unverified_ptyd_stays_up_refuses_and_relinks() {
     let (msock, psock, gate) = (dir.join("m.sock"), dir.join("p.sock"), dir.join("refuse"));
     std::fs::write(&gate, b"").unwrap();
     let (got, accepts) = fake_ptyd(&psock);
+    // A stand-in opencode where the daemon looks before the host's install paths: a real one can take 20 s to
+    // fail under a throwaway HOME, longer than these tests wait for an answer.
+    let opencode_stub = dir.join("home/.opencode/bin/opencode");
+    std::fs::create_dir_all(opencode_stub.parent().unwrap()).unwrap();
+    std::fs::write(&opencode_stub, "#!/bin/sh\necho '[]'\n").unwrap();
+    std::fs::set_permissions(&opencode_stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_muyad"))
         .args(["--socket".as_ref(), msock.as_os_str(), "--ptyd".as_ref(), psock.as_os_str(), "--state-dir".as_ref(), dir.join("state").as_os_str()])
         .env("HOME", dir.join("home"))
+        // First on PATH too: this daemon inherits the host PATH, where a bare `opencode` would be tried first.
+        .env("PATH", format!("{}:{}", opencode_stub.parent().unwrap().display(), std::env::var("PATH").unwrap_or_default()))
         .env("MUYA_TEST_PTYD_REFUSE_WHILE", &gate)
         // The stand-in is not a ptyd image: once linked, D15 would send it a Handoff it never answers (20 s link hold).
         .env("MUYA_TEST_DISABLE_HANDOFF", "1")

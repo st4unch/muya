@@ -1563,6 +1563,15 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
     }
     req.caller_pid = pid;
 
+    // The gateway's ops (`gw.*`) are answered before the config load: an audit record must not depend on the SSH
+    // config, and a reserved op gets the same answer whatever state it is in (PRD D26).
+    if req.op.starts_with("gw.") {
+        return match crate::gateway::handle(&req.op, line, &req.caller).await {
+            Some(resp) => resp,
+            None => err_resp(format!("unknown op '{}'", req.op)),
+        };
+    }
+
     // Load current config (non-secret). ssh::ssh_list_servers reads the config
     // file — safe even when the credential store is locked (AC4).
     let servers = match crate::ssh::ssh_list_servers() {

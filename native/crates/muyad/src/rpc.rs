@@ -517,9 +517,13 @@ impl Rpc {
             }
             "prefs.set" => {
                 let v: Value = parse(params)?;
-                if v.get("keepRunningInBackground").is_some() || v.get("claudeStatusInFooter").is_some() {
+                // Checked before anything is written: a rejected mode applies none of the request's keys.
+                if v.get("mcpToolMode").is_some_and(|m| !matches!(m.as_str(), Some("full" | "compact"))) {
+                    return Err("BadRequest: mcpToolMode must be \"full\" or \"compact\"".to_string());
+                }
+                if ["keepRunningInBackground", "claudeStatusInFooter", "mcpToolMode"].iter().any(|k| v.get(k).is_some()) {
                     let mut cur = to_value(&app_prefs::app_prefs_get())?;
-                    for k in ["keepRunningInBackground", "claudeStatusInFooter"] {
+                    for k in ["keepRunningInBackground", "claudeStatusInFooter", "mcpToolMode"] {
                         if let Some(x) = v.get(k) {
                             cur[k] = x.clone();
                         }
@@ -532,6 +536,13 @@ impl Rpc {
                 let mut out = to_value(&app_prefs::app_prefs_get())?;
                 out["claudeCleanupDays"] = json!(claude_settings::claude_cleanup_days_get());
                 Ok(out)
+            }
+            // No caller guard (D17): the card reads this next to a switch that saves through `prefs.set`.
+            "gateway.audit_tail" => {
+                let v: Value = parse_or_default(params)?;
+                let limit = v.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 100) as usize;
+                let records = muya_core::gateway::audit::tail(&muya_core::gateway::audit::audit_dir(), limit, muya_core::gateway::audit::TAIL_BUDGET);
+                Ok(json!({ "records": records }))
             }
             "debug_log.get" => debuglog::debug_log_get(),
             "debug_log.set" => {

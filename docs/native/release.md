@@ -25,7 +25,7 @@ Each executable keeps the identifier `muya-peer` expects (`APP_ID`, `PTYD_ID`, .
 ## Bundle layout (bundle.sh)
 
 `Contents/MacOS/{MuyaNative, muya-ptyd, muyad, muyactl, muya-ssh-mcp}`, `Contents/Library/LaunchAgents/com.staunch.muya.{ptyd,muyad}.plist` (`BundleProgram`, `ProcessType=Interactive`, `ThrottleInterval=1`, `AssociatedBundleIdentifiers=com.staunch.muya`, from the S2 spike measurements), `Contents/Resources/THIRD_PARTY_NOTICES.md`.
-Rust builds go to `native/target-release` (release, `--locked`, paths remapped); the sidecar is built from `src-tauri` into `native/target-release/sidecar` (~3 min cold).
+Rust builds go to `native/target-release` (release, `--locked`, paths remapped); the sidecar is built from `native/crates/muya-mcp` (`cargo build --release --locked -p muya-mcp --bin muya-ssh-mcp`) into `native/target-release/sidecar`, and `bundle.sh` refuses a stale one (`stale sidecar`).
 
 ## What was run
 
@@ -126,3 +126,28 @@ The key is fetched off the start path with retries after 1 s, 5 s and 30 s. If i
 The PRD's launchd scenarios in the `com.staunch.muya.e2e.*` namespace (`happy` under real launchd, `reregister-all`, `crash-after-exec`, `from-1.3`, `impostor`, `keychain`) are added by Phase 4 part C; this section lists their flags once that lands.
 
 Before publishing, `bash native/scripts/check-no-test-hooks.sh <Muya.app>` must print `check-no-test-hooks: N binaries clean` (AC58); `bundle.sh` runs it on every shipping flavour.
+
+## Agent client connect check
+
+The sidecar `Contents/MacOS/muya-ssh-mcp` (source `native/crates/muya-mcp`) is what Claude Code and Codex start over stdio. A bundle that
+passes its own tests can still be refused by a client that changed, so before a publish the current Claude Code and the current Codex are
+pointed at the bundled sidecar and must list its tools (48 in the default `full` mode: the 45 tools and `search_tools`, `describe_tool`,
+`run_tool`). The two client versions are written down with the evidence below (D35).
+
+- Claude Code: `claude mcp add muya-check -- <bundle>/Contents/MacOS/muya-ssh-mcp`, start a session, ask it to list the `muya-check` tools; remove the entry afterwards. Note `claude --version`.
+- Codex: add the same command as an MCP server in a throwaway Codex config, start `codex`, ask it to list the tools. Note `codex --version`.
+
+Recorded evidence step (D41). Run it on the publishing machine after `release-v5.sh` and before `publish-v5.sh`, and before anything else
+rebuilds `native/target-release`: that directory holds the signed bundle of the release flavour, and the bridge flavour is built into it
+afterwards with another product version.
+
+1. `shasum -a 256` of the signed `Contents/MacOS/muya-ssh-mcp` of each flavour, and that file's `--version` line (`muya-mcp <version>+tools-<8 hex>`).
+2. `MUYA_GW_RELEASE_CHECK=1 MUYA_GW_SIDECAR=<signed file> bash native/app/verify-mcp-gateway.sh`, with `<signed file>` the
+   `native/target-release/bundle/release/Muya.app/Contents/MacOS/muya-ssh-mcp` of the signed bundle. The run starts the daemons that
+   lie beside the sidecar, `Contents/MacOS/muyad` of the same signed bundle with `muya-ptyd` beside it, the pair `release-v5.sh` built and
+   copied there, inside a throwaway `HOME`; it prints a `PASS` line for steps 0 to 11 and a `SKIP` line for steps 12 and 13, which compare timings and memory with the `BASE` daemons that exist only on the build machine. It builds nothing and never touches the running Muya.
+3. The two client versions from the check above.
+4. Everything above, written to `native/target-release/v5-release/sidecar-evidence.txt` beside the release artifacts.
+
+A failing evidence run, or a client that cannot list the tools, is a reason not to publish. `publish-v5.sh` does not check this file:
+reading it is the operator's step.

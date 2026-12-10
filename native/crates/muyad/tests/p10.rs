@@ -177,6 +177,12 @@ fn start_with(tag: &str, registry: Option<&Value>) -> Env {
         std::fs::write(reg_dir.join("peer_registry.json"), r.to_string()).unwrap();
     }
     let mut env = Env { dir, home, kids: vec![] };
+    // A stand-in opencode where the daemon looks before the host's install paths: a real one can take 20 s to
+    // fail under a throwaway HOME, longer than these tests wait for an answer.
+    let opencode_stub = env.home.join(".opencode/bin/opencode");
+    std::fs::create_dir_all(opencode_stub.parent().unwrap()).unwrap();
+    std::fs::write(&opencode_stub, "#!/bin/sh\necho '[]'\n").unwrap();
+    std::fs::set_permissions(&opencode_stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let muyad = Command::new(env!("CARGO_BIN_EXE_muyad"))
         .env_clear()
         .env("HOME", &env.home)
@@ -376,6 +382,12 @@ fn p10_broker_bridge_tools_share_the_rpc_state() {
     let _ = std::fs::remove_dir_all(&env.dir);
     env.home = env.dir.join("home");
     std::fs::create_dir_all(&env.home).unwrap();
+    // A stand-in opencode where the daemon looks before the host's install paths: a real one can take 20 s to
+    // fail under a throwaway HOME, longer than these tests wait for an answer.
+    let opencode_stub = env.home.join(".opencode/bin/opencode");
+    std::fs::create_dir_all(opencode_stub.parent().unwrap()).unwrap();
+    std::fs::write(&opencode_stub, "#!/bin/sh\necho '[]'\n").unwrap();
+    std::fs::set_permissions(&opencode_stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_muyad"))
         .env_clear()
         .env("HOME", &env.home)

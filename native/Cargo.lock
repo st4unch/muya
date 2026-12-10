@@ -1466,6 +1466,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "muya-mcp"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "muya-tool-catalog",
+ "serde_json",
+]
+
+[[package]]
 name = "muya-peer"
 version = "0.1.0"
 dependencies = [
@@ -1506,6 +1515,13 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+]
+
+[[package]]
+name = "muya-tool-catalog"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

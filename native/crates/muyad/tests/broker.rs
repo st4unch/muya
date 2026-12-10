@@ -1,6 +1,6 @@
 //! PRD AC4: the MCP broker hosted by `muyad --broker`, exercised through the real
-//! `muya-ssh-mcp` sidecar (src-tauri/target/debug/muya-ssh-mcp; the test skips with a message if
-//! it is not built: `cd src-tauri && cargo build --bin muya-ssh-mcp`).
+//! `muya-ssh-mcp` sidecar (native/crates/muya-mcp, built here with `cargo build -p muya-mcp` into a target
+//! directory of its own; a sidecar that cannot be built is a panic).
 //! Same check from the shell against any broker socket: `native/tests/ac4-tools-list.sh <socket>`.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -32,32 +32,29 @@ fn wait_for(p: &Path) {
     }
 }
 
-/// The sidecar of THIS checkout. `cargo build` in src-tauri copies a prebuilt `binaries/muya-ssh-mcp-*` over
-/// target/debug/muya-ssh-mcp, so an existing file can be stale (an older tools/list): build it once here instead of
-/// trusting whatever is there. A failed build is a clear panic, not a silent skip.
-fn sidecar() -> Option<PathBuf> {
-    static BUILT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+/// The sidecar of THIS checkout: the native crate, built once into a target directory of its own (never a
+/// `--workspace` artifact, which could be stale or feature-unified). A failed build is a clear panic.
+fn sidecar() -> PathBuf {
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| {
-            let tauri = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../src-tauri");
-            if !tauri.join("Cargo.toml").exists() {
-                eprintln!("SKIPPED: no src-tauri next to native/ (not a full checkout)");
-                return None;
-            }
+            let native = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let target = native.join("target/sidecar-test");
             let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-                .args(["build", "--bin", "muya-ssh-mcp"])
+                .args(["build", "--locked", "-p", "muya-mcp", "--bin", "muya-ssh-mcp", "--target-dir"])
+                .arg(&target)
                 .env("CARGO_INCREMENTAL", "0")
-                .current_dir(&tauri)
+                .current_dir(&native)
                 .output()
                 .expect("could not run cargo to build the sidecar");
             assert!(
                 out.status.success(),
-                "building the sidecar failed (cd src-tauri && cargo build --bin muya-ssh-mcp):\n{}",
+                "building the sidecar failed (cd native && cargo build -p muya-mcp --bin muya-ssh-mcp):\n{}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            let p = tauri.join("target/debug/muya-ssh-mcp");
+            let p = target.join("debug/muya-ssh-mcp");
             assert!(p.exists(), "the sidecar build succeeded but {} is missing", p.display());
-            Some(p)
+            p
         })
         .clone()
 }
@@ -66,7 +63,13 @@ fn start(tag: &str) -> Daemons {
     let bin = |n: &str| Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name(n);
     assert!(bin("muya-ptyd").exists(), "cargo build --workspace first");
     let dir = PathBuf::from(format!("/tmp/muya-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(dir.join("home")).unwrap();
+    std::fs::create_dir_all(dir.join("home/bin")).unwrap();
+    // A stand-in opencode, first on PATH: the broker lists agent sessions to identify a caller, and the host's
+    // own opencode can take 20 s to fail under a throwaway HOME (longer than these tests wait for an answer).
+    let opencode = dir.join("home/bin/opencode");
+    std::fs::write(&opencode, "#!/bin/sh\necho '[]'\n").unwrap();
+    std::fs::set_permissions(&opencode, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", dir.join("home/bin").display(), std::env::var("PATH").unwrap_or_default());
     let ptyd = Command::new(bin("muya-ptyd"))
         .env("MUYA_PTYD_EXIT_WITH_PARENT", "1")
         .arg("--socket")
@@ -76,6 +79,7 @@ fn start(tag: &str) -> Daemons {
     wait_for(&dir.join("p.sock"));
     let muyad = Command::new(env!("CARGO_BIN_EXE_muyad"))
         .env("HOME", dir.join("home"))
+        .env("PATH", path)
         .env("MUYA_SSH_BROKER_SOCK", dir.join("b.sock"))
         .arg("--socket")
         .arg(dir.join("m.sock"))
@@ -125,10 +129,7 @@ fn broker_op(sock: &Path, req: &str) -> String {
 
 #[test]
 fn sidecar_talks_to_the_broker_in_muyad() {
-    let Some(bin) = sidecar() else {
-        eprintln!("SKIPPED: build the sidecar first: cd src-tauri && cargo build --bin muya-ssh-mcp");
-        return;
-    };
+    let bin = sidecar();
     let d = start("broker");
     let sock = d.dir.join("b.sock");
 
@@ -162,7 +163,7 @@ fn sidecar_talks_to_the_broker_in_muyad() {
 /// refuses an unknown value: neither is swallowed while a Claude session opens (MCP defect 5).
 #[test]
 fn undeclared_arguments_and_unknown_kinds_are_refused() {
-    let Some(bin) = sidecar() else { return };
+    let bin = sidecar();
     let d = start("broker3");
     let sock = d.dir.join("b.sock");
     let r = mcp(
@@ -186,7 +187,7 @@ fn undeclared_arguments_and_unknown_kinds_are_refused() {
 /// (The operator's copy was two weeks old and had neither field; `--version` says which sidecar runs.)
 #[test]
 fn schedule_model_and_effort_round_trip_and_the_sidecar_reports_its_version() {
-    let Some(bin) = sidecar() else { return };
+    let bin = sidecar();
     let v = Command::new(&bin).arg("--version").output().unwrap();
     let v = String::from_utf8_lossy(&v.stdout).to_string();
     assert!(v.starts_with("muya") && v.contains("+tools-"), "{v}");
@@ -212,7 +213,7 @@ fn schedule_model_and_effort_round_trip_and_the_sidecar_reports_its_version() {
 
 #[test]
 fn a_live_broker_socket_is_not_taken_over() {
-    let Some(_) = sidecar() else { return };
+    let _ = sidecar();
     let d = start("broker2");
     // A second muyad pointed at the same (live) broker socket must start without taking it.
     let ptyd2 = d.dir.join("p.sock");

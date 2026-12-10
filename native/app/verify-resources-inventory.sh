@@ -2,7 +2,7 @@
 # Live check of the unified Resources inventory (docs/prd-resources-inventory.md AC23-AC29, AC39, AC32 manifest):
 # the REAL app against test-hooks daemons in a throwaway HOME (run-dev.sh), driven through the debug socket.
 # Every step builds its own stack, one at a time, and stops exactly the PIDs it started.
-#   native/app/verify-resources-inventory.sh [rows workspace legacy responsive secrets status fallback revalidate]
+#   native/app/verify-resources-inventory.sh [rows workspace legacy responsive secrets status fallback revalidate perf gateway]
 set -uo pipefail
 cd "$(dirname "$0")"
 HERE=$PWD
@@ -71,6 +71,36 @@ wait_state() {
     sleep 0.4
   done
   return 1
+}
+
+# The MCP Gateway card (docs/prd-mcp-gateway-card.md): wait_gw <seconds> <words> polls the first line of `gw-card`.
+gw_line() { dbg gw-card | head -1; }
+wait_gw() {
+  local end=$((SECONDS + $1)) line ok w; shift
+  while [ $SECONDS -lt $end ]; do
+    line=$(gw_line); ok=1
+    for w in $@; do case " $line " in *" $w "*) ;; *) ok=0;; esac; done
+    [ $ok = 1 ] && return 0
+    sleep 0.4
+  done
+  return 1
+}
+# seed_audit: three audit lines (newest search_tools, then two run_tool) a few seconds apart in today's file, written the way the daemon's writer does.
+seed_audit() {
+  mkdir -p "$H/.claude/muya-audit"
+  python3 -I - "$H/.claude/muya-audit" <<'PY'
+import datetime, json, sys
+now = datetime.datetime.now(datetime.timezone.utc)
+rows = [(30, "run_tool", "ssh_run", "ok"), (20, "run_tool", "usage", "tool_error"), (10, "search_tools", "", "ok")]
+by_day = {}
+for back, via, tool, outcome in rows:
+    t = now - datetime.timedelta(seconds=back)
+    rec = {"v": 1, "ts": t.strftime("%Y-%m-%dT%H:%M:%S.") + "%03dZ" % (t.microsecond // 1000), "session": "0123456789abcdef", "sessionVerified": True, "client": "claude", "server": "muya", "tool": tool, "via": via, "decision": "allow", "outcome": outcome, "durationMs": 5, "argsSummary": {}, "unknownArgCount": 0, "schemaMismatch": []}
+    by_day.setdefault(t.strftime("%Y-%m-%d"), []).append(json.dumps(rec))
+for day, lines in by_day.items():
+    with open("%s/%s.jsonl" % (sys.argv[1], day), "a") as f:
+        f.write("\n".join(lines) + "\n")
+PY
 }
 
 count_of() { dbg "inv-rows $1" | head -1 | sed -n 's/^count=\([0-9]*\).*/\1/p'; }
@@ -308,6 +338,8 @@ step_fallback() {
     eq "$variant: inv-rows mcps returns the rows of resources.list" "$got" "$fb_want"
     [ "$(count_of mcps)" -gt 0 ] && pass "$variant: the list is not empty" || fail "$variant: no rows"
     has "$variant: the Plugins tab is hidden" "$(dbg 'inv-rows plugins')" "hidden=yes"
+    dbg "inv-rows mcps" >/dev/null
+    has "$variant: the gateway card sits first on the MCPs tab" "$(gw_line)" "position=first"
     stack_down
   done
 }
@@ -334,10 +366,88 @@ PY
   eq "3 inv-focus commands 6 s apart without a file change leave the generation unchanged" "$(gen)" "$g1"
   manifest_same revalidate "$M0" "$(manifest)" "$R1/.mcp.json"
   [ "$(manifest | grep -F "  $R1/.mcp.json")" != "$(printf '%s\n' "$M0" | grep -F "  $R1/.mcp.json")" ] && pass "the one edited file is the script's own R1/.mcp.json" || fail "the script's own edit is not visible in the manifest"
+  # removal: take p3 out again; the row must go after the next focus
+  g1=$(gen)
+  python3 -I - "$R1/.mcp.json" <<'PY'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p)); d["mcpServers"].pop("p3", None); json.dump(d, open(p, "w"))
+PY
+  dbg inv-focus >/dev/null
+  end=$((SECONDS + 10)); g2=$g1
+  while [ $SECONDS -lt $end ]; do g2=$(gen); [ "$g2" != "$g1" ] && break; sleep 0.4; done
+  [ "$g2" -gt "$g1" ] 2>/dev/null && pass "inv-focus after the removal: generation $g1 -> $g2" || fail "the generation did not move after the removal: $g1 -> $g2"
+  lacks "the removed row p3 is gone" "$(dbg 'inv-rows mcps')" "name=p3"
   stack_down
 }
 
-selected=" ${*:-rows workspace legacy responsive secrets status fallback revalidate} "
+# ---------------------------------------------------------------- perf: no full rebuild on click/focus; the detail pane scrolls
+step_perf() {
+  echo "== perf (list rebuilds, detail scroll)"
+  stack_up perf --bulk 300 || return
+  wait_state 90 state=ready roots=2 || { fail "no ready snapshot: $(state_line)"; return; }
+  dbg "inv-rows skills" >/dev/null; sleep 0.5
+  local b0 b1 click ms sc doc vis off
+  b0=$(dbg inv-perf); [ -n "$(field listBuilds "$b0")" ] || { fail "inv-perf answered: $b0"; stack_down; return; }
+  echo "info list build at $(field items "$(state_line)") items: $b0"
+  click=$(dbg "inv-click 3"); ms=$(printf '%s' "$click" | sed -n 's/.*ms=\([0-9.]*\).*/\1/p'); echo "info click: $click"
+  b1=$(dbg inv-perf)
+  eq "a row click does not rebuild the list" "$(field listBuilds "$b1")" "$(field listBuilds "$b0")"
+  awk -v m="${ms:-9999}" 'BEGIN { exit !(m < 50) }' && pass "a row click takes ${ms} ms (< 50)" || fail "a row click takes ${ms} ms (>= 50)"
+  b0=$(dbg inv-perf)
+  for _ in 1 2 3; do dbg inv-focus >/dev/null; sleep 1; done
+  sleep 6
+  eq "3 window focus events without a change do not rebuild the list" "$(field listBuilds "$(dbg inv-perf)")" "$(field listBuilds "$b0")"
+  # the status panel (nothing selected) in a window too short for it must scroll
+  dbg "inv-workspace all" >/dev/null; dbg "window 1120 300" >/dev/null; sleep 0.5
+  sc=$(dbg inv-detail-scroll); echo "info detail: $sc"
+  doc=$(field docH "$sc"); vis=$(field visH "$sc"); off=$(field offset "$sc")
+  [ "${doc:-0}" -gt "${vis:-0}" ] 2>/dev/null && [ "${off:-0}" -gt 0 ] && pass "the status panel scrolls ($doc > $vis, offset $off)" || fail "the status panel does not scroll: $sc"
+  dbg "window 1120 732" >/dev/null
+  # the gateway card must not touch the render-skip: selecting the MCPs tab rebuilds once, a card update after that rebuilds nothing
+  dbg "inv-rows mcps" >/dev/null; sleep 0.5
+  b0=$(dbg inv-perf)
+  dbg "gw-mode compact" >/dev/null
+  seed_audit; dbg inv-refresh >/dev/null
+  wait_gw 20 rows=3 mode=compact && pass "the card shows the seeded rows after Refresh" || fail "the card did not show the seeded rows: $(gw_line)"
+  eq "a card update does not rebuild the list" "$(field listBuilds "$(dbg inv-perf)")" "$(field listBuilds "$b0")"
+  dbg "inv-rows skills" >/dev/null; sleep 0.5
+  click=$(dbg "inv-click 3"); ms=$(printf '%s' "$click" | sed -n 's/.*ms=\([0-9.]*\).*/\1/p'); echo "info click after the card: $click"
+  awk -v m="${ms:-9999}" 'BEGIN { exit !(m < 50) }' && pass "a row click after the card update takes ${ms} ms (< 50)" || fail "a row click after the card update takes ${ms} ms (>= 50)"
+  stack_down
+}
+
+# ---------------------------------------------------------------- gateway: the MCP Gateway card (AC-9)
+step_gateway() {
+  echo "== gateway (MCP Gateway card)"
+  stack_up gateway || return
+  wait_state 90 state=ready || { fail "no ready snapshot: $(state_line)"; stack_down; return; }
+  dbg "inv-rows mcps" >/dev/null
+  wait_gw 20 position=first mode=full helper=hidden rows=0 switch=enabled && pass "the card is first, Full, no helper, no rows" || fail "the card is not as expected: $(gw_line)"
+  has "the empty state says the calls are not recorded" "$(dbg gw-card | sed -n 's/^note //p')" "not recorded"
+  [ ! -e "$H/.claude/muya-app.json" ] && pass "no pref file before the first change" || fail "a pref file exists before the first change"
+  dbg "gw-mode compact" >/dev/null
+  wait_gw 20 mode=compact helper=visible switch=enabled && pass "the switch moved to Compact" || fail "the switch did not move: $(gw_line)"
+  got=$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("mcpToolMode") == "compact" and d == {"keepRunningInBackground": True, "claudeStatusInFooter": True, "mcpToolMode": "compact"})' "$H/.claude/muya-app.json" 2>&1)
+  eq "muya-app.json holds mcpToolMode compact and the other keys at their defaults" "$got" "True"
+  helper=$(dbg gw-card | sed -n 's/^helper //p')
+  has "the helper text names the 7 tools" "$helper" "7 tools"
+  has "the helper text names run_tool" "$helper" "run_tool"
+  seed_audit; dbg inv-refresh >/dev/null
+  wait_gw 20 rows=3 && pass "inv-refresh reloads the card: 3 rows" || fail "no 3 rows after inv-refresh: $(gw_line)"
+  rows=$(dbg gw-card | grep '^row')
+  eq "the rows are newest first (search_tools, run_tool, run_tool)" "$(printf '%s\n' "$rows" | tf via | tr '\n' ' ')" "search_tools run_tool run_tool "
+  eq "the times descend" "$(printf '%s\n' "$rows" | tf time | sort -r | tr '\n' ' ')" "$(printf '%s\n' "$rows" | tf time | tr '\n' ' ')"
+  for f in time session via tool outcome; do
+    empty=$(printf '%s\n' "$rows" | tf $f | grep -c '^$')
+    eq "every row prints a non-empty $f" "$empty" "0"
+  done
+  [ -n "${INV_SHOTS:-}" ] && { mkdir -p "$INV_SHOTS"; sleep 0.6; dbg "snap $INV_SHOTS/gateway-card-compact.png" >/dev/null; }
+  dbg "gw-mode full" >/dev/null
+  wait_gw 20 mode=full helper=hidden && pass "the switch returns to Full" || fail "the switch did not return: $(gw_line)"
+  stack_down
+}
+
+selected=" ${*:-rows workspace legacy responsive secrets status fallback revalidate perf gateway} "
 base=""; for s in rows workspace legacy; do [[ "$selected" == *" $s "* ]] && base="$base $s"; done
 [ -n "$base" ] && step_base $base
 [[ "$selected" == *" responsive "* ]] && step_responsive
@@ -345,4 +455,6 @@ ss=""; for s in secrets status; do [[ "$selected" == *" $s "* ]] && ss="$ss $s";
 [ -n "$ss" ] && step_secrets_status $ss
 [[ "$selected" == *" fallback "* ]] && step_fallback
 [[ "$selected" == *" revalidate "* ]] && step_revalidate
+[[ "$selected" == *" perf "* ]] && step_perf
+[[ "$selected" == *" gateway "* ]] && step_gateway
 echo "fails=$FAILS"; exit $FAILS

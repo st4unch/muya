@@ -33,7 +33,7 @@ if [ -n "$E2E" ]; then
   [ -z "${MUYA_E2E_HOOKS:-}" ] || HOOKS+=(-D MUYA_TEST_HOOKS)
 fi
 SWIFTC=(swiftc -swift-version 5 -target arm64-apple-macos14.0 -file-prefix-map "$HERE=/src" -warnings-as-errors ${HOOKS[@]+"${HOOKS[@]}"})
-CLIENT=(Sources/Client/*.swift Sources/Logic/*.swift Sources/Inspector/InspectorLogic.swift Sources/Inspector/InspectorSource.swift Sources/Queue/QueueLogic.swift Sources/Queue/QueueSource.swift Sources/SSH/SSHLogic.swift Sources/SSH/SSHService.swift Sources/Bridge/BridgeLogic.swift Sources/Bridge/BridgeService.swift Sources/Resources/ResourcesLogic.swift Sources/Resources/ResourcesService.swift Sources/Resources/SlashBuiltins.swift Sources/Vault/VaultLogic.swift)
+CLIENT=(Sources/Client/*.swift Sources/Logic/*.swift Sources/Inspector/InspectorLogic.swift Sources/Inspector/InspectorSource.swift Sources/Queue/QueueLogic.swift Sources/Queue/QueueSource.swift Sources/SSH/SSHLogic.swift Sources/SSH/SSHService.swift Sources/Bridge/BridgeLogic.swift Sources/Bridge/BridgeService.swift Sources/Resources/ResourcesLogic.swift Sources/Resources/GatewayCardLogic.swift Sources/Resources/ResourcesService.swift Sources/Resources/SlashBuiltins.swift Sources/Vault/VaultLogic.swift)
 
 mkdir -p "$OUT"
 
@@ -46,7 +46,7 @@ fi
 
 BIN=$OUT/MuyaNative
 "${SWIFTC[@]}" -O -I CGhostty -Xcc -I"$GHOSTTY/include" -L "$GHOSTTY/lib" \
-  "${CLIENT[@]}" Sources/Inspector/InspectorPane.swift Sources/Queue/QueuePage.swift Sources/Queue/QueueViews.swift Sources/Queue/QueueDebug.swift Sources/SSH/SSHForm.swift Sources/SSH/PasswordStoreCards.swift Sources/SSH/ServerCards.swift Sources/SSH/SSHPage.swift Sources/SSH/SSHDaemon.swift Sources/Vault/VaultPanel.swift Sources/Vault/DebugP12.swift Sources/Resources/ResourcesPage.swift Sources/Resources/SlashPopover.swift Sources/Resources/ResourcesWiring.swift Sources/Resources/DebugP7.swift Sources/Resources/DebugInventory.swift Sources/Theme/*.swift Sources/App/*.swift -o "$BIN"
+  "${CLIENT[@]}" Sources/Inspector/InspectorPane.swift Sources/Queue/QueuePage.swift Sources/Queue/QueueViews.swift Sources/Queue/QueueDebug.swift Sources/SSH/SSHForm.swift Sources/SSH/PasswordStoreCards.swift Sources/SSH/ServerCards.swift Sources/SSH/SSHPage.swift Sources/SSH/SSHDaemon.swift Sources/Vault/VaultPanel.swift Sources/Vault/DebugP12.swift Sources/Resources/ResourcesPage.swift Sources/Resources/GatewayCard.swift Sources/Resources/SlashPopover.swift Sources/Resources/ResourcesWiring.swift Sources/Resources/DebugP7.swift Sources/Resources/DebugInventory.swift Sources/Theme/*.swift Sources/App/*.swift -o "$BIN"
 
 APP=$OUT/MuyaNative.app
 rm -rf "$APP"

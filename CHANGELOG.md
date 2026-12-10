@@ -4,6 +4,43 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.15] - 2026-12-10
+
+### Added
+
+- **Agents can find Muya's tools by what they do.** Muya's agent server now lists three more tools next to the
+  45 it already had: `search_tools` (describe what you want to do and get the matching tools), `describe_tool`
+  (the full description and input schema of one tool) and `run_tool` (run a tool by its id). The 45 existing tools,
+  their names and their results are unchanged, and `run_tool` returns exactly what the tool itself returns. A new
+  option `"mcpToolMode": "compact"` in `~/.claude/muya-app.json` lists only seven tools (the three above, plus
+  `list_sessions`, `send_to_session`, `bridge_send` and `usage`) and leaves the rest to be found with search; the
+  default stays the full list.
+- **Calls through the gateway are recorded locally.** Each use of `search_tools`, `describe_tool` or `run_tool`
+  adds one line to `~/.claude/muya-audit/` (one file per day, kept 30 days and at most 50 MB, readable only by
+  you): which tool, when, how long, whether it worked, and which Claude session asked, when Muya can tell. The
+  record holds argument names and sizes only, never a value, a search text or a result. Direct calls of a tool are
+  not recorded. Recording never changes or delays a result.
+
+- **An "MCP Gateway" card on Resources → MCPs.** Switch the tool list between Full and Compact for sessions you
+  start afterwards, and see the newest calls that went through the gateway (time, session, tool, outcome). Scheduled
+  Claude jobs that Muya starts keep the full tool list in Compact; a schedule that types into a running session
+  follows that session.
+
+### Fixed
+
+- **The Resources page responds at once and its details scroll.** Clicking a row, focusing the window or a
+  background refresh used to redraw the whole list, so a click could take close to a second with a few hundred
+  items. A click now only moves the selection. The details pane (status and fields of the selected item) was cut
+  off when it was taller than the window; it now scrolls.
+
+### Good to know
+
+- **A permission rule or hook written for one Muya tool does not cover that tool when it is called through
+  `run_tool`.** Claude Code and Codex match permission rules on the tool name they see, so a rule for
+  `mcp__muya-mcp__get_secret` does not fire for `mcp__muya-mcp__run_tool`, and an allow rule for
+  `mcp__muya-mcp__run_tool` allows every Muya tool. If you keep permission rules for Muya's tools, add one for
+  `mcp__muya-mcp__run_tool` as well. Agents are told to call a listed tool by its own name.
+
 ## [5.0.14] - 2026-12-10
 
 ### Added

@@ -2,7 +2,7 @@
 //! HOME with a FAKE `claude` (HOME/.local/bin/claude) — the real CLI is never reachable: PATH is
 //! `/usr/bin:/bin` and SHELL is a stub shell that knows no `claude`.
 //!
-//! The sidecar test needs `cd src-tauri && cargo build --bin muya-ssh-mcp` (skips otherwise).
+//! The sidecar tests build the native sidecar (`-p muya-mcp`) themselves; a build that fails is a panic.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -86,6 +86,12 @@ fn setup(tag: &str) -> Env {
 /// Starts muyad (HOME = the temp home). `sock` names its own socket file; stderr goes to `<sock>.err`.
 fn muyad(env: &mut Env, sock: &str, extra: &[&str]) -> usize {
     let err = std::fs::File::create(env.dir.join(format!("{sock}.err"))).unwrap();
+    // A stand-in opencode where the daemon looks before the host's install paths: a real one can take 20 s to
+    // fail under a throwaway HOME, longer than these tests wait for an answer.
+    let opencode_stub = env.home.join(".opencode/bin/opencode");
+    std::fs::create_dir_all(opencode_stub.parent().unwrap()).unwrap();
+    std::fs::write(&opencode_stub, "#!/bin/sh\necho '[]'\n").unwrap();
+    std::fs::set_permissions(&opencode_stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_muyad"))
         .env_clear()
         .env("HOME", &env.home)
@@ -208,10 +214,29 @@ fn due_schedule_fires_once_survives_kill9_and_a_second_owner_is_refused() {
     );
 }
 
-fn sidecar() -> Option<PathBuf> {
-    let p =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../src-tauri/target/debug/muya-ssh-mcp");
-    p.exists().then_some(p)
+fn sidecar() -> PathBuf {
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let native = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let target = native.join("target/sidecar-test");
+            let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+                .args(["build", "--locked", "-p", "muya-mcp", "--bin", "muya-ssh-mcp", "--target-dir"])
+                .arg(&target)
+                .env("CARGO_INCREMENTAL", "0")
+                .current_dir(&native)
+                .output()
+                .expect("could not run cargo to build the sidecar");
+            assert!(
+                out.status.success(),
+                "building the sidecar failed (cd native && cargo build -p muya-mcp --bin muya-ssh-mcp):\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let p = target.join("debug/muya-ssh-mcp");
+            assert!(p.exists(), "the sidecar build succeeded but {} is missing", p.display());
+            p
+        })
+        .clone()
 }
 
 /// One sidecar session: sends each request line, returns the parsed `result` object of each call.
@@ -248,10 +273,7 @@ fn payload(r: &serde_json::Value) -> serde_json::Value {
 
 #[test]
 fn schedule_tools_work_through_the_real_sidecar() {
-    let Some(bin) = sidecar() else {
-        eprintln!("SKIPPED: cd src-tauri && cargo build --bin muya-ssh-mcp");
-        return;
-    };
+    let bin = sidecar();
     let mut env = setup("ac22b");
     muyad(&mut env, "m.sock", &["--scheduler", "--broker"]);
     let sock = env.dir.join("b.sock");
@@ -346,7 +368,7 @@ fn schedule_tools_work_through_the_real_sidecar() {
 
 #[test]
 fn a_broker_only_muyad_edits_the_store_and_run_now_goes_through_the_owner() {
-    let Some(bin) = sidecar() else { return };
+    let bin = sidecar();
     let mut env = setup("ac22c");
     muyad(&mut env, "own.sock", &["--scheduler"]);
     // Second muyad: broker only (store client). Its run_now leaves a request the owner picks up.

@@ -77,6 +77,12 @@ fn setup(tag: &str) -> Env {
 
 fn start_muyad(env: &mut Env) {
     let _ = std::fs::remove_file(env.dir.join("m.sock"));
+    // A stand-in opencode where the daemon looks before the host's install paths: a real one can take 20 s to
+    // fail under a throwaway HOME, longer than these tests wait for an answer.
+    let opencode_stub = env.home.join(".opencode/bin/opencode");
+    std::fs::create_dir_all(opencode_stub.parent().unwrap()).unwrap();
+    std::fs::write(&opencode_stub, "#!/bin/sh\necho '[]'\n").unwrap();
+    std::fs::set_permissions(&opencode_stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_muyad"))
         .env_clear()
         .env("MUYA_BROKER_TRACKING", "off") // these tests have no Claude: the event path is what they check

@@ -10,7 +10,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 NATIVE=$(cd "$HERE/../.." && pwd)
 APP=$NATIVE/app
 ROOT=$(cd "$NATIVE/.." && pwd)
-SIDECAR=${SIDECAR:-$ROOT/src-tauri/target/debug/muya-ssh-mcp}
+# The native sidecar (crates/muya-mcp), built into a target directory of its own, never a --workspace artifact.
+SIDECAR_GIVEN=${SIDECAR:-}
+SIDECAR=${SIDECAR:-$NATIVE/target/sidecar-test/debug/muya-ssh-mcp}
 WHAT=${1:-all}
 # Short on purpose: ssh ControlPath (HOME/.claude/muya-cm/<pid>/<hash>) must stay under 104 bytes in the fake HOME.
 export TMPDIR=$(mktemp -d /tmp/e.XXX)
@@ -34,6 +36,16 @@ KEYDIR=$TMPDIR/keys; mkdir -p "$KEYDIR"; ssh-keygen -q -t ed25519 -N '' -f "$KEY
 export E2E_PUBKEY=$(cat "$KEYDIR/id.pub")
 (cd "$HERE" && docker compose up -d --build >/dev/null 2>&1) || { echo "docker compose failed"; exit 1; }
 for p in 2201 2202 2203; do for _ in $(seq 30); do nc -z 127.0.0.1 $p 2>/dev/null && break; sleep 0.5; done; done
+
+# ---- scp host-key policy for the dev stack
+# The agent-path scp case asserts that scp stops at host-key verification. Whether ssh refuses an unknown host or asks about it
+# is a client setting read from the account's real home, which this harness never touches. So it is pinned here: muyad starts
+# `scp` by name, and this wrapper is the first `scp` on its PATH. Only StrictHostKeyChecking: the first -o wins, and a
+# UserKnownHostsFile here would replace the one the PSMP profile passes.
+for p in 2201 2202; do [ -z "$(ssh-keygen -F "[127.0.0.1]:$p" 2>/dev/null)" ] || { echo "host-key precondition failed: the account's known_hosts has an entry for [127.0.0.1]:$p"; exit 1; }; done
+SHIM=$TMPDIR/bin; mkdir -p "$SHIM"
+printf '#!/bin/sh\nexec /usr/bin/scp -o StrictHostKeyChecking=yes "$@"\n' > "$SHIM/scp"; chmod 755 "$SHIM/scp"
+export PATH=$SHIM:$PATH
 
 # ---- dev stack in a fake HOME
 bash "$NATIVE/scripts/test-classic-vault.sh" >/dev/null 2>&1 || true
@@ -107,7 +119,9 @@ if [[ $WHAT == agent || $WHAT == all ]]; then
   # (it waits for ssh's password prompt before probing the shell), so close them first.
   for f in /tmp/cm-$$-*; do [ -S "$f" ] && ssh -O exit -o ControlPath="$f" x >/dev/null 2>&1; done
   echo "--- Agent path (muya-ssh-mcp sidecar -> muyad broker)"
-  [ -x "$SIDECAR" ] || { fail "sidecar missing: cargo build --bin muya-ssh-mcp in src-tauri"; }
+  # The default sidecar is built here, so a fresh checkout does not need a prior build; a SIDECAR given by the caller is used as is.
+  [ -n "${SIDECAR_GIVEN:-}" ] || (cd "$NATIVE" && cargo build -q --locked -p muya-mcp --bin muya-ssh-mcp --target-dir target/sidecar-test >&2) || true
+  [ -x "$SIDECAR" ] || { fail "sidecar missing: cd native && cargo build -p muya-mcp --bin muya-ssh-mcp"; }
   export HOME=$H
   # scp gets no -o from the agent (hard rule), so it needs a known_hosts entry and a default identity in the (fake) HOME.
   mkdir -p "$H/.ssh"; chmod 700 "$H/.ssh"; cp "$KEYDIR/id" "$H/.ssh/id_ed25519"; chmod 600 "$H/.ssh/id_ed25519"

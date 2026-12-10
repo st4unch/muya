@@ -1,0 +1,181 @@
+//! AC-13, AC-14, AC-27(d): the metadata tables and `validate_args`.
+
+use std::collections::BTreeSet;
+
+use muya_tool_catalog::{digest, entries, muya_tools_json, validate_args, MUYA_TOOL_META};
+use serde_json::{json, Value};
+
+fn names_of(list: &Value) -> Vec<String> {
+    list["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+}
+
+fn set(names: &str) -> BTreeSet<String> {
+    names.split_whitespace().map(str::to_string).collect()
+}
+
+fn tool(name: &str) -> Value {
+    muya_tools_json()["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap().clone()
+}
+
+#[test]
+fn meta_covers_every_tool() {
+    let tools = names_of(&muya_tools_json());
+    let meta: Vec<String> = MUYA_TOOL_META.iter().map(|m| m.name.to_string()).collect();
+    assert_eq!(tools.len(), 45);
+    assert_eq!(meta.len(), 45);
+    assert_eq!(tools.iter().collect::<BTreeSet<_>>(), meta.iter().collect::<BTreeSet<_>>());
+    assert_eq!(tools, meta, "catalog order");
+}
+
+#[test]
+fn the_literal_is_the_frozen_45_tool_golden() {
+    let golden = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/tools-list-45.json")).unwrap();
+    let line = format!(r#"{{"jsonrpc":"2.0","id":2,"result":{}}}"#, muya_tools_json());
+    assert_eq!(golden.strip_suffix('\n').unwrap(), line);
+}
+
+#[test]
+fn hints_are_exactly_the_prd_tables() {
+    let read_only: BTreeSet<String> = MUYA_TOOL_META.iter().filter(|m| m.read_only).map(|m| m.name.to_string()).collect();
+    assert_eq!(
+        read_only,
+        set("ssh_list_servers ssh_list_psmp_profiles list_sessions read_session list_secrets list_operations schedules_list schedule_history bridge_peers usage")
+    );
+    let pick = |d: Option<bool>| -> BTreeSet<String> {
+        MUYA_TOOL_META.iter().filter(|m| m.destructive == d).map(|m| m.name.to_string()).collect()
+    };
+    let yes = pick(Some(true));
+    let unknown = pick(None);
+    let no = pick(Some(false));
+    assert_eq!(yes, set("ssh_remove_server close_session schedule_delete bridge_revoke ssh_session_close update_secret compact_session ssh_scp"));
+    assert_eq!(unknown, set("ssh_run ssh_send ssh_session_exec send_terminal broadcast run_operation run_with_secrets http_request"));
+    assert_eq!((yes.len(), unknown.len(), no.len()), (8, 8, 29));
+    assert_eq!(yes.len() + unknown.len() + no.len(), 45);
+    assert!(read_only.iter().all(|n| no.contains(n)), "the 10 read-only tools are among the 29");
+}
+
+#[test]
+fn groups_match_the_prd_table() {
+    let table: [(&str, &str); 7] = [
+        ("ssh", "ssh_list_servers ssh_open ssh_send ssh_session_open ssh_session_exec ssh_session_close ssh_run ssh_add_server ssh_update_server ssh_remove_server ssh_list_psmp_profiles ssh_scp"),
+        ("sessions", "open_session list_sessions read_session send_to_session close_session open_terminal send_terminal broadcast compact_session"),
+        ("secrets", "list_secrets add_secret get_secret update_secret run_with_secrets http_request"),
+        ("operations", "list_operations run_operation"),
+        ("schedules", "schedules_list schedule_create schedule_update schedule_set_enabled schedule_delete schedule_run_now schedule_history"),
+        ("bridge", "bridge_listen bridge_invite bridge_connect bridge_confirm bridge_peers bridge_send bridge_revoke"),
+        ("misc", "usage track_plan"),
+    ];
+    let counts: Vec<usize> = table.iter().map(|(_, t)| t.split_whitespace().count()).collect();
+    assert_eq!(counts, [12, 9, 6, 2, 7, 7, 2]);
+    assert_eq!(counts.iter().sum::<usize>(), 45);
+    for (group, tools) in table {
+        for t in tools.split_whitespace() {
+            let m = MUYA_TOOL_META.iter().find(|m| m.name == t).unwrap_or_else(|| panic!("no meta for {t}"));
+            assert_eq!(m.group, group, "group of {t}");
+        }
+    }
+}
+
+fn required_of(t: &Value) -> Vec<String> {
+    t["inputSchema"]["required"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap().to_string()).collect()).unwrap_or_default()
+}
+
+#[test]
+fn destructive_tools_need_a_key() {
+    for m in MUYA_TOOL_META.iter().filter(|m| m.destructive == Some(true)) {
+        assert!(!required_of(&tool(m.name)).is_empty(), "{} has no required key", m.name);
+    }
+}
+
+#[test]
+fn tools_without_required_are_the_known_13() {
+    let none: BTreeSet<String> = muya_tools_json()["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| required_of(t).is_empty())
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        none,
+        set("ssh_list_servers list_sessions open_terminal broadcast usage bridge_listen bridge_invite bridge_confirm bridge_peers ssh_list_psmp_profiles list_secrets list_operations schedules_list")
+    );
+    assert_eq!(none.len(), 13);
+}
+
+#[test]
+fn entries_carry_the_catalog_shape() {
+    let e = entries();
+    assert_eq!(e.len(), 45);
+    assert!(e.iter().all(|x| x.id == format!("muya.{}", x.name) && x.server == "muya"));
+    let run = e.iter().find(|x| x.name == "ssh_run").unwrap();
+    let j = run.to_json(false);
+    assert!(j.get("readOnly").is_none() && j.get("destructive").is_none() && j.get("inputSchema").is_none());
+    assert!(e.iter().find(|x| x.name == "usage").unwrap().to_json(true)["readOnly"] == json!(true));
+}
+
+#[test]
+fn digest_is_short_and_names_server_count_and_groups() {
+    let d = digest();
+    assert!(d.len() <= 600, "{} bytes", d.len());
+    assert!(d.contains("muya") && d.contains("45"));
+    for g in ["ssh 12", "sessions 9", "secrets 6", "operations 2", "schedules 7", "bridge 7", "misc 2"] {
+        assert!(d.contains(g), "digest lacks {g}: {d}");
+    }
+    assert_eq!(d, digest());
+}
+
+/// An argument object built from the schema: every required key with a value of the declared type, the first
+/// enum member where one exists, every optional key `null`.
+fn built_args(schema: &Value) -> Value {
+    let required = required_of(&json!({ "inputSchema": schema }));
+    let mut o = serde_json::Map::new();
+    if let Some(props) = schema["properties"].as_object() {
+        for (k, p) in props {
+            if !required.contains(k) {
+                o.insert(k.clone(), Value::Null);
+                continue;
+            }
+            let v = if let Some(first) = p["enum"].as_array().and_then(|e| e.first()) {
+                first.clone()
+            } else {
+                match p["type"].as_str() {
+                    Some("string") => json!("x"),
+                    Some("integer") => json!(1),
+                    Some("number") => json!(1.5),
+                    Some("boolean") => json!(true),
+                    Some("object") => json!({}),
+                    Some("array") => json!([]),
+                    other => panic!("unplanned type {other:?} for {k}"),
+                }
+            };
+            o.insert(k.clone(), v);
+        }
+    }
+    Value::Object(o)
+}
+
+#[test]
+fn validate_args_reports_only() {
+    for t in muya_tools_json()["tools"].as_array().unwrap() {
+        let schema = &t["inputSchema"];
+        assert_eq!(validate_args(schema, &built_args(schema)), Vec::<String>::new(), "{}", t["name"]);
+    }
+    let ssh_run = tool("ssh_run")["inputSchema"].clone();
+    assert_eq!(validate_args(&ssh_run, &json!({})), ["alias"]);
+    assert_eq!(validate_args(&ssh_run, &json!({"zz": 1})), ["alias"]);
+    assert_eq!(validate_args(&ssh_run, &json!({"alias": 5})), ["alias"]);
+    assert!(validate_args(&ssh_run, &json!("x")).is_empty(), "not an object");
+    let plan = tool("track_plan")["inputSchema"].clone();
+    assert_eq!(validate_args(&plan, &json!({"title": "t", "status": 5})), ["status"]);
+    assert_eq!(validate_args(&plan, &json!({"title": "t", "status": "nope"})), ["status"]);
+    assert!(validate_args(&plan, &json!({"title": "t", "status": "done"})).is_empty());
+    for decl in [json!({}), json!({"type": "weird"}), json!({"type": ["string", "null"]}), json!({"type": "null"})] {
+        let schema = json!({"type": "object", "properties": {"k": decl}, "required": ["k"]});
+        assert!(validate_args(&schema, &json!({"k": 5})).is_empty(), "{schema}");
+    }
+    // An integer type accepts a number with a zero fraction; a fraction is a mismatch.
+    let schema = json!({"type": "object", "properties": {"n": {"type": "integer"}}});
+    assert!(validate_args(&schema, &json!({"n": 2.0})).is_empty());
+    assert_eq!(validate_args(&schema, &json!({"n": 2.5})), ["n"]);
+}

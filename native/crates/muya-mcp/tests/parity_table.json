@@ -1,0 +1,516 @@
+[
+ {
+  "tool": "ssh_list_servers",
+  "args": {},
+  "replies": {
+   "list_servers": {
+    "ok": true,
+    "servers": [
+     {
+      "alias": "web1",
+      "host": "h",
+      "username": "u"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "tool": "ssh_open",
+  "args": {
+   "alias": "web1"
+  },
+  "replies": {
+   "open": {
+    "ok": true,
+    "sessionId": "s1"
+   }
+  }
+ },
+ {
+  "tool": "ssh_send",
+  "args": {
+   "sessionId": "s1",
+   "text": "ls"
+  },
+  "replies": {
+   "send": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "ssh_session_open",
+  "args": {
+   "alias": "web1"
+  },
+  "replies": {
+   "session_open": {
+    "ok": true,
+    "sessionId": "s1"
+   }
+  }
+ },
+ {
+  "tool": "ssh_session_exec",
+  "args": {
+   "sessionId": "s1",
+   "command": "ls"
+  },
+  "replies": {
+   "session_exec": {
+    "ok": true,
+    "output": "x",
+    "exitCode": 0
+   }
+  }
+ },
+ {
+  "tool": "ssh_session_close",
+  "args": {
+   "sessionId": "s1"
+  },
+  "replies": {
+   "session_close": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "ssh_run",
+  "args": {
+   "alias": "web1",
+   "command": "uptime"
+  },
+  "replies": {
+   "run": {
+    "ok": true,
+    "output": "x",
+    "exitCode": 0
+   }
+  }
+ },
+ {
+  "tool": "open_session",
+  "args": {
+   "name": "w"
+  },
+  "replies": {
+   "open_session": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "list_sessions",
+  "args": {},
+  "replies": {
+   "list_sessions": {
+    "ok": true,
+    "sessions": [
+     {
+      "name": "a",
+      "id": "i1",
+      "status": "idle",
+      "cwd": "/x"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "tool": "read_session",
+  "args": {
+   "target": "a"
+  },
+  "replies": {
+   "read_session": {
+    "ok": true,
+    "text": "t"
+   }
+  }
+ },
+ {
+  "tool": "send_to_session",
+  "args": {
+   "target": "a",
+   "text": "hi"
+  },
+  "replies": {
+   "send_to_session": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "close_session",
+  "args": {
+   "target": "a"
+  },
+  "replies": {
+   "close_session": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "open_terminal",
+  "args": {},
+  "replies": {
+   "open_terminal": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "send_terminal",
+  "args": {
+   "target": "a",
+   "command": "ls"
+  },
+  "replies": {
+   "send_terminal": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "broadcast",
+  "args": {
+   "text": "hi"
+  },
+  "replies": {
+   "broadcast": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "compact_session",
+  "args": {
+   "target": "a"
+  },
+  "replies": {
+   "compact_session": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "usage",
+  "args": {},
+  "replies": {
+   "usage": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "bridge_listen",
+  "args": {},
+  "replies": {
+   "bridge_listen": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "bridge_invite",
+  "args": {},
+  "replies": {
+   "bridge_invite": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "bridge_connect",
+  "args": {
+   "addr": "a:1",
+   "pin": "123456"
+  },
+  "replies": {
+   "bridge_connect": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "bridge_confirm",
+  "args": {},
+  "replies": {
+   "bridge_confirm": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "bridge_peers",
+  "args": {},
+  "replies": {
+   "bridge_peers": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "bridge_send",
+  "args": {
+   "peer": "p",
+   "text": "hi"
+  },
+  "replies": {
+   "bridge_send": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "bridge_revoke",
+  "args": {
+   "peer": "p"
+  },
+  "replies": {
+   "bridge_revoke": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "track_plan",
+  "args": {
+   "title": "Plan A",
+   "status": "active",
+   "body": "b"
+  },
+  "replies": {}
+ },
+ {
+  "tool": "ssh_add_server",
+  "args": {
+   "host": "h",
+   "username": "u"
+  },
+  "replies": {
+   "add_server": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "ssh_update_server",
+  "args": {
+   "alias": "web1"
+  },
+  "replies": {
+   "update_server": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "ssh_remove_server",
+  "args": {
+   "alias": "web1"
+  },
+  "replies": {
+   "remove_server": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "ssh_list_psmp_profiles",
+  "args": {},
+  "replies": {
+   "list_psmp_profiles": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "ssh_scp",
+  "args": {
+   "alias": "web1",
+   "direction": "upload",
+   "localPath": "a.txt",
+   "remotePath": "/tmp/a.txt"
+  },
+  "replies": {
+   "scp": {
+    "ok": true,
+    "localPath": "a.txt",
+    "exitCode": 0
+   }
+  }
+ },
+ {
+  "tool": "list_secrets",
+  "args": {},
+  "replies": {
+   "list_secrets": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "add_secret",
+  "args": {
+   "name": "n",
+   "value": "v"
+  },
+  "replies": {
+   "add_secret": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "get_secret",
+  "args": {
+   "name": "n"
+  },
+  "replies": {
+   "get_secret": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "update_secret",
+  "args": {
+   "name": "n"
+  },
+  "replies": {
+   "update_secret": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "run_with_secrets",
+  "args": {
+   "command": [
+    "true"
+   ],
+   "cwd": "."
+  },
+  "replies": {
+   "run_with_secrets": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "http_request",
+  "args": {
+   "url": "http://x.example/"
+  },
+  "replies": {
+   "http_request": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "list_operations",
+  "args": {},
+  "replies": {
+   "list_operations": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "run_operation",
+  "args": {
+   "operation": "op"
+  },
+  "replies": {
+   "run_operation": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "schedules_list",
+  "args": {},
+  "replies": {
+   "schedules_list": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "schedule_create",
+  "args": {
+   "name": "n",
+   "prompt": "p",
+   "folder": "f",
+   "schedule": {
+    "kind": "daily"
+   }
+  },
+  "replies": {
+   "schedule_create": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "schedule_update",
+  "args": {
+   "schedule_ref": "r"
+  },
+  "replies": {
+   "schedule_update": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "schedule_set_enabled",
+  "args": {
+   "schedule_ref": "r",
+   "enabled": true
+  },
+  "replies": {
+   "schedule_set_enabled": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "schedule_delete",
+  "args": {
+   "schedule_ref": "r"
+  },
+  "replies": {
+   "schedule_delete": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "schedule_run_now",
+  "args": {
+   "schedule_ref": "r"
+  },
+  "replies": {
+   "schedule_run_now": {
+    "ok": true
+   }
+  }
+ },
+ {
+  "tool": "schedule_history",
+  "args": {
+   "schedule_ref": "r"
+  },
+  "replies": {
+   "schedule_history": {
+    "ok": true
+   }
+  }
+ }
+]

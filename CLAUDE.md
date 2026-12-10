@@ -32,6 +32,12 @@ eval "$(bash scripts/ghostty-env.sh)"
 - Swift app: `bash app/build.sh` · unit tests: `bash app/build.sh test`
 - Rust: `cargo test --workspace --no-fail-fast` (seed `src-tauri/binaries/muya-ssh-mcp-aarch64-apple-darwin`
   into a fresh worktree first — it is gitignored and its absence breaks the build, not just the tests)
+- A test daemon runs under a throwaway `HOME`, but it still finds the host's `opencode` through fixed install
+  paths, and a real opencode can take 20 s to fail there. The `muyad` test harnesses that list agent sessions
+  install a stand-in (`<home>/.opencode/bin/opencode` printing `[]`; first on `PATH` too when the daemon
+  inherits it); a new harness needs the same.
+  Socket read timeouts across many `muyad` suites at once mean a harness lacks it: time
+  `HOME=$(mktemp -d) opencode session list --format json` — it should answer in well under a second.
 - Live checks: `native/app/verify-*.sh` — each starts its own throwaway stack (own `HOME`, own sockets)
   and drives the real app through a debug socket. A change to a surface is not done until its verify
   script passes; if none covers it, write one.
@@ -47,6 +53,14 @@ eval "$(bash scripts/ghostty-env.sh)"
   `bash scripts/check-version.sh` is the gate.
 - Prove it live before calling it done: a green test suite is not a working feature.
 
+## Git remote and pushing
+
+- `origin` is reached over SSH through a host alias in the operator's `~/.ssh/config`; agents can fetch.
+- An agent's `git push` to it is refused by the company security plugin's push allowlist (personal
+  remote), not by missing credentials. The operator pushes with `! git push …` in the session, or
+  declares `/gf-scope personal` for this repo once — only the human may declare a scope.
+- Releases are cut on the operator's other Mac, which only sees what has been pushed.
+
 ## UI and design (L65, enforced)
 - Build every new dialog, form or settings row from `src/components/modalKit.tsx` (ModalShell, Segmented, Switch, and the label/helper/input/button styles), the same parts SettingsModal uses. Copy SettingsModal's row markup: bold 13px title, helper line, control on the right.
 - Never mix style systems (for example `sshStyles` together with modalKit). Colors only via `var(--token)`. UI text in English.
@@ -57,7 +71,7 @@ eval "$(bash scripts/ghostty-env.sh)"
 
 ## Running and testing — classic
 - Never kill the installed Muya. Only `target/debug/muya` dev instances may be stopped, by that path. Run dev instances with a fake `HOME`.
-- `cargo build` copies the prebuilt `binaries/muya-ssh-mcp-*`. Run `cargo build --bin muya-ssh-mcp` before testing the sidecar.
+- The sidecar agents use is built from `native/crates/muya-mcp` (`cargo build -p muya-mcp --bin muya-ssh-mcp`, from `native/`). Classic's copy under `src-tauri/src/bin` is only the parity oracle: never edit it for a feature, and `cargo build` there copies the prebuilt `binaries/muya-ssh-mcp-*`.
 - Check full suites before a release: `cargo test --lib` (in src-tauri), `npx tsc --noEmit`, `npm test -- --run`.
 
 ## Release — classic Muya 4 only

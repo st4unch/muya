@@ -106,14 +106,14 @@ $NEWER"; exit 1; }
 HEAD_EPOCH=$(git -C "$REPO" log -1 --format=%ct 2>/dev/null || echo 0)
 BIN_EPOCH=$(stat -f %m "$APP_BIN")
 [ "$BIN_EPOCH" -ge "$HEAD_EPOCH" ] || { log "the app binary ($(date -r "$BIN_EPOCH" '+%F %T')) is older than HEAD ($(date -r "$HEAD_EPOCH" '+%F %T')): stale build (L105)"; exit 1; }
-# The sidecar lives in the Tauri crate (its own target dir; builds the whole lib, ~3 min cold). The prebuilt
-# src-tauri/binaries copy is NOT used: it carries cargo-registry paths (the leak gate below caught it).
+# The sidecar is the native crate native/crates/muya-mcp (its own target dir; the version comes from the repo-root
+# package.json through its build.rs). Built alone with -p, never as part of a --workspace build.
 SIDECAR_TARGET=$TARGET/sidecar; SIDECAR_FEATURES=()
 # D17: the e2e sidecar carries the real-home guard, so it is its own build (never the shipping one).
 [ -z "${MUYA_E2E_ID:-}" ] || { SIDECAR_TARGET=$RELEASE_TARGET/sidecar; SIDECAR_FEATURES=(--features e2e-sidecar); }
 if [ -z "${MUYA_SIDECAR:-}" ]; then
-  (cd "$REPO/src-tauri" && RUSTFLAGS="--remap-path-prefix=$REPO=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$SIDECAR_TARGET=/target" \
-    cargo build --release --locked --bin muya-ssh-mcp --target-dir "$SIDECAR_TARGET" ${SIDECAR_FEATURES[@]+"${SIDECAR_FEATURES[@]}"})
+  (cd "$NATIVE" && RUSTFLAGS="--remap-path-prefix=$REPO=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$SIDECAR_TARGET=/target" \
+    cargo build --release --locked -p muya-mcp --bin muya-ssh-mcp --target-dir "$SIDECAR_TARGET" ${SIDECAR_FEATURES[@]+"${SIDECAR_FEATURES[@]}"})
 fi
 SIDECAR=${MUYA_SIDECAR:-$SIDECAR_TARGET/release/muya-ssh-mcp}
 [ -x "$SIDECAR" ] || { log "sidecar not found: $SIDECAR"; exit 1; }
@@ -131,6 +131,16 @@ LAUNCHER_FLAGS=()
 clang -arch arm64 -mmacosx-version-min=11.0 -O2 -Wall -Werror ${LAUNCHER_FLAGS[@]+"${LAUNCHER_FLAGS[@]}"} -I "$NATIVE/launcher" -o "$APP/Contents/MacOS/muya" "$NATIVE/launcher/launcher.c"
 cp "$RELEASE_TARGET/release/muya-ptyd" "$RELEASE_TARGET/release/muyad" "$RELEASE_TARGET/release/muyactl" "$APP/Contents/MacOS/"
 cp "$SIDECAR" "$APP/Contents/MacOS/muya-ssh-mcp"
+# Self-check of the copied sidecar (an outdated MUYA_SIDECAR is invisible in the finished package): under a throwaway
+# HOME with no broker its --version must carry the package.json version, and its tools/list line must be the snapshot.
+PKG_VERSION=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "$REPO/package.json" | head -1)
+SC_HOME=$(mktemp -d)
+SC_VERSION=$(HOME="$SC_HOME" "$APP/Contents/MacOS/muya-ssh-mcp" --version 2>/dev/null || true)
+SC_LIST=$(printf '%s\n%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+  | HOME="$SC_HOME" "$APP/Contents/MacOS/muya-ssh-mcp" 2>/dev/null | sed -n 2p || true)
+rm -rf "$SC_HOME"
+case "$SC_VERSION" in "muya-mcp $PKG_VERSION+tools-"*) ;; *) log "stale sidecar: --version is '$SC_VERSION', expected 'muya-mcp $PKG_VERSION+tools-<hash>' (rebuild it, or unset MUYA_SIDECAR)"; exit 1 ;; esac
+[ "$SC_LIST" = "$(cat "$NATIVE/crates/muya-core/tests/snapshots/tools-list.json")" ] || { log "stale sidecar: its tools/list line differs from crates/muya-core/tests/snapshots/tools-list.json"; exit 1; }
 # Only the two Native services. Classic's scheduler agent (com.staunch.muya.scheduler) is NOT shipped: its program
 # (Contents/MacOS/muya) does not exist here, and the app boots a leftover job out at first launch.
 for p in "$HERE"/bundle/LaunchAgents/*.plist; do

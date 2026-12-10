@@ -41,6 +41,36 @@ extension DebugServer {
             let roots = s.roots
             let m = InventoryLogic.compare(InventoryLogic.items(s, tab: t, root: nil, query: p.query), roots: roots)
             return (["roots " + roots.map { ($0 as NSString).lastPathComponent }.joined(separator: " ")] + m.map { "\(clean($0.item.name)) (\($0.item.origin)) | " + $0.cells.map { $0 ?? "-" }.joined(separator: " | ") }).joined(separator: "\n")
+        case "inv-perf": return "listBuilds=\(p.listBuilds) lastListBuildMs=\(String(format: "%.1f", p.lastListBuildMs))"
+        case "gw-card":
+            // the MCP Gateway card: where it sits, the switch, the helper, the error line, and the five fields of each row
+            p.window?.layoutIfNeeded()
+            let g = p.gatewayCard, col = p.listColumnView
+            // window coordinates are y-up: "above" is a larger y
+            let above = g.convert(g.bounds, to: nil).minY >= p.listRowsView.convert(p.listRowsView.bounds, to: nil).maxY - 0.5
+            let position = g.isHidden ? "hidden" : (col.subviews.first === g && above ? "first" : "other")
+            var out = ["position=\(position) mode=\(g.currentMode) helper=\(g.helperVisible ? "visible" : "hidden") rows=\(g.rowFields.count) switch=\(g.switchEnabled ? "enabled" : "disabled") error=\(clean(g.errorShown))"]
+            out.append("note \(clean(g.listNote))")
+            if g.helperVisible { out.append("helper \(clean(GatewayCardLogic.helperText))") }
+            for r in g.rowFields { out.append("row\ttime=\(clean(r.time))\tsession=\(clean(r.session))\tvia=\(clean(r.via))\ttool=\(clean(r.tool))\toutcome=\(clean(r.outcome))") }
+            return out.joined(separator: "\n")
+        case "gw-mode":
+            // gw-mode <full|compact>: the same path a click on the switch takes
+            guard GatewayCardLogic.modes.contains(arg) else { return "error: gw-mode full|compact" }
+            p.gatewayCard.pick(arg); return "ok"
+        case "inv-click":
+            // inv-click <n>: clicks the n-th rendered row the way a mouse does; answers the time the click took on the main thread
+            guard let n = Int(arg), p.renderedRows.indices.contains(n) else { return "error: inv-click <row index>" }
+            let row = p.renderedRows[n]; let t0 = CACurrentMediaTime(); p.select(key: row.key); p.window?.layoutIfNeeded(); p.window?.displayIfNeeded()
+            return "ok ms=\(String(format: "%.1f", (CACurrentMediaTime() - t0) * 1000)) key=\(clean(row.key))"
+        case "inv-detail-scroll":
+            // the detail pane's scroll view: document and visible height, then whether scrolling to the end moves it
+            func find(_ v: NSView) -> NSScrollView? { if let s = v as? NSScrollView { return s }; for c in v.subviews { if let s = find(c) { return s } }; return nil }
+            p.window?.layoutIfNeeded()
+            guard let sc = find(p.detailView), let doc = sc.documentView else { return "scroll=none" }
+            let visible = sc.contentView.bounds.height, total = doc.frame.height
+            sc.contentView.scroll(to: NSPoint(x: 0, y: max(0, total - visible))); sc.reflectScrolledClipView(sc.contentView)
+            return "scroll=yes docH=\(Int(total)) visH=\(Int(visible)) offset=\(Int(sc.contentView.bounds.origin.y))"
         case "inv-refresh": p.refreshInventory(); return "ok"
         case "inv-focus": p.windowFocused(); return "ok"
         case "inv-dump":

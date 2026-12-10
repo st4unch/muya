@@ -1,0 +1,18 @@
+[
+  {"query": "I need a throwaway shell tab in the app to run a dev server and keep logs visible", "id": "muya.open_terminal"},
+  {"query": "how close am I to hitting my weekly Claude rate limit", "id": "muya.usage"},
+  {"query": "shrink the context of a long-running worker agent that is getting full", "id": "muya.compact_session"},
+  {"query": "pause a recurring prompt without deleting it", "id": "muya.schedule_set_enabled"},
+  {"query": "did last night's automated prompt succeed or time out", "id": "muya.schedule_history"},
+  {"query": "get rid of a cron-like prompt permanently", "id": "muya.schedule_delete"},
+  {"query": "revoke trust for a machine I paired earlier", "id": "muya.bridge_revoke"},
+  {"query": "enter the 6-character code shown on the other laptop to complete pairing", "id": "muya.bridge_confirm"},
+  {"query": "type the same announcement into every open tab at once", "id": "muya.broadcast"},
+  {"query": "show the kanban card for my plan so the human can follow its progress", "id": "muya.track_plan"},
+  {"query": "add a new box to my fleet that I can log into as deploy", "id": "muya.ssh_add_server"},
+  {"query": "run cd then export then sudo across several steps on the same remote shell", "id": "muya.ssh_session_open"},
+  {"query": "execute one more command inside my already-open persistent remote shell and get its exit code", "id": "muya.ssh_session_exec"},
+  {"query": "execute a named pre-approved action that injects credentials for me", "id": "muya.run_operation"},
+  {"query": "which credentials exist, without revealing what they contain", "id": "muya.list_secrets"},
+  {"query": "which hosts are registered and what are their aliases", "id": "muya.ssh_list_servers"}
+]

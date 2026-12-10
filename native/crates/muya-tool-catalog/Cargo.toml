@@ -1,0 +1,11 @@
+# The Muya tool catalog (PRD docs/prd-mcp-gateway.md §5.2): the tool list literal, per-tool metadata, entries,
+# argument comparison, search index. No I/O, no threads, no clock.
+[package]
+name = "muya-tool-catalog"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# preserve_order fixes the key order of the tools/list literal (and so the version hash).
+serde_json = { workspace = true, features = ["preserve_order"] }
