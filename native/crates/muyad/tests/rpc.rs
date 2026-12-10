@@ -646,3 +646,26 @@ fn prefs_keep_the_mcp_tool_mode() {
     let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(env.home.join(".claude/muya-app.json")).unwrap()).unwrap();
     assert_eq!((&on_disk["keepRunningInBackground"], &on_disk["mcpToolMode"]), (&json!(false), &json!("compact")));
 }
+
+#[test]
+fn prefs_set_validates_and_saves_the_mcp_tool_mode() {
+    let env = start("setmode");
+    let mut app = App::connect(&env.dir.join("m.sock"));
+    let file = env.home.join(".claude/muya-app.json");
+    std::fs::write(&file, r#"{"keepRunningInBackground":false,"claudeStatusInFooter":false}"#).unwrap();
+    let p = app.rpc("prefs.set", json!({ "mcpToolMode": "compact" })).unwrap();
+    assert_eq!(p["mcpToolMode"], "compact");
+    let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!((&on_disk["mcpToolMode"], &on_disk["keepRunningInBackground"], &on_disk["claudeStatusInFooter"]), (&json!("compact"), &json!(false), &json!(false)));
+    let before = std::fs::read(&file).unwrap();
+    for bad in [json!("COMPACT"), json!(5)] {
+        let e = app.rpc("prefs.set", json!({ "mcpToolMode": bad, "keepRunningInBackground": true })).unwrap_err();
+        assert!(e.contains("mcpToolMode must be"), "{e}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "nothing written");
+    }
+    std::fs::write(&file, "not json {").unwrap();
+    app.rpc("prefs.set", json!({ "mcpToolMode": "compact" })).unwrap();
+    let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(on_disk["mcpToolMode"], "compact");
+    assert_eq!(std::fs::read_to_string(env.home.join(".claude/muya-app.json.bak")).unwrap(), "not json {");
+}

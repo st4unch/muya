@@ -517,9 +517,13 @@ impl Rpc {
             }
             "prefs.set" => {
                 let v: Value = parse(params)?;
-                if v.get("keepRunningInBackground").is_some() || v.get("claudeStatusInFooter").is_some() {
+                // Checked before anything is written: a rejected mode applies none of the request's keys.
+                if v.get("mcpToolMode").is_some_and(|m| !matches!(m.as_str(), Some("full" | "compact"))) {
+                    return Err("BadRequest: mcpToolMode must be \"full\" or \"compact\"".to_string());
+                }
+                if ["keepRunningInBackground", "claudeStatusInFooter", "mcpToolMode"].iter().any(|k| v.get(k).is_some()) {
                     let mut cur = to_value(&app_prefs::app_prefs_get())?;
-                    for k in ["keepRunningInBackground", "claudeStatusInFooter"] {
+                    for k in ["keepRunningInBackground", "claudeStatusInFooter", "mcpToolMode"] {
                         if let Some(x) = v.get(k) {
                             cur[k] = x.clone();
                         }

@@ -103,6 +103,16 @@ pub fn app_prefs_get() -> AppPrefs {
     prefs_path().map(|p| read_at(&p)).unwrap_or_default()
 }
 
+/// A file that exists but does not parse is about to be rewritten from defaults: keep its bytes beside it so a
+/// typing slip in one key does not silently cost the others (docs/prd-mcp-gateway-card.md D20). Best effort.
+fn backup_unparsable(path: &Path) {
+    if let Ok(bytes) = std::fs::read(path) {
+        if serde_json::from_slice::<AppPrefs>(&bytes).is_err() {
+            let _ = std::fs::write(path.with_extension("json.bak"), bytes);
+        }
+    }
+}
+
 pub fn app_prefs_set(prefs: AppPrefs) -> Result<(), String> {
     let path = prefs_path().ok_or("No home folder.")?;
     // The footer switch edits ~/.claude/settings.json first: when that fails nothing is
@@ -110,6 +120,7 @@ pub fn app_prefs_set(prefs: AppPrefs) -> Result<(), String> {
     if read_at(&path).claude_status_in_footer != prefs.claude_status_in_footer {
         crate::statusline::apply(prefs.claude_status_in_footer)?;
     }
+    backup_unparsable(&path);
     write_at(&path, &prefs)?;
     KEEP_RUNNING.store(prefs.keep_running_in_background, Ordering::Relaxed);
     Ok(())
