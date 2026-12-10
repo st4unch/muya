@@ -108,7 +108,14 @@ pub fn app_prefs_get() -> AppPrefs {
 fn backup_unparsable(path: &Path) {
     if let Ok(bytes) = std::fs::read(path) {
         if serde_json::from_slice::<AppPrefs>(&bytes).is_err() {
-            let _ = std::fs::write(path.with_extension("json.bak"), bytes);
+            // Replace whatever is there (a planted symlink included) rather than write through it.
+            let bak = path.with_extension("json.bak");
+            let _ = std::fs::remove_file(&bak);
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&bak) {
+                let _ = f.write_all(&bytes);
+            }
         }
     }
 }

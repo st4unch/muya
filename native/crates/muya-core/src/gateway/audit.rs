@@ -145,7 +145,7 @@ pub fn tail(dir: &Path, limit: usize, max_bytes: u64) -> Vec<Value> {
         if out.len() >= limit || budget == 0 {
             break;
         }
-        let Ok(mut f) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path) else { continue };
+        let Ok(mut f) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) else { continue };
         let Ok(meta) = f.metadata() else { continue };
         if !meta.is_file() {
             continue;
