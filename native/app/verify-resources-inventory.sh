@@ -430,6 +430,7 @@ step_gateway() {
     empty=$(printf '%s\n' "$rows" | tf $f | grep -c '^$')
     eq "every row prints a non-empty $f" "$empty" "0"
   done
+  [ -n "${INV_SHOTS:-}" ] && { mkdir -p "$INV_SHOTS"; sleep 0.6; dbg "snap $INV_SHOTS/gateway-card-compact.png" >/dev/null; }
   dbg "gw-mode full" >/dev/null
   wait_gw 20 mode=full helper=hidden && pass "the switch returns to Full" || fail "the switch did not return: $(gw_line)"
   stack_down
