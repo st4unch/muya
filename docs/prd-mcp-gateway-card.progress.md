@@ -1,12 +1,12 @@
 ---
-status: active
+status: done
 prd: docs/prd-mcp-gateway-card.md
 started: 2026-12-10
 max_retries_per_phase: 4
 tier_acknowledged: config
 phases:
   phase-1:
-    status: in_progress
+    status: done
     checkpoint: "c0b3b6a9c2babbbf188a6855a2f955d5c1149934"
     wall_clock_started_at: "2026-12-10T20:09:49+03:00"
     retries: 0
@@ -14,6 +14,12 @@ phases:
 ---
 
 ## Phase Outputs
+
+### phase-1 ✅ — 2026-12-10
+**Changed files:** native/crates/muyad/src/rpc.rs, native/crates/muyad/tests/rpc.rs, native/crates/muya-core/src/app_prefs.rs, native/crates/muya-core/src/gateway/audit.rs, native/crates/muya-mcp/src/gateway.rs (compact_mode only), native/crates/muya-mcp/tests/gateway.rs, native/app/Sources/Resources/{GatewayCardLogic,GatewayCard,ResourcesService,ResourcesPage,DebugInventory}.swift, native/app/Tests/{GatewayCardTests,main}.swift, native/app/build.sh, native/app/verify-resources-inventory.sh, CHANGELOG.md, claude-plugin/muya-mcp/skills/muya-mcp/SKILL.md, docs/SYSTEM.md
+**Concrete checks:** verify-resources-inventory.sh gateway fails=0 (screenshot checked: card first on MCPs, Compact helper, 3 rows); perf + fallback 20 PASS (click 6.6/5.8 ms, listBuilds unchanged); Swift 470/0; muya-mcp 20+7+3 pass incl. hash pin 9b1dc852; new Rust tests for AC-1/3/5/6 pass. Verifier: 8/8 PASS (AC-12 MEDIUM, see below). OQ-2 passed (MUYA_SCHEDULE=1 reaches a stdio server under claude -p 2.1.341) → c3; AC-13 not applicable.
+**Pre-existing, not this phase:** muyad tests `broker` (a_live_broker_socket_is_not_taken_over) and `gateway_audit` (4) and two pty tests in `rpc` time out on the broker/terminal socket. The same `broker`/`gateway_audit` failures reproduce on e6ceeaf (before any of today's changes; no Rust diff e6ceeaf..c0b3b6a). They passed in the parent PRD run earlier the same day, so the cause looks environmental; tracked in tasks/todo.md.
+**Decisions:** card split into GatewayCardLogic.swift (pure, unit-tested) + GatewayCard.swift (view); card host in a listColumn stack beside listStack, hidden off the MCPs tab; plugin.json not bumped (release step).
 PRD drafted 2026-12-10 (round 0 drafter pass: cite check 0 broken, prd-lint 0 P0 / 0 P1). `prd-review` has not run yet and must APPROVE before `prd-run`.
 
 ## Changes table
