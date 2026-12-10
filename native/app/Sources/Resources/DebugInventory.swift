@@ -41,6 +41,20 @@ extension DebugServer {
             let roots = s.roots
             let m = InventoryLogic.compare(InventoryLogic.items(s, tab: t, root: nil, query: p.query), roots: roots)
             return (["roots " + roots.map { ($0 as NSString).lastPathComponent }.joined(separator: " ")] + m.map { "\(clean($0.item.name)) (\($0.item.origin)) | " + $0.cells.map { $0 ?? "-" }.joined(separator: " | ") }).joined(separator: "\n")
+        case "inv-perf": return "listBuilds=\(p.listBuilds) lastListBuildMs=\(String(format: "%.1f", p.lastListBuildMs))"
+        case "inv-click":
+            // inv-click <n>: clicks the n-th rendered row the way a mouse does; answers the time the click took on the main thread
+            guard let n = Int(arg), p.renderedRows.indices.contains(n) else { return "error: inv-click <row index>" }
+            let row = p.renderedRows[n]; let t0 = CACurrentMediaTime(); p.select(key: row.key); p.window?.layoutIfNeeded(); p.window?.displayIfNeeded()
+            return "ok ms=\(String(format: "%.1f", (CACurrentMediaTime() - t0) * 1000)) key=\(clean(row.key))"
+        case "inv-detail-scroll":
+            // the detail pane's scroll view: document and visible height, then whether scrolling to the end moves it
+            func find(_ v: NSView) -> NSScrollView? { if let s = v as? NSScrollView { return s }; for c in v.subviews { if let s = find(c) { return s } }; return nil }
+            p.window?.layoutIfNeeded()
+            guard let sc = find(p.detailView), let doc = sc.documentView else { return "scroll=none" }
+            let visible = sc.contentView.bounds.height, total = doc.frame.height
+            sc.contentView.scroll(to: NSPoint(x: 0, y: max(0, total - visible))); sc.reflectScrolledClipView(sc.contentView)
+            return "scroll=yes docH=\(Int(total)) visH=\(Int(visible)) offset=\(Int(sc.contentView.bounds.origin.y))"
         case "inv-refresh": p.refreshInventory(); return "ok"
         case "inv-focus": p.windowFocused(); return "ok"
         case "inv-dump":
