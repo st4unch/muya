@@ -37,6 +37,16 @@ export E2E_PUBKEY=$(cat "$KEYDIR/id.pub")
 (cd "$HERE" && docker compose up -d --build >/dev/null 2>&1) || { echo "docker compose failed"; exit 1; }
 for p in 2201 2202 2203; do for _ in $(seq 30); do nc -z 127.0.0.1 $p 2>/dev/null && break; sleep 0.5; done; done
 
+# ---- scp host-key policy for the dev stack
+# The agent-path scp case asserts that scp stops at host-key verification. Whether ssh refuses an unknown host or asks about it
+# is a client setting read from the account's real home, which this harness never touches. So it is pinned here: muyad starts
+# `scp` by name, and this wrapper is the first `scp` on its PATH. Only StrictHostKeyChecking: the first -o wins, and a
+# UserKnownHostsFile here would replace the one the PSMP profile passes.
+for p in 2201 2202; do [ -z "$(ssh-keygen -F "[127.0.0.1]:$p" 2>/dev/null)" ] || { echo "host-key precondition failed: the account's known_hosts has an entry for [127.0.0.1]:$p"; exit 1; }; done
+SHIM=$TMPDIR/bin; mkdir -p "$SHIM"
+printf '#!/bin/sh\nexec /usr/bin/scp -o StrictHostKeyChecking=yes "$@"\n' > "$SHIM/scp"; chmod 755 "$SHIM/scp"
+export PATH=$SHIM:$PATH
+
 # ---- dev stack in a fake HOME
 bash "$NATIVE/scripts/test-classic-vault.sh" >/dev/null 2>&1 || true
 CLASSIC=$NATIVE/tools/classic-vault/target/debug/classic-vault
