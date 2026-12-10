@@ -18,6 +18,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
+mod gateway;
+
 use serde_json::{json, Value};
 
 const SERVER_NAME: &str = "muya-mcp";
@@ -180,8 +182,9 @@ fn slugify(title: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+/// The full static list (45 tools + the three meta-tools); `tools/list` may show less (tool mode).
 fn tools_list() -> Value {
-    muya_tool_catalog::muya_tools_json()
+    gateway::full_tools_list()
 }
 
 /// `Err` names the first argument the tool's schema does not declare (only where the schema says
@@ -228,6 +231,10 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
     // an error (`open_session kind:"shell"` used to open a Claude session without a word).
     if let Err(e) = reject_unknown_args(name, &args) {
         return Ok(tool_error(e));
+    }
+
+    if let Some(result) = gateway::call_meta(name, &args) {
+        return result;
     }
 
     match name {
@@ -1485,7 +1492,7 @@ fn handle_method(method: &str, params: &Value) -> Result<Value, (i64, String)> {
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(tools_list()),
+        "tools/list" => Ok(gateway::listed_tools()),
         "tools/call" => handle_tools_call(params),
         other => Err((-32601, format!("method not found: {other}"))),
     }

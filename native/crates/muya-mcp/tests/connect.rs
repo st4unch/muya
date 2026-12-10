@@ -60,8 +60,9 @@ fn tools_list_is_the_snapshot_byte_for_byte() {
 fn version_line_is_app_version_plus_the_phase_1_hash() {
     let home = throwaway("b");
     let out = run(&home.join("no-such.sock"), &home, &["--version"], "");
-    // 865da32e: printed by the classic oracle at BASE (progress file, "Classic oracle").
-    assert_eq!(out.trim_end(), format!("muya-mcp {}+tools-865da32e", app_version()));
+    // Phase 2 (AC-4, AC-17): the list grew by the three meta-tools, so the Phase 1 value 865da32e (printed by the
+    // classic oracle at BASE, progress file "Classic oracle") is replaced by the hash of the 48-tool list.
+    assert_eq!(out.trim_end(), format!("muya-mcp {}+tools-9b1dc852", app_version()));
 }
 
 #[test]
