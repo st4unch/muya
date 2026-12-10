@@ -597,7 +597,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     /// Everything the inventory detail pane shows; nil (always rebuild) outside the inventory list.
     private func detailKey() -> String? {
         guard tab != .marketplace, inventoryMode == .inventory, let s = inventory else { return nil }
-        if comparing { return "compare|\(tab.rawValue)|\(query)|\(s.roots)|\(shownRows.map { "\($0)" } ?? "-")" }
+        if comparing { return "compare|\(tab.rawValue)|\(query)|\(s.roots)|\(s.generation)|\(s.items.count)" }
         if let it = selectedItem { return "item|\(it.id)|\(InventoryLogic.originLabel(it))|\(InventoryLogic.fieldsText(it, root: workspace))|\(fileText ?? "")|\(fileError ?? "")" }
         return "status|\(statusLines(s))"
     }

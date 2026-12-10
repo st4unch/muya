@@ -1,7 +1,7 @@
 <!-- Created by Claude — Classification: INTERNAL -->
 # PRD — MCP Gateway card on the Claude Resources page (Muya 5.0.15)
 
-**Status:** Draft v0.3 (`prd-review` round 1 APPROVE; P1 fixes applied 2026-12-10)
+**Status:** Final v1.0 — `prd-review` APPROVE (2 rounds), implemented 2026-12-10 (phase-1 done, 8/8 AC; OQ-2 passed → c3)
 **Owner:** operator (product intent, §1.5) · `software-architect` (technical decisions)
 **Implementer:** Claude Code via `prd-run` (domain builders: `prd-run-impl` for Swift and Rust)
 **Drafted with:** claude-sonnet-5-5
@@ -386,7 +386,7 @@ No LLM cost involved.
 - [x] §16.5 filled
 - [x] §16.7 filled
 - [x] §17.5 complete
-- [x] Open questions numbered and agent-owned (OQ-2 open, owner `prd-run-impl`, fallback specified)
+- [x] Open questions numbered and agent-owned (OQ-2 resolved 2026-12-10: PASS → c3, recorded in the progress file)
 - [x] No P0/P1 risk without owner
 - [x] Rollback semantics: nothing destructive; setting Full returns to today's behaviour
 
@@ -411,7 +411,7 @@ The operator opens Resources → MCPs in a fresh throwaway HOME: the "MCP Gatewa
 ## 17. Open questions
 
 1. **Does Claude Code deliver `--allowedTools` entries for MCP names in the plugin server form exactly as the settings entry reads?** — Status: **closed** by `software-architect` at the Phase 2c gate (D12). The question does not arise: the plugin provides no MCP server, so no `mcp__plugin_...` name exists for the sidecar. What remains is the server key, recorded as AS8 with R9.
-2. **Does a variable in the environment of `claude -p` reach the stdio MCP server it starts?** — Status: **open**, owner `prd-run-impl`, to be answered as step 0 of Phase 1, before any code. Probe: run `claude -p --output-format json --permission-mode acceptEdits --strict-mcp-config --mcp-config <file> -- "Reply OK"` with `MUYA_SCHEDULE=1` set on the `claude` process, where `<file>` names one throwaway stdio script (kept outside the repository) that, at process start and always, writes a scratch file holding either the value of `MUYA_SCHEDULE` it sees or the literal `unset`, and answers `initialize` and `tools/list` with an empty list. The probe starts no Muya process and loads no other server, and runs with the binary that `claude_bin()` resolves (`native/crates/muya-core/src/agents.rs:48`). **Pass:** the file holds `1` → build c3 (AC-6 applies, AC-13 not applicable). **Fail:** the file holds `unset` → build the fallback c6 (AC-13 applies, AC-6 not applicable). **No file at all** is inconclusive (the server never started, no usable `claude` login, the flags are refused): rerun the probe, and do not pick c6 on that outcome. The result, the `claude --version` and the branch taken are written into the progress file's Decisions section; nothing goes to the operator. Why it is open: the MCP docs do not say what a stdio server inherits (§18 [2]); arrival of `MUYA_*` variables was observed for interactive sessions only.
+2. **Does a variable in the environment of `claude -p` reach the stdio MCP server it starts?** — Status: **closed** 2026-12-10 by `prd-run-impl` (step 0): PASS — the stub read `MUYA_SCHEDULE=1` under `claude -p` (Claude Code 2.1.341), so c3 was built and AC-13 does not apply. Original plan: Probe: run `claude -p --output-format json --permission-mode acceptEdits --strict-mcp-config --mcp-config <file> -- "Reply OK"` with `MUYA_SCHEDULE=1` set on the `claude` process, where `<file>` names one throwaway stdio script (kept outside the repository) that, at process start and always, writes a scratch file holding either the value of `MUYA_SCHEDULE` it sees or the literal `unset`, and answers `initialize` and `tools/list` with an empty list. The probe starts no Muya process and loads no other server, and runs with the binary that `claude_bin()` resolves (`native/crates/muya-core/src/agents.rs:48`). **Pass:** the file holds `1` → build c3 (AC-6 applies, AC-13 not applicable). **Fail:** the file holds `unset` → build the fallback c6 (AC-13 applies, AC-6 not applicable). **No file at all** is inconclusive (the server never started, no usable `claude` login, the flags are refused): rerun the probe, and do not pick c6 on that outcome. The result, the `claude --version` and the branch taken are written into the progress file's Decisions section; nothing goes to the operator. Why it is open: the MCP docs do not say what a stdio server inherits (§18 [2]); arrival of `MUYA_*` variables was observed for interactive sessions only.
 
 ## 17.5 Assumption register
 
