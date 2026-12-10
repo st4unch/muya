@@ -19,7 +19,7 @@ phases:
     previous_strategy_hashes: []
   phase-3:
     status: in_progress
-    checkpoint: "CKPT"
+    checkpoint: "320550ad7ef1ca33c0ad52996804fcf6640a7368"
     wall_clock_started_at: "2026-12-10T04:02:36Z"
     retries: 0
     previous_strategy_hashes: []
