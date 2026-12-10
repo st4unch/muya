@@ -147,6 +147,13 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private let tabs = ThemedSegmented(options: ResourceTab.allCases.map(\.title))
     private let kinds = ThemedSegmented(options: ["Skills", "MCPs"])
     private let listStack = NSStackView()
+    /// The MCP Gateway card and `listStack` are the two arranged subviews of `listColumn`, so the card scrolls with the rows
+    /// and sits above the first of them. It is never a child of the rebuilt rows: `render()` only shows or hides it, and
+    /// its own updates never call `render()`, so the render-skip below is not affected (PRD D18).
+    private let listColumn = NSStackView()
+    private(set) lazy var gatewayCard = GatewayCardView(service: service)
+    var listColumnView: NSView { listColumn }
+    var listRowsView: NSView { listStack }
     private let listScroll = NSScrollView()
     private let detail = NSView()
     private var rows: [String: ResourceRow] = [:]
@@ -192,8 +199,12 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         listStack.orientation = .vertical; listStack.alignment = .leading; listStack.spacing = 0
         let flipped = FlippedView(); flipped.translatesAutoresizingMaskIntoConstraints = false
         listStack.translatesAutoresizingMaskIntoConstraints = false
-        flipped.addSubview(listStack)
-        NSLayoutConstraint.activate([listStack.leadingAnchor.constraint(equalTo: flipped.leadingAnchor), listStack.trailingAnchor.constraint(equalTo: flipped.trailingAnchor), listStack.topAnchor.constraint(equalTo: flipped.topAnchor), listStack.bottomAnchor.constraint(equalTo: flipped.bottomAnchor)])
+        listColumn.orientation = .vertical; listColumn.alignment = .leading; listColumn.spacing = 0
+        listColumn.translatesAutoresizingMaskIntoConstraints = false; gatewayCard.translatesAutoresizingMaskIntoConstraints = false
+        listColumn.addArrangedSubview(gatewayCard); listColumn.addArrangedSubview(listStack)
+        gatewayCard.widthAnchor.constraint(equalTo: listColumn.widthAnchor).isActive = true; listStack.widthAnchor.constraint(equalTo: listColumn.widthAnchor).isActive = true
+        flipped.addSubview(listColumn)
+        NSLayoutConstraint.activate([listColumn.leadingAnchor.constraint(equalTo: flipped.leadingAnchor), listColumn.trailingAnchor.constraint(equalTo: flipped.trailingAnchor), listColumn.topAnchor.constraint(equalTo: flipped.topAnchor), listColumn.bottomAnchor.constraint(equalTo: flipped.bottomAnchor)])
         listScroll.documentView = flipped; listScroll.hasVerticalScroller = true; listScroll.drawsBackground = false; listScroll.borderType = .noBorder
         listScroll.setAccessibilityLabel("Resources list")
         flipped.widthAnchor.constraint(equalTo: listScroll.contentView.widthAnchor).isActive = true
@@ -210,7 +221,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         render()
     }
 
-    override func didShow() { shown = true; reload(); loadInventory() }
+    override func didShow() { shown = true; reload(); loadInventory(); if tab == .mcps { gatewayCard.load() } }
     override func didHide() { shown = false }
 
     // MARK: Data
@@ -253,6 +264,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
 
     /// The Refresh button: a manual scan; the change event (or this reply's number) brings the new rows.
     func refreshInventory() {
+        if tab == .mcps { gatewayCard.load() }
         guard inventoryMode == .inventory else { loadInventory(); return }
         service.inventoryRefresh { [weak self] r in
             guard let self else { return }
@@ -268,7 +280,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         loadInventory()
     }
 
-    @objc private func daemonConnected() { loadInventory() }
+    @objc private func daemonConnected() { loadInventory(); if tab == .mcps { gatewayCard.load() } }
 
     /// Window focus while the page is up asks for one revalidation (the daemon defers it by its floor).
     @objc func windowFocused() { if shown { loadInventory() } }
@@ -306,6 +318,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         tab = t; selectedKey = nil; fileText = nil; fileError = nil
         tabs.selected = visibleTabs.firstIndex(of: t) ?? 0
         if t == .marketplace { scheduleMarket(immediately: true) }
+        if t == .mcps { gatewayCard.load() }
         render()
     }
 
@@ -421,6 +434,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     }
 
     private func render() {
+        gatewayCard.isHidden = tab != .mcps
         let counts = ResourcesLogic.filtered(resources, tab: tab, query: query)
         tabs.options = visibleTabs.map { t in t == .marketplace ? t.title : (tab == .marketplace ? t.title : "\(t.title)  \(count(t, counts))") }
         tabs.selected = visibleTabs.firstIndex(of: tab) ?? 0
