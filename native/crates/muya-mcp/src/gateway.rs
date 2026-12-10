@@ -177,6 +177,12 @@ fn search_tools(args: &Value) -> Value {
     tool_ok(text.join("\n"), Some(json!({ "hits": hits_json })))
 }
 
+/// Caller-supplied text echoed into a message is cut, so a huge id cannot make a huge reply.
+fn shown(text: &str) -> String {
+    let head: String = text.chars().take(128).collect();
+    if head.len() < text.len() { format!("{head}...") } else { head }
+}
+
 /// Resolve `muya.<tool>` to a catalog entry, or the typed error result.
 fn resolve(id: &str) -> Result<&'static CatalogEntry, Value> {
     let entries = catalog();
@@ -184,7 +190,7 @@ fn resolve(id: &str) -> Result<&'static CatalogEntry, Value> {
         let near = suggestions(given, entries);
         gw_error(
             "not_found",
-            format!("No tool with id '{id}'. Nearest ids: {}", near.join(", ")),
+            format!("No tool with id '{}'. Nearest ids: {}", shown(id), near.join(", ")),
             "Find an id with search_tools; ids look like muya.<tool>.",
             vec![("suggestions", json!(near))],
         )
@@ -194,7 +200,7 @@ fn resolve(id: &str) -> Result<&'static CatalogEntry, Value> {
         Some(("", _)) => Err(not_found(id)),
         Some((server, _)) if server != SERVER => Err(gw_error(
             "server_unavailable",
-            format!("Server '{server}' is not available."),
+            format!("Server '{}' is not available.", shown(server)),
             "Only the server 'muya' exists here; its tool ids look like muya.<tool>.",
             vec![],
         )),

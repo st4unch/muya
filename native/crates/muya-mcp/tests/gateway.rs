@@ -337,11 +337,13 @@ fn run_tool_equals_the_direct_call() {
     // No broker socket at all: the same JSON-RPC error.
     let dir = work("nobroker");
     let gone = dir.join("none.sock");
-    let a = session(Path::new(SIDECAR), &dir, &gone, &[call("list_sessions", json!({}))]).remove(0);
-    let b = session(Path::new(SIDECAR), &dir, &gone, &[call("run_tool", json!({"id": "muya.list_sessions", "arguments": {}}))]).remove(0);
-    let (a, b) = (parsed(&a), parsed(&b));
-    assert!(a["error"]["code"].is_i64());
-    assert_eq!((&a["error"]["code"], &a["error"]["message"]), (&b["error"]["code"], &b["error"]["message"]));
+    for (t, a) in [("list_sessions", json!({})), ("ssh_list_servers", json!({})), ("bridge_peers", json!({})), ("get_secret", json!({"name": "x"}))] {
+        let d = session(Path::new(SIDECAR), &dir, &gone, &[call(t, a.clone())]).remove(0);
+        let v = session(Path::new(SIDECAR), &dir, &gone, &[call("run_tool", json!({"id": format!("muya.{t}"), "arguments": a}))]).remove(0);
+        let (d, v) = (parsed(&d), parsed(&v));
+        assert!(d["error"]["code"].is_i64(), "{t}");
+        assert_eq!((&d["error"]["code"], &d["error"]["message"]), (&v["error"]["code"], &v["error"]["message"]), "{t}");
+    }
 }
 
 #[test]
@@ -397,12 +399,31 @@ fn undeclared_key_same_as_direct() {
             assert!(t["inputSchema"].get("properties").is_none(), "{name}");
             assert_eq!(result_of(&v), result_of(&d), "{name}");
             assert_eq!(v_req, d_req, "{name}");
+            assert!(!d_req.is_empty(), "{name}: the dispatched call must reach the stub");
             assert!(!v.contains("has no argument"));
         }
     }
     println!("{refused}");
     println!("{dispatched}");
     assert_eq!((refused, dispatched), (40, 5));
+}
+
+#[test]
+fn undeclared_key_literal_case() {
+    let direct = one(Path::new(SIDECAR), script(), call("ssh_run", json!({"alias": "a", "zz": 1}))).0;
+    let (via, req) = one(Path::new(SIDECAR), script(), call("run_tool", json!({"id": "muya.ssh_run", "arguments": {"alias": "a", "zz": 1}})));
+    let text = parsed(&direct)["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    let e = &sc(&via)["error"];
+    assert_eq!((e["kind"].as_str(), e["message"].as_str()), (Some("invalid_arguments"), Some(text.as_str())));
+    assert!(e["schema"]["properties"]["alias"].is_object());
+    assert!(req.is_empty());
+}
+
+#[test]
+fn huge_ids_are_cut_in_messages() {
+    let (r, _) = one(Path::new(SIDECAR), Stub::Silent, call("describe_tool", json!({"id": "muya.".to_string() + &"x".repeat(100_000)})));
+    assert!(r.len() < 4_000, "{} bytes", r.len());
+    assert_eq!(sc(&r)["error"]["kind"], "not_found");
 }
 
 #[test]
@@ -567,6 +588,7 @@ fn zz_argument_same_as_the_oracle() {
         } else {
             without += 1;
             assert!(!n.contains("has no argument"), "{name}");
+            assert!(!n_req.is_empty(), "{name}: the dispatched call must reach the stub");
         }
     }
     println!("{with_props}");

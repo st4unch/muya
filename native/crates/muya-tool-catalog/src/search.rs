@@ -14,8 +14,8 @@ const STOP: [&str; 23] = [
     "the", "this", "to", "what", "with",
 ];
 
-/// Query-side synonyms (D2): a query word also searches for the words listed. Words, not tools: the table names
-/// no tool, so it cannot be tuned to a row.
+/// Query-side synonyms (D2): a query word also searches for the words listed. Word to word, never to a tool id;
+/// some target words (`scp`, `usage`, `compact`, `revoke`, `broadcast`) are tokens of tool names.
 const SYNONYMS: &[(&str, &[&str])] = &[
     ("execute", &["run", "command"]),
     ("exec", &["run", "command"]),
@@ -65,7 +65,6 @@ const SYNONYMS: &[(&str, &[&str])] = &[
     ("erase", &["remove"]),
     ("drop", &["remove"]),
     ("unpair", &["revoke"]),
-    ("stop", &["revoke"]),
     ("tab", &["terminal"]),
     ("tabs", &["terminal"]),
     ("console", &["terminal"]),
