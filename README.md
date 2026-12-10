@@ -334,7 +334,7 @@ src-tauri/src/
   fs.rs                  file tree, git worktrees, branch topology
   pm.rs                  project status, trial-merge, push/merge, collisions
   broker.rs              MCP broker (Unix socket, peer-uid gated)
-  bin/muya_ssh_mcp.rs    MCP stdio sidecar the client spawns
+  bin/muya_ssh_mcp.rs    classic's MCP sidecar (the parity oracle; the shipped one is native/crates/muya-mcp)
   agent_ssh.rs           persistent headless SSH sessions
   ssh.rs / askpass.rs    connection assembly, credential injection
   cyberark.rs            CyberArk PVWA REST (password retrieval)
@@ -342,6 +342,8 @@ src-tauri/src/
   bridge*.rs             paired Mac-to-Mac bridge (mTLS + SPAKE2)
   watcher.rs             filesystem watching (notify)
   validate.rs            input checks at the webview → backend boundary
+native/crates/muya-mcp   the shipped MCP stdio sidecar (binary muya-ssh-mcp): the tools, search_tools / describe_tool / run_tool, the audit sender
+native/crates/muya-tool-catalog  the tool list, per-tool metadata and the search index behind the meta-tools
 claude-plugin/           the muya-mcp Claude Code plugin shipped from this repo
 docs/                    SYSTEM.md, PRDs, research, screenshots
 ```

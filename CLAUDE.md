@@ -65,7 +65,7 @@ eval "$(bash scripts/ghostty-env.sh)"
 
 ## Running and testing — classic
 - Never kill the installed Muya. Only `target/debug/muya` dev instances may be stopped, by that path. Run dev instances with a fake `HOME`.
-- `cargo build` copies the prebuilt `binaries/muya-ssh-mcp-*`. Run `cargo build --bin muya-ssh-mcp` before testing the sidecar.
+- The sidecar agents use is built from `native/crates/muya-mcp` (`cargo build -p muya-mcp --bin muya-ssh-mcp`, from `native/`). Classic's copy under `src-tauri/src/bin` is only the parity oracle: never edit it for a feature, and `cargo build` there copies the prebuilt `binaries/muya-ssh-mcp-*`.
 - Check full suites before a release: `cargo test --lib` (in src-tauri), `npx tsc --noEmit`, `npm test -- --run`.
 
 ## Release — classic Muya 4 only
