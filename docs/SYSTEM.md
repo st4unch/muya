@@ -185,3 +185,27 @@ Terminal output is not persisted anywhere today (AC23 of `docs/prd-native-rewrit
 - ptyd ids restart at 1 and pids are reused: `id:pid` is not an identity across a ptyd restart.
 - Dev copies are not a "managed install"; the takeover branch runs in a test only with `MUYA_TEST_EXPECT_MUYAD` / `MUYA_TEST_EXPECT_PTYD` (`app/Sources/App/Onboarding.swift:284`).
 - Verify scripts must use a throwaway `HOME` and their own sockets (`app/run-dev.sh`) and kill only pids they started; the operator's running Muya is never touched.
+
+### 15.8 MCP sidecar and broker
+
+The agent-facing MCP server is a stdio binary. Facts as they hold at the end of Phase 1 of `docs/prd-mcp-gateway.md` (evidence at `ce8c3b9`, line numbers of the sidecar source are those of `native/crates/muya-mcp/src/main.rs`, a verbatim copy of classic's sidecar apart from the `APP_VERSION` line):
+
+| Fact | Evidence |
+|---|---|
+| Shipped as `Contents/MacOS/muya-ssh-mcp`, signed with identifier `com.staunch.muya.mcp` | `native/scripts/bundle.sh`, `native/scripts/sign.sh:29` |
+| Advertises the server name `muya-mcp` and the version `<app version>+tools-<8 hex>`, the hex being FNV-1a over the serialized tool list | `native/crates/muya-mcp/src/main.rs:26`, `:33-39` |
+| Source: `native/crates/muya-mcp` (binary `muya-ssh-mcp`, feature `e2e-sidecar`). `build.rs` reads the version from the repo-root `package.json`. The bundle builds it with `cargo build --release --locked -p muya-mcp --bin muya-ssh-mcp` from `native/`, with the path-remapping flags, then self-checks the copied file (`--version` carries the `package.json` version, `tools/list` equals the snapshot; otherwise `stale sidecar`) | `native/scripts/bundle.sh` |
+| Links only `std`, `serde_json` (with `preserve_order`, which fixes the key order of the list) and `libc`. Build it alone (`-p muya-mcp`), never as part of a `--workspace` build: feature unification with `muya-core` would switch `preserve_order` on and hide a missing declaration | `native/crates/muya-mcp/Cargo.toml` |
+| `initialize`, `tools/list`, `ping` and `--version` are answered without the broker; `tools/call` sends one JSON line to the broker socket and reads one line back, with no timeout | `native/crates/muya-mcp/src/main.rs:2088-2109`, `:51-69` |
+| The broker socket is `$MUYA_SSH_BROKER_SOCK` or `~/.claude/muya-ssh-broker.sock`, served by `muyad` | `native/crates/muya-mcp/src/main.rs:41-47`, `native/crates/muya-core/src/broker.rs:1095` |
+| The broker identifies a caller by peer pid: a session bound through a verified channel subscription, else by process ancestry under a registered Claude process; an unknown caller is an empty string | `native/crates/muya-core/src/broker.rs:4619`, `:429-432`, `:455` |
+| Every broker op runs after a config load that can fail the request, and an unknown op is answered `unknown op '...'` | `native/crates/muya-core/src/broker.rs:1568-1573`, `:1928` |
+| 40 of the 45 tools refuse an argument their schema does not declare, with a fixed text. The other five (`ssh_list_servers, list_sessions, list_secrets, list_operations, schedules_list`) have a schema without a `properties` key; for them the check returns early and any argument is accepted and ignored | `native/crates/muya-mcp/src/main.rs:806-832`, `:818-820`, `:846-848` |
+| Clients are pointed at a stable copy of the sidecar under `~/Library/Application Support/com.staunch.muya/bin/`. `muyad` refreshes it at its own start (launchd restarts `muyad` after an update) and when it installs the Codex entry; the app does not. A copy that cannot be written falls back to the file inside the bundle | `native/crates/muyad/src/main.rs:85-93`, `native/crates/muyad/src/rpc_resources.rs:136-138`, `native/crates/muya-core/src/app_location.rs:101-126` |
+| App-wide preferences the Rust side reads live in `~/.claude/muya-app.json`; `prefs.get` / `prefs.set` are on the `muyad` RPC surface, not on the broker socket | `native/crates/muya-core/src/app_prefs.rs:12-23`, `:42`, `native/crates/muyad/src/rpc.rs:513-518` |
+| The tool list snapshot the native tests compare against is one JSON-RPC line, 45 tools, no `annotations`: `native/crates/muya-core/tests/snapshots/tools-list.json` | `native/crates/muyad/tests/broker.rs`, `native/crates/muya-mcp/tests/connect.rs` |
+| The broker resolves `claude` from `PATH` first and then from fixed install paths, and asks it for the session registry (`claude agents --json`); a session id that registry does not list proves nothing | `native/crates/muya-core/src/agents.rs:93-96`, `native/crates/muya-core/src/broker.rs:4598-4606` |
+| The sidecar speaks four protocol revisions, the newest being 2025-11-25, and answers an unknown requested revision with that newest one | `native/crates/muya-mcp/src/main.rs:2118-2127` |
+| `.github/workflows/ci.yml` builds and tests classic (`src-tauri`) and the web front end only; no native test runs in CI | `.github/workflows/ci.yml` |
+
+Tests: `native/crates/muya-mcp/tests/direct_parity.rs` (`direct_parity_45`, against the classic oracle built from `BASE`, `#[ignore]`d), `connect.rs`; the sidecar is also driven by `native/crates/muyad/tests/broker.rs`, `ac22.rs`, `native/tests/ac4-tools-list.sh` and `native/scripts/e2e-ssh/run.sh`, each building it with `-p muya-mcp` into `native/target/sidecar-test`.
