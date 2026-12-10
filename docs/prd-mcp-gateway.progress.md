@@ -12,9 +12,15 @@ phases:
     retries: 0
     previous_strategy_hashes: []
   phase-2:
-    status: in_progress
+    status: done
     checkpoint: "2033b61d0d800822b54cf3b9ecb0d9fa0283600d"
     wall_clock_started_at: "2026-12-10T03:27:28Z"
+    retries: 0
+    previous_strategy_hashes: []
+  phase-3:
+    status: in_progress
+    checkpoint: "CKPT"
+    wall_clock_started_at: "2026-12-10T04:02:36Z"
     retries: 0
     previous_strategy_hashes: []
 ---
@@ -234,3 +240,17 @@ Owner: qa-eval-developer. Raw logs in `native/target/gateway-records/`. Environm
 | 2026-12-10 | native/crates/muyad/tests/, native/tests/ac4-tools-list.sh, native/scripts/e2e-ssh/run.sh | repointed to native sidecar, skip branches removed; scp host-key wrapper | AC-7, AC-10 |
 | 2026-12-10 | native/scripts/bundle.sh | builds native sidecar, stale-sidecar self-check | AC-8, AC-9 |
 | 2026-12-10 | docs/SYSTEM.md | §15.8 MCP sidecar and broker | AC-11 |
+
+### phase-2 ✅ — 2026-12-10T04:02:36Z
+**Verification:** prd-run-verify (sonnet), retry 0: 23/23 PASS (AC-12..AC-30, AC-44, AC-48, AC-50, AC-52), 0 fix rounds. Workspace run log sha256 `40c69f0361fd65e78021dd7a31d276ea536b7fe831aa8765b3cafd50848e5c13`.
+**Tool-list hash:** `9b1dc852` (Phase 1 `865da32e`). Search p95 at 500 tools: 76 µs (release test).
+**AC-19 measured held-out share: 16/16 = 100 %** (`search_holdout`, top 5). The held-out table in `be4d486` was written blind by `qa-eval-developer` (tool names + descriptions only, no access to the catalog crate) after the orchestrator found the implementer had written its own table (old commit `64025fe`, dropped by a local history rewrite of unpushed commits; the rest of Phase 2 was cherry-picked unchanged on top). **Caveat (verifier):** the synonym table was tuned while the implementer could see its own earlier held-out rows, and some synonyms (`kanban`, `shrink`, `pause`, `cron`, `recurring`, `paired`) overlap words in the blind rows; the 100 % is a clean pass of AC-19 as written, but not a fully independent estimate. The implementer's ablation on its own table was 87.5 % without overlapping synonyms.
+**AC-48 (ruling 2):** src-tauri `--no-run` shows exactly BASE's six `^error` lines; schedules.rs unchanged; fresh-target-dir `muya-ssh-mcp` build exit 0; stable clippy 22 = 22 diagnostics, same multiset.
+**Commits:** 7ee7dfc (literal moved verbatim), be4d486 (blind held-out table), d02490a (catalog metadata/validate_args/golden), 514de3d (BM25 + synonyms + tables), cf254fe (mcp_tool_mode prefs), 7c57415 (meta-tools, mode filter, 48-tool snapshot), e42bef6 (review follow-up: 1 Low fixed — unbounded id echo).
+
+| Date | File | What Changed | AC |
+|---|---|---|---|
+| 2026-12-10 | native/crates/muya-tool-catalog/ | new crate: 45-tool literal, metadata, validate_args, BM25 search, digest, held-out table | AC-13, AC-14, AC-19..AC-22 |
+| 2026-12-10 | native/crates/muya-mcp/src/ | search_tools / describe_tool / run_tool, tool-mode filter | AC-15..AC-18, AC-23..AC-28, AC-30, AC-50 |
+| 2026-12-10 | native/crates/muya-core/src/app_prefs.rs | mcp_tool_mode, lenient read | AC-29 |
+| 2026-12-10 | native/crates/muya-core/tests/snapshots/tools-list.json | regenerated (45 prefix + 3) | AC-15 |
