@@ -14,12 +14,17 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   their names and their results are unchanged, and `run_tool` returns exactly what the tool itself returns. A new
   option `"mcpToolMode": "compact"` in `~/.claude/muya-app.json` lists only seven tools (the three above, plus
   `list_sessions`, `send_to_session`, `bridge_send` and `usage`) and leaves the rest to be found with search; the
-  default stays the full list. There is no setting in the app for it yet.
+  default stays the full list.
 - **Calls through the gateway are recorded locally.** Each use of `search_tools`, `describe_tool` or `run_tool`
   adds one line to `~/.claude/muya-audit/` (one file per day, kept 30 days and at most 50 MB, readable only by
   you): which tool, when, how long, whether it worked, and which Claude session asked, when Muya can tell. The
   record holds argument names and sizes only, never a value, a search text or a result. Direct calls of a tool are
   not recorded. Recording never changes or delays a result.
+
+- **An "MCP Gateway" card on Resources → MCPs.** Switch the tool list between Full and Compact for sessions you
+  start afterwards, and see the newest calls that went through the gateway (time, session, tool, outcome). Scheduled
+  Claude jobs that Muya starts keep the full tool list in Compact; a schedule that types into a running session
+  follows that session.
 
 ### Good to know
 

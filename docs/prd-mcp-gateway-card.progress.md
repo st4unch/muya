@@ -2,9 +2,15 @@
 status: active
 prd: docs/prd-mcp-gateway-card.md
 started: 2026-12-10
+max_retries_per_phase: 4
+tier_acknowledged: config
 phases:
   phase-1:
-    status: pending
+    status: in_progress
+    checkpoint: "c0b3b6a9c2babbbf188a6855a2f955d5c1149934"
+    wall_clock_started_at: "2026-12-10T20:09:49+03:00"
+    retries: 0
+    previous_strategy_hashes: []
 ---
 
 ## Phase Outputs
@@ -28,6 +34,7 @@ PRD drafted 2026-12-10 (round 0 drafter pass: cite check 0 broken, prd-lint 0 P0
   - D20: an unparsable `muya-app.json` is copied to `muya-app.json.bak` before a save rewrites it.
   - D21: classic Muya 4's Settings save resets `mcpToolMode` to Full (whole-struct write with two keys); accepted, recorded as R11 / AS11, classic not edited.
   - D22: corrections F4, F7 to F13 (AC-3 fixture, AC-11 order, UTC formatter test, cites, counts).
+- OQ-2 probe (Phase 1, step 0, 2026-12-10): `MUYA_SCHEDULE=1` on `claude -p "say ok" --strict-mcp-config --mcp-config <tmp>` (Claude Code 2.1.341), one throwaway stdio stub outside the repository that writes the value of `MUYA_SCHEDULE` it sees to a scratch file at start. The file held `1`: the variable reaches a stdio MCP server under `claude -p`. Result: PASS, branch taken: c3 (sidecar `compact_mode()` marker condition); AC-6 applies, AC-13 not applicable.
 - Reverses gateway PRD G11, D36, the §UI line and the out-of-scope line; R6 and R25 re-answered as R5 and R4.
 
 ## Lessons
