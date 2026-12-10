@@ -6,9 +6,15 @@ max_retries_per_phase: 4  # operator: max 4 fix rounds per phase
 tier_acknowledged: config
 phases:
   phase-1:
-    status: in_progress
+    status: done
     checkpoint: "41a4503f174eb32cd5e78c8f14469075b90d650a"
     wall_clock_started_at: "2026-12-10T01:39:51Z"
+    retries: 0
+    previous_strategy_hashes: []
+  phase-2:
+    status: in_progress
+    checkpoint: "CKPT"
+    wall_clock_started_at: "2026-12-10T03:27:28Z"
     retries: 0
     previous_strategy_hashes: []
 ---
@@ -213,3 +219,18 @@ Owner: qa-eval-developer. Raw logs in `native/target/gateway-records/`. Environm
   - `verify-update-keeps-sessions.sh`: `branch-verify-update-keeps-sessions-run1.log` `a9788d48a5e9579606f0f2fbd12a72853c08b62b5e599b44203e41502ce4e11d`, `RESULT: PASS`, 82 labels = the 82 stable base labels, 0 FAIL, 0 SKIP.
   - `git diff ce8c3b9 --stat -- native/app/verify-durable-restore.sh native/app/verify-update-keeps-sessions.sh` prints nothing. Each base record has stable `PASS` labels (73, 82). **AC-47: PASS.**
 - Label extraction was done by a script implementing steps 1-4 of the label rule (no `FAIL` line occurred, so steps 2 and 5 were not exercised). Cleaned up: scratch worktree, `e2e-ssh` compose project (run cleanup left it up after runs; removed by `docker compose down -v`), `/tmp/e.*` and `/tmp/cm-*`.
+
+
+### phase-1 ✅ — 2026-12-10T03:27:28Z
+**Verification:** prd-run-verify (sonnet), retry 0: 15/15 PASS (AC-1..AC-12, AC-44, AC-47, AC-52), 0 fix rounds.
+**Commits:** 6be0ca2 (AC-1/2/5 muya-mcp crate), b7a121f (AC-3/4/6/44 connect tests + direct_parity_45), 07c1fba (AC-7 repointed test entry points), 7640a2a (AC-11 SYSTEM.md 15.8), ccfd1a3 (AC-8/9 bundle.sh), 32a4cd0 (ruling-5 e2e harness scp wrapper).
+**Concrete checks:** independent runs of every cheap AC command (builds with/without e2e-sidecar, --version, tools/list cmp vs snapshot, AC-44 parity 45 compared / 44 reached broker, AC-7 greps, AC-8 negative controls, workspace --no-run); AC-10/47/52 raw logs re-derived and sha256-matched.
+**Notes:** the e2e harness leaves its compose containers up (agents ran `docker compose down -v`); the agent watchdog regex `^agent\[` would not match `PASS  agent[` lines — fix before relying on it in Phase 3.
+
+| Date | File | What Changed | AC |
+|---|---|---|---|
+| 2026-12-10 | native/crates/muya-mcp/ | new crate: verbatim classic sidecar, build.rs version from package.json | AC-1, AC-2, AC-5 |
+| 2026-12-10 | native/crates/muya-mcp/tests/ | connect-path tests + direct_parity_45 vs classic oracle | AC-3, AC-4, AC-6, AC-44 |
+| 2026-12-10 | native/crates/muyad/tests/, native/tests/ac4-tools-list.sh, native/scripts/e2e-ssh/run.sh | repointed to native sidecar, skip branches removed; scp host-key wrapper | AC-7, AC-10 |
+| 2026-12-10 | native/scripts/bundle.sh | builds native sidecar, stale-sidecar self-check | AC-8, AC-9 |
+| 2026-12-10 | docs/SYSTEM.md | §15.8 MCP sidecar and broker | AC-11 |
