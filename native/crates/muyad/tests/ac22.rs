@@ -86,6 +86,12 @@ fn setup(tag: &str) -> Env {
 /// Starts muyad (HOME = the temp home). `sock` names its own socket file; stderr goes to `<sock>.err`.
 fn muyad(env: &mut Env, sock: &str, extra: &[&str]) -> usize {
     let err = std::fs::File::create(env.dir.join(format!("{sock}.err"))).unwrap();
+    // A stand-in opencode where the daemon looks before the host's install paths: a real one can take 20 s to
+    // fail under a throwaway HOME, longer than these tests wait for an answer.
+    let opencode_stub = env.home.join(".opencode/bin/opencode");
+    std::fs::create_dir_all(opencode_stub.parent().unwrap()).unwrap();
+    std::fs::write(&opencode_stub, "#!/bin/sh\necho '[]'\n").unwrap();
+    std::fs::set_permissions(&opencode_stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_muyad"))
         .env_clear()
         .env("HOME", &env.home)

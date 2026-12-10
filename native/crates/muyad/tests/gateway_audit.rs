@@ -53,6 +53,11 @@ fn start(tag: &str, sessions: &str) -> Env {
     let claude = env.home.join("bin/claude");
     std::fs::write(&claude, format!("#!/bin/sh\necho '{sessions}'\n")).unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A stand-in opencode too: the daemon also tries the host's fixed install paths, and a real opencode can
+    // take 20 s to fail under a throwaway HOME (longer than these tests wait for an answer).
+    let opencode = env.home.join("bin/opencode");
+    std::fs::write(&opencode, "#!/bin/sh\necho '[]'\n").unwrap();
+    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
     let muyad = Command::new(env!("CARGO_BIN_EXE_muyad"))
         .env_clear()
         .env("HOME", &env.home)

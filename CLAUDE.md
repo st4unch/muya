@@ -32,6 +32,12 @@ eval "$(bash scripts/ghostty-env.sh)"
 - Swift app: `bash app/build.sh` · unit tests: `bash app/build.sh test`
 - Rust: `cargo test --workspace --no-fail-fast` (seed `src-tauri/binaries/muya-ssh-mcp-aarch64-apple-darwin`
   into a fresh worktree first — it is gitignored and its absence breaks the build, not just the tests)
+- A test daemon runs under a throwaway `HOME`, but it still finds the host's `opencode` through fixed install
+  paths, and a real opencode can take 20 s to fail there. The `muyad` test harnesses that list agent sessions
+  install a stand-in (`<home>/.opencode/bin/opencode` printing `[]`; first on `PATH` too when the daemon
+  inherits it); a new harness needs the same.
+  Socket read timeouts across many `muyad` suites at once mean a harness lacks it: time
+  `HOME=$(mktemp -d) opencode session list --format json` — it should answer in well under a second.
 - Live checks: `native/app/verify-*.sh` — each starts its own throwaway stack (own `HOME`, own sockets)
   and drives the real app through a debug socket. A change to a surface is not done until its verify
   script passes; if none covers it, write one.

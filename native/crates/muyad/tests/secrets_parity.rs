@@ -63,6 +63,12 @@ fn start(tag: &str) -> Env {
     // A stand-in `claude` whose session list says: this test process is a Claude session (what the daemon uses to
     // verify a terminal tool such as muyactl by its ancestry).
     script(&env.home.join("bin/claude"), &format!("#!/bin/sh\necho '[{{\"sessionId\":\"fake-sess\",\"pid\":{},\"kind\":\"interactive\",\"cwd\":\"/tmp\",\"status\":\"idle\"}}]'\n", std::process::id()));
+    // A stand-in opencode where the daemon looks before the host's install paths: a real one can take 20 s to
+    // fail under a throwaway HOME, longer than these tests wait for an answer.
+    let opencode_stub = env.home.join(".opencode/bin/opencode");
+    std::fs::create_dir_all(opencode_stub.parent().unwrap()).unwrap();
+    std::fs::write(&opencode_stub, "#!/bin/sh\necho '[]'\n").unwrap();
+    std::fs::set_permissions(&opencode_stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let muyad = Command::new(env!("CARGO_BIN_EXE_muyad"))
         .env_clear()
         .env("HOME", &env.home)

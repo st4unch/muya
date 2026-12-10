@@ -64,6 +64,11 @@ fn start_with_idle(tag: &str, idle: &str) -> Env {
     std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
     std::fs::write(&fake, "#!/bin/sh\nif [ \"$1\" = agents ]; then echo '[]'; exit 0; fi\necho '{\"result\":\"ok\",\"is_error\":false,\"total_cost_usd\":0}'\n").unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A stand-in opencode where the daemon looks before the host's fixed install paths: a real opencode can
+    // take 20 s to fail under a throwaway HOME (longer than these tests wait for an answer).
+    let opencode = home.join(".local/bin/opencode");
+    std::fs::write(&opencode, "#!/bin/sh\necho '[]'\n").unwrap();
+    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
     let ptyd = Command::new(Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name("muya-ptyd"))
         .env("MUYA_PTYD_EXIT_WITH_PARENT", "1")
         .arg("--socket")

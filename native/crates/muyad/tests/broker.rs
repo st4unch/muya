@@ -63,7 +63,13 @@ fn start(tag: &str) -> Daemons {
     let bin = |n: &str| Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name(n);
     assert!(bin("muya-ptyd").exists(), "cargo build --workspace first");
     let dir = PathBuf::from(format!("/tmp/muya-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(dir.join("home")).unwrap();
+    std::fs::create_dir_all(dir.join("home/bin")).unwrap();
+    // A stand-in opencode, first on PATH: the broker lists agent sessions to identify a caller, and the host's
+    // own opencode can take 20 s to fail under a throwaway HOME (longer than these tests wait for an answer).
+    let opencode = dir.join("home/bin/opencode");
+    std::fs::write(&opencode, "#!/bin/sh\necho '[]'\n").unwrap();
+    std::fs::set_permissions(&opencode, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", dir.join("home/bin").display(), std::env::var("PATH").unwrap_or_default());
     let ptyd = Command::new(bin("muya-ptyd"))
         .env("MUYA_PTYD_EXIT_WITH_PARENT", "1")
         .arg("--socket")
@@ -73,6 +79,7 @@ fn start(tag: &str) -> Daemons {
     wait_for(&dir.join("p.sock"));
     let muyad = Command::new(env!("CARGO_BIN_EXE_muyad"))
         .env("HOME", dir.join("home"))
+        .env("PATH", path)
         .env("MUYA_SSH_BROKER_SOCK", dir.join("b.sock"))
         .arg("--socket")
         .arg(dir.join("m.sock"))
