@@ -31,7 +31,8 @@ AC-10, AC-12, AC-16, AC-18, AC-24, AC-26, AC-27, AC-28, AC-30, AC-31..AC-43, AC-
 - b8ab17a: 5.0.15 version bump + changelog (AC-43)
 - 2343af3: verify-mcp-gateway.sh (AC-39, 40, 41)
 
-- The records commit follows (progress file `### Phase 3 records`, this file).
+- 8d3c394: phase-3 records (progress file `### Phase 3 records`) and this step output
+- the follow-up commit that drops a dead cleanup line from `verify-mcp-gateway.sh` and records the bundle release-check run
 
 ### Concrete Check Results (summary)
 - `cargo test --workspace --no-run`: PASS exit 0. `cargo test --workspace --no-fail-fast`: PASS exit 0, 1038 ok, 0 FAILED, all 982 BASE ok keys ok, no compile/abort line (the BASE failure-list key `handoff_link_verifies_ptyd_peer_g_ledger` is now ok).
@@ -44,8 +45,31 @@ AC-10, AC-12, AC-16, AC-18, AC-24, AC-26, AC-27, AC-28, AC-30, AC-31..AC-43, AC-
 - Both shipping bundle flavours built unsigned; same sidecar sha256 `b22e9a402e23e1840202896532875aab3e17a7e7b33308370556ec5e01aeb605`.
 
 ### LLM Verification Results (per AC; evidence in the progress file `### Phase 3 records`)
-- PASS: AC-10, 12, 16, 18, 24, 26, 27, 28, 30 (reruns), 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49, 51, 52.
-- CONDITIONAL: AC-47 (durable-restore agrees; update-keeps-sessions agrees only on the second run, so it holds only with the architect's sign-off of the label).
+- AC-10: PASS — `phase3-e2e-agent-run1.log`, 22/22 base labels, no `sidecar missing`, 23 PASS after `--- Agent path`.
+- AC-12: PASS — `git diff --stat BASE -- src src-tauri/src` empty; src-tauri diff = Cargo.lock, Cargo.toml, tauri.conf.json; native/Cargo.lock adds muya-mcp and muya-tool-catalog only.
+- AC-16, AC-18: PASS — `phase3-muya-mcp-include-ignored.log` (`initialize_equals_the_oracle_but_for_the_version`, `zz_argument_same_as_the_oracle`).
+- AC-24, AC-26, AC-27, AC-28: PASS — same log (`run_tool_equals_the_direct_call`, `run_tool_refuses_unknown_ids_without_touching_the_broker`, `undeclared_key_same_as_direct`, `schema_mismatch_passes_through`, `meta_tool_stray_key_is_ignored`, `compact_mode_lists_seven_and_dispatches_everything`); the "no non-gw.record line" clauses now bite and hold.
+- AC-30: PASS — `connect_and_discovery_never_wait_on_a_silent_broker` (stub sees no line whose op is not gw.record); `search_500_tools_p95_under_10ms` 1 passed.
+- AC-31, AC-32: PASS — `muyad/tests/gateway_audit.rs` `record_writes_one_line_even_when_the_ssh_config_is_unparsable`, `audit_line_shape_modes_and_sanitizing`; `git diff BASE --numstat -- native/crates/muya-core/src/broker.rs` = 9 added, 0 deleted.
+- AC-33: PASS — `sidecar_audit_holds_no_value_and_direct_calls_write_nothing` (sentinel absent, four calls, empty `tool`), `args_summary_has_no_values`, hand-written line in `audit_line_shape_modes_and_sanitizing`.
+- AC-34: PASS — `session_is_stamped_by_the_broker_only_when_verified`.
+- AC-35: PASS — `direct_calls_write_no_record_and_the_three_meta_tools_one_each`, and the same through a real broker in `sidecar_audit_holds_no_value_and_direct_calls_write_nothing`.
+- AC-36: PASS — `audit_goes_after_the_reply_and_never_holds_it` (three conditions, 50 ms, exit under 2 s after 100 calls), `reply_is_written_before_the_record_is_queued`.
+- AC-37: PASS — `an_unwritable_audit_directory_is_recorded_false_and_logged_once` (3 requests, one `] [gateway]` line); the "debug log disabled, nothing fails" clause is covered by verify step 11 (unwritable directory with the log off), there is no dedicated assertion.
+- AC-38: PASS — `audit_rotation_drops_old_and_caps_size`.
+- AC-39: PASS — greps clean on the committed tree (no thread/timer token, `spawn_blocking` in `gateway/mod.rs`, no `AuditLog` / `gateway::audit` in broker.rs); RSS medians 9232 vs 9232 KB in `phase3-verify-gateway-full.log`.
+- AC-40: PASS — medians 255.544 vs 253.580 ms (same log).
+- AC-41: PASS — `phase3-verify-gateway-full.log` ALL PASS; first PASS line carries sha256 and `--version`; `MUYA_GW_SIDECAR=/nonexistent` FAIL exit 1; release-check run with the AC-45 release bundle sidecar and its own `muyad` + `muya-ptyd` beside it, `native/target/base-bin` renamed away: PASS steps 0-11, SKIP 12/13, exit 0 (`phase3-rc-bundle.log`); the real stable helper copy was not touched (mtime and size equal before and after); sidecar alone in an empty directory: FAIL naming the missing `muyad` path, exit 1 (`phase3-rc-missing.log`).
+- AC-42: PASS — workspace run (AC-52), `bash app/build.sh test` (469 tests), home-path grep 0, no tracked `native/target` file, progress file holds no whole record.
+- AC-43: PASS — three version files 5.0.15, `check-version.sh` exit 0, Cargo.lock muya 5.0.15, CHANGELOG `## [5.0.15]` above 5.0.14 with `mcp__muya-mcp__run_tool` and "permission", `--version` `muya-mcp 5.0.15+tools-9b1dc852`, no `v5.0.15` tag, SYSTEM.md 15.8 greps all >= 1.
+- AC-44: PASS — `direct_parity_45` prints `45 compared, 44 reached the broker` (default and both bundle sidecars).
+- AC-45: PASS — both bundles exit 0 unsigned, sidecar sha256 `b22e9a40...eb605` (same bytes), version, tools/list vs snapshot, verify ALL PASS, parity.
+- AC-46: PASS — `muyad/tests/stable_copy.rs` `stable_copy_receives_the_native_sidecar`.
+- AC-48: PASS (ruling 2) — see Concrete Check Results; the clippy multiset (level, message, file, no line/column) is equal.
+- AC-49: PASS — CLAUDE.md / README.md / release.md greps, `Agent client connect check` section pipelines, SKILL.md terms, plugin 1.0.13 to 1.0.14, CHANGELOG pipelines; `git diff BASE --stat -- native/scripts/publish-v5.sh native/scripts/release-v5.sh` empty.
+- AC-51: PASS — `audit_record_by_case` (13 rows + extras) and the real-broker tail in `sidecar_audit_holds_no_value_and_direct_calls_write_nothing`.
+- AC-52: PASS — see Concrete Check Results (a)-(g).
+- AC-47: CONDITIONAL — durable-restore agrees; update-keeps-sessions agrees only on the second run, so it holds only with the architect's sign-off of the label.
 - Not run by design: signed-bundle evidence step (the operator's step, `docs/native/release.md`); client connect check with the current Claude Code and Codex (publishing machine).
 
 ### Deviations from PRD
@@ -59,4 +83,5 @@ NONE. Notes: the Phase 2 test `connect_and_discovery_never_wait_on_a_silent_brok
 
 ### Open items
 - `software-architect`: sign off the label `oversized input refused, not cut` (AC-47, update-keeps-sessions). Run 1 FAIL line `FAIL oversized input refused, not cut: got [1572864:] want [0:reported]`, run 2 line `PASS oversized input refused, not cut` (both quoted in the progress file).
+- Known, not changed (no code change after the gates): the failure latch in `muya-core/src/gateway/audit.rs` is spent even when the debug log is off, so enabling the log in the middle of an outage shows no `[gateway]` line until a write has succeeded and failed again. Cosmetic; the call is never affected.
 - Operator on the publishing machine: client connect check, signed-bundle evidence step, publish. Not tagged, not pushed.

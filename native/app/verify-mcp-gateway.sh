@@ -47,7 +47,6 @@ cleanup() {
   for p in ${PIDS[@]+"${PIDS[@]}"}; do kill "$p" 2>/dev/null; done
   for p in ${PIDS[@]+"${PIDS[@]}"}; do wait "$p" 2>/dev/null; done
   chmod -R u+rwx "$WORK" 2>/dev/null; rm -rf "$WORK"
-  [ -n "${BASE_HIDDEN:-}" ] && [ -d "$BASE_HIDDEN" ] && mv "$BASE_HIDDEN" "$NATIVE/target/base-bin" 2>/dev/null
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
