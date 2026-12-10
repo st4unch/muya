@@ -38,3 +38,101 @@ To record before Phase 1 changes anything (PRD §10): the base commit id, the `c
 - A second marker `docs/prd-mcp-gateway-p0-p1-5-0-15.progress.md` (`status: active`, three-line stub PRD) exists
   untracked; left untouched (PRD AS13).
 - PRD §17 open questions 1 to 4, each owned by an agent with a default already in an AC.
+
+## Baseline (BASE ce8c3b9)
+
+Owner: qa-eval-developer. Raw records are untracked under `native/target/gateway-records/` (file names and sha256 below). Taken in a throwaway `git worktree` of `ce8c3b9` (HEAD `b5a75f1` adds docs only), removed afterwards; copied binaries kept.
+
+- **BASE commit:** `ce8c3b93d7e39e5e1e5faa0f46e2586feb8c8217` (`ce8c3b9`, Release Muya 5.0.14).
+- **Environment of every run below:** `CLAUDE_CODE_SESSION_ID` unset. `HOME`: a throwaway directory for all cargo runs (test, clippy); `CARGO_HOME`/`RUSTUP_HOME` exported to the account's own. The verify/e2e scripts create their own throwaway HOMEs and sockets; the shell `HOME` for them was the account's own. Toolchain `1.93.0-aarch64-apple-darwin` (no `clippy` component in it), zig 0.15. Later AC-52 and AC-48 runs use this same environment.
+
+### Classic oracle — ACCEPTED
+- Build: `cd src-tauri && cargo build --bin muya-ssh-mcp --target-dir <fresh dir>` exit 0 (`oracle-build.log` sha256 `923c6545c71a80bb23ed32919cc0e567b8f6f304f2e07853548e1ee89af103b4`), copied to `native/target/oracle/muya-ssh-mcp-base`.
+- sha256 `e263b8ce963933cd47edf101accd1b885f4df9ef491adff5c00eb3527821a324`
+- `--version`: `muya-mcp 5.0.14+tools-865da32e` (`V` = `version` of `git show ce8c3b9:package.json` = `5.0.14`; `H` = `865da32e`, the AC-4 expected literal).
+- `tools/list` line (stub socket path that does not exist; `oracle-toolslist.line` sha256 `7e913947d6c748e1b9ba57b49d258acdf1350ecde163f2bb7d2ebf9b7b57c1f5`) is byte-equal (`cmp` exit 0) to `native/crates/muya-core/tests/snapshots/tools-list.json` (48231 bytes incl. trailing newline).
+
+### BASE test record — native (`cargo test --workspace`, run in `native/`)
+- `--no-run`: exit 0 (`base-native-norun.log` `1b81d446a783803de50bbd23feaf4066bba346771a7458019265518c988956f9`).
+- Run 1 `base-native-run1.log` `7b67cc937c9568d03888a813b096d3543f4048a772b347c1f13d119ae5b839c3` (exit 101); run 2 `base-native-run2.log` `0e7f85a776e1a7b93a0f149803bfd67e4d472b528e2068676a430d12cb0400b1` (exit 101).
+- Key rule applied (Running line minus `-<16 hex>` hash + test name): no two `Running` lines equal after hash removal (no longer-key ruling needed); no `could not compile`; no abort line (`process didn't exit successfully` + `(signal:`) in either run.
+- **ok set: 986 keys** (`base-native-ok-set.txt` sha256 `dd466187285f5a6d458ff06f387f0797ad8a7e163495c0c7ce9a23d90af24d50`); **failure list: 1 key** (`base-native-failure-list.txt` `e3e93c51758514268fce935908c8806df96cb7cad63b6e7018e82e7503994fff`); **unstable keys: 0** (both runs give the identical key/status set, 1010 keys incl. 23 `ignored`).
+- Failure-list key (FAILED in both runs): `tests/handoff_link.rs (target/debug/deps/handoff_link) :: handoff_link_verifies_ptyd_peer_g_ledger` (crate `muyad`).
+
+### BASE test record — src-tauri (`cargo test`, run in `src-tauri/`) — NOT ACCEPTABLE AS TAKEN
+- `cargo test --no-run`: **exit 101** (`base-tauri-norun.log` `b5ac89d2ef9799040b50673eeb854bbba56b4b2bb46271839c8931cd0cf595fc`) — the `muya` lib test target does not compile at BASE:
+  - `error[E0061]: this function takes 5 arguments but 3 arguments were supplied` (5 times, `src/schedules.rs:323, 327, 333, 617, 682`, calls of `claude_args(...)`)
+  - `error: could not compile `muya` (lib test) due to 5 previous errors; 9 warnings emitted`
+- `cargo test --no-fail-fast` run 1 `base-tauri-run1.log` `29d3b314463fead8a0ade19a348484bf347946779dfa0c9661484fbb3c40210f`, run 2 `base-tauri-run2.log` `dbe2051b0cba44f0cc982d21f159a30823c723b3a4b2415fe60442acbaae8d29`: both exit 101, same compile error, **no test ran** (ok set 0, failure list 0, unstable 0; the record is "nothing ran").
+- `cargo clippy --all-targets -- -D warnings`: **exit 101**, `error: no such command: `clippy`` with toolchain 1.93.0 (`base-tauri-clippy.log` `98ddfbfc7bbee67771bf15e89414a6db0810dd9fd1d2c204b62983f4d4550274`). Informational re-run with the `stable` toolchain (rustc 1.97.1, has clippy): exit 101, the same 5 `E0061` errors plus unused-import errors (`base-tauri-clippy-stable.log` `db1268ed80a3575fb6161b6844b6c080e968f12c90a90cbf9dd6f7273296434d`). The src-tauri clauses of AC-52/AC-48 cannot hold as written (`--no-run` exit 0, clippy exit 0) at BASE.
+
+### Prerequisites
+| Prerequisite | Status |
+|---|---|
+| Docker daemon | present, `docker version --format '{{.Server.Version}}'` = 29.10.1 (exit 0) |
+| Image + apt packages | the e2e run stopped before `docker compose` result mattered; no `docker compose failed` line in the records |
+| GUI session | present (verify scripts drove the app, PASS lines produced) |
+| `classic-vault` helper | **MISSING — cannot be provided.** `bash native/scripts/test-classic-vault.sh` fails: `fatal: invalid object name 'b703a25^'.` (the script's `PRE_MOVE=b703a25` commit is not in this repository: `git cat-file -t b703a25` -> `fatal: Not a valid object name b703a25`; repo is not shallow; also absent from the main checkout; `native/tools/classic-vault/src/old_credstore.rs` stays empty). Log `classic-vault-build.log`. Consequence: the e2e record holds `classic-vault helper missing` |
+| Hooks app | present, `bash native/app/build.sh` exit 0; neither verify script printed `build first` |
+| Test-hooks daemons | present, `cargo build -p muyad -p muya-ptyd --features test-hooks` exit 0; no `built without test-hooks` line |
+| `MUYA_OLD_BIN_DIR` | present: `muyad` + `muya-ptyd` built `--release` from tag `v5.0.12` in a separate worktree, copied to `native/target/old-bin-5.0.12/` (muyad `5bb90179ec02c8961cf575df667ffd8393b7c1df2d803faaa5a348f69298178e`, muya-ptyd `3ca11f5c9613c33ce685c2de319b68dd9d0f0ab7598932a33413c0ece1e6962c`); no `MUYA_OLD_BIN_DIR is not set` line |
+| Classic oracle | present, accepted (above) |
+
+### Base release daemons (AC-39)
+`cargo build --release -p muyad -p muya-ptyd` in a worktree of `ce8c3b9` exit 0, copied to `native/target/base-bin/`: `muyad` sha256 `0108a29d64e3458761f0859b309f9d510742564750a9e6c94ccb332a1789820f`, `muya-ptyd` sha256 `42d01dbc069c38e568f2d7fc197dda2ba6a77277e0b75c0bb8831c6ba9856c8b`.
+
+### Base e2e / verify records (each twice; label rule applied via script)
+| Script | Run files (sha256) | Result | Labels |
+|---|---|---|---|
+| `SIDECAR="$MUYA_CLASSIC_ORACLE" bash native/scripts/e2e-ssh/run.sh agent` | `base-e2e-agent-run1.log`, `base-e2e-agent-run2.log` (both `7a102c249331e3599b64ee9ca0cd1f2b8915b20fbbdb900376194100467bc69a`) | **NOTHING RAN**, exit 1, whole output: `classic-vault helper missing` (both runs). No `--- Agent path` line, 0 `PASS` | none; runs 3 and 4 not taken (no label can be unstable; the cause is the missing prerequisite, not a flake). Not an accepted record |
+| `bash native/app/verify-durable-restore.sh` | run1 `e26b5db98f19a946eb8ebae1db70bc779423d51326b1e203c06a6a9101fdd804`, run2 `0be948e2be7493e284109de36cdc1f8276ecbb1c925a0554f803006d4f469a5c` | both `SUMMARY: 74 PASS, 0 FAIL, 1 SKIP`, `RESULT: PASS` | 73 distinct stable PASS labels, 0 FAIL, 0 unstable. The SKIP: `SKIP AC43 keychain half (read-only security find-generic-password against the real login Keychain ...): not run, the Keychain is off limits here` |
+| `bash native/app/verify-update-keeps-sessions.sh` (with `MUYA_OLD_BIN_DIR`) | run1 `60fd04d55aaa70a2c11ec6b6f24905acfb02fbd1231ad62f3d4637a3e5e5c5be`, run2 `28fbf81195e7d301594fb68bdc232bba629cfda9dfd5771662e2db1fbdf0089c` | both `RESULT: PASS` | 82 distinct stable PASS labels, 0 FAIL, 0 SKIP, 0 unstable |
+
+### Needs architect sign-off
+1. **Failure-list entry in a crate this work edits (`muyad`)** — required before Phase 1. Key `tests/handoff_link.rs (target/debug/deps/handoff_link) :: handoff_link_verifies_ptyd_peer_g_ledger`, `FAILED` in both runs. Quoted lines:
+   - `test handoff_link_verifies_ptyd_peer_g_ledger ... FAILED`
+   - `assertion `left == right` failed: the ledger must have exactly one entry per published release`
+   - `left: ["5.0.0", ... "5.0.13", "5.0.2", ... "5.0.9"]` (14 entries) / `right: ["5.0.0", ... "5.0.13", "5.0.14", "5.0.2", ... "5.0.9"]` (15 entries) — the ledger lacks 5.0.14 at BASE (`crates/muyad/tests/handoff_link.rs:191`).
+2. **src-tauri BASE record cannot be taken as AC-52/AC-48 words it**: `cargo test --no-run` exit 101 (lib test does not compile: 5x `E0061` in `src/schedules.rs`), clippy exit 101 (not installed in toolchain 1.93.0; fails on stable too). Needs a ruling on what the src-tauri clauses compare against (e.g. "same compile errors, nothing ran" as BASE).
+3. **`classic-vault` prerequisite not providable** (commit `b703a25` absent from the repository): escape route (D37) applies to AC-10 and its base record; the e2e agent-path base record has not been taken (see table). Architect ruling needed: carry AC-10 to Phase 3, with the base record taken once a classic-vault source exists.
+4. Unstable labels: none (durable-restore, update-keeps-sessions). No abort lines. No unstable native keys.
+
+### Architect rulings (baseline)
+
+Binding (software-architect, 2026-12-10). The PRD text is unchanged; where a ruling narrows or replaces the wording of a criterion, the ruling is what implementer and verifier apply. Evidence was read at `BASE` and in the records above.
+
+1. **`handoff_link_verifies_ptyd_peer_g_ledger` — signed off as a `BASE` failure.**
+   - Cause (verified): `native/crates/muyad/handoff-ledger.txt` holds one line per published release, taken from the *signed release artifact* (`codesign -dvvv <app>/Contents/MacOS/muya-ptyd`, line `CDHash=`), so a release cannot list itself. Every release commit adds the line of the release before it (`ce8c3b9` = 5.0.14 added `5.0.13`). The test compares the ledger with `git tag -l 'v5.*'`, so it fails on every commit between "tag vN exists" and "the next release commit adds N". Not a defect, and unrelated to the gateway.
+   - AC-52(b): the key stays on the `BASE` failure list in all three phases and may be `FAILED` or `ok`. **Masking guard:** while it is `FAILED`, its panic must be the assertion `the ledger must have exactly one entry per published release` with `left` a subset of `right` and `right` minus `left` exactly `{5.0.14}` (after the tag `v5.0.15` exists: `{5.0.14, 5.0.15}` or `{5.0.15}`). Any other panic in that test (fixture mismatch, `a version listed twice`, `two releases with one cdhash`, `git tag -l failed`, `no v5.* tags`) is a regression and fails the clause. No other test of `muyad` is signed off.
+   - Phase 3 (release preparation, `devops-engineer`): add exactly one line `5.0.14 <cdhash>`, the hash read from the **published, signed 5.0.14 artifact** — never from `native/target/base-bin/` or any local build (different cdhash; a wrong line would admit an unknown ptyd). Do **not** add a `5.0.15` line: it belongs to the 5.0.16 release commit. No line is removed or reordered. After that edit the test is `ok` until the tag `v5.0.15` exists.
+   - If the published artifact cannot be obtained, the line is not invented: the key stays `FAILED` under the guard above, the release document names the missing line as a follow-up, and this alone does not block the release.
+
+2. **`src-tauri` — what AC-48 compares against (AC-52 is `native/` only and has no `src-tauri` clause; AC-48 belongs to Phases 2 and 3, so this does not gate Phase 1).**
+   - The `BASE` record of `src-tauri` is accepted as: **"lib test does not compile, nothing ran"** — error set E = exactly 5 × `error[E0061]` at `src/schedules.rs:323, 327, 333, 617, 682`, plus the one line `could not compile \`muya\` (lib test)`; ok set empty, failure list empty.
+   - AC-48 is applied in this form, in the recorded environment:
+     - (a) `cargo test --no-run` in `src-tauri`: the lines matching `^error` (with or without a code — syntax and macro errors carry none), each with its `-->` file:line, equal `BASE`'s six: the 5 of E and `could not compile \`muya\` (lib test) due to 5 previous errors` (the `; N warnings emitted` suffix is ignored). No added error in any file. Replaces "exits 0".
+     - (b) `git diff --name-only BASE -- src-tauri/src/schedules.rs` prints nothing (keeps E's line numbers comparable and the breakage untouched).
+     - (c) Classic still builds against the modified `muya-core`: `cargo build --bin muya-ssh-mcp --target-dir <fresh dir>` exits 0 (as at `BASE`, `oracle-build.log`). If this work has removed that bin target from `src-tauri`, `cargo build --lib --target-dir <fresh dir>` exits 0 instead.
+     - (d) The three clauses of AC-52(b) are vacuous against an empty record and are not evaluated; (a) stands in for the `could not compile` clause.
+     - (e) Clippy: run `cargo clippy --all-targets -- -D warnings` with the toolchain of `base-tauri-clippy-stable.log`, rustc 1.97.1 / clippy 0.1.97 — on the build machine the installed `stable` toolchain; put its `bin` directory (`dirname "$(rustup which --toolchain stable cargo)"`) first on `PATH`, since no cargo proxy is on `PATH` there. Record `rustc --version` with the log: anything but 1.97.1 is not a record (install `1.97.1` by number if `stable` has moved; 1.93.0 has no clippy and would pass vacuously). Non-vacuity guard: the branch log must still contain the 5 `E0061` diagnostics at `src/schedules.rs`; a log without them did not lint the lib test target and is not a record. `BASE` exit is 101, so the fallback of AC-48 applies, read as a multiset comparison: reduce every diagnostic of both logs to (level, first message line, file path made repo-relative, **without** line and column); the branch log must hold no tuple more often than `base-tauri-clippy-stable.log` does. `BASE` already has diagnostics in files this work edits (for example the `log_preview` dead-code warning in `native/crates/muya-core/src/broker.rs`); those are not findings.
+   - **Scope:** this PRD does **not** fix the `claude_args` call sites in `src-tauri/src/schedules.rs`, nor the classic clippy findings. They predate `BASE`, are outside the gateway's files, and a fix here would change the record the comparison rests on. Open item for a separate fix on `main` (classic CI, `.github/workflows/ci.yml`, is red at `BASE`). If (a) ever shows E changed without a new error (for example the arity message differs because `claude_args` moved), stop and return to `software-architect`; do not patch `schedules.rs`.
+
+3. **`classic-vault` — ruled PROVIDABLE; the escape route (D37) is not taken now. AC-10 stays in Phase 1.**
+   - The helper is needed by every path of `run.sh` (`run.sh:49-51` seed the fake HOME's vault and read the credential ids the server config names); there is no vault-only sub-test to skip, and no env switch is allowed.
+   - Only the script's pin is stale: history was squashed at `89b1058` (5.0.0), so `b703a25` no longer exists. The last self-contained classic `src-tauri/src/credstore.rs` is still in the repository: blob `36e32fde280e082f91554cff8dbe3abefeb09d48`, identical at `1108e21629a7509b0620af6adea7f68bc33b9ce4` and at `89b1058^`, both ancestors of `BASE`.
+   - Recipe (`qa-eval-developer`; proven by the architect in a scratch copy: builds with 1.93.0, `init` / `add` / `ids` / `list` work in a throwaway HOME). In `native/tools/classic-vault`:
+     `git show 1108e21:src-tauri/src/credstore.rs | grep -v '^#\[tauri::command\]' | sed -e 's/use tauri::/use crate::tauri::/' -e 's/app: tauri::AppHandle/app: crate::tauri::AppHandle/' > src/old_credstore.rs && cargo build`
+     (the script's own filter, only the commit differs; generated source sha256 `f72600c5fcb3b05ad2ad8cdf9f4e66b660c409b26ebdf2b6404af323bc36c6b7`). Both outputs are gitignored: no tracked file changes, `run.sh` and `test-classic-vault.sh` are not edited for this.
+   - Why it survives `run.sh:39`: that line re-runs the stale script, which empties `src/old_credstore.rs` and exits before `cargo build`; `target/debug/classic-vault` is left in place and `run.sh:41` passes. An empty `old_credstore.rs` after a run is expected, not a broken helper.
+   - Same helper on both sides: build once, record the binary's sha256 here, and copy that same file to `native/tools/classic-vault/target/debug/classic-vault` in the `BASE` worktree and in the branch worktree before each run.
+   - Then take the e2e base record at `BASE` twice (third and fourth run as §10 says) with `SIDECAR="$MUYA_CLASSIC_ORACLE"`, apply the label rule, and write it into the table above. AC-10 is judged as written.
+   - Assumption: this blob is what `b703a25^` held (not verifiable; the hash is gone). It does not weaken the comparison — the helper only seeds credentials, identically for both runs. Falsifier: the password and PSMP cases fail to authenticate in the base run.
+   - Fallback, already ruled: only if the retaken base record still has no stable `PASS` after `--- Agent path` for a reason that is a missing prerequisite, AC-10 is carried under its ID to Phase 3 (D37) and Phase 1 is judged on its other criteria. A sidecar or product failure is not a prerequisite failure and is not carried.
+
+4. **Unstable labels and keys.** Confirmed: none needs a ruling — native keys 0 unstable, no abort line; `verify-durable-restore` 73 and `verify-update-keeps-sessions` 82 stable `PASS` labels, 0 unstable. The e2e agent-path labels do not exist yet; any unstable label in the retake of ruling 3 is listed here and comes back for sign-off by name.
+
+```
+GO/NO-GO: CONDITIONAL-GO (Phase 1: AC-1..AC-12, AC-44, AC-47, AC-52)
+Rationale: the native BASE record, both verify records and the oracle are accepted; the one failure-list key is signed off (1); src-tauri does not gate Phase 1 (2).
+Condition: the e2e base record of ruling 3 is taken and recorded (two agreeing runs, at least one stable PASS after `--- Agent path`). Phase 1 implementation may start now, in parallel; AC-10 cannot be judged before the record exists.
+```
