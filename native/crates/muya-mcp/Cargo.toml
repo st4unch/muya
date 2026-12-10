@@ -19,3 +19,4 @@ e2e-sidecar = []
 # preserve_order fixes the key order of the tools/list literal (and so the version hash).
 serde_json = { workspace = true, features = ["preserve_order"] }
 libc = { workspace = true }
+muya-tool-catalog = { path = "../muya-tool-catalog" }
