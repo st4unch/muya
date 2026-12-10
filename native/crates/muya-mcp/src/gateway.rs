@@ -69,8 +69,12 @@ pub fn full_tools_list() -> Value {
 }
 
 /// `mcpToolMode` of `~/.claude/muya-app.json`, read leniently: anything unreadable, unknown or not a string
-/// means `full` (D8, D38).
+/// means `full` (D8, D38). A run the scheduler started has `MUYA_SCHEDULE=1` in its environment (both spawn paths
+/// of `muya-core::schedules` set it) and keeps the Full list whatever the file says (docs/prd-mcp-gateway-card.md D16).
 fn compact_mode() -> bool {
+    if std::env::var("MUYA_SCHEDULE").is_ok_and(|v| v == "1") {
+        return false;
+    }
     let Ok(home) = std::env::var("HOME") else { return false };
     let path = std::path::Path::new(&home).join(".claude/muya-app.json");
     std::fs::read_to_string(path)

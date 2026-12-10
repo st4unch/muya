@@ -530,6 +530,40 @@ fn compact_mode_lists_seven_and_dispatches_everything() {
     assert!(c.contains("has no argument 'zz'"));
 }
 
+/// `tools/list` against a sidecar whose environment also carries `extra` (the shared `session()` sets none).
+fn tools_list_with_env(dir: &Path, extra: &[(&str, &str)]) -> String {
+    let b = Broker::start(dir, Stub::Silent);
+    let mut child = Command::new(SIDECAR)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir.join("home"))
+        .env("MUYA_SSH_BROKER_SOCK", &b.sock)
+        .envs(extra.iter().copied())
+        .current_dir(dir.join("cwd"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{}", rpc(2, "tools/list", json!({}))).unwrap();
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().next().unwrap().to_string()
+}
+
+#[test]
+fn a_scheduled_run_keeps_the_full_list_in_compact() {
+    let full = tool_names(&tools_list_line(&work("schedfull")));
+    assert_eq!(full.len(), 48);
+    let compact = work("schedc");
+    write_mode(&compact, r#"{"mcpToolMode":"compact"}"#);
+    assert_eq!(tool_names(&tools_list_with_env(&compact, &[("MUYA_SCHEDULE", "1")])), full);
+    assert_eq!(tool_names(&tools_list_with_env(&compact, &[])).len(), 7);
+    assert_eq!(tool_names(&tools_list_with_env(&compact, &[("MUYA_SCHEDULE", "0")])).len(), 7);
+    let fulld = work("schedf");
+    write_mode(&fulld, r#"{"mcpToolMode":"full"}"#);
+    assert_eq!(tool_names(&tools_list_with_env(&fulld, &[("MUYA_SCHEDULE", "1")])).len(), 48);
+}
+
 #[test]
 fn connect_and_discovery_never_wait_on_a_silent_broker() {
     for mode in [None, Some(r#"{"mcpToolMode":"compact"}"#)] {
