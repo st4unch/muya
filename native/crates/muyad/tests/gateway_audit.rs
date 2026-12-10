@@ -250,3 +250,90 @@ fn an_unwritable_audit_directory_is_recorded_false_and_logged_once() {
     let text = std::fs::read_to_string(&log).unwrap_or_default();
     assert_eq!(text.lines().filter(|l| l.contains("] [gateway]")).count(), 1, "{text}");
 }
+
+// ---- the native sidecar against this real broker (AC-33, AC-35, AC-51 tail) ----------------------------------
+
+/// The sidecar of THIS checkout, built once into a target directory of its own (the recipe of broker.rs).
+fn sidecar() -> PathBuf {
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let native = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let target = native.join("target/sidecar-test");
+            let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+                .args(["build", "--locked", "-p", "muya-mcp", "--bin", "muya-ssh-mcp", "--target-dir"])
+                .arg(&target)
+                .env("CARGO_INCREMENTAL", "0")
+                .current_dir(&native)
+                .output()
+                .expect("could not run cargo to build the sidecar");
+            assert!(out.status.success(), "building the sidecar failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            target.join("debug/muya-ssh-mcp")
+        })
+        .clone()
+}
+
+/// Run the sidecar against `env`'s broker with stdin held open; `calls` are (tool, arguments); returns once
+/// `want` audit lines exist (bounded), with the lines.
+fn drive(env: &Env, calls: &[(&str, Value)], want: usize) -> Vec<Value> {
+    let mut child = Command::new(sidecar())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &env.home)
+        .env("MUYA_SSH_BROKER_SOCK", env.dir.join("b.sock"))
+        .current_dir(&env.dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |id: u64, method: &str, params: Value| {
+        writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).unwrap();
+        let mut l = String::new();
+        out.read_line(&mut l).unwrap();
+    };
+    send(1, "initialize", json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"codex-cli","version":"1"}}));
+    for (i, (name, args)) in calls.iter().enumerate() {
+        send(2 + i as u64, "tools/call", json!({"name": name, "arguments": args}));
+    }
+    wait_for("audit lines", || audit_lines(env).len() >= want);
+    std::thread::sleep(Duration::from_millis(300));
+    drop(stdin);
+    let _ = child.wait();
+    audit_lines(env)
+}
+
+#[test]
+fn sidecar_audit_holds_no_value_and_direct_calls_write_nothing() {
+    let env = start("sc", "[]");
+    let s = "SENTINEL-7f3a9c";
+    let calls = [
+        ("run_tool", json!({"id":"muya.ssh_run","arguments":{"alias":s,"command":format!("echo {s}")}})),
+        ("search_tools", json!({"query": s})),
+        ("describe_tool", json!({"id": format!("muya.{s}")})),
+        ("run_tool", json!({"id": format!("muya.{s}")})),
+        ("run_tool", json!({"id":"muya.ssh_list_servers"})),
+        ("run_tool", json!({"id":"muya.get_secret","arguments":{"name":"absent"}})),
+    ];
+    let lines = drive(&env, &calls, 6);
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    let raw_files: String = std::fs::read_dir(env.home.join(".claude/muya-audit")).unwrap().flatten().map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
+    assert!(!raw_files.contains(s), "the sentinel reached the audit directory");
+    let keys = |l: &Value| l["argsSummary"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&lines[0]), ["alias", "command"]);
+    assert_eq!(lines[0]["tool"], "ssh_run");
+    assert_eq!(keys(&lines[1]), ["query"]);
+    assert_eq!((lines[2]["tool"].clone(), lines[3]["tool"].clone()), (json!(""), json!("")));
+    assert_eq!(lines[4]["tool"], "ssh_list_servers");
+    assert_eq!((lines[4]["outcome"].clone(), lines[5]["tool"].clone(), lines[5]["outcome"].clone()), (json!("ok"), json!("get_secret"), json!("tool_error")));
+    assert!(lines.iter().all(|l| l["client"] == "codex" && l["sessionVerified"].is_boolean()));
+
+    // Ten direct calls produce no line at all.
+    let env = start("sc2", "[]");
+    let direct: Vec<(&str, Value)> = (0..10).map(|_| ("ssh_list_servers", json!({}))).collect();
+    let none = drive(&env, &[direct, vec![("search_tools", json!({"query":"ssh"}))]].concat(), 1);
+    assert_eq!(none.len(), 1, "ten direct calls and one meta-tool call: {none:?}");
+    assert_eq!(none[0]["via"], "search_tools");
+}

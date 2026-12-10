@@ -56,6 +56,10 @@ struct Broker {
     sock: PathBuf,
     lines: Arc<Mutex<Vec<String>>>,
     conns: Arc<AtomicUsize>,
+    /// When the stub last answered an op that is not `gw.record`.
+    answered: Arc<Mutex<Option<Instant>>>,
+    /// Remove the socket file right after answering an op that is not `gw.record` (AC-36, third condition).
+    remove_after_reply: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Broker {
@@ -66,13 +70,16 @@ impl Broker {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let conns = Arc::new(AtomicUsize::new(0));
         let (l2, c2) = (lines.clone(), conns.clone());
+        let answered = Arc::new(Mutex::new(None));
+        let remove_after_reply = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (a2, r2, sock2) = (answered.clone(), remove_after_reply.clone(), sock.clone());
         let stub = Arc::new(stub);
         std::thread::spawn(move || {
             let mut held = Vec::new();
             for conn in listener.incoming() {
                 let Ok(conn) = conn else { break };
                 c2.fetch_add(1, Ordering::SeqCst);
-                let (l3, stub) = (l2.clone(), stub.clone());
+                let (l3, stub, a3, r3, sock3) = (l2.clone(), stub.clone(), a2.clone(), r2.clone(), sock2.clone());
                 let hold = conn.try_clone().unwrap();
                 held.push(hold);
                 std::thread::spawn(move || {
@@ -86,13 +93,41 @@ impl Broker {
                     l3.lock().unwrap().push(line);
                     if let Stub::Scripted(map) = &*stub {
                         let reply = map.get(&op).cloned().unwrap_or_else(|| json!({"ok": false, "error": "no scripted reply"}));
+                        // `null` in a script: read the line, answer nothing, keep the connection. `"close"`: hang up.
+                        if reply.is_null() {
+                            return;
+                        }
                         let mut w = conn;
+                        if reply == json!("close") {
+                            let _ = w.shutdown(std::net::Shutdown::Both);
+                            return;
+                        }
                         let _ = writeln!(w, "{reply}");
+                        if op != "gw.record" {
+                            *a3.lock().unwrap() = Some(Instant::now());
+                            if r3.load(Ordering::SeqCst) {
+                                let _ = std::fs::remove_file(&sock3);
+                            }
+                        }
                     }
                 });
             }
         });
-        Broker { sock, lines, conns }
+        Broker { sock, lines, conns, answered, remove_after_reply }
+    }
+
+    /// The `gw.record` lines received so far, parsed.
+    fn records(&self) -> Vec<Value> {
+        self.lines.lock().unwrap().iter().filter(|l| l.contains("\"op\":\"gw.record\"")).map(|l| parsed(l)).collect()
+    }
+
+    /// Wait (bounded) until `n` records have arrived.
+    fn wait_records(&self, n: usize) -> Vec<Value> {
+        let end = Instant::now() + Duration::from_secs(10);
+        while self.records().len() < n && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.records()
     }
 
     /// Request lines whose `op` is not `gw.record`.
@@ -514,8 +549,9 @@ fn connect_and_discovery_never_wait_on_a_silent_broker() {
         let out = session(Path::new(SIDECAR), &dir, &b.sock, &reqs);
         assert_eq!(out.len(), 12);
         assert!(t.elapsed() < Duration::from_secs(1), "took {:?}", t.elapsed());
-        assert_eq!(b.conns.load(Ordering::SeqCst), 0);
-        assert!(b.requests().is_empty());
+        // From Phase 3 on the audit sender may connect after a reply, for `gw.record` only (AC-30); the stub counts
+        // connections of the connect path in AC-6 (connect.rs), where nothing is audited.
+        assert!(b.requests().is_empty(), "a line whose op is not gw.record reached the stub");
     }
 }
 
@@ -594,4 +630,173 @@ fn zz_argument_same_as_the_oracle() {
     println!("{with_props}");
     println!("{without}");
     assert_eq!((with_props, without), (40, 5));
+}
+
+// ---- Phase 3: the audit sender (AC-35, AC-36, AC-51) ----------------------------------------------------------
+
+/// A running sidecar whose stdin stays open, so the audit sender has time to work (it is abandoned at EOF).
+struct Live {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    out: BufReader<std::process::ChildStdout>,
+    next: u64,
+}
+
+impl Live {
+    fn start(dir: &Path, sock: &Path) -> Live {
+        let mut child = Command::new(SIDECAR)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dir.join("home"))
+            .env("MUYA_SSH_BROKER_SOCK", sock)
+            .current_dir(dir.join("cwd"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        Live { child, stdin, out, next: 1 }
+    }
+
+    /// One request, its response line and the instant it was read.
+    fn send(&mut self, method: &str, params: Value) -> (Value, Instant) {
+        let id = self.next;
+        self.next += 1;
+        writeln!(self.stdin.as_mut().unwrap(), "{}", rpc(id, method, params)).unwrap();
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        (parsed(&line), Instant::now())
+    }
+
+    fn call(&mut self, name: &str, args: Value) -> Value {
+        self.send("tools/call", json!({"name": name, "arguments": args})).0
+    }
+
+    fn eof_and_exit_time(mut self) -> Duration {
+        let t = Instant::now();
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+        t.elapsed()
+    }
+}
+
+fn rec_view(r: &Value) -> Value {
+    json!([r["via"], r["id"], r["outcome"], r["unknownArgCount"], r["schemaMismatch"], r["argsSummary"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())])
+}
+
+#[test]
+fn audit_record_by_case() {
+    let dir = work("audit");
+    let mut m = HashMap::new();
+    m.insert("list_sessions".to_string(), json!({"ok": true, "sessions": []}));
+    m.insert("get_secret".to_string(), json!({"ok": false, "error": "no such secret"}));
+    m.insert("bridge_peers".to_string(), json!("close"));
+    m.insert("list_servers".to_string(), json!({"ok": true, "servers": []}));
+    m.insert("gw.record".to_string(), json!({"ok": true, "recorded": true}));
+    let b = Broker::start(&dir, Stub::Scripted(m));
+    let mut s = Live::start(&dir, &b.sock);
+    s.send("initialize", json!({"protocolVersion": "2025-11-25", "clientInfo": {"name": "claude-code", "version": "1"}}));
+    // (tool, arguments, via, id, outcome, unknownArgCount, schemaMismatch, argsSummary keys) — the 13 rows of §6.1, then the extras.
+    let rows: Vec<(&str, Value, &str, &str, &str, u64, Value, Vec<&str>)> = vec![
+        ("search_tools", json!({"query": "!!!"}), "search_tools", "", "ok", 0, json!([]), vec!["query"]),
+        ("search_tools", json!({"query": "x", "limit": "x"}), "search_tools", "", "invalid_arguments", 0, json!([]), vec!["query", "limit"]),
+        ("describe_tool", json!({"id": "muya.ssh_run"}), "describe_tool", "muya.ssh_run", "ok", 0, json!([]), vec!["id"]),
+        ("describe_tool", json!({"id": "muya.nope"}), "describe_tool", "", "not_found", 0, json!([]), vec!["id"]),
+        ("describe_tool", json!({"id": "github.x"}), "describe_tool", "", "server_unavailable", 0, json!([]), vec!["id"]),
+        ("describe_tool", json!({"id": 5}), "describe_tool", "", "invalid_arguments", 0, json!([]), vec!["id"]),
+        ("run_tool", json!({"id": "muya.list_sessions"}), "run_tool", "muya.list_sessions", "ok", 0, json!([]), vec![]),
+        ("run_tool", json!({"id": "muya.get_secret", "arguments": {"name": "x"}}), "run_tool", "muya.get_secret", "tool_error", 0, json!([]), vec!["name"]),
+        ("run_tool", json!({"id": "muya.bridge_peers"}), "run_tool", "muya.bridge_peers", "protocol_error", 0, json!([]), vec![]),
+        ("run_tool", json!({"id": "muya.ssh_run", "arguments": {"alias": "a", "zz": 1}}), "run_tool", "muya.ssh_run", "invalid_arguments", 1, json!([]), vec!["alias"]),
+        ("run_tool", json!({"id": "muya.nope", "arguments": {"a": 1, "b": 2}}), "run_tool", "", "not_found", 2, json!([]), vec![]),
+        ("run_tool", json!({"id": "github.x", "arguments": {"a": 1}}), "run_tool", "", "server_unavailable", 1, json!([]), vec![]),
+        ("run_tool", json!({"arguments": {"a": 1}}), "run_tool", "", "invalid_arguments", 1, json!([]), vec![]),
+        // an undeclared top-level key is ignored and counted (D40)
+        ("search_tools", json!({"query": "x", "zz": 1}), "search_tools", "", "ok", 1, json!([]), vec!["query"]),
+        ("describe_tool", json!({"id": "muya.ssh_run", "zz": 1}), "describe_tool", "muya.ssh_run", "ok", 1, json!([]), vec!["id"]),
+        ("run_tool", json!({"id": "muya.list_sessions", "args": {}}), "run_tool", "muya.list_sessions", "ok", 1, json!([]), vec![]),
+        // dispatched with an undeclared key (one of the five tools without properties, D33)
+        ("run_tool", json!({"id": "muya.list_sessions", "arguments": {"zz": 1}}), "run_tool", "muya.list_sessions", "ok", 1, json!([]), vec![]),
+        ("run_tool", json!({"id": "muya.list_sessions", "arguments": {"zz": 1}, "yy": 2}), "run_tool", "muya.list_sessions", "ok", 2, json!([]), vec![]),
+        // refused, the mismatch recorded all the same
+        ("run_tool", json!({"id": "muya.ssh_run", "arguments": {"zz": 1}}), "run_tool", "muya.ssh_run", "invalid_arguments", 1, json!(["alias"]), vec![]),
+        // passed-through mismatches (D39)
+        ("run_tool", json!({"id": "muya.ssh_run", "arguments": {}}), "run_tool", "muya.ssh_run", "tool_error", 0, json!(["alias"]), vec![]),
+        ("run_tool", json!({"id": "muya.track_plan", "arguments": {"title": "t", "status": 5}}), "run_tool", "muya.track_plan", "ok", 0, json!(["status"]), vec!["title", "status"]),
+        ("run_tool", json!({"id": "muya.track_plan", "arguments": {"title": "t", "status": "nope"}}), "run_tool", "muya.track_plan", "ok", 0, json!(["status"]), vec!["title", "status"]),
+    ];
+    for (tool, args, ..) in &rows {
+        s.call(tool, args.clone());
+    }
+    let got = b.wait_records(rows.len());
+    assert_eq!(got.len(), rows.len(), "records: {got:?}");
+    for (i, (r, row)) in got.iter().zip(&rows).enumerate() {
+        let want = json!([row.2, row.3, row.4, row.5, row.6, row.7]);
+        assert_eq!(rec_view(r), want, "row {i}: {} {}", row.0, row.1);
+        assert_eq!(r["client"], "claude");
+        assert!(r["durationMs"].is_u64());
+    }
+    s.eof_and_exit_time();
+}
+
+#[test]
+fn audit_goes_after_the_reply_and_never_holds_it() {
+    let direct = {
+        let dir = work("a36d");
+        let mut m = HashMap::new();
+        m.insert("list_sessions".to_string(), json!({"ok": true, "sessions": []}));
+        let b = Broker::start(&dir, Stub::Scripted(m));
+        let mut s = Live::start(&dir, &b.sock);
+        let r = s.call("list_sessions", json!({}));
+        s.eof_and_exit_time();
+        r["result"].to_string()
+    };
+    for (cond, record_script) in [("unknown op", json!({"ok": false, "error": "unknown op 'gw.record'"})), ("never answers", Value::Null), ("socket removed", json!({"ok": true, "recorded": true}))] {
+        let dir = work("a36");
+        let mut m = HashMap::new();
+        m.insert("list_sessions".to_string(), json!({"ok": true, "sessions": []}));
+        m.insert("gw.record".to_string(), record_script);
+        let b = Broker::start(&dir, Stub::Scripted(m));
+        b.remove_after_reply.store(cond == "socket removed", Ordering::SeqCst);
+        let mut s = Live::start(&dir, &b.sock);
+        let (reply, at) = s.send("tools/call", json!({"name": "run_tool", "arguments": {"id": "muya.list_sessions"}}));
+        let answered = b.answered.lock().unwrap().expect("the stub answered list_sessions");
+        assert_eq!(reply["result"].to_string(), direct, "{cond}");
+        assert!(at.saturating_duration_since(answered) < Duration::from_millis(50), "{cond}: reply came {:?} after the broker's answer", at.saturating_duration_since(answered));
+        if cond == "never answers" {
+            // 100 more meta-tool calls: the queue holds 64, the rest is dropped, the replies keep coming.
+            for _ in 0..100 {
+                s.call("search_tools", json!({"query": "ssh"}));
+            }
+            let t = s.eof_and_exit_time();
+            assert!(t < Duration::from_secs(2), "exit took {t:?} after stdin EOF");
+        } else {
+            s.eof_and_exit_time();
+        }
+    }
+}
+
+#[test]
+fn direct_calls_write_no_record_and_the_three_meta_tools_one_each() {
+    let dir = work("a35");
+    let mut m = HashMap::new();
+    m.insert("list_servers".to_string(), json!({"ok": true, "servers": []}));
+    m.insert("list_sessions".to_string(), json!({"ok": true, "sessions": []}));
+    m.insert("gw.record".to_string(), json!({"ok": true, "recorded": true}));
+    let b = Broker::start(&dir, Stub::Scripted(m));
+    let mut s = Live::start(&dir, &b.sock);
+    for _ in 0..10 {
+        s.call("ssh_list_servers", json!({}));
+    }
+    s.call("search_tools", json!({"query": "ssh"}));
+    s.call("describe_tool", json!({"id": "muya.ssh_run"}));
+    s.call("run_tool", json!({"id": "muya.list_sessions"}));
+    let got = b.wait_records(3);
+    std::thread::sleep(Duration::from_millis(300));
+    let got2 = b.records();
+    assert_eq!(got.len(), 3);
+    assert_eq!(got2.iter().map(|r| r["via"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["search_tools", "describe_tool", "run_tool"]);
+    s.eof_and_exit_time();
 }

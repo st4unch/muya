@@ -3,6 +3,7 @@
 //! through `handle_tools_call`, which `run_tool` calls for the target exactly as a direct call would.
 
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use muya_tool_catalog::{clip_query, digest, entries, split_id, suggestions, CatalogEntry, Index, SERVER};
 use serde_json::{json, Map, Value};
@@ -263,5 +264,193 @@ pub fn call_meta(name: &str, args: &Value) -> Option<Result<Value, (i64, String)
         "describe_tool" => Some(Ok(describe_tool(args))),
         "run_tool" => Some(run_tool(args)),
         _ => None,
+    }
+}
+
+// ---- audit record (§6.1, "Audit record by case") --------------------------------------------------------------
+
+fn json_type(v: &Value) -> &'static str {
+    match v {
+        Value::String(_) => "string",
+        Value::Number(_) => "number",
+        Value::Bool(_) => "boolean",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+        Value::Null => "null",
+    }
+}
+
+/// `{type, len?}` for each of `declared` that is present in `given`; no value is read beyond its type and length.
+fn summarize(given: Option<&Map<String, Value>>, declared: &[&str]) -> Value {
+    let mut out = Map::new();
+    if let Some(given) = given {
+        for key in declared {
+            let Some(v) = given.get(*key) else { continue };
+            let mut e = Map::new();
+            e.insert("type".into(), json!(json_type(v)));
+            let len = match v {
+                Value::String(s) => Some(s.chars().count()),
+                Value::Array(a) => Some(a.len()),
+                Value::Object(o) => Some(o.len()),
+                _ => None,
+            };
+            if let Some(n) = len {
+                e.insert("len".into(), json!(n));
+            }
+            out.insert((*key).to_string(), Value::Object(e));
+        }
+    }
+    Value::Object(out)
+}
+
+/// The `error.kind` of a meta-tool error result, if it is one.
+fn error_kind(result: &Value) -> Option<String> {
+    (result["isError"] == true)
+        .then(|| result["structuredContent"]["error"]["kind"].as_str().map(str::to_string))
+        .flatten()
+}
+
+/// The record for one `tools/call` of a meta-tool, built after the reply has gone out. `None` for any other tool:
+/// direct calls are not audited. Values never enter it; see `muya-core`'s sanitizer for the broker's half.
+pub fn audit_record(name: &str, args: &Value, result: &Result<Value, (i64, String)>, started: Instant) -> Option<Value> {
+    let top_declared: &[&str] = match name {
+        "search_tools" => &["query", "limit"],
+        "describe_tool" => &["id"],
+        "run_tool" => &["id", "arguments"],
+        _ => return None,
+    };
+    let top = args.as_object();
+    let extra = top.map_or(0, |m| m.keys().filter(|k| !top_declared.contains(&k.as_str())).count());
+    let mut id = String::new();
+    let mut summary = json!({});
+    let mut unknown = 0usize;
+    let mut mismatch: Vec<String> = Vec::new();
+    let reply = result.as_ref().ok();
+    let kind = reply.and_then(error_kind);
+    let outcome: String = match name {
+        "search_tools" => {
+            summary = summarize(top, top_declared);
+            if kind.is_some() { "invalid_arguments".into() } else { "ok".into() }
+        }
+        "describe_tool" => {
+            summary = summarize(top, top_declared);
+            match kind {
+                Some(k) => k,
+                None => {
+                    id = top.and_then(|m| m.get("id")).and_then(Value::as_str).and_then(|i| resolve(i).ok()).map(|e| e.id.clone()).unwrap_or_default();
+                    "ok".into()
+                }
+            }
+        }
+        _ => {
+            let given = args.get("arguments");
+            let given_obj = given.and_then(Value::as_object);
+            let entry = top.and_then(|m| m.get("id")).and_then(Value::as_str).and_then(|i| resolve(i).ok());
+            match entry {
+                None => {
+                    unknown = given_obj.map_or(0, Map::len);
+                    kind.unwrap_or_else(|| "invalid_arguments".into())
+                }
+                Some(e) => {
+                    id = e.id.clone();
+                    let empty = Map::new();
+                    let target = match given {
+                        None => Some(&empty),
+                        Some(v) => v.as_object(),
+                    };
+                    if let Some(t) = target {
+                        let props = e.input_schema.get("properties").and_then(Value::as_object);
+                        let declared: Vec<&str> = props.map(|p| p.keys().map(String::as_str).collect()).unwrap_or_default();
+                        summary = summarize(Some(t), &declared);
+                        unknown = t.keys().filter(|k| !declared.contains(&k.as_str())).count();
+                        mismatch = muya_tool_catalog::validate_args(&e.input_schema, &Value::Object(t.clone()));
+                    }
+                    match (result, kind.as_deref()) {
+                        (Err(_), _) => "protocol_error".into(),
+                        (Ok(_), Some("invalid_arguments")) => "invalid_arguments".into(),
+                        (Ok(r), _) if r["isError"] == true => "tool_error".into(),
+                        _ => "ok".into(),
+                    }
+                }
+            }
+        }
+    };
+    Some(json!({
+        "op": "gw.record",
+        "id": id,
+        "via": name,
+        "client": super::audit::client(),
+        "outcome": outcome,
+        "durationMs": started.elapsed().as_millis() as u64,
+        "argsSummary": summary,
+        "unknownArgCount": unknown + extra,
+        "schemaMismatch": mismatch,
+    }))
+}
+
+/// Write the reply line, then — and only then — build the record and offer it to the queue. The order is the
+/// point: audit must not stand between a tool's answer and the client (AC-36).
+pub fn reply_then_record<W: std::io::Write>(
+    out: &mut W,
+    reply: &Value,
+    record: impl FnOnce() -> Option<Value>,
+    offer: impl FnOnce(Value),
+) {
+    super::write_line(out, reply);
+    if let Some(r) = record() {
+        offer(r);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io::Write;
+
+    struct Log<'a>(&'a RefCell<Vec<&'static str>>);
+    impl Write for Log<'_> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().push("reply");
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reply_is_written_before_the_record_is_queued() {
+        for (name, args) in [("search_tools", json!({"query": "ssh"})), ("describe_tool", json!({"id": "muya.ssh_run"})), ("run_tool", json!({"id": "muya.nope"}))] {
+            let events = RefCell::new(Vec::new());
+            let result = super::super::handle_tools_call(&json!({"name": name, "arguments": args.clone()}));
+            let reply = json!({"jsonrpc": "2.0", "id": 1, "result": result.as_ref().ok()});
+            let mut w = Log(&events);
+            reply_then_record(
+                &mut w,
+                &reply,
+                || {
+                    events.borrow_mut().push("build");
+                    audit_record(name, &args, &result, Instant::now())
+                },
+                |_| events.borrow_mut().push("record"),
+            );
+            assert_eq!(*events.borrow(), ["reply", "build", "record"], "{name}");
+        }
+    }
+
+    #[test]
+    fn args_summary_has_no_values() {
+        let args = json!({"id": "muya.ssh_run", "arguments": {"alias": "SENTINEL-7f3a9c", "command": "echo SENTINEL-7f3a9c", "zz": "SENTINEL-7f3a9c"}});
+        let result = Ok(tool_ok("done".into(), None));
+        let rec = audit_record("run_tool", &args, &result, Instant::now()).unwrap();
+        let text = rec.to_string();
+        assert!(!text.contains("SENTINEL"), "{text}");
+        assert_eq!(rec["argsSummary"]["alias"], json!({"type": "string", "len": 15}));
+        assert_eq!(rec["argsSummary"]["command"], json!({"type": "string", "len": 20}));
+        assert_eq!(rec["unknownArgCount"], 1);
+        assert_eq!(rec["id"], "muya.ssh_run");
+        let q = audit_record("search_tools", &json!({"query": "SENTINEL-7f3a9c"}), &Ok(tool_ok("x".into(), None)), Instant::now()).unwrap();
+        assert!(!q.to_string().contains("SENTINEL") && q["argsSummary"]["query"]["len"] == 15 && q["id"] == "");
     }
 }

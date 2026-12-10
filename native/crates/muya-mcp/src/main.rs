@@ -18,6 +18,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
+mod audit;
 mod gateway;
 
 use serde_json::{json, Value};
@@ -1480,6 +1481,7 @@ fn handle_method(method: &str, params: &Value) -> Result<Value, (i64, String)> {
         "initialize" => {
             // Echo the client's protocol version when supplied, else our default.
             let pv = negotiate_protocol(params.get("protocolVersion").and_then(Value::as_str));
+            audit::note_client(params);
             Ok(json!({
                 "protocolVersion": pv,
                 // `claude/channel`: Claude Code turns this server's
@@ -1659,13 +1661,23 @@ fn main() {
             _ => continue,
         };
 
-        let out = match handle_method(method, &params) {
+        let started = std::time::Instant::now();
+        let handled = handle_method(method, &params);
+        let out = match &handled {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err((code, message)) => {
                 json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
             }
         };
-        write_line(&mut stdout, &out);
+        // Only a top-level call of a meta-tool is audited, and only after its reply is out.
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        gateway::reply_then_record(
+            &mut stdout,
+            &out,
+            || if method == "tools/call" { gateway::audit_record(name, &args, &handled, started) } else { None },
+            audit::offer,
+        );
     }
 }
 
