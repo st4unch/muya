@@ -121,6 +121,61 @@ pub fn append_at(dir: &Path, now: DateTime<Utc>, line: &str, cap: u64, size_of: 
         .is_ok()
 }
 
+/// Byte budget of one `tail` call in production, shared by all files it opens.
+pub const TAIL_BUDGET: u64 = 256 * 1024;
+/// A line longer than this is skipped, not parsed.
+const MAX_LINE: usize = 8 * 1024;
+const TAIL_KEYS: [&str; 6] = ["ts", "session", "sessionVerified", "via", "tool", "outcome"];
+
+/// The newest `limit` records, newest first, as objects with the six fields the card shows (never the argument
+/// summary). Dated files are read newest first, each from its end, within one shared `max_bytes`; the leading line of a
+/// cut read is dropped. Lines that do not parse or are over 8 KiB are skipped. A missing or unreadable directory is
+/// an empty list. Only names that pass `day_of` are opened, as regular files, never through a symlink.
+pub fn tail(dir: &Path, limit: usize, max_bytes: u64) -> Vec<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut days: Vec<(NaiveDate, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| day_of(&e.file_name().to_string_lossy()).map(|d| (d, e.path())))
+        .collect();
+    days.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = Vec::new();
+    let mut budget = max_bytes;
+    for (_, path) in days {
+        if out.len() >= limit || budget == 0 {
+            break;
+        }
+        let Ok(mut f) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path) else { continue };
+        let Ok(meta) = f.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let n = meta.len().min(budget);
+        budget -= n;
+        let cut = n < meta.len();
+        let mut buf = Vec::with_capacity(n as usize);
+        if f.seek(SeekFrom::Start(meta.len() - n)).is_err() || f.take(n).read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let mut lines = buf.split(|b| *b == b'\n');
+        if cut {
+            lines.next();
+        }
+        let lines: Vec<&[u8]> = lines.collect();
+        for line in lines.into_iter().rev() {
+            if out.len() >= limit {
+                break;
+            }
+            if line.is_empty() || line.len() > MAX_LINE {
+                continue;
+            }
+            let Ok(Value::Object(rec)) = serde_json::from_slice::<Value>(line) else { continue };
+            out.push(Value::Object(TAIL_KEYS.iter().map(|k| (k.to_string(), rec.get(*k).cloned().unwrap_or(Value::Null))).collect()));
+        }
+    }
+    out
+}
+
 /// One debug-log line per outage, not one per record.
 fn note_failure(failed: bool) {
     static LATCH: AtomicBool = AtomicBool::new(false);
@@ -158,6 +213,29 @@ mod tests {
         let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn tail_reads_newest_first_within_a_byte_budget() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = |ts: &str| format!(r#"{{"v":1,"ts":"{ts}","session":"s","sessionVerified":true,"via":"run_tool","tool":"ssh_run","outcome":"ok","argsSummary":{{}}}}"#);
+        let d8: Vec<String> = ["01", "02", "03"].iter().map(|h| rec(&format!("2026-12-08T{h}:00:00.000Z"))).collect();
+        std::fs::write(dir.join("2026-12-08.jsonl"), d8.join("\n") + "\n").unwrap();
+        let big = format!(r#"{{"x":"{}"}}"#, "a".repeat(9 * 1024));
+        let d9 = [rec("2026-12-09T08:00:00.000Z"), "not json {".to_string(), rec("2026-12-09T09:00:00.000Z"), big, rec("2026-12-09T10:00:00.000Z")];
+        std::fs::write(dir.join("2026-12-09.jsonl"), d9.join("\n")).unwrap(); // no trailing newline
+        let ts = |v: &[Value]| v.iter().map(|r| r["ts"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let got = tail(&dir, 4, 256 * 1024);
+        assert_eq!(ts(&got), ["2026-12-09T10:00:00.000Z", "2026-12-09T09:00:00.000Z", "2026-12-09T08:00:00.000Z", "2026-12-08T03:00:00.000Z"]);
+        for r in &got {
+            let mut keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort();
+            assert_eq!(keys, ["outcome", "session", "sessionVerified", "tool", "ts", "via"]);
+        }
+        assert_eq!(ts(&tail(&dir, 4, 300)), ["2026-12-09T10:00:00.000Z"]);
+        assert!(tail(&t.path().join("missing"), 4, 300).is_empty());
     }
 
     #[test]
