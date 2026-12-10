@@ -47,6 +47,14 @@ eval "$(bash scripts/ghostty-env.sh)"
   `bash scripts/check-version.sh` is the gate.
 - Prove it live before calling it done: a green test suite is not a working feature.
 
+## Git remote and pushing
+
+- `origin` is reached over SSH through a host alias in the operator's `~/.ssh/config`; agents can fetch.
+- An agent's `git push` to it is refused by the company security plugin's push allowlist (personal
+  remote), not by missing credentials. The operator pushes with `! git push …` in the session, or
+  declares `/gf-scope personal` for this repo once — only the human may declare a scope.
+- Releases are cut on the operator's other Mac, which only sees what has been pushed.
+
 ## UI and design (L65, enforced)
 - Build every new dialog, form or settings row from `src/components/modalKit.tsx` (ModalShell, Segmented, Switch, and the label/helper/input/button styles), the same parts SettingsModal uses. Copy SettingsModal's row markup: bold 13px title, helper line, control on the right.
 - Never mix style systems (for example `sshStyles` together with modalKit). Colors only via `var(--token)`. UI text in English.
