@@ -2,6 +2,15 @@
 status: active
 prd: docs/prd-mcp-gateway.md
 started: 2026-12-10
+max_retries_per_phase: 4  # operator: max 4 fix rounds per phase
+tier_acknowledged: config
+phases:
+  phase-1:
+    status: in_progress
+    checkpoint: "41a4503f174eb32cd5e78c8f14469075b90d650a"
+    wall_clock_started_at: "2026-12-10T01:39:51Z"
+    retries: 0
+    previous_strategy_hashes: []
 ---
 
 ## Phase Outputs
@@ -135,4 +144,56 @@ Binding (software-architect, 2026-12-10). The PRD text is unchanged; where a rul
 GO/NO-GO: CONDITIONAL-GO (Phase 1: AC-1..AC-12, AC-44, AC-47, AC-52)
 Rationale: the native BASE record, both verify records and the oracle are accepted; the one failure-list key is signed off (1); src-tauri does not gate Phase 1 (2).
 Condition: the e2e base record of ruling 3 is taken and recorded (two agreeing runs, at least one stable PASS after `--- Agent path`). Phase 1 implementation may start now, in parallel; AC-10 cannot be judged before the record exists.
+```
+
+### Base e2e agent-path retake (ruling 3)
+
+Owner: qa-eval-developer. **Accepted: NO.** No complete run exists: the sidecar blocks at the first `ssh_scp` and never returns. Raw files are in `native/target/gateway-records/`.
+
+- **Helper (built per ruling 3):** generated `src/old_credstore.rs` from `git show 1108e21:src-tauri/src/credstore.rs` with the script's own filter, sha256 `f72600c5fcb3b05ad2ad8cdf9f4e66b660c409b26ebdf2b6404af323bc36c6b7` (matches ruling 3); `cargo build` (1.93.0) exit 0, `classic-vault-retake-build.log` sha256 `7573fa731b5d63e7efa31445cd7499d90d119cb80c9d24bc7d35cce452b6fe4b`. Binary kept at `native/target/classic-vault/classic-vault`, sha256 `7463e383c42d6a20463d6e2b6595d162de9a5280d45ed7a4da282c757c367525`. `run.sh` finds it only at `native/tools/classic-vault/target/debug/classic-vault` (`run.sh:40-41`): copy the binary there before each run (branch runs too). `run.sh:39` survived as ruled: after each run `src/old_credstore.rs` is 0 bytes, the binary sha256 is unchanged.
+- **Other builds needed in the scratch worktree:** `cargo build -p muya-ptyd -p muyad` exit 0 (`base-e2e-retake-daemons-build.log` `ea801066903f08daa6b4c4a413f83cd19fc5cbcebbb38f67fdff41d4c623817f`) and `bash app/build.sh` exit 0 (`base-e2e-retake-app-build.log` `3cefdeca16ddb107056aa1545e81aee2a45648918f1dbc8bc8e73f745684fab3`).
+- **Result, two attempts, same place:** the helper is no longer missing. Each run printed `PASS  vault unlocked in the app`, `--- Agent path (...)`, `known_hosts lines: 27 (...)`, `PASS  scp fixture is a tracked workspace`, then nothing for 20 minutes (the output of `agent_e2e.py` is buffered until it ends). A process listing showed `agent_e2e.py` waiting on `muya-ssh-mcp-base`, an `ssh ... -s sftp` child with `-o PubkeyAuthentication=no`, and `/bin/sh .../muya-askpass-*/askpass "Please type 'yes', 'no' or the fingerprint:"` alive for the whole time. `ssh -G -p 2201 dba@127.0.0.1` gives `stricthostkeychecking ask` and the account's real `~/.ssh/known_hosts` has no entry for it, so ssh asks the host-key question through the askpass helper, which never answers it. I did not touch `~/.ssh`, add options or edit the harness. Cause is not proven beyond that; it is not a missing helper and not yet shown to be a missing prerequisite.
+- **Void files (I killed the python process by hand; the log then ends `FAILS=0` with `PASS` lines but holds no `agent[` line, so it must not be cited as a record):** `base-e2e-agent-retake-aborted-run1.log` sha256 `2ba71c65431c6642750eb7e38ae62f7423474cc3e2e72dff98e793408cfe66a6`, `base-e2e-agent-retake-hung-attempt2.log` sha256 `f380a4ea6e5fbadd724c471589044976aeae96aaf98a85ed4b7db6eb14ea787b`.
+- **Labels:** PASS 0 and FAIL 0 after `--- Agent path` that count; stable labels list file: none (not written). Falsifier of ruling 3 (Direct and PSMP `ssh_session_open` authenticate) is not decided: no `agent[` line was produced.
+- **For the architect:** needs a ruling on the hang. Options: (a) a throwaway known_hosts is not possible for `scp` without touching the account's real home (harness comment says `ssh` reads it by `getpwuid`); (b) treat it as a missing prerequisite (carry AC-10 to Phase 3, D37); (c) a BASE product finding (the classic sidecar blocks forever on a host-key prompt). Not carried under D37 by me.
+- Scratch worktree removed, containers `e2e-ssh-*` removed, temp dirs `/tmp/e.*` and `/tmp/cm-*` removed.
+
+### Architect ruling 5 (e2e host-key hang)
+
+Binding (software-architect, 2026-12-10). Read at `BASE` and on the branch: `native/scripts/e2e-ssh/run.sh`, `agent_e2e.py`, `native/crates/muya-core/src/askpass.rs`, `ssh.rs:1001-1085` (`build_scp_command`), `broker.rs:4268-4380` (`handle_scp`). Nothing was run.
+
+**Ruling: (a) a harness prerequisite gap, fixed in the harness, identically on both sides — plus (c) one `BASE` product finding recorded and left out of this PRD. (b) is not taken: AC-10 stays in Phase 1.** D37 would only move the same hang to Phase 3 on the same machine.
+
+1. **What hangs, and where.** The process that runs `scp` is `muyad` (the broker, `handle_scp`), not the oracle; the oracle only forwards the call. That code is the same at `BASE` and on the branch (`git diff ce8c3b9 HEAD` is empty for `muya-core/src/{askpass,ssh,broker}.rs` and `muyad/src`). So this is not an oracle fault and not a difference between the two sidecars.
+2. **Why it is a harness gap.** `agent_e2e.py:51-57` asserts that the direct `ssh_scp` ends with `Host key verification failed`. That holds only when the ssh client refuses an unknown host without asking. The harness never arranges that: the direct servers get no `-o` for scp (`build_scp_command` passes none, the agent may not), and the client setting comes from the account (`ask` here, no entry for `[127.0.0.1]:2201`). The `known_hosts` that `run.sh:118` seeds in the fake HOME is read only by the PSMP case (its profile names the file). The outcome of the case therefore depends on the account's ssh settings: an undeclared prerequisite.
+3. **Harness change (one tracked commit on `feat/mcp-gateway`, only `native/scripts/e2e-ssh/run.sh`; `qa-eval-developer`).** Insert directly above the line `# ---- dev stack in a fake HOME` (so before `run-dev.sh start`: `muyad` inherits `PATH` there and starts `scp` by name; the `export HOME` of the agent block is too late):
+   ```bash
+   # ---- scp host-key policy for the dev stack
+   # The agent-path scp case asserts that scp stops at host-key verification. Whether ssh refuses an unknown host or asks about it
+   # is a client setting read from the account's real home, which this harness never touches. So it is pinned here: muyad starts
+   # `scp` by name, and this wrapper is the first `scp` on its PATH. Only StrictHostKeyChecking: the first -o wins, and a
+   # UserKnownHostsFile here would replace the one the PSMP profile passes.
+   for p in 2201 2202; do [ -z "$(ssh-keygen -F "[127.0.0.1]:$p" 2>/dev/null)" ] || { echo "host-key precondition failed: the account's known_hosts has an entry for [127.0.0.1]:$p"; exit 1; }; done
+   SHIM=$TMPDIR/bin; mkdir -p "$SHIM"
+   printf '#!/bin/sh\nexec /usr/bin/scp -o StrictHostKeyChecking=yes "$@"\n' > "$SHIM/scp"; chmod 755 "$SHIM/scp"
+   export PATH=$SHIM:$PATH
+   ```
+   - Wrap `scp` only, by its absolute path. An `ssh` wrapper would never be used: scp starts its own compiled-in ssh.
+   - Nothing under the account's `~/.ssh` is written (`ssh-keygen -F` and strict checking only read). No product file changes. The argv the product builds is unchanged; the wrapper sets the client default the assertion already presumes.
+   - No other edit: `agent_e2e.py`, the compose files and the server config in `run.sh` stay as they are. Commit message says `architect ruling 5`; the commit carries the security-review trailer of the organization rule.
+   - A `host-key precondition failed` line is a missing prerequisite and comes back to `software-architect`; nobody edits the account's `known_hosts` to clear it.
+4. **Cheap proof before any full run (once).** With the three containers up (`docker compose up -d --build` in `native/scripts/e2e-ssh`, `E2E_PUBKEY` set to any public key), run the wrapper by hand against port 2201 with `SSH_ASKPASS=/usr/bin/false SSH_ASKPASS_REQUIRE=force DISPLAY=:0` and stdin from `/dev/null`: it must exit within 10 seconds and its stderr must contain `Host key verification failed`. Record the line, then `docker compose down -v`. If it does not, stop and return here; no full run is made.
+5. **Base record.** Taken in a scratch worktree of `ce8c3b9` with exactly this hunk applied and not committed: `git diff <commit>^ <commit> -- native/scripts/e2e-ssh/run.sh | git -C <scratch> apply`; record the sha256 of that diff, and `git -C <scratch> diff --stat` must name `run.sh` only. Helper binary, daemons and app as in the retake above; `SIDECAR="$MUYA_CLASSIC_ORACLE"`. Two runs, label rule, table above. The branch runs use the committed `run.sh`. This narrows AC-10's "produced at `BASE` by `run.sh agent`" to "`BASE` plus the hunk of ruling 5"; the PRD has no no-diff clause for `e2e-ssh/` (AC-47's covers the two verify scripts only), and the comparison stays like with like.
+6. **Spend guard.** `agent_e2e.py` prints only when it ends. A run that has printed `scp fixture is a tracked workspace` and no `agent[` line 10 minutes later is killed, is void, and returns here with the process listing; no third attempt is made. Expected after the fix: `agent[E2E Direct] ssh_scp enforces host-key checking` and the `E2E Key` one are `PASS` on both sides. The falsifier of ruling 3 (Direct and PSMP `ssh_session_open` authenticate) is decided by the same two runs. Its fallback still stands for any other missing prerequisite.
+7. **`BASE` product finding (recorded, not fixed here, not signed off as acceptable).** `ssh_scp` to a password server whose host key is unknown, on an account whose ssh setting is `ask` (the OpenSSH default), does not return.
+   - Verified by reading: the askpass helper (`askpass.rs:41-51`) answers every prompt that is not a PSMP challenge with the stored secret, so it answers `Please type 'yes', 'no' or the fingerprint:` with the password; ssh rejects that and asks again, for as long as the FIFO writer runs. The secret goes to the local ssh process only; nothing shows it leaving the machine.
+   - Observed: the call outlived `RUN_TIMEOUT` (60 s, `broker.rs:706`, `:4377`) by 20 minutes, with the ssh child and one askpass helper alive.
+   - Likely cause of the missing timeout, **not proven**: `child.kill()` (`askpass.rs`, deadline loop) reaches `scp` but not its ssh child; the FIFO writer is then stopped, the helper blocks on the FIFO, ssh waits for the helper and keeps the stderr pipe open, and the drain thread's `join` never returns. One broker task and two processes are leaked per call.
+   - Scope: `muya-core`, shipped in 5.0.14, reachable by any user on the default setting; unrelated to the gateway and identical on both sides of every comparison. Open item for a separate fix on `main`. It touches credential handling, so it goes through `hot-fix` (answer only password prompts and refuse the host-key question; kill the whole process group at the deadline; a test with an unknown host under `ask`). This PRD does not edit `askpass.rs` or `handle_scp`.
+   - Residual risk: with the wrapper in place the e2e no longer reaches the `ask` path, so it cannot show this defect or its fix. The fix brings its own test.
+
+```
+GO/NO-GO: CONDITIONAL-GO (AC-10 stays in Phase 1; D37 not taken)
+Rationale: the hang is an undeclared ssh-client prerequisite of the harness, met by a PATH wrapper that pins strict host-key checking for both sides; the product code that hangs is unchanged by the branch and is recorded as a separate finding.
+Condition: the proof of point 4 passes, the harness commit exists, and two agreeing base runs (ce8c3b9 + the hunk) with at least one stable PASS after `--- Agent path` are recorded here.
 ```
