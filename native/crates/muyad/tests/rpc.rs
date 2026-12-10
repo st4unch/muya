@@ -634,3 +634,15 @@ fn the_last_lines_stay_readable_after_the_process_exited() {
     assert_eq!(r["lines"].as_array().unwrap().len(), 1);
     assert!(app.rpc("sessions.tail", json!({ "id": 987654 })).is_err());
 }
+
+#[test]
+fn prefs_keep_the_mcp_tool_mode() {
+    let env = start("toolmode");
+    let mut app = App::connect(&env.dir.join("m.sock"));
+    assert_eq!(app.rpc("prefs.get", json!({})).unwrap()["mcpToolMode"], "full");
+    std::fs::write(env.home.join(".claude/muya-app.json"), r#"{"keepRunningInBackground":true,"mcpToolMode":"compact"}"#).unwrap();
+    let p = app.rpc("prefs.set", json!({ "keepRunningInBackground": false })).unwrap();
+    assert_eq!((&p["keepRunningInBackground"], &p["mcpToolMode"]), (&json!(false), &json!("compact")));
+    let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(env.home.join(".claude/muya-app.json")).unwrap()).unwrap();
+    assert_eq!((&on_disk["keepRunningInBackground"], &on_disk["mcpToolMode"]), (&json!(false), &json!("compact")));
+}

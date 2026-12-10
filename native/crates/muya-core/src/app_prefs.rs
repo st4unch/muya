@@ -20,6 +20,22 @@ pub struct AppPrefs {
     /// `statusLine` in `~/.claude/settings.json` (docs/prd-statusline-user-settings.md).
     #[serde(default = "yes")]
     pub claude_status_in_footer: bool,
+    /// Which tools the MCP sidecar lists (docs/prd-mcp-gateway.md D8): `"full"` or `"compact"`. A plain
+    /// string, read leniently (D38): a value that is not a string counts as `"full"` and does not fail the
+    /// parse, so a slip in this hand-edited field cannot reset the two preferences above.
+    #[serde(default = "full", deserialize_with = "lenient_mode")]
+    pub mcp_tool_mode: String,
+}
+
+fn full() -> String {
+    "full".to_string()
+}
+
+fn lenient_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => s,
+        _ => full(),
+    })
 }
 
 fn yes() -> bool {
@@ -31,6 +47,7 @@ impl Default for AppPrefs {
         AppPrefs {
             keep_running_in_background: true,
             claude_status_in_footer: true,
+            mcp_tool_mode: full(),
         }
     }
 }
@@ -116,9 +133,30 @@ mod tests {
         let off = AppPrefs {
             keep_running_in_background: false,
             claude_status_in_footer: false,
+            ..AppPrefs::default()
         };
         write_at(&path, &off).unwrap();
         assert_eq!(read_at(&path), off);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn mcp_tool_mode_defaults_to_full_and_is_read_leniently() {
+        let at = |json: &str| {
+            let home = std::env::temp_dir().join(format!("muya-prefs-mode-{}-{}", std::process::id(), json.len()));
+            let path = path_under(&home);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, json).unwrap();
+            let p = read_at(&path);
+            let _ = std::fs::remove_dir_all(&home);
+            p
+        };
+        assert_eq!(serde_json::from_str::<AppPrefs>("{}").unwrap().mcp_tool_mode, "full");
+        let p = at(r#"{"keepRunningInBackground":false,"mcpToolMode":"x"}"#);
+        assert_eq!((p.keep_running_in_background, p.mcp_tool_mode.as_str()), (false, "x"));
+        let p = at(r#"{"keepRunningInBackground":false,"mcpToolMode":5}"#);
+        assert_eq!((p.keep_running_in_background, p.mcp_tool_mode.as_str()), (false, "full"));
+        assert_eq!(at(r#"{"mcpToolMode":"compact"}"#).mcp_tool_mode, "compact");
+        assert_eq!(serde_json::to_value(AppPrefs::default()).unwrap()["mcpToolMode"], "full");
     }
 }
