@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 prd: docs/prd-mcp-gateway.md
 started: 2026-12-10
 max_retries_per_phase: 4  # operator: max 4 fix rounds per phase
@@ -18,7 +18,7 @@ phases:
     retries: 0
     previous_strategy_hashes: []
   phase-3:
-    status: in_progress
+    status: done
     checkpoint: "320550ad7ef1ca33c0ad52996804fcf6640a7368"
     wall_clock_started_at: "2026-12-10T04:02:36Z"
     retries: 0
@@ -275,3 +275,46 @@ Owner: implementer (`prd-run-impl`, Sonnet 5.5; the dispatch asked for an Opus 5
 - **AC-42:** `bash app/build.sh test` exit 0 (`469 tests, 0 failures`); `git diff BASE | grep -cE '^\+.*/(Users|home)/[A-Za-z0-9._-]+/'` prints `0`; `git ls-files -- ':/native/target'` prints nothing.
 - **AC-12:** `git diff --stat BASE -- src src-tauri/src` empty; `git diff --stat BASE -- src-tauri` lists exactly `Cargo.lock`, `Cargo.toml`, `tauri.conf.json`; `git diff BASE -- native/Cargo.lock` adds `muya-mcp` and `muya-tool-catalog` and removes none.
 - **AC-48 (ruling 2):** (a) `cargo test --no-run` in `src-tauri` exits 101 with exactly BASE's six `^error` lines (5 × `E0061` at `src/schedules.rs:323, 327, 333, 617, 682` and the `could not compile` line; `phase3-tauri-norun.log` `686fd43f9ae18086d39867182dcfd15eac482a0b71abb4220b5802f5d94baebd`). (b) `git diff --name-only BASE -- src-tauri/src/schedules.rs` prints nothing. (c) a fresh `--target-dir` `cargo build --bin muya-ssh-mcp` exits 0. (e) stable clippy (rustc 1.97.1) `phase3-tauri-clippy-stable.log` `fc72492b297590dbbd93f70cd4b624db1e3c6e6fdf60f61d10f396321066d375`: exit 101 as at BASE, 24 = 24 diagnostics, the same multiset with the worktree prefix removed except one line number: `function log_preview is never used` at `broker.rs:3618` at BASE and `broker.rs:3627` now (the nine added lines of the `gw.` branch above it), the 5 `E0061` diagnostics still present.
+
+### Architect ruling 6 (AC-47 flaky label)
+
+Binding (software-architect, 2026-12-10). Read on the branch (HEAD `d1f9d1c`) and against `BASE`: `git diff ce8c3b9..HEAD --stat`, `native/app/verify-update-keeps-sessions.sh:86-98,395-425`, `native/crates/muyad/src/lib.rs:609-640,1028-1037,1130-1143,1445-1507`, `muyad/src/main.rs:85-93`, `muyad/src/handoff_policy.rs:10,68-80`, `muyad/src/actor.rs:347`, `native/app/Sources/App/RestartDialog.swift:622-686`, `Sources/Logic/TakeoverPolicy.swift:100-135`, and the four branch logs plus `base-verify-update-keeps-sessions-run1.log`. Nothing was run.
+
+**Ruling: the label `oversized input refused, not cut` is signed off for AC-47 (§10 label rule). AC-47 holds for `verify-update-keeps-sessions.sh`.** The failure is not attributable to this work by code path. It was not observed at `BASE` (0 of 2), so it is recorded as "intermittent, cause not determined, outside this change" — not as "proven to exist at `BASE`".
+
+Lines quoted, as §10 requires:
+- run 1 (`phase3-verify-update-keeps-sessions-run1.log`, `fa346705…b43a05`): `FAIL oversized input refused, not cut: got [1572864:] want [0:reported]`
+- run 2 (`phase3-verify-update-keeps-sessions-run2.log`, `7e1280e4…788cc1`): `PASS oversized input refused, not cut`
+- supporting only, not part of the rule: run 3 (`phase3-verify-uks-run3.log`, sha256 `e987e9a144da669d3c512c42379d6279d6b8c624a78456c5e07dc61bdacce872`) and run 4 (`phase3-verify-uks-run4.log`, sha256 `6caa06e7db934593fd669ae3569aedf867d85f4906fc0007698cbd63a02cc920`), both exit 0, `RESULT: PASS`, 0 `FAIL`, the same `PASS` line. The label disagreed in one run only, so the "disagreed in both runs" bar of §10 does not apply.
+
+Grounds (each checked by me, not taken from the verifier):
+1. `git diff ce8c3b9..HEAD --stat` is empty for `native/crates/muyad/src`, `native/crates/muya-ptyd`, `native/crates/muya-proto`, `native/crates/muya-peer`, `native/app/Sources`, `muya-core/src/app_location.rs` and both verify scripts. Everything on the label's path is byte-identical source: the app's `holdOrSend`/`deliver`/`reportNotDelivered`, muyad's `Control::Paste` → `encode_and_send` → `send_input` (the `HELD_INPUT_MAX` check and the push are under one `held` mutex), `run_handoff`/`release_held`, and ptyd's pause hook.
+2. The five deltas that do reach the daemons this script runs (the whole list: everything else in the diff is the new sidecar and catalog crates, tests, scripts and documents), and why none is on the path:
+   - `broker.rs` +9: a `gw.`-prefix branch in `handle_request_from`. It is entered only for an op that starts with `gw.`; nothing in this script's stack starts the sidecar or sends such an op, and the broker is not on the terminal-input path at all.
+   - `muya-core/src/gateway/` (new): reached only through that branch. Its statics are function-local (`OnceLock`, `AtomicBool` in `audit.rs`) and its one `spawn_blocking` is inside `handle`; nothing in it runs at start or without a `gw.` op.
+   - `muya-core/src/app_prefs.rs` +38: one new field `mcp_tool_mode` with a lenient deserializer, plus a test. It adds work only to parsing the preferences file; no existing function on the input or handoff path gains a statement.
+   - `muyad/handoff-ledger.txt` +1 line (`5.0.14`, ruling 1), compiled in through `handoff_policy.rs:10`. It can only change whether a handoff is admitted. In run 1 the handoff was admitted and finished (`PASS the pastes landed inside the pause`, `PASS exit during handoff reaped`, `PASS input across handoff intact`), as in every other run.
+   - The sidecar now exists in `native/target/debug`, so `verify-update-keeps-sessions.sh:94` copies it beside `muyad` and `muyad`'s stable-copy refresh (PRD §5.3, R26) does real work. `stable_mcp_binary` has two call sites in the daemons, both in unchanged files: `muyad/src/main.rs:88-93` — once, synchronously, on the main thread at process start, before the socket is bound and before ptyd is linked, holding none of `link_lock`, `request_lock`, `held` — and `muyad/src/rpc_resources.rs:138`, the RPC `resources.install_muya_codex_mcp`, which this script never sends. The function (`app_location.rs:101-126`) is a plain compare-and-copy: no thread, no watcher, no deferred work, so replacing the bundle in `swap_in_new` triggers nothing. In the `pause` scenario no muyad starts after the first one (the handoff replaces ptyd only), so the refresh ended many seconds before the paste. `app_location.rs` is unchanged since `BASE`. This is the one behavioural delta and it is off the input and handoff path.
+3. Limit of this sign-off, stated plainly: 1 of 4 on the branch against 0 of 2 at `BASE` proves nothing statistically in either direction. The sign-off rests on grounds 1 and 2 (code path), not on the run counts.
+
+**Failure mode of run 1, and whether it is a product concern.** Run 1 printed `notDelivered=0` and `big.out` held 1572864 bytes — the size of the source. So nothing was cut and nothing was lost without a report; the guarantees of `docs/prd-update-keeps-sessions.md:142` ("input is never dropped silently"; nothing within the bound "dropped or reordered") and of `muyad/src/handoff.rs:18` ("answered `Busy`, never cut") held as far as the log shows (the label compares the size, not the hash). What did not happen is the refusal. By the code, `send_input` cannot accept more than 1 MiB for a session while `held` is `Some`, so in run 1 the paste reached `send_input` when no hold was active. The mechanism is **not determined**: the throwaway stack and its `muyad.log` are deleted. Two candidates, both in unchanged code: (a) the first `Handoff` was refused as transient (`Busy`/`ProbeFailed`), `release_held` ran, and the pastes went straight to a ptyd that was still reading, a retry completing the handoff later; (b) the `Paste` request was processed only after `handoff done` (the script's guard `the pastes landed inside the pause` proves only that the debug command *returned* inside the pause — `store.paste` sends asynchronously — not that muyad took the request inside it). Under either, a full in-order delivery is correct product behaviour and the defect is in the test's assumption. That is the likely reading, not a proven one.
+
+**Required follow-up (for `main`, outside this PRD; does not block AC-47 or the release decision of this branch).** The orchestrator files it in `tasks/todo.md` on `main` as a defect of the update-keeps-sessions verify, owner `qa-eval-developer` with `backend-developer` for the daemon side:
+1. Reproduce on `main`: run the `pause` scenario in a loop (at least 50 iterations, with and without `native/target/debug/muya-ssh-mcp` present, so the stable-copy delta is controlled for), keeping `$W/muyad.log` and the app log of every failing iteration. Record the counts of `sending Handoff`, `refused, will retry` and `delivered N held input frames`, and the time of the `Paste` request against `handoff done`.
+2. Make the label deterministic: its precondition must be evidence from muyad that the request arrived while the hold was active (for example the `Busy` reply or the `input.busy` event seen before `handoff done`), and it must compare `big.out` by hash when it is not empty.
+3. Escalation trigger — this becomes a P0 product defect, back to `software-architect`, if the loop shows any of: bytes accepted for a session beyond `HELD_INPUT_MAX` while `held` was `Some`; `big.out` non-empty with a hash different from the source (a cut or reordered paste); `notDelivered > 0` together with a non-empty `big.out` (reported lost but delivered, which invites a double paste); or a failure rate that differs with the sidecar present.
+
+```
+GO/NO-GO: GO (AC-47, label `oversized input refused, not cut` signed off)
+Rationale: every file on the label's path is unchanged since BASE and the five deltas that reach these daemons are off the input and handoff path; run 1 shows no cut and no silent loss.
+Risk: the mechanism of run 1 is undetermined (logs gone); a bounded-hold bypass is excluded by code reading, not by a captured trace. The follow-up above closes that.
+```
+
+### phase-3 ✅ — 2026-12-10T06:59:16Z
+**Verification:** prd-run-verify (sonnet), retry 0: 29/30 PASS; AC-47 held only by the §10 label rule (run 1 of `oversized input refused, not cut` failed, runs 2–4 passed) and is closed by architect ruling 6 (sign-off: the paste/hold/handoff path is byte-identical to BASE; intermittent, cause undetermined, outside this change; follow-up loop investigation on main). Phase 3 therefore 30/30, 0 fix rounds.
+**Key evidence:** workspace 0 FAILED (ledger test now ok: 5.0.14 CDHash taken from the published `Muya-5.0.14-arm64.zip`, matches); e2e agent path 23 labels = BASE; parity 45/44; verify-mcp-gateway.sh steps 0–13 ALL PASS; run_tool median 255.5 ms vs direct 253.6 ms; muyad RSS 9232 = 9232 KB; both unsigned bundle flavours carry sidecar sha256 `b22e9a402e23e1840202896532875aab3e17a7e7b33308370556ec5e01aeb605`; version 5.0.15 in the three files + Cargo.lock, check-version.sh exit 0, no v5.0.15 tag.
+**Operator steps left (release Mac):** client connect check and signed-sidecar evidence step in docs/native/release.md; observe real `clientInfo.name` values (mapping falls back to `unknown`).
+**Doc nit:** the BASE ok set file has 982 distinct keys (986 lines incl. 4 duplicates), not 986.
+
+## Run result
+All 3 phases done (15 + 23 + 30 ACs), 0 fix rounds, no push/tag/publish by agents. Branch is ready for the operator's release on the other Mac.
