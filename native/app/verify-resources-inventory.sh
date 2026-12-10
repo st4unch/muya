@@ -392,6 +392,16 @@ step_perf() {
   doc=$(field docH "$sc"); vis=$(field visH "$sc"); off=$(field offset "$sc")
   [ "${doc:-0}" -gt "${vis:-0}" ] 2>/dev/null && [ "${off:-0}" -gt 0 ] && pass "the status panel scrolls ($doc > $vis, offset $off)" || fail "the status panel does not scroll: $sc"
   dbg "window 1120 732" >/dev/null
+  # the gateway card must not touch the render-skip: selecting the MCPs tab rebuilds once, a card update after that rebuilds nothing
+  dbg "inv-rows mcps" >/dev/null; sleep 0.5
+  b0=$(dbg inv-perf)
+  dbg "gw-mode compact" >/dev/null
+  seed_audit; dbg inv-refresh >/dev/null
+  wait_gw 20 rows=3 mode=compact && pass "the card shows the seeded rows after Refresh" || fail "the card did not show the seeded rows: $(gw_line)"
+  eq "a card update does not rebuild the list" "$(field listBuilds "$(dbg inv-perf)")" "$(field listBuilds "$b0")"
+  dbg "inv-rows skills" >/dev/null; sleep 0.5
+  click=$(dbg "inv-click 3"); ms=$(printf '%s' "$click" | sed -n 's/.*ms=\([0-9.]*\).*/\1/p'); echo "info click after the card: $click"
+  awk -v m="${ms:-9999}" 'BEGIN { exit !(m < 50) }' && pass "a row click after the card update takes ${ms} ms (< 50)" || fail "a row click after the card update takes ${ms} ms (>= 50)"
   stack_down
 }
 
