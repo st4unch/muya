@@ -537,6 +537,13 @@ impl Rpc {
                 out["claudeCleanupDays"] = json!(claude_settings::claude_cleanup_days_get());
                 Ok(out)
             }
+            // No caller guard (D17): the card reads this next to a switch that saves through `prefs.set`.
+            "gateway.audit_tail" => {
+                let v: Value = parse_or_default(params)?;
+                let limit = v.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 100) as usize;
+                let records = muya_core::gateway::audit::tail(&muya_core::gateway::audit::audit_dir(), limit, muya_core::gateway::audit::TAIL_BUDGET);
+                Ok(json!({ "records": records }))
+            }
             "debug_log.get" => debuglog::debug_log_get(),
             "debug_log.set" => {
                 let v: Value = parse(params)?;

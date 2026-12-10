@@ -669,3 +669,24 @@ fn prefs_set_validates_and_saves_the_mcp_tool_mode() {
     assert_eq!(on_disk["mcpToolMode"], "compact");
     assert_eq!(std::fs::read_to_string(env.home.join(".claude/muya-app.json.bak")).unwrap(), "not json {");
 }
+
+#[test]
+fn gateway_audit_tail_lists_the_newest_records() {
+    let env = start("audittail");
+    let mut app = App::connect(&env.dir.join("m.sock"));
+    assert_eq!(app.rpc("gateway.audit_tail", json!({})).unwrap(), json!({ "records": [] }));
+    let dir = env.home.join(".claude/muya-audit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rec = |ts: &str| format!(r#"{{"v":1,"ts":"{ts}","session":"abc","sessionVerified":true,"via":"run_tool","tool":"ssh_run","outcome":"ok","argsSummary":{{}}}}"#);
+    std::fs::write(dir.join("2026-12-09.jsonl"), format!("{}\n{}\n", rec("2026-12-09T08:00:00.000Z"), rec("2026-12-09T09:00:00.000Z"))).unwrap();
+    let all = app.rpc("gateway.audit_tail", json!({})).unwrap();
+    let recs = all["records"].as_array().unwrap();
+    assert_eq!(recs.len(), 2);
+    assert_eq!((&recs[0]["ts"], &recs[1]["ts"]), (&json!("2026-12-09T09:00:00.000Z"), &json!("2026-12-09T08:00:00.000Z")));
+    for r in recs {
+        assert_eq!(r.as_object().unwrap().len(), 6, "{r}");
+    }
+    let one = app.rpc("gateway.audit_tail", json!({ "limit": 1 })).unwrap();
+    assert_eq!(one["records"].as_array().unwrap().len(), 1);
+    assert_eq!(one["records"][0]["ts"], "2026-12-09T09:00:00.000Z");
+}
