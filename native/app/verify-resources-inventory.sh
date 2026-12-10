@@ -366,6 +366,17 @@ PY
   eq "3 inv-focus commands 6 s apart without a file change leave the generation unchanged" "$(gen)" "$g1"
   manifest_same revalidate "$M0" "$(manifest)" "$R1/.mcp.json"
   [ "$(manifest | grep -F "  $R1/.mcp.json")" != "$(printf '%s\n' "$M0" | grep -F "  $R1/.mcp.json")" ] && pass "the one edited file is the script's own R1/.mcp.json" || fail "the script's own edit is not visible in the manifest"
+  # removal: take p3 out again; the row must go after the next focus
+  g1=$(gen)
+  python3 -I - "$R1/.mcp.json" <<'PY'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p)); d["mcpServers"].pop("p3", None); json.dump(d, open(p, "w"))
+PY
+  dbg inv-focus >/dev/null
+  end=$((SECONDS + 10)); g2=$g1
+  while [ $SECONDS -lt $end ]; do g2=$(gen); [ "$g2" != "$g1" ] && break; sleep 0.4; done
+  [ "$g2" -gt "$g1" ] 2>/dev/null && pass "inv-focus after the removal: generation $g1 -> $g2" || fail "the generation did not move after the removal: $g1 -> $g2"
+  lacks "the removed row p3 is gone" "$(dbg 'inv-rows mcps')" "name=p3"
   stack_down
 }
 
