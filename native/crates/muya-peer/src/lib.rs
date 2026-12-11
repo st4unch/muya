@@ -21,6 +21,8 @@ use std::os::unix::net::UnixStream;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+pub mod folder_probe;
+
 #[cfg(not(feature = "e2e"))]
 pub const APP_ID: &str = "com.staunch.muya";
 /// The beta / bridge app's id. Muya 5 itself connects as `APP_ID` (it has classic's identity); this one stays accepted for the published beta apps.
@@ -515,7 +517,6 @@ pub fn socket_dir() -> std::io::Result<std::path::PathBuf> {
 }
 
 /// The passwd-database home of this user (`getpwuid_r`); `None` when the lookup fails.
-#[cfg(any(test, feature = "e2e"))]
 pub fn passwd_home() -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
