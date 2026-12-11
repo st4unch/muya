@@ -33,6 +33,17 @@ extension DebugServer {
         case "p3-selectall": c.terminal.selectAll(nil); return "ok"
         case "p3-focus-none": c.window.makeFirstResponder(nil); return "ok"
         case "p3-focus-terminal": c.window.makeFirstResponder(c.terminal); return "ok"
+        case "menu-keys":
+            // menu-keys <combo>: titles of the menu items whose key equivalent + modifier mask match the combo exactly (comma-joined).
+            guard let (_, flags, chars) = Self.parseCombo(arg) else { return "error: bad combo" }
+            let want = flags.intersection([.command, .shift, .option, .control])
+            func walk(_ m: NSMenu) -> [String] {
+                m.items.flatMap { i -> [String] in
+                    let hit = !i.keyEquivalent.isEmpty && i.keyEquivalent.lowercased() == chars && i.keyEquivalentModifierMask.intersection([.command, .shift, .option, .control]) == want
+                    return (hit ? [i.title] : []) + (i.submenu.map(walk) ?? [])
+                }
+            }
+            return NSApp.mainMenu.map { walk($0).joined(separator: ",") } ?? ""
         case "p3-open": sc.receive(paths: [arg]); return "ok"
         default: return nil
         }
