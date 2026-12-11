@@ -1001,11 +1001,28 @@ extension Store {
     func loadGroups() -> [SplitGroup] { uiMigrated ? ui.groups : legacyUI.groups }
 
     func saveGroups(_ groups: [SplitGroup]) {
-        if uiMigrated { if ui.groups != groups { ui.groups = groups; saveUISoon() }; return }
+        if uiMigrated {
+            let before = ui
+            ui.groups = groups
+            ui.tgroups = TerminalGroupLogic.absorb(ui.tgroups, splits: groups)
+            if ui != before { saveUISoon() }
+            return
+        }
         legacyUI.groups = groups
         guard legacyWrites else { return }
         let data = try? JSONSerialization.data(withJSONObject: SplitLogic.encode(groups))
         legacy.set(PrefKeys.splitGroups, data.flatMap { String(data: $0, encoding: .utf8) })
+    }
+
+    // MARK: Terminal groups (PRD terminal-groups); before the migration there are none (no uuid keys to hold them).
+
+    func loadTerminalGroups() -> [TerminalGroup] { uiMigrated ? ui.tgroups : [] }
+
+    /// Stored against the stored split groups, so a split stays whole inside one group (I1).
+    func saveTerminalGroups(_ groups: [TerminalGroup]) {
+        guard uiMigrated else { return }
+        let next = TerminalGroupLogic.absorb(groups, splits: ui.groups)
+        if ui.tgroups != next { ui.tgroups = next; saveUISoon() }
     }
 
     // MARK: Persistence
