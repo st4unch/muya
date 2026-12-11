@@ -486,6 +486,7 @@ runSessionUIStoreTests()
 runPromptAnswerTests()
 runInventoryLogicTests()
 runGatewayCardTests()
+runTerminalGroupTests()
 
 print("\(ran) tests, \(failures) failures")
 exit(failures == 0 ? 0 : 1)
