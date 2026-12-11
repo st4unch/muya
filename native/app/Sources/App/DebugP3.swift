@@ -44,6 +44,10 @@ extension DebugServer {
                 }
             }
             return NSApp.mainMenu.map { walk($0).joined(separator: ",") } ?? ""
+        case "menu-items":
+            // menu-items <menu title>: one `title|key|mask` line per item of that main-menu (mask is the modifier raw value)
+            guard let m = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == arg }) else { return "error: no such menu" }
+            return m.items.filter { !$0.isSeparatorItem }.map { "\($0.title)|\($0.keyEquivalent)|\($0.keyEquivalent.isEmpty ? 0 : $0.keyEquivalentModifierMask.rawValue)" }.joined(separator: "\n")
         case "p3-open": sc.receive(paths: [arg]); return "ok"
         default: return nil
         }
