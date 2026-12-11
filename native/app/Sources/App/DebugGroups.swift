@@ -8,6 +8,7 @@
 //   tgroup-create <name> <id>…      create a group (NAME has no spaces; `_` reads as a space)   tgroup-add <id> <gid>
 //   tgroup-remove <id>              tgroup-rename <gid> <text>   tgroup-ungroup <gid>   tgroup-toggle <gid>
 //   tgroup-sheet open <id> | state | tick <unit> | name <text> | confirm | cancel   the Group sheet (unit = session id or s:<split id>)
+//   tgroup-filter <index>           leave an agents filter tab selected (0 All, 1 Waiting …)
 //   tgroup-ax <gid>                 role / label / expanded of the header view
 
 import AppKit
@@ -70,6 +71,7 @@ extension DebugServer {
             case "cancel": Dialogs.shared.groupSheetCancel(); return "ok"
             default: return "error: tgroup-sheet open|state|tick|name|confirm|cancel"
             }
+        case "tgroup-filter": c.agentsPanel.debugSetFilter(Int(w.first ?? "") ?? -1); return "ok"
         case "tgroup-ax":
             c.agentsPanel.reloadNow()
             return c.agentsPanel.debugAX(w.first ?? "") ?? "error: no such group header"

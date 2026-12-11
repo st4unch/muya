@@ -258,13 +258,13 @@ final class Dialogs {
     func group(over host: NSWindow, units: [GroupSheetUnit], ticked: Set<String>, name: String, done: @escaping (String, [String]) -> Void) {
         let sheet = GroupSheet(units: units, ticked: ticked)
         let tf = NSTextField(string: name)
-        tf.setAccessibilityLabel("Name"); tf.placeholderString = "Group name"
+        tf.setAccessibilityLabel("Group name"); tf.cell?.setAccessibilityLabel("Group name"); tf.placeholderString = "Group name"
         let nameBox = FieldBox(tf)
         textField = tf
         var rows: [NSView] = []
         for u in units {
             let cb = ThemedCheckbox(on: ticked.contains(u.id))
-            cb.setAccessibilityLabel("Group \(u.label)")
+            cb.setAccessibilityLabel("Add \(u.label) to the group")
             cb.onChange = { [weak sheet] on in if on { sheet?.ticked.insert(u.id) } else { sheet?.ticked.remove(u.id) }; sheet?.refresh() }
             sheet.boxes[u.id] = cb
             let title = ThemedText.title(u.label); title.lineBreakMode = .byTruncatingTail
