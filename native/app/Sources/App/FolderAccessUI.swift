@@ -5,6 +5,18 @@
 
 import AppKit
 
+/// Delivers one probe answer on the main thread, whichever of the listing and the deadline comes first.
+final class FolderProbeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sent = false
+    private let finish: (FolderProbeResult) -> Void
+    init(_ finish: @escaping (FolderProbeResult) -> Void) { self.finish = finish }
+    func send(_ r: FolderProbeResult) {
+        lock.lock(); let first = !sent; sent = true; lock.unlock()
+        if first { DispatchQueue.main.async { self.finish(r) } }
+    }
+}
+
 @MainActor
 final class FolderAccessModel {
     static let shared = FolderAccessModel()
@@ -129,15 +141,9 @@ final class FolderAccessModel {
         #else
         guard let store, FolderAccess.realInstall(home: store.home), let home = FolderAccess.passwdHome() else { done(FolderProbeResult(.skipped)); return }
         let path = (home as NSString).appendingPathComponent(f.dirName)
-        nonisolated(unsafe) var finished = false
-        nonisolated(unsafe) let finish = done
-        let lock = NSLock()
-        func once(_ r: FolderProbeResult) {
-            lock.lock(); let first = !finished; finished = true; lock.unlock()
-            if first { DispatchQueue.main.async { finish(r) } }
-        }
-        DispatchQueue.global(qos: .userInitiated).async { once(FolderProbeResult(FolderAccess.classify(errno: FolderAccess.list(path)))) }
-        DispatchQueue.global().asyncAfter(deadline: .now() + FolderAccess.deadline) { once(FolderProbeResult(.interrupted)) }
+        let once = FolderProbeOnce(done)
+        DispatchQueue.global(qos: .userInitiated).async { once.send(FolderProbeResult(FolderAccess.classify(errno: FolderAccess.list(path)))) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + FolderAccess.deadline) { once.send(FolderProbeResult(.interrupted)) }
         #endif
     }
 

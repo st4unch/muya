@@ -242,8 +242,9 @@ OUT=$(bash "$SC" "$WORK/hit.txt" 2>&1); rc=$?
 OUT=$(bash "$SC" "$HERE/build/MuyaNative.app/Contents/MacOS/MuyaNative" 2>&1); rc=$?
 [ $rc -ne 0 ] && ok "AC17 control run on the MUYA_TEST_HOOKS build exits non-zero" || no "AC17 the hooks build passed the check"
 if [ "${FA_RELEASE_CHECK:-1}" = 1 ]; then
-  (MUYA_RELEASE=1 bash ./build.sh >/dev/null 2>&1) || no "AC17 release build failed"
   REL=$HERE/build-release/MuyaNative
+  (MUYA_RELEASE=1 bash ./build.sh >"$WORK/release-build.log" 2>&1) || { no "AC17 release build failed: $(grep -m3 error "$WORK/release-build.log")"; REL=; }
+  [ -f "$REL" ] || { no "AC17 no release binary"; echo "$fails failure(s)"; exit 1; }
   OUT=$(bash "$SC" "$REL" 2>&1); rc=$?
   [ $rc -eq 0 ] && ok "AC17 check-no-test-hooks.sh on the release app binary exits 0" || no "AC17 release binary carries hooks: $OUT"
   expect "AC17 strings | grep -c 'folder-access-' prints 0 on the release build" "$(strings -a "$REL" | grep -c 'folder-access-' || true)" "0"
