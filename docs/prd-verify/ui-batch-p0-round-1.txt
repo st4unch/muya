@@ -1,0 +1,4 @@
+P0-1 prd-ui-batch-5016.md AC15 non-binary
+P0-2 prd-ui-batch-5016.md AC14 uncheckable
+P0-3 prd-ui-batch-5016.md AC17/D12 popover height unsatisfiable
+DA-1 prd-ui-batch-5016.md D9 font family dropped at 3 of 4 Atlas sites
