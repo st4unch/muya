@@ -79,8 +79,14 @@ final class ResourceHeading: NSView {
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
+/// What a page instance shows (PRD ui5016 D2): `.resources` is the tabs without MCPs; `.mcp` is the MCPs tab alone as its own page.
+enum ResourcesScope { case resources, mcp }
+
 final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private let service: ResourcesService
+    /// The loaded data, shared with the sibling page (D4).
+    let model: ResourcesModel
+    let scope: ResourcesScope
     /// Opens a terminal running `command` (Create with Claude).
     var openTerminal: (String, String, AgentLaunch?) -> Void = { _, _, _ in }
     var openCodex: (String, String) -> Void = { _, _ in }
@@ -89,12 +95,12 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     /// Asks the user (a sheet or alert text); tests and verify scripts replace it.
     var report: (String) -> Void = { _ in }
 
-    private(set) var resources = ClaudeResources()
-    private(set) var tab: ResourceTab = .skills
+    var resources: ClaudeResources { model.resources }
+    private(set) var tab: ResourceTab
     private(set) var marketKind = 0 // 0 skills, 1 mcps
     private(set) var query = ""
-    private(set) var loading = false
-    private(set) var error: String?
+    var loading: Bool { model.loading }
+    var error: String? { model.error }
     private(set) var marketSkills: [MarketSkill] = []
     private(set) var marketMcps: [MarketMcp] = []
     private(set) var marketOpenBrowser = false
@@ -110,11 +116,13 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private var marketTimer: Timer?
 
     // The inventory model (D16): a second model next to `resources`, loaded from `resources.inventory`.
-    private(set) var inventory: InventorySnapshot?
-    private(set) var inventoryMode: InventoryMode = .inventory
-    private(set) var inventoryLoading = false
-    private(set) var inventoryError: String?
-    private(set) var workspace: String?
+    var inventory: InventorySnapshot? { model.inventory }
+    var inventoryMode: InventoryMode { model.inventoryMode }
+    var inventoryLoading: Bool { model.inventoryLoading }
+    var inventoryError: String? { model.inventoryError }
+    var workspace: String? { model.workspace }
+    /// The workspace this page last rendered: a change made from either page drops this page's selection.
+    private var seenWorkspace: String?
     private(set) var comparing = false
     private(set) var renderedRows: [RenderedRow] = []
     /// Full list rebuilds and the time the last one took (the `inv-perf` test hook reads them).
@@ -127,9 +135,8 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
 
     private struct RowSpec: Equatable { var meta: RenderedRow; var icon: String, title: String, subtitle: String, detail: String, badge: String? }
     private var shown = false
-    private var inventorySeq = 0
     /// The raw answers `inv-raw` fetched (debug only reads them).
-    var rawReplies: [String: String] = [:]
+    var rawReplies: [String: String] { get { model.rawReplies } set { model.rawReplies = newValue } }
     private let workspaceButton = ThemedButton("Workspace: All  ⌄", style: .ghost)
     private let viewMode = ThemedSegmented(options: ["List", "Compare"])
     private let statusLine = NSTextField(labelWithString: "")
@@ -139,7 +146,12 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     struct RenderedRow: Equatable { var key: String, tool: String, kind: String, name: String, origin: String, state: String }
 
     /// Tabs on the segmented bar: the Plugins tab exists only in inventory mode (D15, §5).
-    private var visibleTabs: [ResourceTab] { inventoryMode == .inventory ? ResourceTab.allCases : ResourceTab.allCases.filter { $0 != .plugins } }
+    /// The MCP page has the one tab; the Resources page has none for MCPs (they have their own page).
+    var visibleTabs: [ResourceTab] {
+        if scope == .mcp { return [.mcps] }
+        return ResourceTab.allCases.filter { $0 != .mcps && (inventoryMode == .inventory || $0 != .plugins) }
+    }
+    private let mcpCount = NSTextField(labelWithString: "")
 
     private let search = NSSearchField()
     private let refresh = ThemedButton("Refresh", style: .ghost)
@@ -160,16 +172,16 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     /// The detail pane (test hooks inspect its scroll view).
     var detailView: NSView { detail }
 
-    init(service: ResourcesService) {
+    init(service: ResourcesService, model: ResourcesModel, scope: ResourcesScope = .resources) {
         self.service = service
-        super.init(title: "Claude Resources")
+        self.model = model
+        self.scope = scope
+        tab = scope == .mcp ? .mcps : .skills
+        super.init(title: scope == .mcp ? "MCP" : "Claude Resources")
         buildUI()
-        reload()
-        loadInventory()
-        let nc = NotificationCenter.default
-        nc.addObserver(self, selector: #selector(daemonEvent(_:)), name: Store.eventNotification, object: nil)
-        nc.addObserver(self, selector: #selector(daemonConnected), name: InventoryLogic.connectedNotification, object: nil)
-        nc.addObserver(self, selector: #selector(windowFocused), name: NSWindow.didBecomeKeyNotification, object: nil)
+        // The model loads at its own construction; a page draws from what it holds and again on every change (D4).
+        model.observe(change: { [weak self] in self?.modelChanged() }, connect: { [weak self] in if self?.scope == .mcp { self?.gatewayCard.load() } })
+        NotificationCenter.default.addObserver(self, selector: #selector(windowFocused), name: NSWindow.didBecomeKeyNotification, object: nil)
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -178,7 +190,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private func buildUI() {
         search.placeholderString = "Search…"; search.setSpokenLabel("Search resources"); search.delegate = self
         search.widthAnchor.constraint(equalToConstant: 190).isActive = true
-        refresh.onClick = { [weak self] in self?.reload(); self?.refreshInventory() }; refresh.setAccessibilityLabel("Refresh resources")
+        refresh.onClick = { [weak self] in self?.model.reload(); self?.refreshInventory() }; refresh.setAccessibilityLabel("Refresh resources")
         create.onClick = { [weak self] in self?.showCreate() }; create.setAccessibilityLabel("Create with agent")
         for v in [search, refresh, create] as [NSView] { accessory.addArrangedSubview(v) }
         tabs.onChange = { [weak self] i in guard let self else { return }; self.select(tab: self.visibleTabs[safe: i] ?? .skills) }
@@ -190,7 +202,9 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         statusLine.setAccessibilityLabel("Inventory status")
         statusLine.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let tabsRow = Kit.hstack([tabs, kinds, NSView()], spacing: 12)
-        barTools.setViews([workspaceButton, viewMode, NSView(), statusLine], in: .leading); barTools.orientation = .horizontal; barTools.spacing = 12; barTools.alignment = .centerY
+        mcpCount.font = .systemFont(ofSize: 11); mcpCount.textColor = Theme.dynamic(.textMuted); mcpCount.setAccessibilityLabel("MCP count")
+        tabsRow.isHidden = scope == .mcp
+        barTools.setViews((scope == .mcp ? [mcpCount] : []) + [workspaceButton, viewMode, NSView(), statusLine], in: .leading); barTools.orientation = .horizontal; barTools.spacing = 12; barTools.alignment = .centerY
         barStack.setViews([tabsRow, barTools], in: .leading); barStack.orientation = .vertical; barStack.alignment = .leading; barStack.spacing = 6
         tabsRow.translatesAutoresizingMaskIntoConstraints = false; barTools.translatesAutoresizingMaskIntoConstraints = false
         tabsRow.widthAnchor.constraint(equalTo: barStack.widthAnchor).isActive = true; barTools.widthAnchor.constraint(equalTo: barStack.widthAnchor).isActive = true
@@ -221,78 +235,34 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         render()
     }
 
-    override func didShow() { shown = true; reload(); loadInventory(); if tab == .mcps { gatewayCard.load() } }
+    override func didShow() { shown = true; model.reload(); model.loadInventory(); if scope == .mcp { gatewayCard.load() } }
     override func didHide() { shown = false }
 
     // MARK: Data
 
-    func reload() {
-        loading = true; error = nil; render()
-        service.list { [weak self] r in
-            guard let self else { return }
-            self.loading = false
-            switch r {
-            case let .success(res): self.resources = res
-            case let .failure(e): self.error = e.message
-            }
-            self.render()
-        }
+    func reload() { model.reload() }
+
+    /// The model changed: the plugins tab goes in fallback mode, the shared workspace drops the selection, then the page renders as it always did.
+    private func modelChanged() {
+        if inventoryMode == .fallback, tab == .plugins { tab = .skills; selectedKey = nil }
+        if seenWorkspace != workspace { seenWorkspace = workspace; selectedKey = nil; fileText = nil; fileError = nil }
+        render()
     }
 
-    // MARK: Inventory (D16, D27)
-
-    /// Loads `resources.inventory`; the legacy `reload()` above is untouched. A reply replaces the model whatever its generation.
-    func loadInventory() {
-        inventorySeq += 1; let seq = inventorySeq
-        inventoryLoading = inventory == nil
-        service.inventory { [weak self] r in
-            guard let self, seq == self.inventorySeq else { return }
-            self.inventoryLoading = false
-            switch r {
-            case let .success(snap):
-                self.inventoryMode = InventoryLogic.mode(errorMessage: nil, enabled: snap.enabled)
-                self.inventoryError = nil
-                self.inventory = self.inventoryMode == .inventory ? snap : nil
-            case let .failure(e):
-                self.inventoryMode = InventoryLogic.mode(errorMessage: e.message, enabled: nil)
-                if self.inventoryMode == .inventory { self.inventoryError = e.message } else { self.inventory = nil }
-            }
-            if self.inventoryMode == .fallback, self.tab == .plugins { self.tab = .skills; self.selectedKey = nil }
-            self.render()
-        }
-    }
+    func loadInventory() { model.loadInventory() }
 
     /// The Refresh button: a manual scan; the change event (or this reply's number) brings the new rows.
     func refreshInventory() {
-        if tab == .mcps { gatewayCard.load() }
-        guard inventoryMode == .inventory else { loadInventory(); return }
-        service.inventoryRefresh { [weak self] r in
-            guard let self else { return }
-            switch r {
-            case let .success(g): if !InventoryLogic.skipsReload(refreshReply: g, held: self.inventory?.generation) { self.loadInventory() }
-            case let .failure(e): self.inventoryMode = InventoryLogic.mode(errorMessage: e.message, enabled: nil); self.loadInventory()
-            }
-        }
+        if scope == .mcp { gatewayCard.load() }
+        model.refreshInventory()
     }
-
-    @objc private func daemonEvent(_ n: Notification) {
-        guard let name = n.userInfo?["name"] as? String, InventoryLogic.reloads(onEvent: name) else { return }
-        loadInventory()
-    }
-
-    @objc private func daemonConnected() { loadInventory(); if tab == .mcps { gatewayCard.load() } }
 
     /// Window focus while the page is up asks for one revalidation (the daemon defers it by its floor).
-    @objc func windowFocused() { if shown { loadInventory() } }
+    @objc func windowFocused() { if shown { model.loadInventory() } }
 
-    func fetchRaw(_ name: String) {
-        rawReplies[name] = nil
-        service.raw(name == "list" ? "resources.list" : "resources.inventory") { [weak self] r in
-            switch r { case let .success(t): self?.rawReplies[name] = t; case let .failure(e): self?.rawReplies[name] = "error: \(e.message)" }
-        }
-    }
+    func fetchRaw(_ name: String) { model.fetchRaw(name) }
 
-    func setWorkspace(_ root: String?) { workspace = root; selectedKey = nil; fileText = nil; fileError = nil; render() }
+    func setWorkspace(_ root: String?) { selectedKey = nil; fileText = nil; fileError = nil; seenWorkspace = root; model.setWorkspace(root) }
     func setComparing(_ on: Bool) { comparing = on; viewMode.selected = on ? 1 : 0; selectedKey = nil; fileText = nil; fileError = nil; render() }
 
     private func showWorkspaceMenu() {
@@ -318,7 +288,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         tab = t; selectedKey = nil; fileText = nil; fileError = nil
         tabs.selected = visibleTabs.firstIndex(of: t) ?? 0
         if t == .marketplace { scheduleMarket(immediately: true) }
-        if t == .mcps { gatewayCard.load() }
+        if t == .mcps, scope == .mcp { gatewayCard.load() }
         render()
     }
 
@@ -434,14 +404,16 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     }
 
     private func render() {
-        gatewayCard.isHidden = tab != .mcps
+        gatewayCard.isHidden = scope != .mcp
         let counts = ResourcesLogic.filtered(resources, tab: tab, query: query)
         tabs.options = visibleTabs.map { t in t == .marketplace ? t.title : (tab == .marketplace ? t.title : "\(t.title)  \(count(t, counts))") }
+        if scope == .mcp { mcpCount.stringValue = "MCPs \(count(.mcps, counts))" }
         tabs.selected = visibleTabs.firstIndex(of: tab) ?? 0
         kinds.isHidden = tab != .marketplace; kinds.selected = marketKind
         search.placeholderString = tab == .marketplace ? "Search the marketplace…" : "Search…"
         refresh.isEnabled = inventoryMode == .inventory ? !inventoryLoading : !loading
-        barTools.isHidden = inventoryMode != .inventory || tab == .marketplace
+        let inventoryTools = inventoryMode == .inventory && tab != .marketplace
+        if scope == .mcp { for v in [workspaceButton, viewMode, statusLine] as [NSView] { v.isHidden = !inventoryTools } } else { barTools.isHidden = !inventoryTools }
         workspaceButton.title = "Workspace: " + (workspace.map { ($0 as NSString).lastPathComponent } ?? "All") + "  ⌄"
         viewMode.selected = comparing ? 1 : 0
         statusLine.stringValue = inventory.map { s in

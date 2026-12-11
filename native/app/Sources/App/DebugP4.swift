@@ -33,7 +33,7 @@ extension DebugServer {
             let hit = c.window.contentView!.superview!.hitTest(p)
             return "expanded=\(sb.expanded) hit=\(hit.map { String(describing: type(of: $0)) } ?? "-") bar=\(sb.filesHeaderFrame) p=\(p) chain=\(sequence(first: hit, next: { $0?.superview }).prefix(6).map { v in v.map { "\(type(of: $0)) \($0.convert($0.bounds, to: nil))" } ?? "-" })"
         case "screens":   // which page views / the Files screen are visible right now, and the rail highlight (rail pairwise test)
-            let pages: [(String, NSView)] = [("sessions", c.sessionsPage), ("schedules", c.schedulesPage), ("queue", c.queuePage), ("ssh", c.sshPage), ("resources", c.resourcesPage)]
+            let pages: [(String, NSView)] = [("sessions", c.sessionsPage), ("schedules", c.schedulesPage), ("queue", c.queuePage), ("ssh", c.sshPage), ("resources", c.resourcesPage), ("mcp", c.mcpPage)]
             let shown = pages.filter { !$0.1.isHidden }.map(\.0)
             let filesVisible = c.filesHome.superview != nil && !c.filesHome.isHidden
             return "pages=\(shown.isEmpty ? "-" : shown.joined(separator: ",")) filesScreen=\(filesVisible) rail=\(c.frameView.rail.active?.rawValue ?? "-") filesMode=\(c.filesMode) sidebarFilesMode=\(c.sidebar?.filesMode == true) expanded=\(c.sidebar?.expanded == true)"

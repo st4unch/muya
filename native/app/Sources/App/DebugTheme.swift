@@ -219,7 +219,8 @@ extension DebugServer {
             }
         case "resources-tab":   // resources-tab skills|agents|hooks|mcps|marketplace
             guard let t = ResourceTab.allCases.first(where: { $0.title.lowercased() == arg }) else { return "error: resources-tab skills|agents|hooks|mcps|marketplace" }
-            return MainActor.assumeIsolated { controller.resourcesPage.select(tab: t); return "ok" }
+            if t == .mcps { return "error: mcps moved, use mcp-open" }
+            return MainActor.assumeIsolated { DebugServer.addressedMCP = false; controller.resourcesPage.select(tab: t); return "ok" }
         case "gallery-close": DebugServer.gallery?.close(); DebugServer.gallery = nil; return "ok"
         case "fonts":
             return "sans=\(ThemeFont.sans(13).fontName) bold=\(ThemeFont.sans(13, .bold).fontName) mono=\(ThemeFont.mono(13).fontName)"

@@ -56,8 +56,13 @@ func runSidebarTests() {
             if r.page != nil { check(!r.filesMode, "\(item): page with filesMode") }
         }
     }
-    test("rail: every pairwise transition lands on exactly the target's screen (8 x 8)") {
-        let pages = ["sessions", "queue", "resources", "ssh", "schedules"]
+    test("rail: MCP is the last item, after Schedules, and its page is \"mcp\"") {
+        check(RailTarget.allCases.last == .mcp && RailTarget.mcp.rawValue == "MCP", "MCP last: \(RailTarget.allCases)")
+        check(RailTarget.allCases[RailTarget.allCases.count - 2] == .schedules, "Schedules before MCP")
+        check(ScreenRoute.afterRail(.mcp).page == "mcp" && ScreenRoute.afterRail(.mcp).railActive() == .mcp, "MCP route")
+    }
+    test("rail: every pairwise transition lands on exactly the target's screen (9 x 9)") {
+        let pages = ["sessions", "queue", "resources", "ssh", "schedules", "mcp"]
         for from in RailTarget.allCases { for to in RailTarget.allCases {
             _ = ScreenRoute.afterRail(from)
             let r = ScreenRoute.afterRail(to)   // the route depends on the target only: nothing of `from` can linger

@@ -82,11 +82,11 @@ final class FrameText: NSView {
 // MARK: Rail
 
 enum RailItem: String, CaseIterable {
-    case control = "Control", files = "Files", sessions = "Sessions", queue = "Queue", kanban = "Kanban", resources = "Resources", ssh = "SSH", schedules = "Schedules"
+    case control = "Control", files = "Files", sessions = "Sessions", queue = "Queue", kanban = "Kanban", resources = "Resources", ssh = "SSH", schedules = "Schedules", mcp = "MCP"
     var icon: ThemeIcon {
         switch self {
         case .control: return .controlRail; case .files: return .filesRail; case .sessions: return .sessionsRail; case .queue: return .queueRail
-        case .kanban: return .kanbanRail; case .resources: return .resourcesRail; case .ssh: return .sshRail; case .schedules: return .schedulesRail
+        case .kanban: return .kanbanRail; case .resources: return .resourcesRail; case .ssh: return .sshRail; case .schedules: return .schedulesRail; case .mcp: return .mcpRail
         }
     }
 }

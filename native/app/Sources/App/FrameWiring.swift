@@ -121,6 +121,7 @@ extension MainController {
         case .sessions: showPage(sessionsPage)
         case .queue: showPage(queuePage); queuePage.select(tab: .queue); refreshFrame()
         case .kanban: showPage(queuePage); queuePage.select(tab: .kanban); refreshFrame()   // the rail follows the tab, which is set after the page is shown
+        case .mcp: showPage(mcpPage)
         case .resources: showPage(resourcesPage)   // not showResources(): that one toggles, a rail click on the active item must stay
         case .ssh: showPage(sshPage)
         case .schedules: showPage(schedulesPage)
@@ -181,7 +182,7 @@ extension MainController {
         filesHome.isHidden = !ScreenRoute(page: page == nil ? nil : "page", filesMode: filesMode).filesEmptyStateVisible(fileOpen: !viewer.isHidden)
         filesHome.count = viewer.isHidden ? 0 : 1
         f.rail.active = page == nil ? (filesMode ? .files : .control) : page === sessionsPage ? .sessions : page === schedulesPage ? .schedules : page === sshPage ? .ssh
-            : page === queuePage ? (queuePage.tab == .kanban ? .kanban : .queue) : (String(describing: type(of: page!)).contains("Resources") ? .resources : nil)
+            : page === queuePage ? (queuePage.tab == .kanban ? .kanban : .queue) : (page === resourcesPage ? .resources : page === mcpPage ? .mcp : nil)
         // Pages (Sessions, Queue, SSH …) take the whole width in today's Muya: the agents panel is only beside the terminals.
         if let side = rootSplit.arrangedSubviews.first {
             let hide = sidebarCollapsed || currentPage != nil || gridMode   // the grid takes the width, like today's GridScreen

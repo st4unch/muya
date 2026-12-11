@@ -3,10 +3,14 @@
 import AppKit
 
 enum ResourcesPageFactory {
+    static func makeModel(controller c: MainController) -> ResourcesModel {
+        MainActor.assumeIsolated { ResourcesModel(service: c.resourcesService) }
+    }
+
     /// Called from MainController (main thread, not annotated), hence assumeIsolated.
-    static func make(controller c: MainController) -> ResourcesPage {
+    static func make(controller c: MainController, scope: ResourcesScope = .resources) -> ResourcesPage {
         MainActor.assumeIsolated {
-            let page = ResourcesPage(service: c.resourcesService)
+            let page = ResourcesPage(service: c.resourcesService, model: c.resourcesModel, scope: scope)
             page.openTerminal = { [unowned c] name, command, launch in
                 c.showPage(nil)
                 c.store.openShell(cwd: c.store.home, name: name, typing: command, launch: launch)

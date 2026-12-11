@@ -211,6 +211,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sess.keyEquivalentModifierMask = [.command, .shift]; sess.target = controller
         let sched = view.addItem(withTitle: "Schedules", action: #selector(MainController.showSchedules), keyEquivalent: "e")
         sched.keyEquivalentModifierMask = [.command, .shift]; sched.target = controller
+        let mcpItem = view.addItem(withTitle: "MCP", action: #selector(MainController.showMCP), keyEquivalent: "")
+        mcpItem.keyEquivalentModifierMask = []; mcpItem.target = controller
         let ssh = view.addItem(withTitle: "SSH & Passwords", action: #selector(MainController.showSSH), keyEquivalent: "h")
         ssh.keyEquivalentModifierMask = [.command, .shift]; ssh.target = controller
         let res = view.addItem(withTitle: "Resources", action: #selector(MainController.showResources), keyEquivalent: "r")

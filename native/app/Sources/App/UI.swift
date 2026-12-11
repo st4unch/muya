@@ -298,7 +298,9 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     let queuePage = QueuePage()
     lazy var sshPage: SSHHubPage = SSHPageFactory.make(store: store, showTerminal: { [weak self] in self?.showControl() })
     lazy var resourcesService: ResourcesService = MainActor.assumeIsolated { ResourcesService(rpc: StoreSSHRpc(store: store)) }
+    lazy var resourcesModel: ResourcesModel = ResourcesPageFactory.makeModel(controller: self)
     lazy var resourcesPage: ResourcesPage = ResourcesPageFactory.make(controller: self)
+    lazy var mcpPage: ResourcesPage = ResourcesPageFactory.make(controller: self, scope: .mcp)
     let slashPopover: SlashPopover = MainActor.assumeIsolated { SlashPopover(frame: .zero) }
     let settings: SettingsController
     /// The "Turn on Auto-allow?" toast (P12), over the main window's top-right corner.
@@ -396,7 +398,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         SettingsController.applyAppearance(store.prefs.string("appearance"))
         queuePage.cwdProvider = { [weak self] in self?.store.selected?.cwd }
         queuePage.pathsProvider = { [weak self] in self?.store.sessions.map(\.cwd) ?? [] }
-        for page in [sessionsPage, schedulesPage, queuePage, sshPage, resourcesPage] as [PageView] { page.onClose = { [weak self] in self?.showPage(nil) } }
+        for page in [sessionsPage, schedulesPage, queuePage, sshPage, resourcesPage, mcpPage] as [PageView] { page.onClose = { [weak self] in self?.showPage(nil) } }
         sessionsPage.onResume = { [weak self] _ in self?.showPage(nil) }
         sessionsPage.onAgents = { [weak self] rows in self?.resume.remember(rows) }
         schedulesPage.onScheduledPrompt = { [weak self] in self?.openScheduledPrompt() }
@@ -593,6 +595,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     @objc func showSessions() { showPage(currentPage === sessionsPage ? nil : sessionsPage) }
     @objc func showSchedules() { showPage(currentPage === schedulesPage ? nil : schedulesPage) }
+    @objc func showMCP() { showPage(currentPage === mcpPage ? nil : mcpPage) }
     @objc func showResources() { showPage(currentPage === resourcesPage ? nil : resourcesPage) }
     @objc func showSSH() { showPage(currentPage === sshPage ? nil : sshPage) }
     @objc func showQueue() { openQueue(.queue) }
@@ -649,6 +652,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
             PaletteItem(id: "view:control", group: "Views", title: "Terminals"),
             PaletteItem(id: "view:sessions", group: "Views", title: "Sessions"),
             PaletteItem(id: "view:schedules", group: "Views", title: "Schedules"),
+            PaletteItem(id: "view:mcp", group: "Views", title: "MCP"),
             PaletteItem(id: "view:resources", group: "Views", title: "Resources"),
             PaletteItem(id: "cmd:slash", group: "Commands", title: "Slash commands…"),
             PaletteItem(id: "view:queue", group: "Views", title: "Queue (push / merge)"),
@@ -689,6 +693,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
             case "sessions": showPage(sessionsPage)
             case "schedules": showPage(schedulesPage)
             case "resources": showPage(resourcesPage)
+            case "mcp": showPage(mcpPage)
             case "queue": openQueue(.queue)
             case "branches": openQueue(.branches)
             case "kanban": openQueue(.kanban)
@@ -842,7 +847,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         viewer.translatesAutoresizingMaskIntoConstraints = false
         viewer.isHidden = true
         main.addSubview(viewer)
-        for v in [sessionsPage, schedulesPage, queuePage, sshPage, resourcesPage] as [PageView] {
+        for v in [sessionsPage, schedulesPage, queuePage, sshPage, resourcesPage, mcpPage] as [PageView] {
             v.isHidden = true
             Kit.pin(v, in: main)
         }
