@@ -23,7 +23,7 @@ phases:
     depends_on: [tg-0]
   tg-2:
     title: "Group sheet and the old-daemon guard"
-    status: in_progress
+    status: done
     checkpoint: "de78fde24063672f07688d7e30cc56dcdceaae5f"
     wall_clock_started_at: "2026-12-11T22:55:00+03:00"
     retries: 0
@@ -31,7 +31,11 @@ phases:
     depends_on: [tg-1]
   tg-3:
     title: "Splits inside groups, lifecycle, accessibility, regression guard"
-    status: pending
+    status: in_progress
+    checkpoint: "699970655bc9ce9a22abeed13f7d1c7a1c59e694"
+    wall_clock_started_at: "2026-12-11T23:20:00+03:00"
+    retries: 0
+    previous_strategy_hashes: []
     depends_on: [tg-2]
 ---
 
@@ -46,6 +50,11 @@ phases:
 **Changed files:** Theme icon + ThemeTests (43), App/TerminalGroups.swift (new), App/DebugGroups.swift (new), AgentsPanel.swift, Model.swift (C1 guards), verify-groups.sh (new)
 **Concrete checks:** build.sh test 486/0; verify-groups.sh 0 failures (AC-8, 9, 12-16, AC-17 app-restart half).
 **Decisions:** AC-17 daemon-side restore half moved to tg-3 (needs the verify-session-identity.sh ptyd-respawn path; run-dev.sh has none).
+
+### tg-2 ✅ — 2026-12-11
+**Changed files:** App/Dialogs.swift (sheet), App/TerminalGroups.swift, App/DebugGroups.swift, verify-groups.sh
+**Concrete checks:** build.sh test 486/0; verify-groups.sh 0 failures (AC-10, AC-11, AC-18 incl. schema-2 file → enabled=0).
+**Decisions:** tg-1 verify found D5 SPLITS-section defect (a split whose panes are grouped renders under GROUPS and SPLITS; duplicate ⌘1-9 ids) → fixed in tg-3.
 
 ## Changes
 | Date | File | What changed | AC |
