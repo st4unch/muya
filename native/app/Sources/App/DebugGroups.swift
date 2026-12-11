@@ -7,6 +7,7 @@
 //   tgroup-header-menu <gid>        titles of the header's context menu
 //   tgroup-create <name> <id>…      create a group (NAME has no spaces; `_` reads as a space)   tgroup-add <id> <gid>
 //   tgroup-remove <id>              tgroup-rename <gid> <text>   tgroup-ungroup <gid>   tgroup-toggle <gid>
+//   tgroup-sheet open <id> | state | tick <unit> | name <text> | confirm | cancel   the Group sheet (unit = session id or s:<split id>)
 //   tgroup-ax <gid>                 role / label / expanded of the header view
 
 import AppKit
@@ -56,6 +57,19 @@ extension DebugServer {
             return result(c.renameTerminalGroup(gid, to: arg.dropFirst(gid.count).trimmingCharacters(in: .whitespaces)))
         case "tgroup-ungroup": c.ungroupTerminalGroup(w.first ?? ""); return "ok"
         case "tgroup-toggle": c.toggleTerminalGroup(w.first ?? ""); return "ok"
+        case "tgroup-sheet":
+            let sub = w.first ?? "", rest = arg.dropFirst(sub.count).trimmingCharacters(in: .whitespaces)
+            switch sub {
+            case "open":
+                guard let s = session(rest.split(separator: " ").first.map(String.init)) else { return "error: no session" }
+                return result(c.openGroupSheet(for: s))
+            case "state": return Dialogs.shared.groupSheetState()
+            case "tick": return Dialogs.shared.groupSheetTick(rest)
+            case "name": return Dialogs.shared.groupSheetName(rest)
+            case "confirm": return Dialogs.shared.groupSheetConfirm()
+            case "cancel": Dialogs.shared.groupSheetCancel(); return "ok"
+            default: return "error: tgroup-sheet open|state|tick|name|confirm|cancel"
+            }
         case "tgroup-ax":
             c.agentsPanel.reloadNow()
             return c.agentsPanel.debugAX(w.first ?? "") ?? "error: no such group header"

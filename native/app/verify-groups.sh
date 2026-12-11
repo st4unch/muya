@@ -2,6 +2,7 @@
 # Terminal groups (PRD terminal-groups) against the real app: throwaway stack, fake HOME, own sockets; kills only what it started.
 # Phase 1 steps: menu (AC-9) · create via tgroup-create (AC-8, AC-11 shape) · add / remove (AC-12) · rename / ungroup / scope (AC-13)
 # · split-state untouched (AC-14) · order and collapse (AC-15) · no rebuild on select (AC-16) · restart (AC-17).
+# Phase 2 steps: the Group sheet (AC-10, AC-11 through the sheet) · old-daemon and newer-schema controls (AC-18).
 set -uo pipefail
 cd "$(dirname "$0")"
 WORK=$(mktemp -d /tmp/muya-tgrp.XXXXXX)
@@ -118,5 +119,60 @@ kill "$APP_PID" 2>/dev/null; sleep 1.5
 sleep 3
 check "tgroup-state byte-identical after restart" "$(dbg tgroup-state)" "$sbefore"
 has "ui-file still has tgroups" "$(dbg ui-file)" '"tgroups"'
+echo "== AC-10 / AC-11 Group sheet"
+for g in $(gids); do dbg "tgroup-ungroup $g" >/dev/null; done; sleep 0.5
+check "no group left before the sheet steps" "$(dbg tgroup-state | sed 's/ enabled=.*//')" "groups=[]"
+gs() { dbg "tgroup-sheet $1"; }
+units=$(order | tr ',' '\n' | sort | tr '\n' ',' | sed 's/,$//')
+check "sheet open A" "$(gs "open $A")" "ok"; sleep 0.4
+st=$(gs state)
+has "sheet reports open=1" "$st" "open=1"
+has "sheet: default name Group 1, confirm on" "$st" "name=Group%201 "
+has "sheet: confirm on" "$st" "confirm=on"
+srows=$(echo "$st" | sed -n 's/.*rows=\[\(.*\)\] confirm.*/\1/p' | tr ';' '\n')
+check "sheet: one row per unit of agents-order" "$(echo "$srows" | cut -d: -f1 | sort | tr '\n' ',' | sed 's/,$//')" "$units"
+check "sheet: A ticked, every other row unticked" "$(echo "$srows" | awk -F: '$2==1{print $1}' | tr '\n' ',')" "$A,"
+has "sheet: list does not scroll for five rows" "$st" "scroll=0"
+gs "name " >/dev/null; has "sheet: empty name gives confirm=off" "$(gs state)" "confirm=off"
+check "sheet: confirm refuses while off" "$(gs confirm | cut -c1-6)" "error:"
+gs "name   " >/dev/null; has "sheet: blank name still confirm=off" "$(gs state)" "confirm=off"
+gs "name Group 1" >/dev/null; gs "tick $A" >/dev/null; has "sheet: no row ticked gives confirm=off" "$(gs state)" "confirm=off"
+gs "tick $A" >/dev/null; has "sheet: ticking again restores confirm=on" "$(gs state)" "confirm=on"
+before=$(dbg tgroup-state)
+check "sheet cancel" "$(gs cancel)" "ok"; check "sheet closed after cancel" "$(gs state)" "open=0"
+check "cancel leaves tgroup-state unchanged" "$(dbg tgroup-state)" "$before"
+gs "open $A" >/dev/null; sleep 0.3
+gs "tick $B" >/dev/null; gs "tick $C" >/dev/null; gs "name api" >/dev/null
+check "sheet confirm" "$(gs confirm)" "ok"; sleep 0.6
+check "sheet closed after confirm" "$(gs state)" "open=0"
+G1=$(gid)
+check "one group" "$(gids | grep -c .)" "1"
+check "members A,B,C" "$(members "$G1")" "$A,$B,$C"
+has "group named api" "$(dbg tgroup-state)" "|api"
+check "rows: GROUPS first, then the group (count=3 expanded)" "$(rows | sed -n 1,2p | sed "s/ waiting=[0-9]* / /;s/ sel=[0-9]* / /;s/ icon=.*//;s/$G1/GID/")" "section GROUPS
+group GID count=3 expanded"
+check "rows: cards A,B,C at depth 1 right after the header" "$(rows | sed -n 3,5p | tr '\n' ' ')" "card $A depth=1 card $B depth=1 card $C depth=1 "
+check "rows: none of A,B,C at depth 0" "$(rows | grep -E "^card ($A|$B|$C) depth=0" | wc -l | tr -d ' ')" "0"
+gs "open $D" >/dev/null; sleep 0.3
+has "sheet: an already grouped unit carries its group" "$(gs state)" "$A:0:"
+gs cancel >/dev/null
+gs "open $D" >/dev/null; gs "name Group 7" >/dev/null; gs "open $A" >/dev/null; gs "name" >/dev/null
+gs cancel >/dev/null
+dbg "tgroup-ungroup $G1" >/dev/null; sleep 0.4
+gs "open $A" >/dev/null; has "default name is Group 1 again after ungroup" "$(gs state)" "name=Group%201 "; gs cancel >/dev/null
+
+echo "== AC-18 old-daemon control"
+kill "$APP_PID" 2>/dev/null; sleep 1.5
+MUYA_TEST_DISABLE_UUID=1 ./run-dev.sh app >/dev/null; . "$STATE"; waitapp; sleep 2
+has "disabled uuid: tgroup-state enabled=0" "$(dbg tgroup-state)" "enabled=0"
+check "disabled uuid: menu items off" "$(dbg "tgroup-menu $A")" "Group…:off|Add to group:off[]|Remove from group:absent"
+check "disabled uuid: sheet open answers error" "$(gs "open $A" | cut -c1-6)" "error:"
+check "disabled uuid: nothing opened" "$(gs state)" "open=0"
+check "disabled uuid: tgroup-create answers error" "$(dbg "tgroup-create x $A" | cut -c1-6)" "error:"
+kill "$APP_PID" 2>/dev/null; sleep 1.5
+printf '{"schema":2}' > "$DEV/home/Library/Application Support/MuyaNative/session-ui.json"
+./run-dev.sh app >/dev/null; . "$STATE"; waitapp; sleep 3
+has "session-ui.json of schema 2: tgroup-state enabled=0" "$(dbg tgroup-state)" "enabled=0"
+check "schema 2: sheet open answers error" "$(gs "open $A" | cut -c1-6)" "error:"
 echo "$fails failure(s)"
 exit $((fails > 0))
