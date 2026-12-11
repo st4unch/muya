@@ -5,6 +5,38 @@
 # Phase 2 steps: the Group sheet (AC-10, AC-11 through the sheet) · old-daemon and newer-schema controls (AC-18).
 set -uo pipefail
 cd "$(dirname "$0")"
+# `verify-groups.sh restore`: AC-17 daemon-side restore, on the stack of verify-update-keeps-sessions.sh (the verify-session-identity.sh
+# crash path): ptyd is killed, the sessions come back with new ids and pids, and a restored member is still in its group, by uuid.
+if [ "${1:-}" = restore ]; then
+  HERE=$PWD
+  UKS_SOURCE_ONLY=1 . "$HERE/verify-update-keeps-sessions.sh"
+  wait_migrated() { for _ in $(seq 60); do case "$(dbg ui-migration)" in *"state=done"*) return 0 ;; esac; sleep 0.25; done; return 1; }
+  wait_restored() { local n=$1 old=" $2 " p fresh; for _ in $(seq 300); do
+      case "$(dbg restore-state)" in *"pending=0 "*"placeholders=0 "*)
+        fresh=yes; for p in $(spids); do case "$old" in *" $p "*) fresh=no ;; esac; done
+        [ "$fresh" = yes ] && [ "$(spids | wc -w | tr -d ' ')" = "$n" ] && return 0 ;; esac
+      sleep 0.2; done; return 1; }
+  uuid_of() { dbg ui-sessions | awk -F'\t' -v i="$1" '$1 == i {print $2}'; }
+  echo "== AC-17 restore: a restored member keeps its group"
+  stack tgrestore; launch_jobs; app_start 0
+  wait_migrated || bad "not migrated: $(dbg ui-migration)"
+  a=$(new_session "$W/home/w1"); b=$(new_session "$W/home/w1"); c=$(new_session "$W/home/w2"); sleep 1.5
+  for s in $a $b $c; do typecmd "$s" "echo READY$s"; done; sleep 1
+  ua=$(uuid_of "$a"); ub=$(uuid_of "$b")
+  check "the group is made" "$(dbg "tgroup-create api $a $b")" "ok"; sleep 0.8
+  old=$(spids)
+  kill -9 "$(ptyd_pid)"
+  wait_restored 3 "$old" || bad "the sessions did not come back: $(dbg restore-state)"
+  sleep 2
+  keys=$(dbg ui-file | tail -n +2 | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(",".join(sorted(k for g in d.get("tgroups", []) for k in g["keys"])))')
+  check "ui-file: both members' uuids are still in the group's keys" "$keys" "$(printf '%s\n%s\n' "$ua" "$ub" | sort | tr '\n' ',' | sed 's/,$//')"
+  ids=$(dbg tgroup-state | sed -n 's/^groups=\[[^|]*|[^|]*|\([^|]*\)|.*/\1/p')
+  check "tgroup-state: the group has two live members (ids renumbered)" "$(echo "$ids" | tr ',' '\n' | grep -c .)" "2"
+  check "...and they are the sessions with those uuids" "$(for i in $(echo "$ids" | tr ',' ' '); do uuid_of "$i"; done | sort | tr '\n' ',' | sed 's/,$//')" "$(printf '%s\n%s\n' "$ua" "$ub" | sort | tr '\n' ',' | sed 's/,$//')"
+  down
+  echo "$fails failure(s)"
+  [ "$fails" = 0 ]; exit $?
+fi
 WORK=$(mktemp -d /tmp/muya-tgrp.XXXXXX)
 export TMPDIR=$WORK
 STATE=$WORK/muya-native-dev.state
@@ -161,6 +193,117 @@ gs cancel >/dev/null
 dbg "tgroup-ungroup $G1" >/dev/null; sleep 0.4
 gs "open $A" >/dev/null; has "default name is Group 1 again after ungroup" "$(gs state)" "name=Group%201 "; gs cancel >/dev/null
 
+echo "== AC-19 a split inside a group (and the carried SPLITS / duplicate-id defect)"
+dbg "select $A" >/dev/null; sleep 0.4
+dbg "split-group $B $A" >/dev/null; sleep 1
+SID=$(dbg split-state | sed -n 's/.*groups=\[\([^=]*\)=.*/\1/p')
+[ -n "$SID" ] && ok "A and B form a split ($SID)" || bad "no split made"
+dbg "select $A" >/dev/null; sleep 0.4
+gs "open $A" >/dev/null; sleep 0.3
+srows=$(gs state | sed -n 's/.*rows=\[\(.*\)\] confirm.*/\1/p' | tr ';' '\n' | cut -d: -f1-2 | cut -d: -f1,2 | tr '\n' ' ')
+has "sheet: one row for the split (s:ID)" "$srows" "s:$SID"
+case " $(gs state | sed -n 's/.*rows=\[\(.*\)\] confirm.*/\1/p' | tr ';' '\n' | cut -d: -f1 | tr '\n' ' ')" in *" $A "*|*" $B "*) bad "sheet: A or B listed separately" ;; *) ok "sheet: no separate rows for A and B" ;; esac
+has "the split row is ticked by open (A is one of its panes)" "$(gs state)" "s:$SID:1"
+gs "tick $C" >/dev/null; gs "name api" >/dev/null
+check "confirm with the split row and C" "$(gs confirm)" "ok"; sleep 0.7
+G1=$(gid)
+R=$(rows)
+has "group line reads count=2" "$(echo "$R" | grep '^group ')" "count=2"
+check "rows: group, split depth 1, A and B depth 2, C depth 1" "$(echo "$R" | sed -n '/^group /,$p' | sed -n 2,5p | sed "s/$SID/SID/" | tr '\n' ' ')" "split SID depth=1 card $A depth=2 card $B depth=2 card $C depth=1 "
+check "SPLITS has no section for the grouped split" "$(echo "$R" | grep -c '^section SPLITS')" "0"
+check "the split appears once" "$(echo "$R" | grep -c "^split $SID ")" "1"
+check "agents-order has each id once" "$(order | tr ',' '\n' | sort | uniq -d | wc -l | tr -d ' ')" "0"
+check "agents-order equals the card lines" "$(order)" "$(cardids)"
+has "split-state still lists the split with both panes" "$(dbg split-state)" "groups=[$SID=" 
+check "two panes shown when A is selected" "$(dbg split-state | sed -n 's/.*panes=\[\([^]]*\)\].*/\1/p' | tr ';' '\n' | grep -c .)" "2"
+
+echo "== AC-20 split actions absorb (I1)"
+dbg "select $C" >/dev/null; sleep 0.4
+dbg split-add >/dev/null; sleep 1.8
+X=$(dbg split-state | sed -n 's/.*selected=\([0-9]*\) .*/\1/p')
+[ "$X" != "$C" ] && ok "split-add made a clone ($X)" || bad "no clone"
+has "the clone joins C's group" "$(members "$G1")" "$X"
+dbg "split-group $D $A" >/dev/null; sleep 1
+has "split-group loose D onto member A: D joins A's group" "$(members "$G1")" "$D"
+dbg "split-group $A $E" >/dev/null; sleep 1
+has "split-group member A onto loose E: E joins A's group" "$(members "$G1")" "$E"
+P1=$(newsess a); P2=$(newsess b)
+dbg "tgroup-create one $P1" >/dev/null; dbg "tgroup-create two $P2" >/dev/null; sleep 0.5
+GA=$(gids | sed -n 2p); GB=$(gids | sed -n 3p)
+dbg "split-group $P1 $P2" >/dev/null; sleep 1
+check "split-group P1 P2: both end in P2's group" "$(members "$GB")" "$P1,$P2"
+check "P1's old group is gone" "$(gids | grep -c "^$GA$")" "0"
+check "no duplicate id in agents-order after the splits" "$(order | tr ',' '\n' | sort | uniq -d | wc -l | tr -d ' ')" "0"
+check "no SPLITS section" "$(rows | grep -c '^section SPLITS')" "0"
+
+echo "== AC-21 membership is by session (I3)"
+for g in $(gids); do dbg "tgroup-ungroup $g" >/dev/null; done; sleep 0.4
+uuidof() { dbg ui-sessions | awk -F'\t' -v i="$1" '$1==i{print $2}'; }
+N1=$(newsess a); N2=$(newsess b); N3=$(newsess c)
+dbg "split-group $N2 $N1" >/dev/null; sleep 0.8; dbg "split-group $N3 $N1" >/dev/null; sleep 0.8
+dbg "tgroup-create nest $N1" >/dev/null; sleep 0.6
+GN=$(gid)
+check "N1's whole split joined the group" "$(members "$GN")" "$N1,$N2,$N3"
+check "the split is nested once (split depth 1, panes depth 2)" "$(rows | grep -cE "^(split .* depth=1|card ($N1|$N2|$N3) depth=2)")" "4"
+dbg "split-close $N2" >/dev/null; sleep 0.8
+case "$(dbg split-state | sed -n 's/.*groups=\[\([^]]*\)\].*/\1/p')" in *"$(uuidof "$N2")"*) bad "N2 is still in a split" ;; *) ok "N2 left the split" ;; esac
+has "N2 is still a member" "$(members "$GN")" "$N2"
+check "N2 is a depth-1 card" "$(rows | grep -c "^card $N2 depth=1")" "1"
+sgA=$(dbg split-state | sed -n 's/.*groups=\[\([^]]*\)\].*/\1/p')
+dbg "tgroup-remove $N1" >/dev/null; sleep 0.6
+check "removing a pane removes every pane of the split (N2 stays)" "$(members "$GN")" "$N2"
+check "split-state unchanged by the removal" "$(dbg split-state | sed -n 's/.*groups=\[\([^]]*\)\].*/\1/p')" "$sgA"
+
+echo "== AC-22 lifecycle"
+for g in $(gids); do dbg "tgroup-ungroup $g" >/dev/null; done; sleep 0.4
+L1=$(newsess a); L2=$(newsess b)
+dbg "tgroup-create life $L1 $L2" >/dev/null; sleep 0.6
+GL=$(gid)
+dbg "select $L2" >/dev/null; sleep 0.3
+dbg "type \"exit\\n\"" >/dev/null; sleep 2
+has "an exited member is still a member" "$(members "$GL")" "$L2"
+check "...and still a card line" "$(rows | grep -c "^card $L2 ")" "1"
+U1=$(dbg ui-sessions | awk -F'\t' -v i="$L1" '$1==i{print $2}')
+dbg "close $L2" >/dev/null; sleep 1
+check "close removes the member" "$(members "$GL")" "$L1"
+dbg "close $L1" >/dev/null; sleep 1
+check "close of the last member removes the group (state)" "$(gids | grep -c .)" "0"
+check "...and from ui-file" "$(dbg ui-file | grep -c "$GL")" "0"
+dbg "tgroup-create keep $A $C" >/dev/null; sleep 0.4
+GK=$(gid)
+dbg "tgroup-rename $GK keep2" >/dev/null; sleep 0.5
+check "the closed uuid is not in ui-file after a rename" "$(dbg ui-file | grep -c "$U1")" "0"
+dbg "tgroup-toggle $GK" >/dev/null; sleep 0.4
+
+echo "== AC-23 filters and attention"
+has "group collapsed" "$(rows | grep '^group ')" "collapsed"
+has "header reports waiting=0 with no waiting member" "$(rows | grep '^group ')" "waiting=0"
+dbg "tgroup-filter 1" >/dev/null; sleep 0.6
+check "Waiting tab: no group line" "$(rows | grep -c '^group ')" "0"
+dbg "tgroup-filter 0" >/dev/null; sleep 0.6
+check "All tab: the group is back" "$(rows | grep -c '^group ')" "1"
+
+echo "== AC-24 accessibility"
+dbg "tgroup-toggle $GK" >/dev/null; sleep 0.4
+AX=$(dbg "tgroup-ax $GK")
+has "ax: button role" "$AX" "role=AXButton"
+has "ax: label has the name" "$AX" "keep2"
+has "ax: label has 2 members" "$AX" "2 members"
+has "ax: label says expanded" "$AX" "2 members, expanded"
+has "ax: expanded=1" "$AX" "expanded=1"
+axb=$(dbg "ax-tree")
+gs "open $A" >/dev/null; sleep 0.4
+axs=$(dbg "ax-tree dump")
+gs cancel >/dev/null
+check "ax-tree: nothing unlabelled with the GROUPS section shown" "$(echo "$axb" | sed -n 's/.*unlabelled=\([0-9]*\).*/\1/p')" "0"
+echo "$axs" | grep -iv "^windows=" | grep -i "unlabel\|AXTextField\|AXScroll" | head -5 | cut -c1-200 | sed "s/^/   ax: /"
+check "ax-tree: nothing unlabelled with the sheet open" "$(echo "$axs" | sed -n 's/.*unlabelled=\([0-9]*\).*/\1/p')" "0"
+dbg "tgroup-toggle $GK" >/dev/null; sleep 0.4
+AX=$(dbg "tgroup-ax $GK")
+has "ax collapsed: label" "$AX" "collapsed"
+has "ax collapsed: expanded=0" "$AX" "expanded=0"
+for g in $(gids); do dbg "tgroup-ungroup $g" >/dev/null; done; sleep 0.4
+
 echo "== AC-18 old-daemon control"
 kill "$APP_PID" 2>/dev/null; sleep 1.5
 MUYA_TEST_DISABLE_UUID=1 ./run-dev.sh app >/dev/null; . "$STATE"; waitapp; sleep 2
@@ -174,5 +317,8 @@ printf '{"schema":2}' > "$DEV/home/Library/Application Support/MuyaNative/sessio
 ./run-dev.sh app >/dev/null; . "$STATE"; waitapp; sleep 3
 has "session-ui.json of schema 2: tgroup-state enabled=0" "$(dbg tgroup-state)" "enabled=0"
 check "schema 2: sheet open answers error" "$(gs "open $A" | cut -c1-6)" "error:"
+cleanup; trap - EXIT
+echo "== AC-17 restore (separate stack)"
+bash "$0" restore || fails=$((fails + 1))
 echo "$fails failure(s)"
 exit $((fails > 0))
