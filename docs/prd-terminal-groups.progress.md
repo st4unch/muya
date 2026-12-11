@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 prd: docs/prd-terminal-groups.md
 started: 2026-12-11
 phase0_base: "942b2ef604640920886e4f3cc47e765482638286"
@@ -46,7 +46,7 @@ phases:
 **Concrete checks:** build.sh test 485/0; verify: AC-1..AC-7 + AC-23 unit PASS (HIGH).
 **Decisions:** C1 forgetUI/GC `ui.tgroups` guards moved into tg-1 scope by the orchestrator (not tested in Phase 0; no consumer yet). `removeUnit` added for AC-3/AC-21.
 
-### tg-1 ✅ — 2026-12-11 (verify pending in parallel with tg-2)
+### tg-1 ✅ — 2026-12-11 (verify PASS; D5 SPLITS defect fixed in tg-3)
 **Changed files:** Theme icon + ThemeTests (43), App/TerminalGroups.swift (new), App/DebugGroups.swift (new), AgentsPanel.swift, Model.swift (C1 guards), verify-groups.sh (new)
 **Concrete checks:** build.sh test 486/0; verify-groups.sh 0 failures (AC-8, 9, 12-16, AC-17 app-restart half).
 **Decisions:** AC-17 daemon-side restore half moved to tg-3 (needs the verify-session-identity.sh ptyd-respawn path; run-dev.sh has none).
@@ -56,7 +56,7 @@ phases:
 **Concrete checks:** build.sh test 486/0; verify-groups.sh 0 failures (AC-10, AC-11, AC-18 incl. schema-2 file → enabled=0).
 **Decisions:** tg-1 verify found D5 SPLITS-section defect (a split whose panes are grouped renders under GROUPS and SPLITS; duplicate ⌘1-9 ids) → fixed in tg-3.
 
-### tg-3 ✅ — 2026-12-11 (verify pending)
+### tg-3 ✅ — 2026-12-11 (verify: AC-17..AC-25 + carried items PASS)
 **Changed files:** AgentsPanel.swift (nested split units, SPLITS exclusion), Dialogs.swift (AX labels), DebugGroups.swift (tgroup-filter), verify-groups.sh (+restore mode), docs/SYSTEM.md §15.4, CHANGELOG.md
 **Concrete checks:** build.sh test 486/0; verify-groups.sh 127 PASS / 0 FAIL (main + restore stacks); verify-split-groups/split/switch-guard exit 0; AC-25 grep checks empty.
 **Decisions:** carried tg-1 D5 defect fixed; AC-17 daemon-restore half done in verify-groups.sh `restore` mode (verify-session-identity.sh is not a §5 path).

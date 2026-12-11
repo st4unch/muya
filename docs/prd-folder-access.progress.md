@@ -7,7 +7,7 @@ tier_acknowledged: config
 phases:
   fa-1:
     title: "Daemons and wire (muya-peer probe, proto 1.5, ptyd FolderProbe, muyad folder_access.probe, SYSTEM.md 15.2): AC1-AC6, AC20, AC23-AC27, AC30, AC36"
-    status: in_progress
+    status: done
     checkpoint: "59e920c21f9e9d538ca4116b573c26d84360f2a2"
     wall_clock_started_at: "2026-12-11T23:30:00+03:00"
     retries: 0
@@ -23,6 +23,11 @@ phases:
 ---
 
 ## Phase Outputs
+
+### fa-1 ✅ — 2026-12-11
+**Changed files:** muya-proto (1.5, golden 1.4 fixture), muya-peer/src/folder_probe.rs, muya-ptyd (FolderProbe thread, tests/folder_probe.rs), muyad/src/folder_access.rs + rpc.rs gate + read_ptyd arm (tests/folder_access.rs), docs/SYSTEM.md §15.2
+**Concrete checks:** proto 20, peer 18, ptyd all green, muyad folder_access 4; full muyad 264/2 — 2 pre-existing (handoff ledger lacks 5.0.15 entry at base aa59513; sidecar tools/list snapshot vs seeded sidecar binary). Verify: all 14 ACs PASS.
+**Decisions:** ptyd < minor 5 → Ok {status:"unavailable"} (PRD "answers the RPC with unavailable"); AC30 uses a short real deadline instead of an injected clock; the muyad leg blocks only its own RPC call thread (muyad runs each Rpc concurrently, lib.rs serve_inner), cancel is ignored there.
 
 ## Changes
 | Date | File | What changed | AC |
