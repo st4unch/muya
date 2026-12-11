@@ -335,9 +335,9 @@ fn parse_permission(lines: &[String]) -> Option<ScreenPermission> {
 }
 
 static WAITING_AGENTS_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)\bWaiting for (\d+) background agents?\b"));
+    LazyLock::new(|| re(r"(?i)\bWaiting for (\d+) (?:background )?agents?\b"));
 static AGENT_ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"^\s*[○◌◐◑◒◓]\s+[\w.-]+(?:\s{2,}.*)?$")
+    re(r"^\s*[○◯◦⚬◌◐◑◒◓]\s+[\w.:-]+(?:\s{2,}.*)?$")
 });
 static AGENT_RUNNING_RE: LazyLock<Regex> = LazyLock::new(|| {
     re(r"\bRunning\b|\b\d+[hms]\b|[↓↑]\s*[\d.,]+k?\s*tokens?|^\s*\S+\s+[\w.-]+\s{2,}\p{Lu}\p{L}*ing\b")

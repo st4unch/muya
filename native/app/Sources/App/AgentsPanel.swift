@@ -519,7 +519,7 @@ final class SplitGroupRow: NSView {
     init(id: String, members: [SessionModel], collapsed: Bool, selected: Bool) {
         self.groupID = id; self.names = members.map(\.name); self.collapsed = collapsed; self.selected = selected
         let waiting = members.contains { $0.exited == nil && $0.screen?.permission == true }
-        let working = members.contains { $0.exited == nil && ($0.screen?.busy == true || $0.screen?.activity != nil) }
+        let working = members.contains { $0.exited == nil && $0.screen?.working == true }   // background agents count, as on the cards
         dot = waiting ? .warning : working ? .success : .textFaint
         super.init(frame: .zero)
         setAccessibilityElement(true); setAccessibilityRole(.button)
