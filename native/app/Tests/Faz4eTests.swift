@@ -236,4 +236,32 @@ func runFaz4eTests() {
         check(MigrationCall.interpret(ok: true, text: "\"Migrated\"") == .done("\"Migrated\""), "done")
         check(MigrationCall.interpret(ok: false, text: "sqlite3 failed") == .failed("sqlite3 failed"), "failed")
     }
+
+    // Claude `/rename` → tab name (Sources/Logic/ClaudeTitleLogic.swift, classic 0eb4f21).
+    func row(_ d: [String: Any]) -> AgentRow { AgentRow(json: ["sessionId": "sid-1", "cwd": "/w/api", "status": "idle", "pid": NSNumber(value: 501)].merging(d) { $1 })! }
+    test("claude title: a /rename is adopted; renamed-in-Muya and Claude's auto names keep the tab's own") {
+        let r = row([:])
+        check(ClaudeTitleLogic.adopt(current: "api", title: "release v5", row: r, userRenamed: false) == "release v5", "/rename over the folder name")
+        check(ClaudeTitleLogic.adopt(current: "release v5", title: "hotfix", row: r, userRenamed: false) == "hotfix", "a second /rename follows too (classic tests Claude's name, not the tab's)")
+        check(ClaudeTitleLogic.adopt(current: "Resumed name", title: "new", row: r, userRenamed: false) == "new", "a tab opened with a name still follows")
+        check(ClaudeTitleLogic.adopt(current: "mine", title: "release v5", row: r, userRenamed: true) == nil, "renamed in Muya: kept")
+        check(ClaudeTitleLogic.adopt(current: "release v5", title: "release v5", row: r, userRenamed: false) == nil, "same name: no change")
+        check(ClaudeTitleLogic.adopt(current: "Shell", title: "  ", row: r, userRenamed: false) == nil, "blank title and a folder-named row: kept")
+        check(ClaudeTitleLogic.adopt(current: "nice", title: "api-3", row: r, userRenamed: false) == nil, "an auto <folder>-N agent name is not adopted")
+        check(ClaudeTitleLogic.adopt(current: "nice", title: nil, row: row(["name": "api-12"]), userRenamed: false) == nil, "nor as the row name")
+        check(ClaudeTitleLogic.adopt(current: "nice", title: nil, row: row(["name": "Fix tests"]), userRenamed: false) == "Fix tests", "a real row name is the fallback")
+        check(ClaudeTitleLogic.adopt(current: "nice", title: nil, row: row(["cwd": ""]), userRenamed: false) == nil, "a cwd-less row's short-id name is never a name")
+        check(ClaudeTitleLogic.adopt(current: "x", title: String(repeating: "n", count: 500), row: r, userRenamed: false)?.count == 200, "capped")
+        check(ClaudeTitleLogic.isAutoName("api-7", cwd: "/w/api") && ClaudeTitleLogic.isAutoName("api", cwd: "/w/api/"), "auto names")
+        check(!ClaudeTitleLogic.isAutoName("api-v2", cwd: "/w/api") && !ClaudeTitleLogic.isAutoName("api-", cwd: "/w/api") && !ClaudeTitleLogic.isAutoName("web-1", cwd: "/w/api"), "not auto")
+    }
+    test("claude title: the tab's session is the one live top-level row under its shell, by a safe id") {
+        let under: (Int32, Int32) -> Bool = { pid, shell in pid == shell + 1 }
+        let a = row([:]), sub = row(["sessionId": "sid-2", "parentSessionId": "sid-1"]), done = row(["sessionId": "sid-3", "status": "stopped"])
+        check(ClaudeTitleLogic.row(forShell: 500, in: [a, sub, done], isDescendant: under)?.sessionId == "sid-1", "live, not a subagent, not stopped")
+        check(ClaudeTitleLogic.row(forShell: 400, in: [a], isDescendant: under) == nil, "another tab's Claude is not this tab's")
+        check(ClaudeTitleLogic.row(forShell: 500, in: [a, row(["sessionId": "sid-4"])], isDescendant: under) == nil, "two candidates: ambiguous, none")
+        check(ClaudeTitleLogic.row(forShell: 500, in: [row(["sessionId": "../x"])], isDescendant: under) == nil, "an unsafe id is never used")
+        check(ClaudeTitleLogic.row(forShell: 500, in: [row(["pid": NSNull()])], isDescendant: under) == nil, "no pid, no match")
+    }
 }

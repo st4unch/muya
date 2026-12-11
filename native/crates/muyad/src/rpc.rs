@@ -96,6 +96,12 @@ struct PlanStatusParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct TitlesParams {
+    ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct TranscriptParams {
     session_id: String,
     cwd: String,
@@ -447,6 +453,10 @@ impl Rpc {
         {
             return Err(format!("BadRequest: {method} is app-only"));
         }
+        // Tab names are the app's: no agent needs other sessions' titles.
+        if method == "sessions.titles" && caller != crate::rpc_bridge::Caller::Operator {
+            return Err(format!("BadRequest: {method} is app-only"));
+        }
         if let Some(bridge) = &self.bridge {
             if let Some(r) = crate::rpc_bridge::call(bridge, method, caller, || parse_or_default::<Value>(params)) {
                 return r;
@@ -627,6 +637,11 @@ impl Rpc {
                     let lines = m.screen_lines(p.id).ok_or("no such session")?;
                     Ok(json!({ "lines": crate::tail_lines(lines, p.lines.unwrap_or(20).clamp(1, 200)) }))
                 })
+            }
+            // The app's tab names follow a Claude `/rename` (classic parity): the user-given title of each live session.
+            "sessions.titles" => {
+                let p: TitlesParams = parse(params)?;
+                to_value(&history::user_session_titles(&p.ids))
             }
             "agents.list" => {
                 let p: AgentsParams = parse_or_default(params)?;

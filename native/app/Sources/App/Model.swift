@@ -177,6 +177,8 @@ final class Store: @unchecked Sendable {
     var connection: MuyadConnection? // AC19/AC21 (ServiceGate) reads it
     let restore = RestoreTracker()
     var claudeAgentRows: ((@escaping @MainActor ([AgentRow]) -> Void) -> Void)?
+    /// The Claude `/rename` follow-up (ClaudeTitles.swift): when it last ran, and whether a run is still out.
+    var titlePoll = (at: Date.distantPast, busy: false)
     /// Input typed while muyad restarts (RestartDialog.swift `holdOrSend`), main thread only.
     var inputHold = InputHold()
     /// Test hook (D28 negative control): the pre-fix behaviour, no proof of a new service before the hold ends.
@@ -779,6 +781,7 @@ final class Store: @unchecked Sendable {
 
     func rename(_ s: SessionModel, to name: String) {
         setName(s, name)
+        if uiMigrated, !ui.renamed.contains(s.uiKey) { ui.renamed.append(s.uiKey); saveUISoon() }
         delegate?.store(self, didUpdate: s)
     }
 
@@ -786,6 +789,7 @@ final class Store: @unchecked Sendable {
         for s in sessions where s.exited == nil {
             if let d = SessionModel.currentDirectory(of: s.pid), d != s.cwd { s.cwd = d; delegate?.store(self, didUpdate: s) }
         }
+        followClaudeTitles()
     }
 
     /// muyad keeps the roots in memory and never reads the app's state (muyad lib.rs `spawn_cwds`), so without this

@@ -13,6 +13,8 @@ public struct SessionUIState: Equatable, Sendable {
     public var openers: [String: String] = [:]
     public var selected: String?
     public var groups: [SplitGroup] = []
+    /// Sessions renamed in Muya: their name no longer follows a Claude `/rename` (ClaudeTitleLogic).
+    public var renamed: [String] = []
     /// State buffered under a session's runtime key (`id:pid`) until its uuid is known, with the leader's start time (µs),
     /// so it survives an app quit and is flushed only onto the same process (phase-3-plan §2).
     public var pending: [String: UInt64] = [:]
@@ -20,7 +22,7 @@ public struct SessionUIState: Equatable, Sendable {
     public init() {}
 
     public var uuids: Set<String> {
-        Set(names.keys).union(order).union(pins).union(openers.keys).union(selected.map { [$0] } ?? []).union(groups.flatMap(\.keys))
+        Set(names.keys).union(order).union(pins).union(openers.keys).union(selected.map { [$0] } ?? []).union(groups.flatMap(\.keys)).union(renamed)
     }
 
     /// Everything about `uuid` goes; a group left with one member dissolves. True when something changed.
@@ -28,7 +30,7 @@ public struct SessionUIState: Equatable, Sendable {
     public mutating func forget(_ uuid: String) -> Bool {
         let before = self
         names[uuid] = nil; openers[uuid] = nil
-        order.removeAll { $0 == uuid }; pins.removeAll { $0 == uuid }
+        order.removeAll { $0 == uuid }; pins.removeAll { $0 == uuid }; renamed.removeAll { $0 == uuid }
         if selected == uuid { selected = nil }
         groups = SplitLogic.removeFromGroups(groups, uuid)
         pending[uuid] = nil
@@ -42,6 +44,7 @@ public struct SessionUIState: Equatable, Sendable {
         if let o = openers.removeValue(forKey: old), openers[new] == nil { openers[new] = o }
         order = Self.unique(order.map { $0 == old ? new : $0 })
         pins = Self.unique(pins.map { $0 == old ? new : $0 })
+        renamed = Self.unique(renamed.map { $0 == old ? new : $0 })
         if selected == old { selected = new }
         groups = groups.map { SplitGroup(id: $0.id, keys: Self.unique($0.keys.map { $0 == old ? new : $0 })) }.filter { $0.keys.count > 1 }
         pending[old] = nil
@@ -98,6 +101,7 @@ public struct SessionUIState: Equatable, Sendable {
         d["names"] = names.filter { keep($0.key) }
         d["order"] = order.filter(keep)
         d["pins"] = pins.filter(keep)
+        if !renamed.isEmpty { d["renamed"] = renamed.filter(keep) }
         d["openers"] = openers.filter { keep($0.key) }
         if let s = selected, keep(s) { d["selected"] = s }
         d["groups"] = SplitLogic.encode(groups.map { SplitGroup(id: $0.id, keys: $0.keys.filter(keep)) }.filter { $0.keys.count > 1 })
@@ -119,6 +123,7 @@ public struct SessionUIState: Equatable, Sendable {
         s.names = ((d["names"] as? [String: String]) ?? [:]).filter { ok($0.key) }
         s.order = ((d["order"] as? [String]) ?? []).filter(ok)
         s.pins = ((d["pins"] as? [String]) ?? []).filter(ok)
+        s.renamed = ((d["renamed"] as? [String]) ?? []).filter(ok)
         s.openers = ((d["openers"] as? [String: String]) ?? [:]).filter { ok($0.key) }
         s.selected = (d["selected"] as? String).flatMap { ok($0) ? $0 : nil }
         s.groups = (SplitLogic.decode(d["groups"]) ?? []).map { SplitGroup(id: $0.id, keys: $0.keys.filter(ok)) }.filter { $0.keys.count > 1 }

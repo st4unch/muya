@@ -1,0 +1,42 @@
+// A tab's name follows a `/rename` done inside its Claude session (classic parity, ClaudeTitleLogic). Rides the 3 s
+// directory refresh, runs at most every 20 s and only while some tab may hold a Claude; nothing here blocks the main thread.
+
+import AppKit
+
+extension Store {
+    /// `force` (test hook) skips the 20 s spacing, not the other guards.
+    func followClaudeTitles(force: Bool = false) {
+        let since = Date().timeIntervalSince(titlePoll.at)
+        // claudeAgentRows never answers a failed `claude agents`: a run still out after 60 s is over.
+        guard uiMigrated, connected, !mockMode, !titlePoll.busy || since > 60, let rows = claudeAgentRows else { return }
+        guard force || since >= ClaudeTitleLogic.pollEvery else { return }
+        // A Claude typed at a prompt has no launch record and, in its default mode, no mode line: a busy shell counts too.
+        let live = sessions.filter { s in
+            guard s.exited == nil else { return false }
+            if s.agentKind == "claude" || s.agentLaunch?.kind == "claude" { return true }
+            let g = Self.ttyGroups(s.pid)
+            return g != nil && !AgentLiveness.atPrompt(shellGroup: g?.shell, foreground: g?.foreground)
+        }
+        guard !live.isEmpty else { return }
+        titlePoll = (Date(), true)
+        rows { [weak self] list in
+            guard let self else { return }
+            var found: [(SessionModel, AgentRow)] = []
+            for s in live where self.sessions.contains(where: { $0 === s }) {
+                if let r = ClaudeTitleLogic.row(forShell: s.pid, in: list, isDescendant: MainController.isDescendant) { found.append((s, r)) }
+            }
+            guard !found.isEmpty else { self.titlePoll.busy = false; return }
+            self.call("sessions.titles", ["ids": found.map(\.1.sessionId)]) { [weak self] r in
+                guard let self else { return }
+                self.titlePoll.busy = false
+                // An older muyad has no such method: the row names alone still apply.
+                let titles = (try? r.get()) as? [String: String] ?? [:]
+                for (s, row) in found where self.sessions.contains(where: { $0 === s }) && s.exited == nil {
+                    guard let name = ClaudeTitleLogic.adopt(current: s.name, title: titles[row.sessionId], row: row, userRenamed: self.ui.renamed.contains(s.uiKey)) else { continue }
+                    self.setName(s, name)
+                    self.delegate?.store(self, didUpdate: s)
+                }
+            }
+        }
+    }
+}
