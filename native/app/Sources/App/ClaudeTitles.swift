@@ -7,9 +7,10 @@ extension Store {
     /// `force` (test hook) skips the 20 s spacing, not the other guards.
     func followClaudeTitles(force: Bool = false) {
         let since = Date().timeIntervalSince(titlePoll.at)
-        // claudeAgentRows never answers a failed `claude agents`: a run still out after 60 s is over.
-        guard uiMigrated, connected, !mockMode, !titlePoll.busy || since > 60, let rows = claudeAgentRows else { return }
-        guard force || since >= ClaudeTitleLogic.pollEvery else { return }
+        // claudeAgentRows never answers a failed `claude agents`: a run still out after 60 s is over, and counts as a miss.
+        if titlePoll.busy, since > 60 { titlePoll.busy = false; titlePoll.misses += 1 }
+        guard uiMigrated, connected, !mockMode, !titlePoll.busy, let rows = claudeAgentRows else { return }
+        guard force || since >= ClaudeTitleLogic.spacing(misses: titlePoll.misses) else { return }
         // A Claude typed at a prompt has no launch record and, in its default mode, no mode line: a busy shell counts too.
         let live = sessions.filter { s in
             guard s.exited == nil else { return false }
@@ -18,9 +19,10 @@ extension Store {
             return g != nil && !AgentLiveness.atPrompt(shellGroup: g?.shell, foreground: g?.foreground)
         }
         guard !live.isEmpty else { return }
-        titlePoll = (Date(), true)
+        titlePoll.at = Date(); titlePoll.busy = true
         rows { [weak self] list in
             guard let self else { return }
+            self.titlePoll.misses = 0
             var found: [(SessionModel, AgentRow)] = []
             for s in live where self.sessions.contains(where: { $0 === s }) {
                 if let r = ClaudeTitleLogic.row(forShell: s.pid, in: list, isDescendant: MainController.isDescendant) { found.append((s, r)) }

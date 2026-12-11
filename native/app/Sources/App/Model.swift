@@ -178,7 +178,7 @@ final class Store: @unchecked Sendable {
     let restore = RestoreTracker()
     var claudeAgentRows: ((@escaping @MainActor ([AgentRow]) -> Void) -> Void)?
     /// The Claude `/rename` follow-up (ClaudeTitles.swift): when it last ran, and whether a run is still out.
-    var titlePoll = (at: Date.distantPast, busy: false)
+    var titlePoll = (at: Date.distantPast, busy: false, misses: 0)
     /// Input typed while muyad restarts (RestartDialog.swift `holdOrSend`), main thread only.
     var inputHold = InputHold()
     /// Test hook (D28 negative control): the pre-fix behaviour, no proof of a new service before the hold ends.

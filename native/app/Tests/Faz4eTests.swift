@@ -251,7 +251,10 @@ func runFaz4eTests() {
         check(ClaudeTitleLogic.adopt(current: "nice", title: nil, row: row(["name": "api-12"]), userRenamed: false) == nil, "nor as the row name")
         check(ClaudeTitleLogic.adopt(current: "nice", title: nil, row: row(["name": "Fix tests"]), userRenamed: false) == "Fix tests", "a real row name is the fallback")
         check(ClaudeTitleLogic.adopt(current: "nice", title: nil, row: row(["cwd": ""]), userRenamed: false) == nil, "a cwd-less row's short-id name is never a name")
-        check(ClaudeTitleLogic.adopt(current: "x", title: String(repeating: "n", count: 500), row: r, userRenamed: false)?.count == 200, "capped")
+        let long = String(repeating: "n", count: 500)
+        check(ClaudeTitleLogic.adopt(current: "x", title: long, row: r, userRenamed: false)?.count == 200, "capped")
+        check(ClaudeTitleLogic.adopt(current: String(long.prefix(200)), title: long, row: r, userRenamed: false) == nil, "a capped name is not re-adopted every poll")
+        check(ClaudeTitleLogic.spacing(misses: 0) == 20 && ClaudeTitleLogic.spacing(misses: 1) == 120 && ClaudeTitleLogic.spacing(misses: 9) == 3840, "no answer: back off to an hour")
         check(ClaudeTitleLogic.isAutoName("api-7", cwd: "/w/api") && ClaudeTitleLogic.isAutoName("api", cwd: "/w/api/"), "auto names")
         check(!ClaudeTitleLogic.isAutoName("api-v2", cwd: "/w/api") && !ClaudeTitleLogic.isAutoName("api-", cwd: "/w/api") && !ClaudeTitleLogic.isAutoName("web-1", cwd: "/w/api"), "not auto")
     }

@@ -1,11 +1,14 @@
 // A tab's name follows the name its Claude session was given inside Claude (`/rename`), as in classic Muya
-// (src/App.tsx session poll, commit 0eb4f21). Pure rules, pinned by Tests/ClaudeTitleTests.swift.
+// (src/App.tsx session poll, commit 0eb4f21). Pure rules, pinned by Tests/Faz4eTests.swift.
 
 import Foundation
 
 public enum ClaudeTitleLogic {
     /// How often the live tabs are compared with their Claude sessions (classic: 20 s).
     public static let pollEvery: TimeInterval = 20
+
+    /// Spacing after `misses` runs in a row that never answered (no usable `claude`): 20 s, then 2, 4 … 64 min.
+    public static func spacing(misses: Int) -> TimeInterval { misses == 0 ? pollEvery : 60 * Double(1 << min(misses, 6)) }
 
     /// The Claude session running in a tab: the one live, top-level row whose process is the tab's shell or below it.
     /// Two candidates are ambiguous and give none (RestoreState.lookUpClaudeIds uses the same rule).
@@ -30,11 +33,12 @@ public enum ClaudeTitleLogic {
     public static func adopt(current: String, title: String?, row: AgentRow, userRenamed: Bool) -> String? {
         guard !userRenamed else { return nil }
         let t = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let candidate = t.isEmpty ? row.name.trimmingCharacters(in: .whitespacesAndNewlines) : t
+        // Capped before the comparison, or an over-long title would be re-adopted on every poll.
+        let candidate = String((t.isEmpty ? row.name.trimmingCharacters(in: .whitespacesAndNewlines) : t).prefix(200))
         guard !candidate.isEmpty, candidate != current else { return nil }
         // A row without a cwd got its name from the short id (AgentRow.init): never a name anyone gave.
         if t.isEmpty, row.cwd.isEmpty || isAutoName(candidate, cwd: row.cwd) { return nil }
         if !t.isEmpty, !row.cwd.isEmpty, isAutoName(candidate, cwd: row.cwd) { return nil }
-        return String(candidate.prefix(200))
+        return candidate
     }
 }
