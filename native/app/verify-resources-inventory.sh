@@ -128,6 +128,9 @@ step_base() {
   eq "mode is inventory" "$(field mode "$(state_line)")" inventory
 
   # PRD ui5016 AC13: the MCP page has not been shown since start; its first open is not empty (the shared model already holds the rows)
+  dbg "resources-open skills" >/dev/null
+  eq "inventory mode: the Resources tab bar has five tabs, none for MCPs" "$(dbg resources-state | tr ' ' '\n' | sed -n 's/^tabs=//p')" "Skills,Agents,Hooks,Plugins,Marketplace"
+  has "resources-open mcps answers an error" "$(dbg 'resources-open mcps')" "error:"
   dbg mcp-open >/dev/null
   first=$(dbg "inv-rows mcps")
   eq "first open of the MCP page: inv-rows mcps has the base count" "$(printf '%s\n' "$first" | head -1 | sed -n 's/^count=\([0-9]*\).*/\1/p')" 10
@@ -352,6 +355,8 @@ step_fallback() {
     eq "$variant: inv-rows mcps returns the rows of resources.list" "$got" "$fb_want"
     [ "$(count_of mcps)" -gt 0 ] && pass "$variant: the list is not empty" || fail "$variant: no rows"
     has "$variant: the Plugins tab is hidden" "$(dbg 'inv-rows plugins')" "hidden=yes"
+    dbg "resources-open skills" >/dev/null
+    eq "$variant: the Resources tab bar has no MCPs and no Plugins" "$(dbg resources-state | tr ' ' '\n' | sed -n 's/^tabs=//p')" "Skills,Agents,Hooks,Marketplace"
     dbg "inv-rows mcps" >/dev/null
     has "$variant: the gateway card sits first on the MCPs tab" "$(gw_line)" "position=first"
     stack_down
