@@ -2,7 +2,7 @@
 # check-no-test-hooks.sh <Muya.app | binary>...: fails on a MUYA_TEST_* switch or a test-hooks-only debug RPC (D11, AC58).
 # A bundle must hold muyad, muya-ptyd and MuyaNative, so one missing a daemon cannot pass with nothing to scan.
 set -euo pipefail
-PATTERN='(MUYA_TEST_|debug\.history|debug\.updater_exit)'
+PATTERN='(MUYA_TEST_|debug\.history|debug\.updater_exit|folder-access-)'
 die() { printf 'check-no-test-hooks: %s\n' "$*" >&2; exit 1; }
 [ $# -gt 0 ] || die "usage: check-no-test-hooks.sh <Muya.app | binary>..."
 
