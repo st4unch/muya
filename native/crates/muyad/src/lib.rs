@@ -8,6 +8,7 @@
 pub mod actor;
 pub mod bridge_host;
 pub mod broker_host;
+pub mod folder_access;
 pub mod handoff;
 pub mod handoff_policy;
 pub mod inventory_host;
@@ -195,6 +196,8 @@ pub struct Muyad {
     spawn_count: std::sync::atomic::AtomicU64,
     /// What ptyd announced in its welcome; `None` while unlinked.
     ptyd_version: Mutex<Option<Version>>,
+    /// `folder_access.probe` state: the prober of the muyad leg and the calls waiting for ptyd's result frame.
+    folder_access: folder_access::FolderAccess,
     /// Set when ptyd's major differs from ours and the link runs in compatibility mode ("later",
     /// AC19): what ptyd reported (its versions and sessions). The app is told through `upgrade.status`.
     ptyd_incompat: Mutex<Option<Incompat>>,
@@ -296,6 +299,7 @@ impl Muyad {
             status_tokens: Mutex::new(Default::default()),
             spawn_count: std::sync::atomic::AtomicU64::new(1),
             ptyd_version: Mutex::new(None),
+            folder_access: Default::default(),
             ptyd_incompat: Mutex::new(None),
             state_dir: Mutex::new(None),
             claude_ids: std::sync::OnceLock::new(),
@@ -1280,6 +1284,7 @@ impl Muyad {
             return;
         }
         *self.to_ptyd.lock().unwrap() = None;
+        self.folder_access.link_lost();
         eprintln!("muyad: ptyd connection closed");
         let phase = self.phase();
         *self.link_end.lock().unwrap() = Some(match phase {
@@ -2182,6 +2187,10 @@ fn read_ptyd(mut stream: UnixStream, me: std::sync::Weak<Muyad>, replies: Sender
                         r.on_exit(&uuid, registry_now());
                     }
                     me.kick();
+                }
+                // An unsolicited event like `Exited`: it must never reach `replies`, where it would answer a later request.
+                Frame::Control(Control::FolderProbeResult { folder, status, bundle_id }) => {
+                    me.folder_access.deliver(&folder, status, bundle_id);
                 }
                 Frame::Control(Control::HandoffStarting { sessions, schema }) => {
                     eprintln!("muyad: ptyd hands off {sessions} sessions (schema {schema})");

@@ -453,6 +453,10 @@ impl Rpc {
         {
             return Err(format!("BadRequest: {method} is app-only"));
         }
+        // A probe can raise a macOS consent dialog: only the app (the person) may start one.
+        if method == "folder_access.probe" && caller != crate::rpc_bridge::Caller::Operator {
+            return Err("BadRequest: folder_access.probe is app-only".into());
+        }
         // Tab names are the app's: no agent needs other sessions' titles.
         if method == "sessions.titles" && caller != crate::rpc_bridge::Caller::Operator {
             return Err(format!("BadRequest: {method} is app-only"));
@@ -580,6 +584,10 @@ impl Rpc {
                 let mut v = m.upgrade_status();
                 v["ptyd_linked"] = json!(linked);
                 Ok(v)
+            }
+            "folder_access.probe" => {
+                let m = self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?;
+                m.folder_access_probe(params, cancel)
             }
             "upgrade.begin" => self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.upgrade_begin(),
             "sessions.annotate" => {
