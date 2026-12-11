@@ -75,7 +75,7 @@ extension MainController {
         return m
     }
 
-    /// The three items after "Schedule…" of the session menu. "Group…" opens the sheet (Phase 2); it is a no-op until then.
+    /// The three items after "Schedule…" of the session menu. "Group…" opens the sheet.
     func addTerminalGroupItems(to m: NSMenu, for s: SessionModel) {
         let on = tgroupsEnabled
         let groups = store.loadTerminalGroups()
@@ -93,6 +93,42 @@ extension MainController {
         if mine != nil { m.addItem(BlockMenuItem(title: "Remove from group") { [weak self] in self?.removeFromTerminalGroup(s) }) }
     }
 
-    /// The Group sheet arrives in Phase 2.
-    func openGroupSheet(for s: SessionModel) {}
+    /// One row per unit of the panel's session list: a loose session, or a whole split (placed at its first pane). Exited sessions
+    /// count, restore placeholders are not sessions and so are absent.
+    func groupSheetUnits() -> [Dialogs.GroupSheetUnit] {
+        let live = store.scopedSessions, splits = store.loadGroups(), groups = store.loadTerminalGroups()
+        var done = Set<String>(), out: [Dialogs.GroupSheetUnit] = []
+        for s in live {
+            let k = SplitModel.key(s)
+            if done.contains(k) { continue }
+            if let sp = SplitLogic.groupOf(splits, k) {
+                let panes = live.filter { sp.keys.contains(SplitModel.key($0)) }
+                panes.forEach { done.insert(SplitModel.key($0)) }
+                out.append(.init(id: "s:" + sp.id, label: panes.map(\.name).joined(separator: " + "), inGroup: TerminalGroupLogic.groupOf(groups, k)?.name))
+            } else {
+                done.insert(k)
+                out.append(.init(id: String(s.id), label: s.name, inGroup: TerminalGroupLogic.groupOf(groups, k)?.name))
+            }
+        }
+        return out
+    }
+
+    /// "Group…": the sheet opens with `s` ticked (its whole split when it is in one). Returns the reason when groups are unavailable.
+    @discardableResult
+    func openGroupSheet(for s: SessionModel) -> String? {
+        guard tgroupsEnabled else { return "terminal groups are unavailable (no uuid keys or a read-only session-ui.json)" }
+        let units = groupSheetUnits()
+        let mine = units.first { u in
+            if u.id == String(s.id) { return true }
+            guard u.id.hasPrefix("s:") else { return false }
+            return SplitLogic.groupOf(store.loadGroups(), SplitModel.key(s)).map { "s:" + $0.id == u.id } ?? false
+        }
+        let name = TerminalGroupLogic.defaultName(existing: store.loadTerminalGroups().map(\.name))
+        Dialogs.shared.group(over: window, units: units, ticked: mine.map { [$0.id] } ?? [], name: name) { [weak self] name, ids in
+            guard let self else { return }
+            let sessions = ids.compactMap { id in self.store.scopedSessions.first { u in id.hasPrefix("s:") ? SplitLogic.groupOf(self.store.loadGroups(), SplitModel.key(u)).map { "s:" + $0.id == id } ?? false : String(u.id) == id } }
+            self.createTerminalGroup(name: name, sessions: sessions)
+        }
+        return nil
+    }
 }

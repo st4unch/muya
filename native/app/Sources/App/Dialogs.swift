@@ -50,7 +50,7 @@ final class Dialogs {
 
     func dismiss() {
         scrim?.remove(); current?.orderOut(nil)
-        current = nil; scrim = nil; field = nil; textField = nil; primary = nil; commandRun = nil
+        current = nil; scrim = nil; field = nil; textField = nil; primary = nil; commandRun = nil; groupSheet = nil
     }
 
     // MARK: Broadcast to all panels
@@ -115,6 +115,7 @@ final class Dialogs {
 
     private var commandRun: UUID?
     private weak var commandSegment: IconSegmented?
+    private var groupSheet: GroupSheet?
     private final class CommandDraft { var target = CommandTarget.this; var picked = Set<UInt64>() }
 
     /// Text or a slash command to this session, its split group, a ticked list, or every session. `send` asks the daemon and calls back with
@@ -233,4 +234,107 @@ final class Dialogs {
     /// Test hook: presses the primary button of the open dialog.
     func pressPrimary() { primary?.onClick?() }
     func setText(_ s: String) { if let tv = field { tv.string = s } else { textField?.stringValue = s } }
+
+    // MARK: Group terminals (PRD terminal-groups)
+
+    /// One row of the Group sheet: a loose session, or a whole split (`id` is `s:` + the split id).
+    struct GroupSheetUnit { let id: String; let label: String; let inGroup: String? }
+
+    private final class GroupSheet {
+        var ticked: Set<String>
+        let units: [GroupSheetUnit]
+        weak var name: NSTextField?
+        weak var go: ThemedButton?
+        weak var scroll: NSScrollView?
+        var boxes: [String: ThemedCheckbox] = [:]
+        init(units: [GroupSheetUnit], ticked: Set<String>) { self.units = units; self.ticked = ticked }
+        var confirmable: Bool { DialogsLogic.trimmed(name?.stringValue ?? "") != nil && !ticked.isEmpty }
+        func refresh() { go?.isEnabled = confirmable; go?.alphaValue = confirmable ? 1 : 0.45 }
+    }
+
+    static let groupListMaxHeight: CGFloat = 320
+
+    /// Name + a checkbox per terminal unit; `done` gets the trimmed name and the ticked unit ids (list order).
+    func group(over host: NSWindow, units: [GroupSheetUnit], ticked: Set<String>, name: String, done: @escaping (String, [String]) -> Void) {
+        let sheet = GroupSheet(units: units, ticked: ticked)
+        let tf = NSTextField(string: name)
+        tf.setAccessibilityLabel("Name"); tf.placeholderString = "Group name"
+        let nameBox = FieldBox(tf)
+        textField = tf
+        var rows: [NSView] = []
+        for u in units {
+            let cb = ThemedCheckbox(on: ticked.contains(u.id))
+            cb.setAccessibilityLabel("Group \(u.label)")
+            cb.onChange = { [weak sheet] on in if on { sheet?.ticked.insert(u.id) } else { sheet?.ticked.remove(u.id) }; sheet?.refresh() }
+            sheet.boxes[u.id] = cb
+            let title = ThemedText.title(u.label); title.lineBreakMode = .byTruncatingTail
+            title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            var parts: [NSView] = [cb, title]
+            if let g = u.inGroup {
+                let h = ThemedText.helper("in \(g)"); h.lineBreakMode = .byTruncatingTail
+                h.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                parts.append(h)
+            }
+            rows.append(Kit.hstack(parts, spacing: 10))
+        }
+        let listBody: NSView = rows.isEmpty ? ThemedText.helper("No terminal is open.") : ModalLayout.rowsBox(rows, inset: NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12))
+        listBody.translatesAutoresizingMaskIntoConstraints = false
+        let doc = ModalDocView(); doc.translatesAutoresizingMaskIntoConstraints = false
+        doc.addSubview(listBody)
+        let listWidth: CGFloat = 420 - 40
+        NSLayoutConstraint.activate([
+            doc.widthAnchor.constraint(equalToConstant: listWidth),
+            listBody.topAnchor.constraint(equalTo: doc.topAnchor), listBody.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
+            listBody.leadingAnchor.constraint(equalTo: doc.leadingAnchor), listBody.trailingAnchor.constraint(equalTo: doc.trailingAnchor),
+        ])
+        doc.layoutSubtreeIfNeeded()
+        let natural = max(doc.fittingSize.height, 40)
+        let listH = min(natural, Self.groupListMaxHeight)
+        let scroll = NSScrollView(); scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.drawsBackground = false; scroll.hasVerticalScroller = natural > listH; scroll.scrollerStyle = .overlay
+        scroll.documentView = doc; scroll.setAccessibilityLabel("Terminals")
+        scroll.heightAnchor.constraint(equalToConstant: listH).isActive = true
+        sheet.name = tf; sheet.scroll = scroll
+        let cancel = ThemedButton("Cancel"), go = ThemedButton("Group", style: .primary)
+        sheet.go = go
+        cancel.onClick = { [weak self] in self?.dismiss() }
+        go.onClick = { [weak self, weak sheet] in
+            guard let self, let sheet, sheet.confirmable, let t = DialogsLogic.trimmed(sheet.name?.stringValue ?? "") else { return }
+            let ids = sheet.units.map(\.id).filter { sheet.ticked.contains($0) }
+            self.dismiss(); done(t, ids)
+        }
+        tf.target = go; tf.action = #selector(NSControl.performClick(_:))
+        NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: tf, queue: .main) { [weak sheet] _ in MainActor.assumeIsolated { sheet?.refresh() } }
+        present(title: "Group terminals", width: 420, height: 56 + 20 + 62 + 20 + 24 + listH + 16 + 1 + 12 + 32 + 12 + 12, over: host, body: { f in
+            f.add(f.group("Name", nameBox))
+            f.add(f.group("Terminals", scroll))
+        }, cancel: cancel, action: go, hint: "↩ to group")
+        groupSheet = sheet   // after present(): its dismiss() clears the previous dialog's state
+        sheet.refresh()
+        tf.selectText(nil)
+    }
+
+    #if MUYA_TEST_HOOKS
+    /// tgroup-sheet state: `open=… name=… rows=[UNIT:0/1:label;…] confirm=on/off scroll=0/1` (name and labels percent-encoded).
+    func groupSheetState() -> String {
+        guard let g = groupSheet else { return "open=0" }
+        func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? s }
+        let rows = g.units.map { "\($0.id):\(g.ticked.contains($0.id) ? 1 : 0):\(enc($0.label))" }.joined(separator: ";")
+        let sc = g.scroll.map { ($0.documentView?.frame.height ?? 0) > $0.frame.height + 0.5 || $0.hasVerticalScroller } ?? false
+        return "open=1 name=\(enc(g.name?.stringValue ?? "")) rows=[\(rows)] confirm=\(g.confirmable ? "on" : "off") scroll=\(sc ? 1 : 0)"
+    }
+    func groupSheetTick(_ unit: String) -> String {
+        guard let g = groupSheet, let cb = g.boxes[unit] else { return "error: no such row" }
+        cb.isOn.toggle(); cb.onChange?(cb.isOn); return "ok"
+    }
+    func groupSheetName(_ text: String) -> String {
+        guard let g = groupSheet, let tf = g.name else { return "error: no sheet" }
+        tf.stringValue = text; g.refresh(); return "ok"
+    }
+    func groupSheetConfirm() -> String {
+        guard let g = groupSheet, g.confirmable else { return "error: confirm is off" }
+        g.go?.onClick?(); return "ok"
+    }
+    func groupSheetCancel() { dismiss() }
+    #endif
 }
