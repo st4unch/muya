@@ -110,6 +110,11 @@ public enum AppShortcuts {
     /// resolution: while a file with unsaved edits is on screen ⌘S saves it, wherever the keyboard focus is; otherwise it is Sessions.
     public static func commandSSaves(editorVisible: Bool, dirty: Bool) -> Bool { editorVisible && dirty }
 
+    /// Plain ⌘B is consumed with no action: the menu's ⇧⌘B item must not catch it, and the terminal must not see it.
+    public static func swallowsPlainCommandB(_ k: KeyChord) -> Bool {
+        k.cmd && !k.shift && !k.alt && !k.ctrl && k.keyCode == VK.b
+    }
+
     public static func action(_ k: KeyChord) -> AppShortcut? {
         guard k.cmd, !k.ctrl else { return nil }
         // ⌘⇧D (⌘D alone stays Ctrl+D for the terminal).

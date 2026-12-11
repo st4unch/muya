@@ -78,6 +78,8 @@ func runP3Tests() {
     test("⇧⌘B agents panel, ⌘B nothing, ⌥⌘B inspector (by key code: ⌥B types '∫'); ⌘T new terminal; ⌘⇧D split; ⌘Enter maximize") {
         check(AppShortcuts.action(chord("B", VK.b, cmd: true, shift: true)) == .toggleAgentsPanel, "shift+cmd+b")
         check(AppShortcuts.action(chord("b", VK.b, cmd: true)) == nil, "cmd+b has no action")
+        check(AppShortcuts.swallowsPlainCommandB(chord("b", VK.b, cmd: true)), "plain cmd+b is consumed")
+        check(!AppShortcuts.swallowsPlainCommandB(chord("B", VK.b, cmd: true, shift: true)) && !AppShortcuts.swallowsPlainCommandB(chord("∫", VK.b, cmd: true, alt: true)), "shift/opt+cmd+b are not swallowed")
         check(AppShortcuts.action(chord("∫", VK.b, cmd: true, alt: true)) == .toggleInspector, "opt+cmd+b")
         check(AppShortcuts.action(chord("∫", VK.b, cmd: true, shift: true, alt: true)) == nil, "shift+opt+cmd+b")
         check(AppShortcuts.action(chord("t", cmd: true)) == .newTerminal, "cmd+t")

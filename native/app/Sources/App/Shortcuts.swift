@@ -54,6 +54,7 @@ final class ShortcutRouter: NSObject {
             let path = c.viewerPath
             if AppShortcuts.commandSSaves(editorVisible: !c.viewer.isHidden && c.currentPage == nil, dirty: path.map { c.viewer.isDirty($0) } ?? false) { c.saveFile(); return nil }
         }
+        if AppShortcuts.swallowsPlainCommandB(k) { return nil }   // D1: the monitor is the only acting layer; no menu, no terminal
         if let a = AppShortcuts.action(k), perform(a) { return nil }
         // ⌘ keys a terminal owns: take them before the menu does (⌘C copy / ⌘A select-all would win otherwise).
         if let tv = fr as? TerminalView, tv.performKeyAction(k) { return nil }

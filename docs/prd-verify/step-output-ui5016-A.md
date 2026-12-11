@@ -44,3 +44,20 @@ D1/AC4 specify the menu item `b` with mask `[.command,.shift]` and say the key m
 - Default CGEvent path of verify-p3.sh aborted ("dev app is not the frontmost app"); results above are from `P3_INPROCESS=1` only.
 - `cargo` not on PATH; found at /opt/homebrew/opt/rustup/bin. Seeded src-tauri/binaries/muya-ssh-mcp-aarch64-apple-darwin (gitignored) into the worktree.
 - Hand-started dev stack stopped with `run-dev.sh stop`.
+
+## Retry 1
+
+### Decisions
+- AC3: per D1 ("the key monitor is the only acting layer"), the app key monitor swallows plain Cmd+B (no modifiers but Command, key code VK.b) and performs no action, so neither the menu (which ignores Shift in synthetic events) nor the terminal acts. Shift+Cmd+B (toggleAgentsPanel) and Opt+Cmd+B (Inspector) are unchanged; menu item masks are unchanged.
+
+### Changes
+- native/app/Sources/Logic/ShortcutLogic.swift: `AppShortcuts.swallowsPlainCommandB(_:)`.
+- native/app/Sources/App/Shortcuts.swift: `handle` returns nil for it before the action lookup.
+- native/app/Tests/P3Tests.swift: two assertions (plain Cmd+B consumed; Shift/Opt+Cmd+B not swallowed).
+- docs/native/parity.md: "Cmd+B does nothing".
+
+### Results
+- `bash app/build.sh test`: 470 tests, 0 failures.
+- `P3_INPROCESS=1 bash app/verify-p3.sh` (after `bash app/build.sh`): 1 failure; both Cmd+B checks now PASS.
+- AC5 open-file check ("a file handed over by Finder opens (apex://open-file)", got [0] want [1]): fails identically on a baseline worktree at 2331bd8 (same procedure, 1 failure) -> pre-existing, not caused by this phase. Not fixed here.
+- Temporary baseline worktree removed.
