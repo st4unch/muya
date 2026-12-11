@@ -14,8 +14,12 @@ phases:
     previous_strategy_hashes: []
   fa-2:
     title: "App (offer rule, card, Settings rows, Ask again, hooks, verify-folder-access.sh): AC7-AC17, AC19, AC21, AC22, AC28, AC29, AC31-AC34, then AC18"
-    status: pending
+    status: in_progress
     depends_on: [fa-1]
+    checkpoint: "b8475faba7f1372bbb5652cb81bae894f63c3551"
+    wall_clock_started_at: "2026-12-12T00:05:00+03:00"
+    retries: 0
+    previous_strategy_hashes: []
 ---
 
 ## Phase Outputs

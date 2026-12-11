@@ -31,7 +31,7 @@ phases:
     depends_on: [tg-1]
   tg-3:
     title: "Splits inside groups, lifecycle, accessibility, regression guard"
-    status: in_progress
+    status: done
     checkpoint: "699970655bc9ce9a22abeed13f7d1c7a1c59e694"
     wall_clock_started_at: "2026-12-11T23:20:00+03:00"
     retries: 0
@@ -55,6 +55,11 @@ phases:
 **Changed files:** App/Dialogs.swift (sheet), App/TerminalGroups.swift, App/DebugGroups.swift, verify-groups.sh
 **Concrete checks:** build.sh test 486/0; verify-groups.sh 0 failures (AC-10, AC-11, AC-18 incl. schema-2 file → enabled=0).
 **Decisions:** tg-1 verify found D5 SPLITS-section defect (a split whose panes are grouped renders under GROUPS and SPLITS; duplicate ⌘1-9 ids) → fixed in tg-3.
+
+### tg-3 ✅ — 2026-12-11 (verify pending)
+**Changed files:** AgentsPanel.swift (nested split units, SPLITS exclusion), Dialogs.swift (AX labels), DebugGroups.swift (tgroup-filter), verify-groups.sh (+restore mode), docs/SYSTEM.md §15.4, CHANGELOG.md
+**Concrete checks:** build.sh test 486/0; verify-groups.sh 127 PASS / 0 FAIL (main + restore stacks); verify-split-groups/split/switch-guard exit 0; AC-25 grep checks empty.
+**Decisions:** carried tg-1 D5 defect fixed; AC-17 daemon-restore half done in verify-groups.sh `restore` mode (verify-session-identity.sh is not a §5 path).
 
 ## Changes
 | Date | File | What changed | AC |
