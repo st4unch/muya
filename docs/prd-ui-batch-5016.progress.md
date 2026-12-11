@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 prd: docs/prd-ui-batch-5016.md
 prd_hash: "08c5ce957f12b12fef3def66aab16c28729ac1b44001f9877f7c138e2c76c73e"
 started: 2026-12-11
@@ -23,7 +23,7 @@ phases:
     previous_strategy_hashes: []
   ui5016-C:
     title: "Appearance sections + font family (AC16-AC25), then AC26"
-    status: in_progress
+    status: done
     depends_on: [ui5016-B]
     checkpoint: "f5ae25a4a809063dde9c72583edda0c618c23879"
     wall_clock_started_at: "2026-12-11T20:50:00+03:00"
@@ -42,6 +42,12 @@ phases:
 **Changed files:** Frame.swift, FrameWiring.swift, ScreenRoute.swift, UI.swift, main.swift, ResourcesModel.swift (new), ResourcesPage.swift, DebugP3/P4/P7/Inventory/Theme, IconData.swift, SidebarTests, ThemeTests, verify-rail.sh, verify-resources-inventory.sh, verify-p7.sh, SYSTEM.md §15.8, muya-mcp skill + plugin.json 1.0.15
 **Concrete checks:** build.sh test 471/0; verify-rail fails=0; verify-resources-inventory 128 PASS fails=0; verify-p7 fails=0 (fake-claude harness logged $1 = --permission-mode since 5.0.10 — fixed, no expectation changed; closes the pre-existing todo item).
 **Decisions:** AC6 unit assertion on RailTarget (RailItem not linked into tests), RailItem covered live by verify-rail.
+
+### ui5016-C ✅ — 2026-12-11
+**Changed files:** Renderer.swift, Popovers.swift, Appearance.swift, Shortcuts.swift, FrameWiring.swift, DebugTheme.swift, Logic/TerminalFontLogic.swift (new), Tests/TerminalFontTests.swift (new), verify-appearance.sh (new)
+**Concrete checks:** verify-appearance all passed; build.sh test 474/0; AC26: verify-p7, verify-rail, verify-resources-inventory, verify-term-features exit 0; verify-p3 1 FAIL = the Finder open-file check, pre-existing on baseline 2331bd8 → waiver from phase A extended to AC26.
+**Decisions:** OverlayPopover re-clamps on window resize only for scrolling cards (`scrolls`), other users unchanged. `terminal-font` field order family/resolved/bold/fallback/scale/cell/tiles/tileCells; checks match fields individually.
+**Not done:** dark/light popover screenshots (screen locked; screencapture cannot capture).
 
 ## Changes
 | Date | File | What changed | AC |
