@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 prd: docs/prd-folder-access.md
 started: 2026-12-11
 prd_hash: "12cec2ff056dab2f7c679436bbebe471564e9c2e582291cfcafb77f7afd73f51"
@@ -14,7 +14,7 @@ phases:
     previous_strategy_hashes: []
   fa-2:
     title: "App (offer rule, card, Settings rows, Ask again, hooks, verify-folder-access.sh): AC7-AC17, AC19, AC21, AC22, AC28, AC29, AC31-AC34, then AC18"
-    status: in_progress
+    status: done
     depends_on: [fa-1]
     checkpoint: "b8475faba7f1372bbb5652cb81bae894f63c3551"
     wall_clock_started_at: "2026-12-12T00:05:00+03:00"
@@ -28,6 +28,12 @@ phases:
 **Changed files:** muya-proto (1.5, golden 1.4 fixture), muya-peer/src/folder_probe.rs, muya-ptyd (FolderProbe thread, tests/folder_probe.rs), muyad/src/folder_access.rs + rpc.rs gate + read_ptyd arm (tests/folder_access.rs), docs/SYSTEM.md §15.2
 **Concrete checks:** proto 20, peer 18, ptyd all green, muyad folder_access 4; full muyad 264/2 — 2 pre-existing (handoff ledger lacks 5.0.15 entry at base aa59513; sidecar tools/list snapshot vs seeded sidecar binary). Verify: all 14 ACs PASS.
 **Decisions:** ptyd < minor 5 → Ok {status:"unavailable"} (PRD "answers the RPC with unavailable"); AC30 uses a short real deadline instead of an injected clock; the muyad leg blocks only its own RPC call thread (muyad runs each Rpc concurrently, lib.rs serve_inner), cancel is ignored there.
+
+### fa-2 ✅ — 2026-12-12
+**Changed files:** Logic/FolderAccess.swift, App/FolderAccessUI.swift, App/Onboarding.swift (otherScreenUp only), Settings group, App/DebugFolderAccess.swift (test hooks only), FileLogic.swift (passive EPERM), Tests/FolderAccessTests.swift, verify-folder-access.sh, scripts/check-no-test-hooks.sh
+**Concrete checks:** build.sh test 499/0; verify-folder-access.sh 63/63; release binary has 0 `folder-access-` strings. Verify: 20/21 PASS.
+**AC18 waiver (orchestrator, evidence):** the 2 failing muyad tests are independent of this branch — handoff_link ledger has no 5.0.15 entry at base aa59513 (release-time item, fa-1 verify confirmed); broker sidecar test compares `muya-core/tests/snapshots/tools-list.json` (unchanged since origin/main 7c36dd0, src-tauri untouched) with the gitignored seeded `src-tauri/binaries/muya-ssh-mcp-*`, whose catalog differs (built from another tree). muya-core excluded because one lib test probes the real `claude`.
+**Decisions:** passive EPERM hooked at FileTreeModel.list only (the app's only listing of the three folders; AC33 satisfied); a failing first upgrade.status leaves availability pending (retry once), only "unknown method" means unknown. Release gate still open: M1–M7 on a non-operator macOS account or VM.
 
 ## Changes
 | Date | File | What changed | AC |
