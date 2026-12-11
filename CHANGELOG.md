@@ -4,6 +4,15 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Terminal groups.** Right-click a terminal and choose "Group…" to bundle terminals into a named group. The group shows as a
+  folder row under a GROUPS heading at the top of the agents list, collapses with one click, and its header shows when a member
+  waits for you. A split can sit inside a group. Groups are remembered across restarts and updates; ⌘1-9 still counts the cards you see
+  from top to bottom.
+
 ## [5.0.15] - 2026-12-10
 
 ### Added
