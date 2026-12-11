@@ -18,7 +18,7 @@ expect() { if [[ "$2" == *"$3"* ]]; then echo "PASS $1"; else echo "FAIL $1: got
 shot() { dbg "snap $SHOTS/$1.png" >/dev/null; echo "shot $1"; }
 
 dbg "new $HOME" >/dev/null; sleep 1.5
-ITEMS=(Control Files Sessions Queue Kanban Resources SSH Schedules)
+ITEMS=(Control Files Sessions Queue Kanban Resources SSH Schedules MCP)
 n=0
 for a in "${ITEMS[@]}"; do for b in "${ITEMS[@]}"; do
   dbg "rail $a" >/dev/null; sleep 0.12; dbg "rail $b" >/dev/null; sleep 0.12; r=$(dbg screens); n=$((n + 1))
@@ -26,7 +26,7 @@ for a in "${ITEMS[@]}"; do for b in "${ITEMS[@]}"; do
     Control) want="pages=- filesScreen=false rail=Control";; Files) want="pages=- filesScreen=true rail=Files";;
     Sessions) want="pages=sessions filesScreen=false rail=Sessions";; Queue) want="pages=queue filesScreen=false rail=Queue";;
     Kanban) want="pages=queue filesScreen=false rail=Kanban";; Resources) want="pages=resources filesScreen=false rail=Resources";;
-    SSH) want="pages=ssh filesScreen=false rail=SSH";; Schedules) want="pages=schedules filesScreen=false rail=Schedules";;
+    SSH) want="pages=ssh filesScreen=false rail=SSH";; Schedules) want="pages=schedules filesScreen=false rail=Schedules";; MCP) want="pages=mcp filesScreen=false rail=MCP";;
   esac
   [[ "$r" == "$want"* ]] || { echo "FAIL $a -> $b: $r"; FAILS=$((FAILS + 1)); }
 done; done

@@ -47,7 +47,7 @@ shot "$W" "p7-resources-dark"
 dbg "appearance light" >/dev/null; sleep 1; shot "$W" "p7-resources-light"
 dbg "resources-query rev" >/dev/null; sleep 0.5; has "search narrows skills" "$(dbg resources-state)" "skills=1"
 dbg "resources-query " >/dev/null
-dbg "resources-open mcps" >/dev/null; sleep 0.5; has "mcp listed" "$(dbg resources-state)" "mcps=1"
+dbg "mcp-open" >/dev/null; sleep 0.5; has "mcp listed" "$(dbg resources-state)" "mcps=1"
 dbg "resources-open marketplace" >/dev/null; sleep 6
 dbg "resources-install-plugin" >/dev/null; sleep 5
 S=$(dbg resources-state); echo "$S"; has "plugin installed via fake claude" "$S" "plugin=ok:muya-mcp plugin installed."

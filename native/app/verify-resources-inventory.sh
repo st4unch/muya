@@ -127,6 +127,19 @@ step_base() {
   local M0; M0=$(manifest)
   eq "mode is inventory" "$(field mode "$(state_line)")" inventory
 
+  # PRD ui5016 AC13: the MCP page has not been shown since start; its first open is not empty (the shared model already holds the rows)
+  dbg mcp-open >/dev/null
+  first=$(dbg "inv-rows mcps")
+  eq "first open of the MCP page: inv-rows mcps has the base count" "$(printf '%s\n' "$first" | head -1 | sed -n 's/^count=\([0-9]*\).*/\1/p')" 10
+  # AC15 (added): one seeded name filters to one row; the click shows that row's detail
+  nm=$(printf '%s\n' "$first" | sed -n '2p' | tf name)
+  dbg "resources-query $nm" >/dev/null
+  eq "MCP page: a query for one seeded name leaves one row" "$(count_of mcps)" 1
+  dbg "inv-click 0" >/dev/null
+  has "MCP page: the detail shows that row's name" "$(dbg inv-detail)" "$nm"
+  dbg "resources-query " >/dev/null
+  dbg "resources-open skills" >/dev/null
+
   if [[ "$steps" == *" rows "* ]]; then
     echo "== rows (AC23)"
     dbg "inv-workspace all" >/dev/null
@@ -141,10 +154,11 @@ step_base() {
       mkdir -p "$INV_SHOTS"
       for mode in dark light; do
         dbg "appearance $mode" >/dev/null
+        dbg "resources-open skills" >/dev/null
         dbg "inv-rows skills" >/dev/null; sleep 0.6; dbg "snap $INV_SHOTS/inv-status-$mode.png" >/dev/null
         dbg "resources-select 0" >/dev/null; sleep 0.6; dbg "snap $INV_SHOTS/inv-skill-$mode.png" >/dev/null
         dbg "inv-rows hooks" >/dev/null; dbg "resources-select 0" >/dev/null; sleep 0.6; dbg "snap $INV_SHOTS/inv-hook-$mode.png" >/dev/null
-        dbg "inv-rows mcps" >/dev/null; dbg "inv-view compare" >/dev/null; sleep 0.6; dbg "snap $INV_SHOTS/inv-compare-$mode.png" >/dev/null
+        dbg mcp-open >/dev/null; dbg "inv-rows mcps" >/dev/null; dbg "inv-view compare" >/dev/null; sleep 0.6; dbg "snap $INV_SHOTS/inv-compare-$mode.png" >/dev/null
         dbg "inv-view list" >/dev/null
       done
     fi
@@ -404,7 +418,11 @@ step_perf() {
   [ "${doc:-0}" -gt "${vis:-0}" ] 2>/dev/null && [ "${off:-0}" -gt 0 ] && pass "the status panel scrolls ($doc > $vis, offset $off)" || fail "the status panel does not scroll: $sc"
   dbg "window 1120 732" >/dev/null
   # the gateway card must not touch the render-skip: selecting the MCPs tab rebuilds once, a card update after that rebuilds nothing
-  dbg "inv-rows mcps" >/dev/null; sleep 0.5
+  dbg mcp-open >/dev/null; dbg "inv-rows mcps" >/dev/null; sleep 1
+  eq "both pages read one model" "$(field sameModel "$(dbg inv-perf)")" yes
+  l0=$(field loads "$(dbg inv-perf)")
+  for _ in 1 2 3; do dbg inv-focus >/dev/null; done
+  eq "3 inv-focus calls with the MCP page shown raise loads by exactly 3" "$(field loads "$(dbg inv-perf)")" "$((l0 + 3))"
   b0=$(dbg inv-perf)
   dbg "gw-mode compact" >/dev/null
   seed_audit; dbg inv-refresh >/dev/null
@@ -413,6 +431,9 @@ step_perf() {
   dbg "inv-rows skills" >/dev/null; sleep 0.5
   click=$(dbg "inv-click 3"); ms=$(printf '%s' "$click" | sed -n 's/.*ms=\([0-9.]*\).*/\1/p'); echo "info click after the card: $click"
   awk -v m="${ms:-9999}" 'BEGIN { exit !(m < 50) }' && pass "a row click after the card update takes ${ms} ms (< 50)" || fail "a row click after the card update takes ${ms} ms (>= 50)"
+  dbg "inv-rows mcps" >/dev/null; sleep 0.5
+  click=$(dbg "inv-click 3"); ms=$(printf '%s' "$click" | sed -n 's/.*ms=\([0-9.]*\).*/\1/p'); echo "info click on the MCP page: $click"
+  awk -v m="${ms:-9999}" 'BEGIN { exit !(m < 50) }' && pass "a row click on the MCP page takes ${ms} ms (< 50)" || fail "a row click on the MCP page takes ${ms} ms (>= 50)"
   stack_down
 }
 
@@ -421,7 +442,7 @@ step_gateway() {
   echo "== gateway (MCP Gateway card)"
   stack_up gateway || return
   wait_state 90 state=ready || { fail "no ready snapshot: $(state_line)"; stack_down; return; }
-  dbg "inv-rows mcps" >/dev/null
+  dbg mcp-open >/dev/null; dbg "inv-rows mcps" >/dev/null
   wait_gw 20 position=first mode=full helper=hidden rows=0 switch=enabled && pass "the card is first, Full, no helper, no rows" || fail "the card is not as expected: $(gw_line)"
   has "the empty state says the calls are not recorded" "$(dbg gw-card | sed -n 's/^note //p')" "not recorded"
   [ ! -e "$H/.claude/muya-app.json" ] && pass "no pref file before the first change" || fail "a pref file exists before the first change"
