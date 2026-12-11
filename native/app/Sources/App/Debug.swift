@@ -425,6 +425,7 @@ extension DebugServer {
             if let r = runRestore(cmd, arg) { return r }
             if let r = runIdentity(cmd, arg) { return r }
             if let r = runInventory(cmd, arg) { return r }
+            if let r = runGroups(cmd, arg) { return r }
             return runFaz4(cmd, arg) ?? runQueue(cmd, arg) ?? runP6(cmd, arg) ?? runP3(cmd, arg) ?? runSplit(cmd, arg) ?? runP4(cmd, arg) ?? runP7(cmd, arg) ?? runP12(cmd, arg) ?? runAC1921(cmd, arg) ?? runUiFixes(cmd, arg)
         }
     }
