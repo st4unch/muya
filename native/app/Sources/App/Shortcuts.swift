@@ -236,6 +236,6 @@ final class QuitHintView: NSView {
 }
 
 extension MainController {
-    /// The View menu's ⌘B item (`toggleSidebar` is not an Objective-C method).
+    /// The View menu's ⇧⌘B item (`toggleSidebar` is not an Objective-C method).
     @objc func toggleAgentsPanel() { toggleSidebar() }
 }

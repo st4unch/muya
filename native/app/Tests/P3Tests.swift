@@ -75,10 +75,11 @@ func runP3Tests() {
         check(AppShortcuts.action(chord("1", VK.digits[1], cmd: true, shift: true, alt: true)) == nil, "with shift it is not a workspace key")
     }
 
-    test("⌘B agents panel, ⌥⌘B inspector (by key code: ⌥B types '∫'); ⌘T new terminal; ⌘⇧D split; ⌘Enter maximize") {
-        check(AppShortcuts.action(chord("b", VK.b, cmd: true)) == .toggleAgentsPanel, "cmd+b")
+    test("⇧⌘B agents panel, ⌘B nothing, ⌥⌘B inspector (by key code: ⌥B types '∫'); ⌘T new terminal; ⌘⇧D split; ⌘Enter maximize") {
+        check(AppShortcuts.action(chord("B", VK.b, cmd: true, shift: true)) == .toggleAgentsPanel, "shift+cmd+b")
+        check(AppShortcuts.action(chord("b", VK.b, cmd: true)) == nil, "cmd+b has no action")
         check(AppShortcuts.action(chord("∫", VK.b, cmd: true, alt: true)) == .toggleInspector, "opt+cmd+b")
-        check(AppShortcuts.action(chord("b", VK.b, cmd: true, shift: true)) == nil, "cmd+shift+b")
+        check(AppShortcuts.action(chord("∫", VK.b, cmd: true, shift: true, alt: true)) == nil, "shift+opt+cmd+b")
         check(AppShortcuts.action(chord("t", cmd: true)) == .newTerminal, "cmd+t")
         check(AppShortcuts.action(chord("t", cmd: true, shift: true)) == .reopenClosedTab, "cmd+shift+t reopens a closed tab, it is not a new terminal")
         check(AppShortcuts.action(chord("d", cmd: true, shift: true)) == .splitTerminalArea, "cmd+shift+d")
