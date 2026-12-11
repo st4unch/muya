@@ -91,6 +91,11 @@ final class ServiceState: @unchecked Sendable {
     var holdingInput = false
     /// The handoff fields of the last `upgrade.status`.
     var handoff = HandoffStatus()
+    /// Does ptyd speak protocol 1.5 (the folder probe)? Read from the same `upgrade.status` answer (FolderAccess.swift).
+    var ptyd = PtydAvailability.pending
+    #if MUYA_TEST_HOOKS
+    var ptydRaw = ""
+    #endif
     /// For the debug socket and the verify scripts: the `upgrade.begin` answer, what was re-registered, the pid signalled (1.3).
     var beginReply: [String: Any]?
     var lastReregistered: [String]?
@@ -125,6 +130,22 @@ extension Store {
 
     private func progress(_ ph: RestartPhase) { service.phase = ph; service.onProgress?(ph) }
 
+    /// What `upgrade.status` says about ptyd's protocol (folder access). A call that merely failed (link dropped) says nothing and
+    /// leaves the last answer alone; "unknown method" from an old muyad is a definite `unknown`.
+    func learnPtyd(_ result: Result<Any, ClientError>) {
+        switch result {
+        case let .success(v): service.ptyd = PtydAvailability.parse(upgradeStatus: v, error: nil)
+        case let .failure(e):
+            let text = describe(e)
+            if text.contains("unknown method") { service.ptyd = PtydAvailability.parse(upgradeStatus: nil, error: text) }
+        }
+    }
+
+    /// The same `upgrade.status` again, for the Folder access offer when the first answer never came.
+    func refreshPtyd(then done: @escaping @MainActor () -> Void) {
+        call("upgrade.status") { [weak self] r in self?.learnPtyd(r); done() }
+    }
+
     /// A connect succeeded (the daemon answered `list`): that is the only proof the service runs.
     /// muyad serves without ptyd (AC21), so "connected" alone proves nothing: `upgrade.status` makes it try the link and
     /// says whether it worked. Not linked -> the onboarding screen, polled every 2 s over this same connection (the poll
@@ -133,6 +154,10 @@ extension Store {
         service.failures = 0; service.attempts = 0; service.statusText = nil; service.reregisterError = nil
         call("upgrade.status") { [weak self] result in
             guard let self else { return }
+            #if MUYA_TEST_HOOKS
+            self.service.ptydRaw = String(describing: result).prefix(400).description
+            #endif
+            self.learnPtyd(result)
             if case let .success(v) = result, let h = HandoffStatus.parse(v) {
                 self.service.handoff = h
                 if h.deferred { NSLog("muya: ptyd deferred (\(h.deferredReason ?? "?")): \(ServiceCopy.deferredNote(reason: h.deferredReason))") }

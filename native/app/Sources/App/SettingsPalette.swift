@@ -49,6 +49,8 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     private(set) lazy var peers = PairedMacsSection(store: store, host: { [unowned self] in self.window })
     /// Settings > Privacy (FullDiskAccessUI.swift): the optional Full Disk Access row.
     private(set) lazy var fda = MainActor.assumeIsolated { FDASection() }
+    /// Settings > Privacy > Folder access (FolderAccessUI.swift), above the Full Disk Access rows.
+    private(set) lazy var folderAccess = MainActor.assumeIsolated { FolderAccessSection() }
 
     /// Modal width of today's SettingsModal (modalKit ModalShell).
     static let modalWidth: CGFloat = 480
@@ -133,6 +135,8 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         sectionStarts.insert(blocks.count)
         blocks.append(ThemedText.label("Notes"))
         blocks.append(ModalLayout.rowsBox([ModalLayout.settingRow(title: "Notes vault", helper: "The Obsidian vault that notes are read from.", control: vault)]))
+        sectionStarts.insert(blocks.count)
+        blocks.append(contentsOf: MainActor.assumeIsolated { folderAccess.blocks() })   // Folder access sits above the Full Disk Access rows
         sectionStarts.insert(blocks.count)
         let fdaBlocks = MainActor.assumeIsolated { fda.blocks() }
         privacyAnchor = fdaBlocks.first
@@ -308,6 +312,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         beta.reload()
         peers.reload()
         MainActor.assumeIsolated { fda.reload() }
+        MainActor.assumeIsolated { folderAccess.reload() }
         loading = true
         for row in SettingsSchema.rows where row.store == "ui" { show(row, store.prefs.get(row.id)) }
         loading = false

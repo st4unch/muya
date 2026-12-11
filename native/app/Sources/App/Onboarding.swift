@@ -261,6 +261,8 @@ final class ServiceGate {
     private(set) var restart: RestartDialog?
     /// The optional Full Disk Access step (FullDiskAccessUI.swift), offered once the background service runs.
     private(set) var fdaStep: FDAStepView?
+    /// The Folder access card (FolderAccessUI.swift), offered before the Full Disk Access step.
+    private(set) var folderStep: FolderAccessCard?
     /// Called instead of opening System Settings (tests and the debug socket count the calls).
     var openSettings: () -> Void = { ServiceApproval.openSystemSettings() }
     private(set) var openSettingsCalls = 0
@@ -313,11 +315,14 @@ final class ServiceGate {
         if env["MUYA_TEST_NO_REREGISTER_WITH_SESSIONS"] == "1" { store.service.noReregisterWithSessions = true }
         if env["MUYA_TEST_WITHHOLD_REPLACE_ACK"] == "1" { store.service.withholdReplaceAck = true }
         #endif
+        FolderAccessModel.shared.configure(store: store)
+        FolderAccessModel.shared.cardVisible = { [weak self] in self?.folderStep != nil }
         store.service.onProblem = { [weak self] p in MainActor.assumeIsolated { self?.problemChanged(p) } }
         NotificationCenter.default.addObserver(forName: FDAModel.changedNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.fdaStep?.setStatus(FDAModel.shared.status) }
         }
         // First run: once the window is up and nothing else asks for attention, offer the optional step.
+        DispatchQueue.main.async { [weak self] in self?.offerFolderAccessIfNeeded() }   // queued first: Folder access is offered before the FDA step below
         DispatchQueue.main.async { [weak self] in self?.offerFullDiskAccessIfNeeded() }
         store.service.onCompat = { [weak self] on in MainActor.assumeIsolated { self?.compatChanged(on) } }
         store.service.onProgress = { [weak self] ph in MainActor.assumeIsolated { self?.restart?.setPhase(ph) } }
@@ -331,6 +336,7 @@ final class ServiceGate {
         case let .staleService(st)?: hideOnboarding(); if let d = restart, !d.committed { hideRestart() }; showRestart(stale: st)   // sessions may have changed since the dialog came up
         default: hideOnboarding(); if let d = restart, !d.committed { hideRestart() } // once "Restart service" was pressed the dialog stays until Done
         }
+        if p == nil { offerFolderAccessIfNeeded() }   // before the FDA step
         if p == nil { offerFullDiskAccessIfNeeded() }
     }
 
@@ -348,7 +354,7 @@ final class ServiceGate {
         guard fdaStep == nil, store.problem == nil else { return }
         let model = FDAModel.shared
         let offer = FullDiskAccess.shouldOffer(status: model.refresh(), dismissed: store.prefs.bool(FullDiskAccess.dismissedKey),
-                                               otherScreenUp: onboarding != nil || restart != nil, realInstall: realInstall)
+                                               otherScreenUp: onboarding != nil || restart != nil || folderCardHoldsScreen, realInstall: realInstall)
         if offer { showFullDiskAccess() }
     }
 
@@ -367,6 +373,53 @@ final class ServiceGate {
         store.prefs.set(FullDiskAccess.dismissedKey, true)
         guard let v = fdaStep else { return }
         v.dismiss(); fdaStep = nil
+    }
+
+    // MARK: Folder access card (once, before the Full Disk Access step)
+
+    private var askingPtyd = false
+    private var folderRealInstall: Bool { FolderAccessModel.shared.realInstall }
+
+    /// The card is up, or it is due and only waits for the first `upgrade.status` answer: the Full Disk Access step must not jump the queue then.
+    /// A card that is deferred (ptyd too old / unknown) or not due never holds anything back.
+    private var folderCardHoldsScreen: Bool {
+        if folderStep != nil { return true }
+        let m = FolderAccessModel.shared
+        guard let rec = m.record else { return false }
+        return m.ptyd == .pending && !rec.offered && folderRealInstall && store.problem == nil
+    }
+
+    func offerFolderAccessIfNeeded() {
+        guard folderStep == nil else { return }
+        let m = FolderAccessModel.shared
+        guard m.record != nil else { return }
+        if m.ptyd == .pending, !m.record.offered, folderRealInstall, store.problem == nil, !askingPtyd {   // the first answer never came: ask again, once
+            askingPtyd = true
+            store.refreshPtyd { [weak self] in self?.askingPtyd = false; if FolderAccessModel.shared.ptyd != .pending { self?.offerFolderAccessIfNeeded(); self?.offerFullDiskAccessIfNeeded() } }
+            return
+        }
+        let offer = FolderAccess.shouldOffer(offered: m.record.offered, realInstall: folderRealInstall, serviceProblem: store.problem != nil,
+                                             otherCardUp: onboarding != nil || restart != nil || fdaStep != nil, ptydSpeaks15: m.ptyd == .speaks)
+        if offer { showFolderAccess() }
+    }
+
+    func showFolderAccess() {
+        guard folderStep == nil, let content = host.contentView else { return }
+        let v = FolderAccessCard()
+        // Continue: remembered at once; the card stays so the rows show the answers, Done / Not now / Esc close it.
+        v.onContinue = { let m = FolderAccessModel.shared; m.record.markOffered(); m.continuePass() }
+        v.onDone = { [weak self] in self?.dismissFolderAccess() }
+        v.onNotNow = { [weak self] in self?.dismissFolderAccess() }
+        v.present(in: content)
+        folderStep = v
+    }
+
+    /// Not now / Done / Esc: remembered, so the card never comes back on its own. A pending probe still ends and updates the record.
+    func dismissFolderAccess() {
+        FolderAccessModel.shared.record.markOffered()
+        guard let v = folderStep else { return }
+        v.dismiss(); folderStep = nil
+        offerFullDiskAccessIfNeeded()
     }
 
     // MARK: Onboarding

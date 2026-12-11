@@ -107,7 +107,8 @@ public final class FolderAccessRecord {
     private func key(_ f: FolderKind, _ part: String) -> String { "folderAccess" + f.title + part }
 
     public var offered: Bool { (prefs.get(Self.offeredKey) as? Bool) ?? false }
-    public func markOffered() { prefs.set(Self.offeredKey, true) }
+    public func markOffered() { setOffered(true) }
+    public func setOffered(_ on: Bool) { prefs.set(Self.offeredKey, on) }
 
     /// An unknown or missing value reads as notAsked, the safe default (it never probes on its own).
     public func status(_ f: FolderKind) -> FolderStored { (prefs.get(key(f, "Status")) as? String).flatMap(FolderStored.init(rawValue:)) ?? .notAsked }
@@ -198,6 +199,14 @@ public enum FolderAccess {
         guard e == EPERM, let f = folder(forPath: path, home: home) else { return nil }
         record.write(f, .denied, team: identity.team, bundle: identity.bundle, passed: nil)
         return f
+    }
+
+    /// The errno behind a Foundation listing error (its underlying POSIX error), if any.
+    public static func posixCode(of error: Error) -> Int32? {
+        let ns = error as NSError
+        if ns.domain == NSPOSIXErrorDomain { return Int32(ns.code) }
+        if let u = ns.userInfo[NSUnderlyingErrorKey] as? NSError, u.domain == NSPOSIXErrorDomain { return Int32(u.code) }
+        return nil
     }
 
     public static func resetArgv(service: String, id: String) -> [String] { ["/usr/bin/tccutil", "reset", service, id] }

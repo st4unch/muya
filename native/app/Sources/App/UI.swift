@@ -382,6 +382,16 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         files.window = window
         files.home = store.home
         _ = serviceGate
+        MainActor.assumeIsolated {
+            FolderAccessModel.shared.settingsVisible = { [weak self] in self?.settings.window.isVisible ?? false }
+            FolderAccessModel.shared.presentConfirm = { [weak self] go in
+                guard let self else { return }
+                Dialogs.shared.confirm(over: self.window, title: "Ask again?", message: FolderAccess.confirmAskAgain, confirmTitle: "Ask again", onConfirm: go)
+                #if MUYA_TEST_HOOKS
+                FolderAccessModel.shared.confirmPending = go
+                #endif
+            }
+        }
         installInspector()
         wireFrame()
         files.silent = ProcessInfo.processInfo.environment["MUYA_DEBUG_SOCKET"] != nil
