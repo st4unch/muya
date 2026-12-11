@@ -219,6 +219,7 @@ pub fn run(
     let mut codex_probe_until = None;
     let mut screen_state = String::new();
     let mut last_parse = std::time::Instant::now() - SCREEN_EVERY;
+    let mut last_subagents: Option<u32> = None;
     loop {
         let cmd = match rx.recv_timeout(SCREEN_EVERY) {
             Ok(c) => Some(c),
@@ -240,7 +241,14 @@ pub fn run(
                 let busy = lines.iter().any(|line| line.contains("Working (") && line.contains("esc to interrupt"));
                 serde_json::json!({"agentKind": "codex", "agentSessionId": codex.thread_id, "busy": busy}).to_string()
             } else {
-                serde_json::to_string(&muya_core::screen::parse_claude_screen(&lines)).unwrap_or_default()
+                let mut parsed = muya_core::screen::parse_claude_screen(&lines);
+                // Claude hides the agent tree while its transcript is scrolled but keeps "↓ to manage"
+                // in the footer: keep the count seen last instead of reporting the agents as finished.
+                if parsed.subagents.is_none() && parsed.permission.is_none() && muya_core::screen::agents_hidden_but_managed(&lines) {
+                    parsed.subagents = last_subagents;
+                }
+                last_subagents = parsed.subagents;
+                serde_json::to_string(&parsed).unwrap_or_default()
             };
             if state != screen_state {
                 screen_state = state;

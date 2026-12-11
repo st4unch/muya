@@ -78,3 +78,22 @@ fn glyph_and_wording_variants() {
     let q = l(&format!("> \n  The doc says agents run in the background.\n{FOOTER}"));
     assert_eq!(parse_subagents(&q), 0);
 }
+
+/// Claude Code 2.1.345 footer pill for background shells and monitors (operator screen 2026-12-11).
+#[test]
+fn background_shells_and_monitors_pill() {
+    use muya_core::screen::{agents_hidden_but_managed, parse_background};
+    let s = l("* Brewed for 6s · done 9:33 PM · 1 shell, 2 monitors still running\n\n❯ \n\n  ⏸ manual mode on · 1 shell, 2 monitors · ← 1 agent · ↓ to manage");
+    assert_eq!(parse_background(&s).as_deref(), Some("1 shell, 2 monitors"));
+    assert_eq!(parse_claude_screen(&s).background.as_deref(), Some("1 shell, 2 monitors"));
+    // The "← 1 agent" switcher alone is not background work.
+    let v = l("❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent · ↓ to manage");
+    assert_eq!(parse_background(&v), None);
+    // Tree scrolled away, footer still offers to manage: hidden. Tree visible: not hidden.
+    assert!(agents_hidden_but_managed(&v));
+    let t = l("❯ \n  ⏵⏵ bypass permissions on · ← 1 agent · ↓ to manage\n\n  ● main\n  ○ hot-fix  Running tests   1m 2s · ↓ 3k tokens");
+    assert!(!agents_hidden_but_managed(&t));
+    // Prose mentioning shells is not the footer.
+    let p = l("  2 shells were opened earlier.\n❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)");
+    assert_eq!(parse_background(&p), None);
+}

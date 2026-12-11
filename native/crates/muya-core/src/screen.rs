@@ -85,6 +85,10 @@ pub struct ScreenState {
     /// set while Claude's own spinner may be absent. Rust-only: not part of the TypeScript parity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagents: Option<u32>,
+    /// Background shells / monitors / tasks Claude's footer reports ("1 shell, 2 monitors"),
+    /// verbatim; the session is working while it is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
     pub mode: ScreenMode,
     /// true only when a mode footer was actually seen (dialogs hide the footer).
     pub mode_detected: bool,
@@ -362,6 +366,46 @@ pub fn parse_subagents(lines: &[String]) -> u32 {
     rows.max(waiting)
 }
 
+static BACKGROUND_PILL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^\d+ (?:shells?|monitors?|tasks?|bash(?:es)?|servers?)(?:, \d+ (?:shells?|monitors?|tasks?|bash(?:es)?|servers?))*$")
+});
+
+/// Claude's footer line: carries the mode mark or the "↓ to manage" hint.
+fn footer_lines(lines: &[String]) -> Vec<&str> {
+    // The agent tree can sit under the footer, so look further up than FOOTER_WINDOW.
+    tail_non_empty(lines, 14)
+        .into_iter()
+        .filter(|l| FOOTER_MARK_RE.is_match(l) || l.contains("to manage"))
+        .collect()
+}
+
+/// The footer's background-work pill, e.g. "1 shell, 2 monitors" from
+/// `⏸ manual mode on · 1 shell, 2 monitors · ← 1 agent · ↓ to manage`. The "← N agent" view
+/// switcher is not background work and is ignored.
+pub fn parse_background(lines: &[String]) -> Option<String> {
+    for l in footer_lines(lines) {
+        for part in l.split('·').map(js_trim) {
+            if BACKGROUND_PILL_RE.is_match(part) {
+                return Some(part.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// True when the footer says there is background work to manage ("↓ to manage") but no agent-tree
+/// row and no "Waiting for N agents" line is on screen. Claude hides the tree while its transcript is
+/// scrolled and keeps the footer, so a count seen before is still the best answer. When the tree is
+/// visible its own rows decide (finished rows count as zero).
+pub fn agents_hidden_but_managed(lines: &[String]) -> bool {
+    let tree = tail_non_empty(lines, 14)
+        .iter()
+        .any(|l| AGENT_ROW_RE.is_match(l) || MAIN_ROW_RE.is_match(l) || WAITING_AGENTS_RE.is_match(l));
+    !tree && footer_lines(lines).iter().any(|l| l.contains("to manage"))
+}
+
+static MAIN_ROW_RE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*●\s+main\s*$"));
+
 /// True only when Claude's own footer line — one of the last few lines, carrying the mode
 /// indicator — says "esc to interrupt"; the same words elsewhere (a quoted answer) do not count.
 pub fn parse_busy(lines: &[String]) -> bool {
@@ -385,10 +429,12 @@ pub fn parse_claude_screen(lines: &[String]) -> ScreenState {
     };
     let busy = permission.is_none() && parse_busy(lines);
     let subagents = if permission.is_none() { parse_subagents(lines) } else { 0 };
+    let background = if permission.is_none() { parse_background(lines) } else { None };
     ScreenState {
         activity,
         busy: busy.then_some(true),
         subagents: (subagents > 0).then_some(subagents),
+        background,
         mode: detected.unwrap_or(ScreenMode::Default),
         mode_detected: detected.is_some(),
         permission,

@@ -11,7 +11,9 @@ struct ScreenSummary: Equatable {
     var busy = false
     /// Background agents still running (daemon `subagents`); the session is working while > 0.
     var subagents = 0
-    var working: Bool { busy || activity != nil || subagents > 0 }
+    /// Background shells / monitors Claude's footer reports ("1 shell, 2 monitors"); working while set.
+    var background: String?
+    var working: Bool { busy || activity != nil || subagents > 0 || background != nil }
     var mode = "default"
     var modeDetected = false
     var agentKind: String?
@@ -35,6 +37,7 @@ struct ScreenSummary: Equatable {
         if let a = obj["activity"] as? [String: Any] { activity = a["verb"] as? String }
         busy = (obj["busy"] as? Bool) ?? false
         subagents = (obj["subagents"] as? Int) ?? 0
+        background = obj["background"] as? String
         mode = (obj["mode"] as? String) ?? "default"
         modeDetected = (obj["modeDetected"] as? Bool) ?? false
         agentKind = obj["agentKind"] as? String
@@ -99,7 +102,7 @@ final class SessionModel {
         if let code = exited { return ("Exited (\(code))", Token.stateExited) }
         guard let s = screen else { return (agentKind == "codex" ? "Codex" : "Shell", Token.stateIdle) }
         if s.permission { return ("Needs permission", Token.statePermission) }
-        if s.working { return ("Working" + (s.activity.map { " · \($0)" } ?? (s.subagents > 0 ? " · \(s.subagents) subagent\(s.subagents == 1 ? "" : "s") running" : "")), Token.stateBusy) }
+        if s.working { return ("Working" + (s.activity.map { " · \($0)" } ?? (s.subagents > 0 ? " · \(s.subagents) subagent\(s.subagents == 1 ? "" : "s") running" : (s.background.map { " · \($0) running" } ?? ""))), Token.stateBusy) }
         if agentKind == "codex" { return ("Codex", Token.stateIdle) }
         if s.modeDetected { return ("Claude · \(s.mode)", Token.stateClaude) }
         return ("Shell", Token.stateIdle)
