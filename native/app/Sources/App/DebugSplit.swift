@@ -58,6 +58,7 @@ extension DebugServer {
             }
             return "ok"
         case "agents-scroll": return c.agentsPanel.debugScroll(Double(arg).map { CGFloat($0) })
+        case "agents-filter": return c.agentsPanel.debugFilter(Int(arg))
         case "agents-rows":   // one line per card: <name> <height> <y> — proves idle rows are one line (38) and working cards three (76)
             c.agentsPanel.reloadNow()
             return c.agentsPanel.doc.subviews.compactMap { v in

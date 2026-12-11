@@ -48,13 +48,13 @@ final class ShortcutRouter: NSObject {
             return e
         }
         if let a = RailKeys.action(k), !overlayOpen, performRail(a) { return nil }   // ⌃⌥ arrows: the sessions rail; nothing else with ⌃⌥ is taken
+        if k.cmd, AppShortcuts.swallowsPlainCommandB(k) { return nil }   // D1: the monitor is the only acting layer; no menu, no terminal, palette open or not
         guard k.cmd, !overlayOpen else { return e }
         if k.chars == "s", !k.shift, !k.alt, !k.ctrl {
             let c = controller
             let path = c.viewerPath
             if AppShortcuts.commandSSaves(editorVisible: !c.viewer.isHidden && c.currentPage == nil, dirty: path.map { c.viewer.isDirty($0) } ?? false) { c.saveFile(); return nil }
         }
-        if AppShortcuts.swallowsPlainCommandB(k) { return nil }   // D1: the monitor is the only acting layer; no menu, no terminal
         if let a = AppShortcuts.action(k), perform(a) { return nil }
         // ⌘ keys a terminal owns: take them before the menu does (⌘C copy / ⌘A select-all would win otherwise).
         if let tv = fr as? TerminalView, tv.performKeyAction(k) { return nil }

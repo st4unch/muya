@@ -403,6 +403,17 @@ final class AgentsPanel: FillView {
         if let y { scroll.contentView.scroll(to: NSPoint(x: 0, y: y)); scroll.reflectScrolledClipView(scroll.contentView) }
         return "\(Int(scroll.contentView.bounds.origin.y)) \(Int(doc.frame.height)) \(Int(scroll.contentSize.height))"
     }
+    /// agents-filter [index]: select a filter tab (when given); "width= right= stable= tip=" — the tabs stay inside the track and the
+    /// layout does not move when the selection changes.
+    func debugFilter(_ pick: Int?) -> String {
+        if let pick, segmented.options.indices.contains(pick) { segmented.selected = pick }
+        segmented.displayIfNeeded()
+        let before = segmented.rects(), keep = segmented.selected
+        segmented.selected = (keep + 1) % max(1, segmented.options.count)
+        let after = segmented.rects(); segmented.selected = keep
+        let right = before.map(\.maxX).max() ?? 0
+        return "width=\(Int(segmented.bounds.width)) right=\(Int(ceil(right))) stable=\(before == after) tip=\(segmented.toolTip == nil ? "none" : "set")"
+    }
     #endif
 
     private func menu(for s: SessionModel, event: NSEvent, in view: NSView) {
@@ -451,23 +462,38 @@ final class FilterTabs: NSControl {
     override var isFlipped: Bool { true }
     override func accessibilityValue() -> Any? { options.indices.contains(selected) ? options[selected] : nil }
     private func font(_ active: Bool) -> NSFont { ThemeFont.sans(12, active ? .medium : .regular) }
-    private func rects() -> [NSRect] {
-        let inner = NSRect(x: 3, y: 3, width: bounds.width - 6, height: bounds.height - 6)
-        let natural = options.enumerated().map { ceil(($1 as NSString).size(withAttributes: [.font: font($0 == selected)]).width) + 8 }
-        let extra = max(0, inner.width - 4 * CGFloat(options.count - 1) - natural.reduce(0, +)) / CGFloat(max(1, options.count))
+    /// Every tab is measured in the active weight, so changing the selection never moves the others; when the column is narrower than the
+    /// labels, the tabs shrink in proportion and draw truncated instead of running past the track.
+    func rects() -> [NSRect] {
+        let inner = NSRect(x: 3, y: 3, width: max(0, bounds.width - 6), height: bounds.height - 6)
+        let gaps = 4 * CGFloat(max(0, options.count - 1))
+        let natural = options.map { ceil(($0 as NSString).size(withAttributes: [.font: font(true)]).width) + 8 }
+        let sum = natural.reduce(0, +), room = max(0, inner.width - gaps)
+        let widths = sum <= room ? natural.map { $0 + (room - sum) / CGFloat(max(1, options.count)) } : natural.map { floor($0 * room / max(1, sum)) }
         var x = inner.minX
-        return natural.map { w in defer { x += w + extra + 4 }; return NSRect(x: x, y: inner.minY, width: w + extra, height: inner.height) }
+        return widths.map { w in defer { x += w + 4 }; return NSRect(x: x, y: inner.minY, width: w, height: inner.height) }
+    }
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        needsDisplay = true
     }
     override func draw(_ dirtyRect: NSRect) {
         let track = NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8)
         Theme.dynamic(.bgSegment).setFill(); track.fill()
+        let para = NSMutableParagraphStyle(); para.lineBreakMode = .byTruncatingTail; para.alignment = .center
+        var truncated = false
         for (i, r) in rects().enumerated() {
             let active = i == selected
             if active { Theme.dynamic(.bgSegmentActive).setFill(); NSBezierPath(roundedRect: r, xRadius: 6, yRadius: 6).fill() }
-            let a: [NSAttributedString.Key: Any] = [.font: font(active), .foregroundColor: Theme.dynamic(active ? .textStrong : .textTertiary)]
+            let a: [NSAttributedString.Key: Any] = [.font: font(active), .foregroundColor: Theme.dynamic(active ? .textStrong : .textTertiary), .paragraphStyle: para]
             let t = options[i] as NSString, sz = t.size(withAttributes: a)
-            t.draw(at: NSPoint(x: r.midX - sz.width / 2, y: r.midY - sz.height / 2), withAttributes: a)
+            let box = r.insetBy(dx: 4, dy: 0)
+            if sz.width > box.width { truncated = true }
+            t.draw(with: NSRect(x: box.minX, y: r.midY - sz.height / 2, width: box.width, height: sz.height),
+                   options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: a)
         }
+        let tip = truncated ? options.joined(separator: " · ") : nil
+        if toolTip != tip { toolTip = tip }
     }
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
