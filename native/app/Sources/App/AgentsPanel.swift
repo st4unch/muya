@@ -350,7 +350,8 @@ final class AgentsPanel: FillView {
         }
         let groupsNow = splitGroups(), collapsedNow = splitCollapsed()
         let tgroupsNow = tgroups()
-        let groupedKeys = Set(groupsNow.flatMap(\.keys)).union(tgroupsNow.flatMap(\.keys))
+        let tgroupKeys = Set(tgroupsNow.flatMap(\.keys))
+        let groupedKeys = Set(groupsNow.flatMap(\.keys)).union(tgroupKeys)
         let matches = { (i: Int) in self.filter == .all || (self.filter == .recent ? recent.contains(i) : groups[i] == (self.filter == .waiting ? .waiting : .working)) }
         let items = Array(zip(all, groups).enumerated().filter { matches($0.offset) && !groupedKeys.contains(SplitModel.key($0.element.0)) }.map { ($0.element.0, $0.element.1) })
         // GROUPS: a group shows when any member in the scope passes the filter; it then lists all its in-scope members (units, list order).
@@ -375,12 +376,35 @@ final class AgentsPanel: FillView {
                 doc.addSubview(row); y += TerminalGroupRow.height + 2
                 if !g.collapsed {
                     var ruleH: CGFloat = 0
-                    for s in members {
-                        let gr = group(of: s)
-                        doc.addSubview(card(s, gr, x: 24, w: width - 35))
-                        let step = AgentCard.pitch(gr, compact: compactAll)
-                        y += step; ruleH += step
-                        onScreen.append(s)
+                    for u in TerminalGroupLogic.units(g, live: liveKeys, splits: groupsNow) {
+                        switch u {
+                        case .session(let k):
+                            guard let s = all.first(where: { SplitModel.key($0) == k }) else { continue }
+                            let gr = group(of: s)
+                            doc.addSubview(card(s, gr, x: 24, w: width - 35))
+                            let step = AgentCard.pitch(gr, compact: compactAll)
+                            y += step; ruleH += step
+                            onScreen.append(s)
+                        case .split(let sid, let ks):
+                            // A split inside a group: its header at depth 1, its panes at depth 2 (one place, never again under SPLITS).
+                            let panes = ks.compactMap { k in all.first { SplitModel.key($0) == k } }
+                            let sCollapsed = collapsedNow.contains(sid)
+                            let srow = SplitGroupRow(id: sid, members: panes, collapsed: sCollapsed, selected: sel.map { s in ks.contains(SplitModel.key(s)) } ?? false)
+                            srow.frame = NSRect(x: 24, y: y, width: width - 35, height: SplitGroupRow.height)
+                            srow.onToggle = { [weak self] in self?.onToggleGroup?(sid) }
+                            srow.onSelect = { [weak self] in self?.onSelectGroup?(sid) }
+                            srow.onDropSession = { [weak self] from in self?.onGroupInto?(from, sid) }
+                            doc.addSubview(srow); y += SplitGroupRow.height + 2; ruleH += SplitGroupRow.height + 2
+                            if !sCollapsed {
+                                for s in panes {
+                                    let gr = group(of: s)
+                                    doc.addSubview(card(s, gr, x: 38, w: width - 49))
+                                    let step = AgentCard.pitch(gr, compact: compactAll)
+                                    y += step; ruleH += step
+                                    onScreen.append(s)
+                                }
+                            }
+                        }
                     }
                     let rule = FillView(.border); rule.frame = NSRect(x: 17, y: y - ruleH - 2, width: 1, height: ruleH); doc.addSubview(rule)
                 }
@@ -388,6 +412,7 @@ final class AgentsPanel: FillView {
         }
         // A split shows when any of its sessions matches the filter (AgentList.tsx groupsShown); all its sessions are listed under it.
         let shownGroups = groupsNow.filter { g in
+            guard !g.keys.contains(where: { tgroupKeys.contains($0) }) else { return false }   // a split inside a terminal group renders under its group (PRD §5)
             let idx = g.keys.compactMap { k in all.firstIndex { SplitModel.key($0) == k } }
             return !idx.isEmpty && idx.contains(where: matches)
         }
@@ -450,6 +475,8 @@ final class AgentsPanel: FillView {
             return nil
         }
     }
+    /// tgroup-filter N: leave filter tab N selected (agents-filter puts the selection back).
+    func debugSetFilter(_ i: Int) { guard segmented.options.indices.contains(i) else { return }; segmented.selected = i; segmented.onChange?(i) }
     func debugAX(_ gid: String) -> String? {
         for case let r as TerminalGroupRow in doc.subviews where r.groupID == gid {
             return "role=\(r.accessibilityRole()?.rawValue ?? "-") label=\(r.accessibilityLabel() ?? "-") expanded=\(r.collapsed ? 0 : 1)"
