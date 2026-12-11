@@ -95,6 +95,9 @@ extension MainController {
         }
         agentsPanel.onNew = { [weak self] in self?.newSession() }
         agentsPanel.onRename = { [weak self] s in self?.renameDialog(s) }
+        agentsPanel.tgroups = { [unowned self] in store.loadTerminalGroups() }
+        agentsPanel.onToggleTGroup = { [weak self] gid in self?.toggleTerminalGroup(gid) }
+        agentsPanel.tgroupMenu = { [weak self] gid in self?.tgroupHeaderMenu(gid) ?? NSMenu() }
         agentsPanel.menuFor = { [weak self] s in self?.sessionMenu(for: s) ?? NSMenu() }
         sessionBar.onMore = { [weak self] anchor in
             guard let self, let s = self.store.selected else { return }
@@ -310,6 +313,7 @@ extension MainController {
         item("Duplicate") { [weak self] in self?.store.spawn(cwd: s.cwd, name: "\(s.name) (copy)") }
         item("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: s.cwd)]) }
         item("Schedule…") { [weak self] in self?.openSessionSchedule(s) }
+        addTerminalGroupItems(to: m, for: s)
         m.addItem(.separator())
         item("Close agent", red: true) { [weak self] in self?.store.close(s) }
         return m
