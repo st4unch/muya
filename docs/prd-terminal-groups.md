@@ -16,11 +16,14 @@
 
 | ID | Severity | Title | Status | Notes |
 |---|---|---|---|---|
-| — | — | No review round has run yet | — | Phase 2d (`prd-review`) fills this table. |
+| A1 | — | Architect round 1 — CONDITIONAL-GO, C1-C6 adopted | Applied | C1 one home and both guards, C2 `absorb` on stored groups only, C3 `enabled` formula, C4 rekey/encode rules, C5 D11, C6 AC-15/AC-17 wording |
+| RV1 | P0 | Round 1 — CHANGES REQUESTED, 2 P0 (AC-25 diff base, §17.5 unregistered assumptions) — fixed; 3 P1, 6 P2 applied | Fixed | AC-25 now diffs against a recorded `phase0_base`; AS15 and AS16 registered; Phase 1 split at the sheet boundary; P2 items applied in §3.5, §5, §7, §8, §11, §12, §15.5 |
+| RV2 | P0 | Round 2 — CHANGES REQUESTED, 1 P0 (AC-25 commit selector) — fixed; 4 P1 applied | Fixed | AC-25 selects on the `PRD: terminal-groups` trailer; AC-17 restore check by uuid; AC-10 parenthetical moved to AC-19; `ws-select` added to §7 and Phase 1; controller create/add return `error:` when disabled; AS15 owner named |
+| RV3 | P0 | Round 3 — CHANGES REQUESTED, 1 P0 (ThemeTests icon count vs AC-25 allowlist) — fixed; 3 P1 applied | Fixed | `ThemeTests.swift` added to §5 Modified components and Phase 1 scope (count 42 → 43); open question 2 reworded; AC-25 allowlist command added; AC-20 adds `split-group A B`; I1 names its three call sites |
 
-**Rounds run:** 0
-**Final P0 count:** not yet reviewed
-**Phase 2d decision:** pending
+**Rounds run:** 3
+**Final P0 count:** round 1 had 2, round 2 had 1, round 3 had 1, all fixed
+**Phase 2d decision:** pending (round 3)
 **Stall ruling (if any):** none
 
 ---
@@ -67,7 +70,7 @@ UI state is keyed by the daemon's session uuid and lives in `session-ui.json` (`
 |---|---|---|---|---|
 | Group = the split itself; the list decorates members of one split | VS Code integrated terminal | One concept | Cannot bundle terminals without tiling them; this is Muya's state today | https://code.visualstudio.com/docs/terminal/basics |
 | Named, collapsible, exclusive group in a flat strip; context menu "Add tab to group" / "Add tab to new group"; ungroup keeps the tabs open | Chrome tab groups | Organisation independent of layout; one item is in at most one group | Early versions lost groups on restart because groups belonged to the session, not to durable storage | https://support.google.com/chrome/answer/2391819 , https://chromeunboxed.com/psa-dont-make-the-same-mistake-i-did-of-fully-relying-on-chromes-tab-groups-just-yet/ |
-| Hierarchical list with expandable parents | W3C APG tree view | Full keyboard model | "few sites need the additional keyboard functionality" (APG's own caution, see §18); a collapsible section is a disclosure | https://www.w3.org/WAI/ARIA/apg/patterns/treeview/ , https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/ |
+| Hierarchical list with expandable parents | W3C APG tree view | Full keyboard model | APG's navigation-treeview example cautions that few sites need the tree role's extra keyboard model (seen in a search summary only, not on a fetched page: `[NEEDS-WEB-VERIFY]`, see §18); a collapsible section is a disclosure | https://www.w3.org/WAI/ARIA/apg/patterns/treeview/ , https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/ |
 | Session tree owned by a server process (sessions → windows → panes) | tmux `[NEEDS-WEB-VERIFY]` (not fetched; not load-bearing) | Survives the client | Grouping is the layout hierarchy; no free-form named bundle | — |
 
 ### Option matrix — where groups persist
@@ -111,7 +114,7 @@ Groups are a new field of `SessionUIState`, written in the same atomic file writ
 
 ### Adoption evidence
 
-Named, collapsible, exclusive groups with "add to group" in a context menu ship in Chrome's stable channel on desktop and Android (Google's help page, §18). VS Code documents terminal "groups" as splits only (§18), which is the gap this feature closes. Additive-field evolution is the documented compatibility model of Protocol Buffers.
+Named, collapsible, exclusive groups with "add to group" in a context menu are documented on Google's Chrome help page for tab groups (the Android variant of the page was the one fetched, §18); the desktop claim rests on the same help center and is not separately verified. VS Code documents terminal "groups" as splits only (§18), which is the gap this feature closes. Additive-field evolution is the documented compatibility model of Protocol Buffers.
 
 ### Compliance constraints
 
@@ -177,7 +180,7 @@ There is no approval gate: no step is destructive (Ungroup and Remove close no t
 
 | Component | Path | Purpose |
 |---|---|---|
-| `TerminalGroup`, `TerminalGroupLogic` | `native/app/Sources/Logic/TerminalGroupLogic.swift` | Pure functions over `[TerminalGroup]`: create, add, remove, rename, ungroup, toggle, absorb, units, encode, decode. No AppKit. |
+| `TerminalGroup`, `TerminalGroupLogic` | `native/app/Sources/Logic/TerminalGroupLogic.swift` | Pure functions over `[TerminalGroup]`: create, add, remove, rename, ungroup, toggle, absorb, units, encode, decode, `tailText(units:waiting:)` (the header tail: "N members" / "1 member", plus " · W waiting" when W is above 0) and `defaultName(existing:)` ("Group N", N the smallest unused positive integer among the names "Group k" in `existing`). No AppKit. |
 | Unit tests | `native/app/Tests/TerminalGroupTests.swift` (`runTerminalGroupTests`, called from `native/app/Tests/main.swift:436` neighbourhood) | Pin the logic and the persistence round trip. |
 | Controller actions | `native/app/Sources/App/TerminalGroups.swift` (extension of `MainController`) | Wiring, menu items, the Group sheet, rename, ungroup. |
 | `TerminalGroupRow` | `native/app/Sources/App/AgentsPanel.swift` beside `SplitGroupRow` | The header row. |
@@ -194,13 +197,14 @@ There is no approval gate: no step is destructive (Ungroup and Remove close no t
 | `sessionMenu` (`native/app/Sources/App/FrameWiring.swift:300-316`) | Three items after "Schedule…" | Existing items and their order |
 | `Dialogs` (`native/app/Sources/App/Dialogs.swift:18`) | `group(...)` sheet built with `present` (`:28-49`) | Rename, confirm, command |
 | `ThemeIcon` (`native/app/Sources/Theme/IconData.swift:97`) | New case `terminalGroup` (a folder outline; native only, like `mcpRail` at `:78`) | All existing icons |
+| `ThemeTests` (`native/app/Tests/ThemeTests.swift:47`) | Icon count assertion 42 → 43; its message names `terminalGroup` as native only, beside `stop`, `agentOpened`, `command`, `Codex` and `mcpRail` | Every other icon test and its check |
 
 **Invariants (the contract the logic enforces and the tests pin)**
 
-- **I1 — a split is whole.** After every write of split groups or terminal groups, each split is either entirely inside one terminal group or entirely outside all of them. `absorb(groups, splits)`: for each split, the first pane (in the split's key order) that is a member of a terminal group names the target; every pane of that split becomes a member of the target and leaves any other terminal group.
+- **I1 — a split is whole.** After every write of split groups or terminal groups, each split is either entirely inside one terminal group or entirely outside all of them. `absorb(groups, splits)`: for each split, the first pane (in the split's key order) that is a member of a terminal group names the target; every pane of that split becomes a member of the target and leaves any other terminal group. `absorb` is called only in `Store.saveGroups`, `Store.saveTerminalGroups` and at the end of `SessionUIState.decode`, always against stored `ui.groups`, never `SplitModel.live` (which drops keys not live: `native/app/Sources/App/SplitPanes.swift:39`, `native/app/Sources/App/SplitControl.swift:30`). In `saveGroups` it runs on the migrated branch after the assignment and before its `return` (`native/app/Sources/App/Model.swift:997`).
 - **I2 — exclusive.** A session key is in at most one terminal group.
 - **I3 — membership is by session, not by split.** Leaving or dissolving a split never changes terminal-group membership.
-- **I4 — removal is event-driven.** A member key leaves a group only by a user action (Remove from group, Ungroup, a move to another group, absorb), by an explicit Close (`native/app/Sources/App/Model.swift:967-972`) or by the registry GC (`native/app/Sources/App/Model.swift:1044-1046`). Never because the session is absent from the live list: at launch and during a restore the members are placeholders (`native/app/Sources/Logic/RestoreLogic.swift:64-70`).
+- **I4 — removal is event-driven.** A member key leaves a group only by a user action (Remove from group, Ungroup, a move to another group, absorb), by an explicit Close (`native/app/Sources/App/Model.swift:967-972`) or by the registry GC (`native/app/Sources/App/Model.swift:1044-1046`). The one existing fail-closed `forget` in `adoptKey` (`native/app/Sources/Logic/SessionUIStore.swift:55-57`: a reused id and pid, or an unreadable start time, drops the buffered key) is a fourth, inherited path and removes a member key the same way; it is not a liveness check. Never because the session is absent from the live list: at launch and during a restore the members are placeholders (`native/app/Sources/Logic/RestoreLogic.swift:64-70`).
 - **I5 — minimum size.** A group exists while it has at least one stored member key and is deleted when it has none. The split rule "under two dissolves" (`native/app/Sources/Logic/SplitLogic.swift:73-83`) is not reused.
 
 **What each existing split action does to groups** (all persist through `Store.saveGroups`, where `absorb` runs)
@@ -213,9 +217,9 @@ There is no approval gate: no step is destructive (Ungroup and Remove close no t
 | Pane ×, `closeSplitPane` (`:115-122`); drop on empty space, `ungroupSession` (`:146-152`) | The session leaves the split and stays a member of its terminal group as a unit of its own (I3). |
 | Reorder drag, `reorderSessions` (`:155-159`) | Membership unchanged. The list order changes, and members are shown in list order, so a reorder inside a group works with no new code. |
 
-**Data flow.** A menu action or the sheet calls a `MainController` method → `TerminalGroupLogic` returns the next `[TerminalGroup]` → `absorb` → `store.saveTerminalGroups` (sets `ui.tgroups`, `saveUISoon`, `native/app/Sources/App/Model.swift:1006-1010`) → `agentsPanel.reload()`. The panel asks the controller for `units`: per group, the members present in the panel's session list, in list order, each a loose session or a whole split (placed at its first pane, panes in split order). `store.onUIGroupsChanged` (`native/app/Sources/App/SplitControl.swift:10-14`) also reloads terminal groups, so a close, a late uuid, a migration or a GC is reflected.
+**Data flow.** A menu action or the sheet calls a `MainController` method → `TerminalGroupLogic` returns the next `[TerminalGroup]` → `store.saveTerminalGroups` (sets `ui.tgroups`, `saveUISoon`, `native/app/Sources/App/Model.swift:1006-1010`) → `agentsPanel.reload()`. `absorb` runs inside `Store` (`saveGroups`, `saveTerminalGroups`) and at the end of `SessionUIState.decode`, always against stored `ui.groups`. The panel asks the controller for `units`: per group, the members present in the panel's session list, in list order, each a loose session or a whole split (placed at its first pane, panes in split order). Terminal groups have one home, `store.ui.tgroups`. Controller and panel keep no copy and call `store.loadTerminalGroups()` at every action and reload. `Store.forgetUI` and the GC branch of `uiRegistryAnswer` compare `ui.tgroups` as well as `ui.groups` and fire `onUIGroupsChanged` when either changed (both guards fire only on a split change today: `native/app/Sources/App/Model.swift:969-971` and `:1045-1050`).
 
-**Integration points:** `SessionUIStore.swift` (field + five functions), `Model.swift` (two accessors + one line in `saveGroups`), `AgentsPanel.swift` (section, signature, selection, row class), `FrameWiring.swift` (menu), `Dialogs.swift` (sheet), `IconData.swift` (icon), `Debug.swift` (dispatch), `SplitControl.swift:10-14` (reload hook only). No other file of the split feature is edited.
+**Integration points:** `SessionUIStore.swift` (field + five functions), `Model.swift` (two accessors + one line in `saveGroups` + the `ui.tgroups` comparison in the guards of `forgetUI` (`:969-971`) and of the GC branch of `uiRegistryAnswer` (`:1045-1050`)), `AgentsPanel.swift` (section, signature, selection, row class), `FrameWiring.swift` (menu), `Dialogs.swift` (sheet), `IconData.swift` (icon), `Debug.swift` (dispatch), `SplitControl.swift:10-14` (reload hook only). No other file of the split feature is edited.
 
 ## 6. Data model
 
@@ -233,7 +237,8 @@ There is no approval gate: no step is destructive (Ungroup and Remove close no t
 | `keys` | [string] | Session keys under the same rules as every other key in the file: a uuid, or a buffered runtime key listed in `pending` (`native/app/Sources/Logic/SessionUIStore.swift:71`, `:118`). Order is not significant; display order is the list order. |
 
 - **Encode:** keys filtered by the file's existing `keep` rule; a group with no kept key is not written (it stays in memory and is written once a member's uuid is learned). **Decode:** entries without `id`, `name` or `keys` are skipped; keys failing the file's `ok` rule are dropped; a group left with no key is dropped; a later duplicate of a key is dropped (I2); a missing `tgroups` reads as empty.
-- **Lifecycle:** `uuids` includes group keys (so the `pending` buffer and GC see them); `forget(key)` removes the key and deletes a group left empty; `rekey(old, new)` rewrites the key in place.
+- **Lifecycle:** `uuids` includes group keys (so the `pending` buffer and GC see them); `forget(key)` removes the key and deletes a group left empty; `rekey(old, new)` rewrites the key in place; if `new` is already in any group, `old` is dropped (I2). The `tgroups` key is omitted when no group has a kept key; groups are written in creation order, keys in stored order. `tgroup-state` reports groups in creation order and members in list order.
+- **Unknown keys (D11):** `decode` retains unknown top-level keys verbatim (canonical JSON fragments, never interpreted) and `encoded` re-emits them.
 - **Migration:** additive. A 5.0.15 file has no `tgroups` and loads as "no groups". Legacy state (`names.json`, `ui-prefs.json`) has no groups and `SessionUIMigration.migrate` is unchanged.
 - **Collapsed state of splits** stays where it is (`native/app/Sources/App/SplitPanes.swift:27-36`).
 - **Retention:** indefinite while a member exists; removed with its last member. Owner: the app.
@@ -244,29 +249,29 @@ No network, RPC or MCP surface. The only contract is the debug socket (compiled 
 
 | Command | Reply |
 |---|---|
-| `tgroup-state` | `groups=[GID\|c0 or c1\|live member session ids, comma separated\|percent-encoded name;…] enabled=0 or 1` (`enabled` = the UI state is uuid-keyed) |
+| `tgroup-state` | `groups=[GID\|c0 or c1\|live member session ids, comma separated\|percent-encoded name;…] enabled=0 or 1`; groups in creation order, member ids in list order (`enabled` = `store.uiMigrated && !Store.disableUUID && !store.uiFile.readOnly`) |
 | `tgroup-rows` | One line per list row, top to bottom: `section TITLE` · `group GID count=N waiting=W expanded or collapsed sel=0 or 1 icon=terminalGroup` · `split SPLITID depth=D` · `card SESSIONID depth=D` |
 | `tgroup-menu SESSIONID` | The three items of the real menu: `Group…:on or off\|Add to group:on or off[names in order]\|Remove from group:present or absent` |
 | `tgroup-header-menu GID` | Titles of the header's menu, `\|`-separated |
 | `tgroup-sheet open SESSIONID` · `state` · `tick UNIT` · `name TEXT` · `confirm` · `cancel` | Drives the real sheet; `state` → `open=0 or 1 name=… rows=[UNIT:0 or 1:label;…] confirm=on or off scroll=0 or 1`. `UNIT` is a session id, or `s:` + the split id |
-| `tgroup-add SESSIONID GID` · `tgroup-remove SESSIONID` · `tgroup-rename GID TEXT` · `tgroup-ungroup GID` · `tgroup-toggle GID` | `ok` or `error: …`; each calls the method the menu item or the header press calls |
+| `tgroup-create NAME SESSIONID…` · `tgroup-add SESSIONID GID` · `tgroup-remove SESSIONID` · `tgroup-rename GID TEXT` · `tgroup-ungroup GID` · `tgroup-toggle GID` | `ok` or `error: …`; the controller's create and add methods return `error:` when `enabled` is false, so `tgroup-create` and `tgroup-add` do too; each calls the method the menu item, the sheet's confirm or the header press calls (`tgroup-create` takes the same path as the sheet's `confirm`, so Phase 1 can run before the sheet exists) |
 | `tgroup-ax GID` | `role=… label=… expanded=0 or 1` read from the header view |
 
-Existing commands the script reuses: `sessions`, `new`, `select`, `close`, `type`, `agents-order`, `agents-rebuilds`, `agents-filter`, `split-state`, `split-add`, `split-group`, `split-close`, `session-menu`, `ui-file`, `ax-tree`.
+Existing commands the script reuses: `sessions`, `new`, `select`, `ws-select`, `close`, `type`, `agents-order`, `agents-rebuilds`, `agents-filter`, `split-state`, `split-add`, `split-group`, `split-close`, `session-menu`, `ui-file`, `ax-tree`.
 
 ## 8. Frontend
 
 **GROUPS section** — directly after RESTORING, before SPLITS. Shown when at least one group has a member in the panel's session list (the workspace scope) that passes the active filter; a group then lists all its in-scope members, the rule splits use (`native/app/Sources/App/AgentsPanel.swift:349-353`).
 
-**Header row (`TerminalGroupRow`)** — same height and geometry as `SplitGroupRow` (34 pt): chevron, state dot (warning if a member waits, success if one works, else faint: `native/app/Sources/App/AgentsPanel.swift:521-523`), the `terminalGroup` icon, the name (semibold, truncating), tail "N members" (singular "1 member"), plus " · W waiting" when W is above 0. N counts units: a split is one. Selected look when the selected session is a member. A click anywhere on the row toggles collapse (a group has no view of its own to select, unlike a split). Right-click: "Rename group…", "Ungroup".
+**Header row (`TerminalGroupRow`)** — same height and geometry as `SplitGroupRow` (34 pt): chevron, state dot (warning if a member waits, success if one works, else faint: `native/app/Sources/App/AgentsPanel.swift:521-523`), the `terminalGroup` icon, the name (semibold, truncating), tail "N members" (singular "1 member"), plus " · W waiting" when W is above 0. N counts units: a split is one. Selected look when the selected session is a member. A click anywhere on the row toggles collapse (a group has no view of its own to select, unlike a split). Right-click: "Rename group…", "Ungroup" (titled "Ungroup (N terminals)", N the stored member total, when some members are outside the active workspace scope).
 
 **Members** — the existing `AgentCard`, indented like split members (x 24) with the vertical rule; a split member is the existing `SplitGroupRow` at x 24 with its panes at x 38, honouring the split's own collapsed state. A pinned member keeps its pin mark and is not repeated under PINNED.
 
 **Order and ⌘1-9** — `onScreenSessions` (`native/app/Sources/App/AgentsPanel.swift:191-192`) stays "the session cards visible top to bottom": members of expanded groups (panes of an expanded nested split included), then SPLITS, PINNED, WAITING, WORKING, IDLE. A collapsed group contributes none, the rule collapsed splits already follow (`:367-375`). ⌘1-9 (`native/app/Sources/App/Shortcuts.swift:71`), the rail (`native/app/Sources/App/SessionsRail.swift:125`) and ⌃⌥↑/↓ (`native/app/Sources/App/SessionsRail.swift:151`) read that list and need no change.
 
-**Session menu** — after "Schedule…": "Group…"; "Add to group" with a submenu of the other groups by name in creation order (disabled when there is none); "Remove from group" only for a member. All three act on the clicked session's unit: a pane stands for its whole split. "Group…" and "Add to group" are disabled while the UI state is not uuid-keyed (`native/app/Sources/App/Model.swift:207`). The menu also feeds the header "…" button and the tile menu (`native/app/Sources/App/FrameWiring.swift:67`, `native/app/Sources/App/FrameWiring.swift:98-101`).
+**Session menu** — after "Schedule…": "Group…"; "Add to group" with a submenu of the other groups by name in creation order (disabled when there is none); "Remove from group" only for a member. All three act on the clicked session's unit: a pane stands for every key of its stored split, including a pane being restored. "Group…" and "Add to group" are disabled unless `enabled`, where enabled = `store.uiMigrated && !Store.disableUUID && !store.uiFile.readOnly` (`native/app/Sources/App/Model.swift:254-255`, `native/app/Sources/Logic/SessionUIStore.swift:197`, `:221`). The menu also feeds the header "…" button and the tile menu (`native/app/Sources/App/FrameWiring.swift:67`, `native/app/Sources/App/FrameWiring.swift:98-101`).
 
-**Group sheet** — `Dialogs.present` look (ModalFrame over ModalScrim), title "Group terminals"; "Name" field (precedent `native/app/Sources/App/Dialogs.swift:81-98`); "Terminals" list of `ThemedCheckbox` rows in a rows box (precedent `native/app/Sources/App/Dialogs.swift:148-159`) inside a scroll view with a fixed maximum height, so any number of terminals fits; one row per unit of the panel's session list (exited sessions included, restore placeholders not); a unit already in a group carries the helper "in NAME" and ticking it moves it; the "Group" button is disabled until the trimmed name is non-empty and at least one row is ticked; Return confirms, Escape cancels. Colours through `Theme.dynamic` tokens only; text in English; checked in dark and light.
+**Group sheet** — `Dialogs.present` look (ModalFrame over ModalScrim), title "Group terminals"; "Name" field (precedent `native/app/Sources/App/Dialogs.swift:81-98`); "Terminals" list of `ThemedCheckbox` rows in a rows box (precedent `native/app/Sources/App/Dialogs.swift:148-159`) inside a scroll view; the sheet is 420 pt wide and the list at most 320 pt high, scrolling beyond that, so any number of terminals fits; the pre-filled name is "Group N", N the smallest unused positive integer (`defaultName`); one row per unit of the panel's session list (exited sessions included, restore placeholders not); a unit already in a group carries the helper "in NAME" and ticking it moves it; the "Group" button is disabled until the trimmed name is non-empty and at least one row is ticked; Return confirms, Escape cancels. Colours through `Theme.dynamic` tokens only; text in English; checked in dark and light.
 
 **States:** no groups → no GROUPS section (no empty state). **Accessibility:** header role button, label "Group NAME, N members, W waiting, collapsed" (or "expanded"), `isAccessibilityExpanded` set, press toggles (APG disclosure); sheet checkboxes labelled "Add NAME to the group", field labelled "Group name"; `ax-tree` stays clean.
 
@@ -281,12 +286,14 @@ Existing commands the script reuses: `sessions`, `new`, `select`, `close`, `type
 
 ## 10. Phases
 
-Three phases, in order; each is a separate commit series and ends with its own checks green. Scope is defined by the acceptance criteria, not by size.
+Four phases, in order; each is a separate commit series and ends with its own checks green. Scope is defined by the acceptance criteria, not by size. Every commit of this feature carries the trailer `PRD: terminal-groups` (AC-25 selects on it).
 
 ## Phase 0 — Logic and persistence
 
+Precondition: `native/app/Sources/Logic/SessionUIStore.swift` and `native/app/Sources/App/Model.swift` are clean in `git status` and the `renamed` key is in `HEAD`; otherwise stop (AS15). `prd-run` records the starting commit in `docs/prd-terminal-groups.progress.md` as `phase0_base` (AC-25).
+
 Scope:
-- `TerminalGroup` and `TerminalGroupLogic` (create, add, remove, rename, ungroup, toggle, absorb, units, encode, decode).
+- `TerminalGroup` and `TerminalGroupLogic` (create, add, remove, rename, ungroup, toggle, absorb, units, tail text, default name, encode, decode).
 - `tgroups` in `SessionUIState`: `uuids`, `forget`, `rekey`, `encoded`, `decode`.
 - `Store.loadTerminalGroups` / `saveTerminalGroups`, and `absorb` in `saveGroups`.
 - `native/app/Tests/TerminalGroupTests.swift`, registered in `Tests/main.swift`.
@@ -295,19 +302,31 @@ Out of phase: any view, menu, sheet or debug hook.
 
 Acceptance criteria for this phase (binary), by stable ID: AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, AC-7
 
-## Phase 1 — List, menu, sheet, debug hooks, live check
+## Phase 1 — List, menu, debug hooks
 
 Scope:
 - `ThemeIcon.terminalGroup`, `TerminalGroupRow`, the GROUPS section, signature and no-rebuild selection.
-- Session-menu items, header menu, the Group sheet, rename, ungroup, remove.
-- `DebugGroups.swift` with every `tgroup-*` command of §7.
-- `native/app/verify-groups.sh`, steps create / add / remove / rename / ungroup / collapse / order / restart / old-daemon control.
+- `native/app/Tests/ThemeTests.swift`: the icon count assertion moves from 42 to 43 with the new case.
+- Session-menu items ("Group…" present, its action wired in Phase 2), "Add to group", "Remove from group", header menu, rename, ungroup, remove.
+- `DebugGroups.swift` with every `tgroup-*` command of §7 except the `tgroup-sheet` ones.
+- `native/app/verify-groups.sh`, steps create (through `tgroup-create`) / add / remove / rename / ungroup (with `ws-select` putting a member outside the active workspace scope, for AC-13's `Ungroup (N terminals)` branch) / collapse / order / restart.
+
+Out of phase: the Group sheet, split nesting on screen, exit and close lifecycle, accessibility, regression runs.
+
+Acceptance criteria for this phase (binary), by stable ID: AC-8, AC-9, AC-12, AC-13, AC-14, AC-15, AC-16, AC-17
+
+## Phase 2 — Group sheet and the old-daemon guard
+
+Scope:
+- `Dialogs.group(...)` sheet, the "Group…" action, default name, confirm and cancel.
+- The `tgroup-sheet` debug commands.
+- `verify-groups.sh` steps sheet / old-daemon control.
 
 Out of phase: split nesting on screen, exit and close lifecycle, accessibility, regression runs.
 
-Acceptance criteria for this phase (binary), by stable ID: AC-8, AC-9, AC-10, AC-11, AC-12, AC-13, AC-14, AC-15, AC-16, AC-17, AC-18
+Acceptance criteria for this phase (binary), by stable ID: AC-10, AC-11, AC-18
 
-## Phase 2 — Splits inside groups, lifecycle, accessibility, regression guard
+## Phase 3 — Splits inside groups, lifecycle, accessibility, regression guard
 
 Scope:
 - Nested split rendering and unit-level menu and sheet behaviour.
@@ -321,62 +340,68 @@ Acceptance criteria for this phase (binary), by stable ID: AC-19, AC-20, AC-21, 
 
 ## 11. Acceptance criteria
 
-"Unit" = `bash native/app/build.sh test` prints the named test as passed and exits 0. "Live" = `bash native/app/verify-groups.sh` prints PASS for the named check and exits 0. Replies are those of §7.
+"Unit" = `bash native/app/build.sh test` prints the named test as passed and exits 0. "Live" = `bash native/app/verify-groups.sh` prints PASS for the named check and exits 0. Replies are those of §7. Until the sheet exists (Phase 2) the Live steps create groups with `tgroup-create`, which takes the sheet's confirm path.
 
 1. **AC-1:** Unit: `create(name:keys:newId:)` returns one group holding exactly the given keys; each key is removed from any group it was in; a group emptied by that is deleted; an empty key list or a name that trims to empty returns nil; a 70-character name is stored as its first 64 characters.
 2. **AC-2:** Unit: `add` puts a key into the named group and removes it from every other group; adding a key already in that group returns nil; `remove` of the last key deletes the group; `ungroup` deletes only the named group; `rename` changes only the name; `toggle` flips only `collapsed`.
-3. **AC-3:** Unit (I1): for splits `[a,b]` and groups `G1=[a]`, `absorb` yields `G1=[a,b]`; for `G1=[a]`, `G2=[b]` and split `[b,a]` it yields `G2=[b,a]` and no `G1`; for a split with no pane in any group it returns the input unchanged.
+3. **AC-3:** Unit (I1): for splits `[a,b]` and groups `G1=[a]`, `absorb` yields `G1=[a,b]`; for `G1=[a]`, `G2=[b]` and split `[b,a]` it yields `G2=[b,a]` and no `G1`; for a split with no pane in any group it returns the input unchanged; with stored split `[a,b,c]`, `c` not live, removing `a`'s unit removes a, b and c; decoding split `[a,b]` + `G1=[a]` yields `G1=[a,b]`.
 4. **AC-4:** Unit (I3, I4, I5): removing `b` from split `[a,b]` (the split dissolves) leaves `G1=[a,b]` unchanged; `units` computed against a live set that lacks a stored key omits it from the result while the stored group still holds it; a group whose stored keys are all absent from the live set is still returned by `decode(encoded())`.
 5. **AC-5:** Unit: `units` returns, per group, loose sessions and whole splits in list order, a split placed at its first pane with its panes in split order, and a count equal to the number of units.
-6. **AC-6:** Unit: `SessionUIState` with `tgroups` round-trips through `encoded()` / `decode()` unchanged; a 5.0.15-shaped file without `tgroups` decodes to no groups and `schema` 1; entries with a wrong type, a key that is not a uuid or a duplicate key are dropped without failing the decode; `encoded()` of a state without groups is byte-identical to the output before this change.
+6. **AC-6:** Unit: `SessionUIState` with `tgroups` round-trips through `encoded()` / `decode()` unchanged; a 5.0.15-shaped file without `tgroups` decodes to no groups and `schema` 1; entries with a wrong type, a key that is not a uuid or a duplicate key are dropped without failing the decode; `encoded()` of a state without groups is byte-identical to the output before this change; a file with an unknown top-level key `x` round-trips with `x` byte-equal.
 7. **AC-7:** Unit: `forget(uuid)` removes the uuid from its group and deletes a group left empty; `rekey(old, new)` replaces the key inside the group; `uuids` contains group keys; `SessionUIMigration.collect` removes a group member that `keep` does not name and keeps one it names.
 8. **AC-8:** Unit: `ThemeIcon.terminalGroup` has a definition whose shapes differ from `ThemeIcon.splitPane`'s. Live: every `group` line of `tgroup-rows` reports `icon=terminalGroup`.
 9. **AC-9:** Live: `tgroup-menu` for a session in no group, with no group existing, is `Group…:on|Add to group:off[]|Remove from group:absent`; `session-menu` still starts with the pre-existing items in their pre-existing order.
-10. **AC-10:** Live: `tgroup-sheet open A` reports `open=1`, A's row ticked, every other row unticked, one row per unit of `agents-order`, `confirm=on` with the default name; clearing the name gives `confirm=off`; unticking every row gives `confirm=off`; `cancel` leaves `tgroup-state` unchanged.
+10. **AC-10:** Live: `tgroup-sheet open A` reports `open=1`, A's row ticked, every other row unticked, one row per unit of the `agents-order` output under the All filter with every group expanded, `confirm=on` with the default name; clearing the name gives `confirm=off`; unticking every row gives `confirm=off`; `cancel` leaves `tgroup-state` unchanged.
 11. **AC-11:** Live: ticking B and C, naming "api" and `confirm` gives one group with members A,B,C and name "api"; `tgroup-rows` shows `section GROUPS` first, then that group `count=3 expanded`, then cards A, B, C at depth 1; none of A, B, C appears as a depth-0 card.
 12. **AC-12:** Live: `tgroup-menu D` then lists `Add to group:on[api]`; `tgroup-add D GID` makes the members A,B,C,D; `tgroup-menu D` then reports `Remove from group:present`; `tgroup-remove D` restores A,B,C and D is a depth-0 card again.
-13. **AC-13:** Live: `tgroup-header-menu GID` is `Rename group…|Ungroup`; `tgroup-rename GID "api 2"` changes the name in `tgroup-state` and nothing else; `tgroup-ungroup GID` removes the group, and `sessions` lists the same ids as before the ungroup.
+13. **AC-13:** Live: `tgroup-header-menu GID` is `Rename group…|Ungroup` (and `Rename group…|Ungroup (N terminals)` with N the stored total when a member is outside the active workspace scope); `tgroup-rename GID "api 2"` changes the name in `tgroup-state` and nothing else; `tgroup-ungroup GID` removes the group, and `sessions` lists the same ids as before the ungroup.
 14. **AC-14:** Live (success state): across the create, add, remove, rename and ungroup steps, the `groups=` and `collapsed=` fields of `split-state` are byte-identical before and after each step, and the session count never changes.
-15. **AC-15:** Live (⌘1-9): with the group expanded, `agents-order` equals the ids of the `card` lines of `tgroup-rows` in order, each id once; after `tgroup-toggle GID` the group line reads `collapsed`, no member id is in `agents-order`, and the first id of `agents-order` is the first depth-0 card.
+15. **AC-15:** Live (⌘1-9): with the group expanded, `agents-order` equals the ids of the `card` lines of `tgroup-rows` in order, each id once; after `tgroup-toggle GID` the group line reads `collapsed`, no member id is in `agents-order`, and the first id of `agents-order` is the first `card` line after the group line in `tgroup-rows`.
 16. **AC-16:** Live: `agents-rebuilds` is unchanged by `select` between two members of one expanded group, and by `select` from a member of a collapsed group to a loose session; after that second select the group line reads `sel=0`, before it `sel=1`.
-17. **AC-17:** Live (failure state "lost on restart"): after two groups are made, one collapsed and one renamed, the app is killed and started again on the same throwaway `HOME`; `tgroup-state` is byte-identical to its value before the kill, and `ui-file` shows the `tgroups` key.
-18. **AC-18:** Live (old-daemon control): in a stack started with `MUYA_TEST_DISABLE_UUID=1`, `tgroup-state` reports `enabled=0`, `tgroup-menu` reports `Group…:off` and `Add to group:off[]`, and `tgroup-sheet open` answers `error:` and opens nothing.
-19. **AC-19:** Live: with A and B in a split, `tgroup-sheet open A` lists one row for the split (unit `s:` + its id) and no separate rows for A and B; confirming with that row and C ticked gives a group whose line reads `count=2`, followed by a `split` line at depth 1, cards A and B at depth 2, card C at depth 1; `split-state` still lists the split with both panes and `panes=` still shows two panes when A is selected.
-20. **AC-20:** Live (I1): `split-add` on member C puts the clone into C's group (`tgroup-state` lists it); `split-group X A` with loose X and member A makes X a member of A's group; `split-group A Y` with member A and loose Y makes Y a member of A's group.
+17. **AC-17:** Live (failure state "lost on restart"): after two groups are made, one collapsed and one renamed, the app is killed and started again on the same throwaway `HOME`; `tgroup-state` is byte-identical to its value before the kill, and `ui-file` shows the `tgroups` key; after a daemon-side restore (the `verify-session-identity.sh` path) the restored member's uuid is still in its group's `keys` in `ui-file` (checked by uuid, because ptyd ids renumber after a restore).
+18. **AC-18:** Live (old-daemon control): in a stack started with `MUYA_TEST_DISABLE_UUID=1`, `tgroup-state` reports `enabled=0`, `tgroup-menu` reports `Group…:off` and `Add to group:off[]`, and `tgroup-sheet open` answers `error:` and opens nothing; started on a `session-ui.json` of `{"schema":2}`, `tgroup-state` reports `enabled=0`.
+19. **AC-19:** Live: with A and B in a split (a loose session is one unit; a split is one unit), `tgroup-sheet open A` lists one row for the split (unit `s:` + its id) and no separate rows for A and B; confirming with that row and C ticked gives a group whose line reads `count=2`, followed by a `split` line at depth 1, cards A and B at depth 2, card C at depth 1; `split-state` still lists the split with both panes and `panes=` still shows two panes when A is selected.
+20. **AC-20:** Live (I1): `split-add` on member C puts the clone into C's group (`tgroup-state` lists it); `split-group X A` with loose X and member A makes X a member of A's group; `split-group A Y` with member A and loose Y makes Y a member of A's group; `split-group A B` with A in G1 and B in G2 leaves both in G2.
 21. **AC-21:** Live (I3): `split-close B` on a nested split takes B out of the split in `split-state` and leaves B in the group as a depth-1 card; `tgroup-remove A` on a pane of a nested split removes every pane of that split from the group and leaves the split unchanged in `split-state`.
-22. **AC-22:** Live (lifecycle): a member whose shell exits (the script types `exit`) is still a member and still a `card` line; `close` on a member removes it from the group; `close` on the last member removes the group from `tgroup-state` and from `ui-file`.
-23. **AC-23:** Live (filters and attention): with a group collapsed and the Waiting tab selected through `agents-filter`, a group with no waiting member has no `group` line; the header of a group reports `waiting=0` when no member waits. Unit: the header's tail text for 5 units with 1 waiting is "5 members · 1 waiting" and for 1 unit with none is "1 member".
+22. **AC-22:** Live (lifecycle): a member whose shell exits (the script types `exit`) is still a member and still a `card` line; `close` on a member removes it from the group; `close` on the last member removes the group from `tgroup-state` and from `ui-file`; after `close` of a member that is in no split, then `tgroup-rename`, `ui-file` does not contain the closed uuid.
+23. **AC-23:** Live (filters and attention): with a group collapsed and the Waiting tab selected through `agents-filter`, a group with no waiting member has no `group` line; the header of a group reports `waiting=0` when no member waits. Unit: `tailText(units:waiting:)` returns "5 members · 1 waiting" for 5 units with 1 waiting and "1 member" for 1 unit with none; `defaultName(existing:)` returns "Group 1" for none, "Group 3" for ["Group 1", "Group 2"] and "Group 2" for ["Group 1", "Group 3"].
 24. **AC-24:** Live (accessibility): `tgroup-ax GID` reports a button role, a label containing the name, "2 members" and "expanded", and `expanded=1`; after `tgroup-toggle` it reports "collapsed" and `expanded=0`; `ax-tree` reports no new finding with the sheet open and with the GROUPS section shown.
-25. **AC-25:** Regression: `bash native/app/verify-split-groups.sh`, `bash native/app/verify-split.sh` and `bash native/app/verify-switch-guard.sh` exit 0; `bash native/app/build.sh test` exits 0; `git diff --stat` for the feature lists no file under `native/crates`, `src` or `src-tauri`.
+25. **AC-25:** Regression: `bash native/app/verify-split-groups.sh`, `bash native/app/verify-split.sh` and `bash native/app/verify-switch-guard.sh` exit 0; `bash native/app/build.sh test` exits 0; no commit of this feature after `phase0_base` (recorded in `docs/prd-terminal-groups.progress.md` at Phase 0 start) touches `native/crates`, `src` or `src-tauri`: `git log --grep='^PRD: terminal-groups$' --format= --name-only <phase0_base>..HEAD -- native/crates src src-tauri` prints nothing. The same `--grep` log with `--name-only` (no path filter) lists only paths named in §5 plus `docs/` and `CHANGELOG.md`. `git log --invert-grep --grep='^PRD: terminal-groups$' --format= --name-only <phase0_base>..HEAD -- native/app/Sources/Logic/TerminalGroupLogic.swift native/app/Sources/App/TerminalGroups.swift native/app/Sources/App/DebugGroups.swift native/app/Tests/TerminalGroupTests.swift native/app/verify-groups.sh` prints nothing.
 
 ## 12. Risk register
 
 | # | Risk | Severity | Likelihood | Mitigation | Owner | Trigger to revisit |
 |---|---|---|---|---|---|---|
-| R1 | A cleanup rule drops members that are not live at launch or during a restore: groups lost on restart | HIGH | MED | I4; AC-4, AC-7, AC-17; no call to `SplitLogic.resolve` on terminal groups | `prd-run-impl` | Any change to restore placeholders or the GC |
+| R1 | A cleanup rule drops members that are not live at launch or during a restore: groups lost on restart | HIGH | MED | I4; AC-4, AC-7, AC-17; no call to `SplitLogic.resolve` on terminal groups. Residual: the daemon-restore path is covered by unit AC-4/AC-7 plus the AC-17 restore step only | `prd-run-impl` | Any change to restore placeholders or the GC |
 | R2 | A split ends half inside a group | HIGH | MED | I1 at the single split write funnel; AC-3, AC-20, AC-21 | `prd-run-impl` | A split write path that bypasses `Store.saveGroups` |
 | R3 | A build older than this feature rewrites `session-ui.json` and drops `tgroups` (downgrade) | MED | LOW | Accepted and documented (AS9); every other key survives; the alternative freezes all state (§3.5 option 4) | `software-architect` | A supported downgrade path is introduced |
 | R4 | ⌘1-9 changes meaning for existing users because GROUPS sits first | MED | MED | The rule itself is unchanged ("visible cards top to bottom"); AC-15; CHANGELOG line | `prd-run-impl` | Operator feedback on ordering |
-| R5 | A waiting member is overlooked inside a collapsed group | MED | MED | Header dot and tail, Waiting filter (AC-23); notifications are untouched | `prd-run-impl` | A missed permission prompt is reported |
+| R5 | A waiting member is overlooked inside a collapsed group; it also disappears from the Sessions rail, which lists visible cards only (`native/app/Sources/App/SessionsRail.swift:125`) | MED | MED | Group header dot and tail show waiting, Waiting filter (AC-23); notifications are untouched | `prd-run-impl` | A missed permission prompt is reported |
 | R6 | The no-rebuild selection path regresses (`verify-switch-guard.sh`) | MED | MED | AC-16, AC-25 | `prd-run-impl` | Any edit to `reloadNow` |
 | R7 | Vocabulary collision ("group" = split in code) causes a wrong call | MED | MED | Fixed names in §5; `tgroup-*` hooks; separate screenshots | `prd-run-impl` | A new split feature |
 | R8 | The file exceeds the 1 MiB read cap and is refused | LOW | LOW | Names capped at 64 characters; groups cannot outnumber sessions (I2, I5); §14 | `prd-run-impl` | Session counts in the tens of thousands |
 | R9 | Groups unavailable with a pre-uuid daemon surprises a user | LOW | LOW | Items shown disabled, not hidden (AS8, AC-18) | `software-architect` | Reports from users on old daemons |
 | R10 | "Remove from group" and one-member groups are beyond the literal lock | LOW | MED | AS1, AS3; both removable without a data change | `software-architect` | Operator rejects either |
 | R11 | Absorb moves a session between groups as a side effect of a split gesture | LOW | MED | Deterministic rule (target's group wins), AC-20, documented in §5 | `software-architect` | Operator feedback |
-| R12 | A user expects a group to scope to the workspace filter | LOW | LOW | AS6: storage is global, display follows scope | `software-architect` | Operator feedback |
+| R12 | A user expects a group to scope to the workspace filter; Ungroup from one workspace scope dissolves members that scope does not show | LOW | LOW | AS6: storage is global, display follows scope; the Ungroup title names the total stored member count when some are out of scope (§8, AC-13) | `software-architect` | Operator feedback |
 | R13 | The in-flight `renamed` change and this feature edit the same five functions of `SessionUIState`; a careless merge drops one key from `uuids`, `forget` or `rekey` | MED | MED | Phase 0 starts from the tree that already holds `renamed`; AC-6 and AC-7 run with the existing `SessionUIStoreTests`, which must stay green | `prd-run-impl` | Either change is rebased onto the other |
+| R14 | A restored session does not return under its placeholder's uuid, so its member key goes stale (AS11) | MED | LOW | AC-17 restore step | `prd-run-impl` | The AC-17 restore step fails |
+| R15 | An in-memory runtime key that is not persistable, whose session vanished without Close, leaves an empty group until quit (AS12) | LOW | LOW | Cosmetic; ends at quit | `software-architect` | A ghost group shows in "Add to group" |
+| R16 | "Resume on launch" sessions get new uuids and are not members (AS13) | LOW | MED | Same as splits and names | `software-architect` | The operator expects groups to follow resumed conversations |
+| R17 | The absorb rule surprises a user (AS14; see R11) | LOW | MED | R11 mitigation, AC-20 | `software-architect` | Operator feedback |
+| R18 | Phase 0 starts on a tree where `renamed` is not in `HEAD` or the two state files are dirty; the feature's edits to the five shared functions are then mixed with foreign ones (AS15) | MED | MED | Phase 0 precondition: both files clean and `renamed` in `HEAD`, else stop; R13 | `prd-run` | The precondition fails |
 
 ## 12.5 Failure modes & recovery playbook
 
 | Component | Failure type | Symptom | Detection | Recovery | Customer impact |
 |---|---|---|---|---|---|
 | `session-ui.json` | Unparsable | No groups, names or order from file | `ui-migration` status | Existing path: the state is rebuilt in memory and written again (`native/app/Sources/Logic/SessionUIStore.swift:203-216`); groups are gone | Degraded: groups lost once |
-| `session-ui.json` | Newer schema, symlink, too large | File is read-only | `readOnlyReason` | Existing behaviour: state in memory only; groups work until quit | Degraded: not persisted |
+| `session-ui.json` | Newer schema, symlink, too large | File is read-only | `readOnlyReason` | Existing behaviour: state in memory only; group items disabled (`enabled=0`) | Degraded: groups unavailable |
 | `session-ui.json` | `tgroups` has a wrong shape | Those entries are skipped | AC-6 | None needed; the rest of the file loads | Silent for the bad entries |
 | `muyad` | Gives no uuids (old daemon) | Group items disabled | `tgroup-state enabled=0` | Update the daemon | Feature unavailable, splits unaffected |
 | `muyad` registry | Unreadable or restore running | GC skipped | `ui-gc` report | Existing rule (`native/app/Sources/App/Model.swift:1043`); members are kept | None |
 | App | Crash between a group action and the scheduled save | The last action is missing after restart | — | `saveUISoon` writes on the next run-loop turn; `flushPrefs` at quit (`native/app/Sources/App/Model.swift:823`) | At most the last action |
+| Sessions rail | A waiting member of a collapsed group is not a visible card, so the rail (`native/app/Sources/App/SessionsRail.swift:125`) omits it | Rail lacks the waiting session | AC-23 | The group header dot and tail show waiting; expand or use the Waiting filter | Degraded: attention moves to the header |
 | Sheet | A ticked session closes while the sheet is open | Its key is not in the session list at confirm | — | The key is skipped; with none left no group is made | None |
 
 ## 13. Edge cases and error handling
@@ -420,10 +445,13 @@ Acceptance criteria for this phase (binary), by stable ID: AC-19, AC-20, AC-21, 
 | D4 | ⌘1-9 keeps one rule: visible cards top to bottom; collapsed groups contribute none; GROUPS is the first section | Fixed slots per group — numbers jump when a group grows / collapsed members still numbered — a key selects a row the user cannot see / GROUPS after the status sections — a split inside a group would sit below loose sessions, unlike SPLITS today | Same rule as collapsed splits; three consumers need no change | drafter | AC-15 |
 | D5 | Grouped sessions leave SPLITS, PINNED and the status sections; the header carries the urgent state | Show members in both places — duplicate rows, ⌘1-9 confusion / keep waiting members in WAITING — a member jumps out of its group whenever it asks | One row per terminal; attention through dot, tail and filter | drafter | AC-11, AC-23 |
 | D6 | A header click toggles collapse; rename and ungroup live in the header's context menu | Select-first-member on click (split row behaviour) — a group has no view, so a click would change the terminal area unasked / buttons on the row — no room at 34 pt beside name and count | Disclosure pattern (APG) | drafter | AC-13, AC-24 |
-| D7 | Group items disabled while the UI state is not uuid-keyed | Allow with `id:pid` keys — guaranteed loss or mismatch on restart / hide the items — undiscoverable | Fail closed, visibly | drafter | AC-18 |
-| D8 | Member display order is the list order; stored key order is not significant | Own order per group — a second ordering to persist, drag code to write | Existing reorder drag works inside a group unchanged | drafter | AC-5 |
+| D7 | Group items disabled unless `enabled` = `store.uiMigrated && !Store.disableUUID && !store.uiFile.readOnly` | Allow with `id:pid` keys — guaranteed loss or mismatch on restart / hide the items — undiscoverable | Fail closed, visibly | drafter | AC-18 |
+| D8 | Member display order is the list order; stored key order is not significant | Own order per group — a second stored order can disagree with the list order that ⌘1-9, the rail and ⌃⌥↑/↓ read, so a number would select a different row than the one shown | One order, the list order, read by every consumer; the existing reorder drag works inside a group unchanged | drafter | AC-5 |
 | D9 | Names: trimmed, 1 to 64 characters, duplicates allowed | Unique names — a refusal path for no safety gain since identity is the id / unbounded — file cap risk | Simplest rule that bounds the file | drafter | AC-1 |
 | D10 | The sheet extends `Dialogs` and reuses the Command dialog's checkbox rows, inside a scroll view | `NewAgentSheet`-style custom panel — a second modal system / `NSAlert` accessory — off-theme | Project rule: one modal kit | drafter | AC-10 |
+| D11 | `decode` keeps unknown top-level keys verbatim and `encoded` re-emits them | Drop unknown keys (today's behaviour) — every future key is lost by the next build that rewrites the file / interpret them — a second schema to maintain | Forward compatibility without a schema bump; R3 then only concerns 5.0.15 and older. Protocol Buffers preserves unknown fields on re-serialisation (https://protobuf.dev/programming-guides/proto3/#unknowns) | software-architect | AC-6 |
+
+**Review record:** software-architect CONDITIONAL-GO round 1, C1-C6 adopted (C1 one home and both guards, C2 `absorb` only on stored groups, C3 `enabled` formula, C4 rekey/encode rules, C5 D11, C6 AC-15/AC-17 wording).
 
 ## 16. Production-readiness checklist
 
@@ -467,7 +495,7 @@ A user with five terminals, two of them a split, right-clicks the split's first 
 ## 17. Open questions
 
 1. **Does the dev stack of `run-dev.sh` reach the uuid-keyed state before the script's first action?** — Owner: `prd-run-impl`. Status: open. Resolution: the script polls `tgroup-state` for `enabled=1` before step 1; `verify-session-identity.sh` shows the stack does migrate.
-2. **Exact folder-outline path for `ThemeIcon.terminalGroup`.** — Owner: `prd-run-impl`. Status: open. Resolution: any outline whose shapes differ from `splitPane` and that passes the existing icon tests satisfies AC-8.
+2. **Exact folder-outline path for `ThemeIcon.terminalGroup`.** — Owner: `prd-run-impl`. Status: open. Resolution: any outline whose shapes differ from `splitPane` and that passes the icon tests after their Phase 1 update (count 42 → 43 in `ThemeTests.swift`) satisfies AC-8.
 
 ## 17.5 Assumption register
 
@@ -483,6 +511,12 @@ A user with five terminals, two of them a split, right-clicks the split's first 
 | AS8 | With a daemon that gives no uuids the items are disabled | A group that cannot survive a restart contradicts the lock | Old daemons turn out to be common in the field | R9 |
 | AS9 | Losing groups on a downgrade to a build without this feature is acceptable | The alternative freezes every other piece of UI state for that build | A supported downgrade path appears | R3 |
 | AS10 | GROUPS is the first section and a filter shows a group when any member matches, listing all its members | Mirrors SPLITS, so the count always equals the rows beneath | The operator wants filtered member lists | R4 |
+| AS11 | A restored session returns under its placeholder's uuid (`native/app/Sources/Logic/RestoreLogic.swift:64-70`, `native/app/Sources/App/Model.swift:1044`) | Restore keys sessions by the placeholder uuid, so members stay members | The AC-17 restore step fails | R14 |
+| AS12 | An in-memory runtime key that is not persistable and whose session vanished without Close is cosmetic: an empty group until quit (`native/app/Sources/Logic/SessionUIStore.swift:283`, `:57`) | The key never reaches the file; nothing to repair | A ghost group shows in "Add to group" | R15 |
+| AS13 | "Resume on launch" sessions are new uuids and not members, as with splits and names | Groups follow terminals, not conversations | The operator expects groups to follow resumed conversations | R16 |
+| AS14 | The absorb rule (the first member pane names the group; a grouped session dropped on an ungrouped split pulls the whole split in) stays as R11 | Deterministic and keeps I1 | Operator feedback | R17 |
+| AS15 | The concurrent `renamed` key of `SessionUIState` (the Claude `/rename` fix) lands in `HEAD` before Phase 0 (owner: the prd-run orchestrator lands that fix; prd-run does not start Phase 0 until it is in `HEAD`), and `SessionUIStore.swift` and `Model.swift` are clean in `git status` when Phase 0 starts; otherwise Phase 0 stops | The two changes edit the same five functions (R13); starting from a tree that holds `renamed` keeps one author per hunk and keeps the cites meaningful | `renamed` is still uncommitted or either file is dirty at Phase 0 start | R18 |
+| AS16 | D5 stands: grouped sessions leave PINNED, WAITING FOR YOU and the status sections, and the header dot, tail and Waiting filter carry the urgent state | One row per terminal keeps ⌘1-9 unambiguous (§15.5 D5) | A missed permission prompt is reported, or the operator wants waiting members shown twice | R5 |
 
 ## 18. Appendix — Research log
 
