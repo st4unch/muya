@@ -120,8 +120,13 @@ key cmd+3; check "Cmd+3 selects the 3rd agent" "$(st selected)" "${ids[2]}"
 key cmd+1; check "Cmd+1 selects the 1st agent" "$(st selected)" "${ids[0]}"
 key cmd+9; check "Cmd+9 with 3 agents does nothing" "$(st selected)" "${ids[0]}"
 check "sidebar starts shown" "$(st sidebar)" "shown"
-key cmd+b; check "Cmd+B hides the agents panel" "$(st sidebar)" "hidden"; shot sidebar-hidden
-key cmd+b; check "Cmd+B shows it again" "$(st sidebar)" "shown"
+key cmd+shift+b; check "Cmd+Shift+B hides the agents panel" "$(st sidebar)" "hidden"; shot sidebar-hidden
+key cmd+shift+b; check "Cmd+Shift+B shows it again" "$(st sidebar)" "shown"
+dbg p3-focus-terminal >/dev/null; b0=$(dbg metrics | sed -n 's/.*"bytes_in_selected":\([0-9]*\).*/\1/p')
+key cmd+b 0.6; check "Cmd+B leaves the agents panel alone" "$(st sidebar)" "shown"
+check "Cmd+B writes nothing into the terminal" "$(dbg metrics | sed -n 's/.*"bytes_in_selected":\([0-9]*\).*/\1/p')" "$b0"
+check "menu-keys shift+cmd+b is Agents Panel" "$(dbg 'menu-keys shift+cmd+b')" "Agents Panel"
+check "menu-keys cmd+b is empty" "$(dbg 'menu-keys cmd+b')" ""
 first=$(st inspector)
 key cmd+opt+b; second=$(st inspector)
 [ "$first" != "$second" ] && ok "Cmd+Opt+B toggles the inspector ($first -> $second)" || bad "Cmd+Opt+B: inspector stayed $first"
