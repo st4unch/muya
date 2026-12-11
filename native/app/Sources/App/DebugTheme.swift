@@ -118,7 +118,30 @@ extension DebugServer {
             walk(root, 0)
             return out.joined(separator: "\n")
         case "terminal-scheme": controller.setTerminalScheme(arg); return "scheme=\(TerminalSchemeState.id) pref=\(controller.store.prefs.string("terminalScheme")) bg=\(String(TerminalTheme.current(for: controller.window.effectiveAppearance).background.hexValue, radix: 16))"
-        case "appearance-popover": controller.appearancePopover(NSRect(x: controller.frameView.footer.bounds.maxX - 120, y: 0, width: 24, height: 24)); return "ok"
+        case "appearance-popover":   // appearance-popover [close]
+            if arg == "close" { controller.appearancePop?.close(); controller.appearancePop = nil; return "ok" }
+            controller.appearancePopover(NSRect(x: controller.frameView.footer.bounds.maxX - 120, y: 0, width: 24, height: 24)); return "ok"
+        case "appearance-sections", "appearance-toggle":   // appearance-sections [end] · appearance-toggle colors|fonts
+            guard let sec = controller.appearancePop?.owner as? AppearanceSections else { return "error: no popover" }
+            if cmd == "appearance-toggle" {
+                if arg == "colors" { sec.set(colors: !sec.colorsOpen) } else if arg == "fonts" { sec.set(fonts: !sec.fontsOpen) } else { return "error: colors|fonts" }
+                controller.window.layoutIfNeeded()
+            }
+            return sec.report(end: arg == "end")
+        case "terminal-font":   // terminal-font [<family>|default] -> state of the terminal font and of every tile's atlas
+            guard let sh = (NSApp.delegate as? AppDelegate)?.shortcuts else { return "error: no shortcuts" }
+            if !arg.isEmpty { sh.applyFontFamily(arg == "default" ? "" : arg); controller.window.layoutIfNeeded() }
+            let r = controller.terminal.renderer
+            let a = r.atlas
+            let ps = { (f: CTFont) in CTFontCopyPostScriptName(f) as String }
+            let tiles = controller.tileView.tiles.filter { !$0.isHidden }
+            let cells = Set(tiles.map { "\($0.terminal.renderer.atlas.cellW)x\($0.terminal.renderer.atlas.cellH)" }).sorted().joined(separator: "/")
+            return "family=\(controller.store.prefs.string("terminalFontFamily")) resolved=\(ps(a.font)) bold=\(ps(a.boldFont)) fallback=\(a.fellBack ? "yes" : "no") scale=\(Int(r.scale)) cell=\(a.cellW)x\(a.cellH) tiles=\(tiles.count) tileCells=\(cells.isEmpty ? "-" : cells)"
+        case "terminal-font-list":
+            return AppearanceSections.offeredRows().map { n in
+                let ok = n == TerminalFontLogic.defaultLabel ? NSFont(name: "JetBrainsMono-Regular", size: 12) != nil : TerminalFontLogic.accepts(family: n)
+                return "family=\(n) ok=\(ok ? "yes" : "no")"
+            }.joined(separator: "\n")
         case "term-find":   // term-find <query>: opens the bar, searches, returns the state; "term-find next|prev|close" steps
             let t = controller.terminal
             switch arg {

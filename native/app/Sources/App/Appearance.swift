@@ -28,10 +28,161 @@ final class StepperRow: NSView {
     func set(_ text: String) { value.stringValue = text }
 }
 
+/// A collapsible section heading of the popover: chevron + label (the same 11 px / 600 label style), a button for accessibility.
+final class SectionHeader: NSControl {
+    let title: String
+    var open: Bool { didSet { needsDisplay = true } }
+    var onToggle: (() -> Void)?
+    private var hover = false
+    init(title: String, open: Bool) {
+        self.title = title; self.open = open
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 24).isActive = true
+        setAccessibilityRole(.button); setAccessibilityLabel(title)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var isFlipped: Bool { true }
+    override func isAccessibilityExpanded() -> Bool { open }
+    override func accessibilityValue() -> Any? { open ? "expanded" : "collapsed" }
+    override func accessibilityPerformPress() -> Bool { onToggle?(); return true }
+    override func mouseEntered(with event: NSEvent) { hover = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hover = false; needsDisplay = true }
+    override func mouseDown(with event: NSEvent) { onToggle?() }
+    override func draw(_ dirtyRect: NSRect) {
+        if hover { Theme.dynamic(.bgSelected).setFill(); NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill() }
+        let c = Theme.dynamic(.textMuted)
+        let p = NSBezierPath()
+        let cx: CGFloat = 12, cy = bounds.midY
+        if open { p.move(to: NSPoint(x: cx - 4, y: cy - 2)); p.line(to: NSPoint(x: cx, y: cy + 2)); p.line(to: NSPoint(x: cx + 4, y: cy - 2)) }
+        else { p.move(to: NSPoint(x: cx - 2, y: cy - 4)); p.line(to: NSPoint(x: cx + 2, y: cy)); p.line(to: NSPoint(x: cx - 2, y: cy + 4)) }
+        c.setStroke(); p.lineWidth = 1.5; p.lineCapStyle = .round; p.lineJoinStyle = .round; p.stroke()
+        (title.uppercased() as NSString).draw(at: NSPoint(x: 30, y: (bounds.height - 14) / 2), withAttributes: [.font: ThemeFont.sans(11, .semibold), .kern: 0.66, .foregroundColor: c])
+    }
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
+}
+
+/// One terminal font family of the FONTS list: tick + name (30 px, like a scheme row).
+final class FontRow: NSControl {
+    let name: String
+    var on: Bool { didSet { needsDisplay = true } }
+    var onPick: ((String) -> Void)?
+    private var hover = false
+    init(name: String, on: Bool) {
+        self.name = name; self.on = on
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 30).isActive = true
+        setAccessibilityRole(.radioButton); setAccessibilityLabel(name)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var isFlipped: Bool { true }
+    override func accessibilityValue() -> Any? { on ? 1 : 0 }
+    override func accessibilityPerformPress() -> Bool { onPick?(name); return true }
+    override func mouseEntered(with event: NSEvent) { hover = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hover = false; needsDisplay = true }
+    override func mouseDown(with event: NSEvent) { onPick?(name) }
+    override func draw(_ dirtyRect: NSRect) {
+        if hover { Theme.dynamic(.bgSelected).setFill(); NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill() }
+        if on { ("✓" as NSString).draw(at: NSPoint(x: 10, y: (bounds.height - 16) / 2), withAttributes: [.font: ThemeFont.sans(13), .foregroundColor: Theme.dynamic(.accent)]) }
+        let ps = NSMutableParagraphStyle(); ps.lineBreakMode = .byTruncatingTail
+        (name as NSString).draw(in: NSRect(x: 30, y: (bounds.height - 16) / 2, width: bounds.width - 40, height: 18), withAttributes: [.font: ThemeFont.sans(13), .foregroundColor: Theme.dynamic(.text), .paragraphStyle: ps])
+    }
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
+}
+
+/// The COLORS and FONTS sections of the popover: open state, the capped FONTS list and the relayout of the card.
+final class AppearanceSections {
+    static let fontListCap: CGFloat = 240
+    private(set) var colorsOpen: Bool, fontsOpen: Bool
+    let colorsHeader: SectionHeader, fontsHeader: SectionHeader
+    let colorsBody: NSView
+    let fontScroll = NSScrollView()
+    var fontsBody: NSView { fontScroll }
+    private(set) var fontRows: [FontRow] = []
+    weak var pop: OverlayPopover?
+    var onChange: ((Bool, Bool) -> Void)?
+
+    /// Offered rows (D8): the default first, then every installed family that passes the same check as the fallback. Computed once.
+    nonisolated(unsafe) private static var cachedRows: [String]?
+    static func offeredRows() -> [String] {
+        if let c = cachedRows { return c }
+        let r = TerminalFontLogic.rows(families: NSFontManager.shared.availableFontFamilies.filter { TerminalFontLogic.accepts(family: $0) })
+        cachedRows = r
+        return r
+    }
+
+    init(colorsOpen: Bool, fontsOpen: Bool, colorsBody: NSView, family: String, onFont: @escaping (String) -> Void) {
+        self.colorsOpen = colorsOpen; self.fontsOpen = fontsOpen; self.colorsBody = colorsBody
+        colorsHeader = SectionHeader(title: "Colors", open: colorsOpen); fontsHeader = SectionHeader(title: "Fonts", open: fontsOpen)
+        let names = Self.offeredRows()
+        // A stored family that is not offered (uninstalled, rejected by the check) falls back, so the Default row is ticked.
+        let current = names.contains(family) ? family : TerminalFontLogic.defaultLabel
+        fontRows = names.map { FontRow(name: $0, on: $0 == current) }
+        for r in fontRows {
+            r.onPick = { [weak self] n in
+                guard let self else { return }
+                for o in self.fontRows { o.on = o.name == n }
+                onFont(n == TerminalFontLogic.defaultLabel ? "" : n)
+            }
+        }
+        let list = Kit.vstack(fontRows, spacing: 1)
+        list.alignment = .leading
+        for r in fontRows { r.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true }
+        let doc = FlippedDocView()
+        list.translatesAutoresizingMaskIntoConstraints = false; doc.addSubview(list)
+        NSLayoutConstraint.activate([list.topAnchor.constraint(equalTo: doc.topAnchor), list.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
+                                     list.leadingAnchor.constraint(equalTo: doc.leadingAnchor), list.trailingAnchor.constraint(equalTo: doc.trailingAnchor)])
+        fontScroll.translatesAutoresizingMaskIntoConstraints = false; doc.translatesAutoresizingMaskIntoConstraints = false
+        fontScroll.documentView = doc; fontScroll.drawsBackground = false; fontScroll.borderType = .noBorder
+        fontScroll.hasVerticalScroller = true; fontScroll.autohidesScrollers = true; fontScroll.scrollerStyle = .overlay
+        fontScroll.setAccessibilityLabel("Terminal fonts")
+        let contentH = CGFloat(fontRows.count) * 31 - 1
+        NSLayoutConstraint.activate([doc.topAnchor.constraint(equalTo: fontScroll.contentView.topAnchor), doc.leadingAnchor.constraint(equalTo: fontScroll.contentView.leadingAnchor),
+                                     doc.widthAnchor.constraint(equalTo: fontScroll.contentView.widthAnchor),
+                                     fontScroll.heightAnchor.constraint(equalToConstant: min(contentH, Self.fontListCap))])
+        colorsBody.isHidden = !colorsOpen; fontsBody.isHidden = !fontsOpen
+        colorsHeader.onToggle = { [weak self] in self?.set(colors: !(self?.colorsOpen ?? true)) }
+        fontsHeader.onToggle = { [weak self] in self?.set(fonts: !(self?.fontsOpen ?? false)) }
+    }
+
+    func set(colors: Bool? = nil, fonts: Bool? = nil) {
+        if let c = colors { colorsOpen = c; colorsHeader.open = c; colorsBody.isHidden = !c }
+        if let f = fonts { fontsOpen = f; fontsHeader.open = f; fontsBody.isHidden = !f }
+        pop?.relayout()
+        onChange?(colorsOpen, fontsOpen)
+    }
+
+    #if MUYA_TEST_HOOKS
+    /// `appearance-sections [end]`: state of the sections and the card; "end" scrolls the card and the FONTS list to the end first.
+    func report(end: Bool) -> String {
+        guard let pop, let root = pop.superview else { return "error: no popover" }
+        if end {
+            if let sv = pop.scrollView, let d = sv.documentView { sv.contentView.scroll(to: NSPoint(x: 0, y: max(0, d.frame.height - sv.contentView.bounds.height))); sv.reflectScrolledClipView(sv.contentView) }
+            if fontsOpen, let d = fontScroll.documentView { fontScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, d.frame.height - fontScroll.contentView.bounds.height))); fontScroll.reflectScrolledClipView(fontScroll.contentView) }
+        }
+        let card = pop.cardFrame
+        let inWin = root.bounds.insetBy(dx: -0.5, dy: -0.5).contains(card)
+        var last = "-"
+        if fontsOpen, let r = fontRows.last, let outer = pop.scrollView {
+            let inner = fontScroll.contentView.documentVisibleRect
+            let rowInInner = r.frame.insetBy(dx: 0, dy: 1).intersection(inner).height >= r.frame.height - 2.5
+            let listInOuter = fontScroll.superview.map { outer.contentView.documentVisibleRect.insetBy(dx: 0, dy: -0.5).contains($0.convert(fontScroll.frame, to: outer.documentView)) } ?? false
+            last = rowInInner && listInOuter ? "yes" : "no"
+        }
+        return "colors=\(colorsOpen ? "open" : "closed") fonts=\(fontsOpen ? "open" : "closed") fontRows=\(fontRows.count) listH=\(fontsOpen ? Int(fontScroll.frame.height.rounded()) : 0) cardH=\(Int(card.height.rounded())) cardInWindow=\(inWin ? "yes" : "no") lastRowVisible=\(last)"
+    }
+    #endif
+}
+
 enum AppearancePopover {
     /// The card above the footer's Aa button (OverlayPopover: --bg-panel, 1px border, radius 12). Returns it so the caller can close it.
     @discardableResult
-    static func show(in window: NSWindow, from anchor: NSView, rect: NSRect, size: Int, spacing: Double, scheme: String = "muya", onSize: @escaping (Int) -> Void, onSpacing: @escaping (Double) -> Void, onScheme: @escaping (String) -> Void = { _ in }) -> OverlayPopover {
+    static func show(in window: NSWindow, from anchor: NSView, rect: NSRect, size: Int, spacing: Double, scheme: String = "muya", family: String = "", colorsOpen: Bool = true, fontsOpen: Bool = false,
+                     onSize: @escaping (Int) -> Void, onSpacing: @escaping (Double) -> Void, onScheme: @escaping (String) -> Void = { _ in },
+                     onFont: @escaping (String) -> Void = { _ in }, onSections: @escaping (Bool, Bool) -> Void = { _, _ in }) -> OverlayPopover {
         let sizeRow = StepperRow(title: "FONT SIZE", hint: "In a terminal: ⌘+ larger · ⌘− smaller · ⌘0 default")
         let lineRow = StepperRow(title: "LINE SPACING")
         var sz = size, ls = spacing
@@ -40,16 +191,18 @@ enum AppearancePopover {
         sizeRow.onReset = { sz = TerminalKeys.fontDefault; sizeRow.set("\(sz) px"); onSize(sz) }
         lineRow.onStep = { d in ls = min(2.0, max(1.0, (ls * 10).rounded() / 10 + Double(d) * 0.1)); lineRow.set(String(format: "%.1f", ls)); onSpacing(ls) }
         lineRow.onReset = { ls = 1.6; lineRow.set("1.6"); onSpacing(1.6) }
-        let colors = ThemedText.label("COLORS")
         let rows = TerminalSchemes.all.map { SchemeRow(id: $0.id, label: $0.label, on: $0.id == scheme) }
         for r in rows { r.onPick = { id in for o in rows { o.on = o.id == id }; onScheme(id) } }
         let list = Kit.vstack(rows, spacing: 1)
         list.alignment = .leading
-        let col = Kit.vstack([sizeRow, lineRow, colors, list], spacing: 14)
+        let sections = AppearanceSections(colorsOpen: colorsOpen, fontsOpen: fontsOpen, colorsBody: list, family: family, onFont: onFont)
+        sections.onChange = onSections
+        let col = Kit.vstack([sizeRow, lineRow, sections.colorsHeader, list, sections.fontsHeader, sections.fontsBody], spacing: 14)
         col.alignment = .leading
-        for v in [sizeRow, lineRow, list] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true }
+        for v in [sizeRow, lineRow, list, sections.colorsHeader, sections.fontsHeader, sections.fontsBody] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true }
         for r in rows { r.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true }
-        let pop = OverlayPopover(content: col, width: 300, inset: NSEdgeInsets(top: 14, left: 12, bottom: 12, right: 12))
+        let pop = OverlayPopover(content: col, width: 300, inset: NSEdgeInsets(top: 14, left: 12, bottom: 12, right: 12), scrolls: true)
+        pop.owner = sections; sections.pop = pop
         pop.setAccessibilityLabel("Terminal appearance")
         pop.show(in: window, anchor: anchor, anchorRect: rect, edge: .aboveTrailing)
         return pop

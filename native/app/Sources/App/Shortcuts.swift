@@ -32,6 +32,7 @@ final class ShortcutRouter: NSObject {
         }
         TerminalView.onFontStep = { [weak self] d in self?.stepFont(d) }
         applyFont(controller.store.prefs.int("terminalFontSize"))
+        applyFontFamily(controller.store.prefs.string("terminalFontFamily"), persist: false)
         TerminalSchemeState.set(controller.store.prefs.string("terminalScheme"))
     }
 
@@ -190,6 +191,15 @@ final class ShortcutRouter: NSObject {
         fontSize = n
         controller.store.prefs.set("terminalFontSize", n)
         controller.terminal.renderer.setPointSize(CGFloat(n))
+        for t in controller.tileView.tiles { t.terminal.needsLayout = true; t.terminal.requestDraw() }
+    }
+
+    /// Terminal font family (the Aa popover's FONTS list). Empty or nil = the default JetBrains Mono. A stored name that no longer
+    /// passes the check stays in the prefs (the font comes back when it is reinstalled); the renderer falls back meanwhile.
+    func applyFontFamily(_ name: String?, persist: Bool = true) {
+        let f = name ?? ""
+        if persist { controller.store.prefs.set("terminalFontFamily", f) }
+        controller.terminal.renderer.setFontFamily(f.isEmpty ? nil : f)
         for t in controller.tileView.tiles { t.terminal.needsLayout = true; t.terminal.requestDraw() }
     }
 

@@ -24,13 +24,24 @@ final class Atlas {
     /// Bumped when the atlas fills up and is cleared; cached cell instances are then stale.
     private(set) var generation = 0
 
-    init(device: MTLDevice, pointSize: CGFloat, scale: CGFloat, lineSpacing: CGFloat = 1.6) {
+    /// True when a family was asked for (a non-empty name) but failed the D10 check, so the default font is in use.
+    let fellBack: Bool
+
+    init(device: MTLDevice, pointSize: CGFloat, scale: CGFloat, lineSpacing: CGFloat = 1.6, family: String? = nil) {
         glyphScale = scale
+        let custom = (family?.isEmpty == false) ? TerminalFontLogic.font(family: family!, size: pointSize * scale) : nil
+        fellBack = family?.isEmpty == false && custom == nil
+        if let custom {
+            // A user-chosen fixed-pitch family (TerminalFontLogic.accepts passed); bold and italic by symbolic trait.
+            font = custom
+            boldFont = CTFontCreateCopyWithSymbolicTraits(custom, 0, nil, .traitBold, .traitBold) ?? custom
+        } else {
         // JetBrains Mono (bundled, registered at launch by ThemeFonts) like today's Muya; Menlo when it is not registered.
         let jb = NSFont(name: "JetBrainsMono-Regular", size: 12) != nil
         font = CTFontCreateWithName((jb ? "JetBrainsMono-Regular" : "Menlo") as CFString, pointSize * scale, nil)
         boldFont = jb ? CTFontCreateWithName("JetBrainsMono-Bold" as CFString, pointSize * scale, nil)
                       : (CTFontCreateCopyWithSymbolicTraits(font, 0, nil, .traitBold, .traitBold) ?? font)
+        }
         italicFont = CTFontCreateCopyWithSymbolicTraits(font, 0, nil, .traitItalic, .traitItalic) ?? font
         var glyph = CGGlyph(0)
         var ch = UniChar(77) // "M"
@@ -205,16 +216,19 @@ final class RenderShared {
     private(set) var atlas: Atlas
     private(set) var scale: CGFloat
     private(set) var pointSize: CGFloat = 13
+    /// The chosen terminal font family (nil = the default JetBrains Mono); every atlas rebuild passes it.
+    private(set) var fontFamily: String?
     /// Terminal line spacing (xterm lineHeight; today's default 1.6): the cell height is font size x this.
     private(set) var lineSpacing: CGFloat = 1.6
     let metricsLock = NSLock()
     var metrics = RenderMetrics()
 
-    init(scale: CGFloat) {
+    init(scale: CGFloat, fontFamily: String? = nil) {
         device = MTLCreateSystemDefaultDevice()!
         self.scale = scale
+        self.fontFamily = fontFamily
         queue = device.makeCommandQueue()!
-        atlas = Atlas(device: device, pointSize: 13, scale: scale)
+        atlas = Atlas(device: device, pointSize: 13, scale: scale, family: fontFamily)
         let lib = try! device.makeLibrary(source: shaderSource, options: nil)
         let d = MTLRenderPipelineDescriptor()
         d.vertexFunction = lib.makeFunction(name: "vmain")
@@ -231,20 +245,27 @@ final class RenderShared {
     func setScale(_ s: CGFloat) {
         guard s != scale else { return }
         scale = s
-        atlas = Atlas(device: device, pointSize: pointSize, scale: s, lineSpacing: lineSpacing)
+        atlas = Atlas(device: device, pointSize: pointSize, scale: s, lineSpacing: lineSpacing, family: fontFamily)
     }
 
     /// Terminal font size (⌘= / ⌘- / ⌘0): a new atlas; every tile notices the new atlas object and redraws.
     func setPointSize(_ p: CGFloat) {
         guard p != pointSize else { return }
         pointSize = p
-        atlas = Atlas(device: device, pointSize: p, scale: scale, lineSpacing: lineSpacing)
+        atlas = Atlas(device: device, pointSize: p, scale: scale, lineSpacing: lineSpacing, family: fontFamily)
+    }
+
+    func setFontFamily(_ f: String?) {
+        let n = (f?.isEmpty == false) ? f : nil
+        guard n != fontFamily else { return }
+        fontFamily = n
+        atlas = Atlas(device: device, pointSize: pointSize, scale: scale, lineSpacing: lineSpacing, family: n)
     }
 
     func setLineSpacing(_ l: CGFloat) {
         guard l != lineSpacing else { return }
         lineSpacing = l
-        atlas = Atlas(device: device, pointSize: pointSize, scale: scale, lineSpacing: l)
+        atlas = Atlas(device: device, pointSize: pointSize, scale: scale, lineSpacing: l, family: fontFamily)
     }
 }
 
@@ -317,6 +338,11 @@ final class TerminalRenderer: NSObject, MTKViewDelegate {
 
     func setPointSize(_ p: CGFloat) {
         shared.setPointSize(p)
+        cachedFor = nil
+    }
+
+    func setFontFamily(_ f: String?) {
+        shared.setFontFamily(f)
         cachedFor = nil
     }
 

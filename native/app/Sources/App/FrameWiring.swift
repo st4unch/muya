@@ -373,6 +373,7 @@ extension MainController {
     func appearancePopover(_ rect: NSRect) {
         let sh = delegate.shortcuts!
         appearancePop = AppearancePopover.show(in: window, from: frameView.footer, rect: rect, size: sh.fontSize, spacing: Double(terminal.renderer.shared.lineSpacing), scheme: TerminalSchemeState.id,
+                               family: store.prefs.string("terminalFontFamily"), colorsOpen: !store.prefs.bool("appearanceColorsClosed"), fontsOpen: store.prefs.bool("appearanceFontsOpen"),
                                onSize: { n in sh.applyFont(n) },
                                onSpacing: { [weak self] l in
                                    guard let self else { return }
@@ -380,7 +381,12 @@ extension MainController {
                                    self.terminal.renderer.setLineSpacing(CGFloat(l))
                                    for t in self.tileView.tiles { t.terminal.needsLayout = true; t.terminal.requestDraw() }
                                },
-                               onScheme: { [weak self] id in self?.setTerminalScheme(id) })
+                               onScheme: { [weak self] id in self?.setTerminalScheme(id) },
+                               onFont: { name in sh.applyFontFamily(name) },
+                               onSections: { [weak self] colors, fonts in
+                                   self?.store.prefs.set("appearanceColorsClosed", !colors)
+                                   self?.store.prefs.set("appearanceFontsOpen", fonts)
+                               })
     }
 
     /// Colour scheme of every terminal (muya.terminalPrefs.scheme): remembered, and all terminals + their padding repaint.
