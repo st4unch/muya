@@ -43,8 +43,11 @@ func runThemeTests() {
         let b = circle.boundingBox
         check(abs(b.width - 20) < 0.2 && abs(b.height - 20) < 0.2, "two half arcs make a 20-wide circle: \(b)")
     }
+    test("icons: terminalGroup is its own glyph, not the split pane") {
+        check(String(describing: ThemeIcon.terminalGroup.def.shapes) != String(describing: ThemeIcon.splitPane.def.shapes), "terminalGroup differs from splitPane")
+    }
     test("icons: every web icon has shapes and a non-empty path inside the 24 viewBox") {
-        check(ThemeIcon.allCases.count == 42, "37 web icons + stop + agentOpened + command + Codex + mcpRail (native only), got \(ThemeIcon.allCases.count)")
+        check(ThemeIcon.allCases.count == 43, "37 web icons + stop + agentOpened + command + Codex + mcpRail + terminalGroup (native only), got \(ThemeIcon.allCases.count)")
         for ic in ThemeIcon.allCases {
             let bb = ThemeIcons.path(ic).boundingBox
             check(!ic.def.shapes.isEmpty && bb.width > 0 && bb.minX >= -0.5 && bb.maxX <= 24.5 && bb.minY >= -0.5 && bb.maxY <= 24.5, "\(ic) bounds \(bb)")

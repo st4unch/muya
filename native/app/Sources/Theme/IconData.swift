@@ -31,6 +31,7 @@ public enum ThemeIcon: String, CaseIterable {
     case sshRail
     case schedulesRail
     case mcpRail
+    case terminalGroup
     case chatRail
     case settingsRail
     case bypassWarning
@@ -75,6 +76,7 @@ public enum ThemeIcon: String, CaseIterable {
         case .resourcesRail: return ThemeIconDef(size: 18, stroke: 1.8, shapes: [.path("M22 12h-4l-3 9L9 3l-3 9H2")]) // src/redesign/icons.tsx:148
         case .sshRail: return ThemeIconDef(size: 18, stroke: 1.8, shapes: [.rect(x: 2, y: 4, w: 20, h: 7, rx: 2), .rect(x: 2, y: 13, w: 20, h: 7, rx: 2), .path("M6 7.5h.01M6 16.5h.01")]) // src/redesign/icons.tsx:156
         case .schedulesRail: return ThemeIconDef(size: 18, stroke: 1.8, shapes: [.circle(cx: 12, cy: 13, r: 8), .path("M12 9v4l2.5 2.5M9 2h6")]) // src/redesign/icons.tsx:166
+        case .terminalGroup: return ThemeIconDef(size: 15, stroke: 1.8, shapes: [.path("M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z")]) // native only: folder outline
         case .mcpRail: return ThemeIconDef(size: 18, stroke: 1.8, shapes: [.path("M9 2v5M15 2v5M6 7h12v4a6 6 0 0 1-12 0zM12 17v5")]) // native only: plug
         case .chatRail: return ThemeIconDef(size: 18, stroke: 1.8, shapes: [.path("M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z")]) // src/redesign/icons.tsx:175
         case .settingsRail: return ThemeIconDef(size: 18, stroke: 1.8, shapes: [.circle(cx: 12, cy: 12, r: 3), .path("M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z")]) // src/redesign/icons.tsx:183

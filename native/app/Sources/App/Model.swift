@@ -973,9 +973,9 @@ extension Store {
 
     func forgetUI(_ key: String) {
         guard uiMigrated else { return }
-        let groupsBefore = ui.groups
+        let groupsBefore = ui.groups, tgroupsBefore = ui.tgroups
         if ui.closed(key) { saveUINow() }
-        if ui.groups != groupsBefore { onUIGroupsChanged?() }
+        if ui.groups != groupsBefore || ui.tgroups != tgroupsBefore { onUIGroupsChanged?() }
     }
 
     // MARK: Pins follow the session (AC33); before the migration they are names, as in 5.0.12.
@@ -1066,12 +1066,12 @@ extension Store {
         }
         guard r.ready, !restoring else { uiGCReport = "skipped: \(r.ready ? "a restore is running" : r.reason)"; return }
         let keep = Set(r.entries.map(\.uuid)).union(sessions.map(\.uiKey)).union(placeholders)
-        let groupsBefore = ui.groups
+        let groupsBefore = ui.groups, tgroupsBefore = ui.tgroups
         let gone = SessionUIMigration.collect(&ui, keep: keep)
         uiGCReport = "ran: removed \(gone.count)\(gone.isEmpty ? "" : " " + gone.joined(separator: ","))"
         guard !gone.isEmpty else { return }
         saveUINow()
-        if ui.groups != groupsBefore { onUIGroupsChanged?() }
+        if ui.groups != groupsBefore || ui.tgroups != tgroupsBefore { onUIGroupsChanged?() }
         delegate?.storeDidChangeSessions(self)
     }
 }
