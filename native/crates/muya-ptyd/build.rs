@@ -11,5 +11,14 @@ fn main() {
         plist = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("info.plist");
         std::fs::write(&plist, e2e).unwrap();
     }
+    // The daemon's own id, as a compile-time constant (an e2e build reports its renamed one).
+    let text = std::fs::read_to_string(&plist).unwrap();
+    let id = text
+        .split("<key>CFBundleIdentifier</key>")
+        .nth(1)
+        .and_then(|t| t.split("<string>").nth(1))
+        .and_then(|t| t.split("</string>").next())
+        .expect("info.plist has no CFBundleIdentifier");
+    println!("cargo:rustc-env=MUYA_DAEMON_BUNDLE_ID={id}");
     println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
 }

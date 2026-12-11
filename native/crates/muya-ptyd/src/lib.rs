@@ -27,6 +27,45 @@ const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub use muya_proto::PARK_MAX_BYTES;
 
+/// This daemon's own identity, taken by build.rs from the plist it embeds (an e2e build reports its renamed id).
+const BUNDLE_ID: &str = env!("MUYA_DAEMON_BUNDLE_ID");
+
+/// What a daemon probes with unless a test injects another (D10): a test or e2e build never touches the real
+/// folders, whatever `HOME` it inherits; a release build uses the passwd-home gate.
+pub fn default_prober() -> FolderProbeFn {
+    default_prober_with(Arc::new(muya_peer::folder_probe::list_dir))
+}
+
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-hooks", feature = "e2e"))]
+pub fn default_prober_with(_list: muya_peer::folder_probe::Lister) -> FolderProbeFn {
+    muya_peer::folder_probe::inert_prober()
+}
+
+#[doc(hidden)]
+#[cfg(not(any(test, feature = "test-hooks", feature = "e2e")))]
+pub fn default_prober_with(list: muya_peer::folder_probe::Lister) -> FolderProbeFn {
+    muya_peer::folder_probe::make_prober(muya_peer::folder_probe::real_install, muya_peer::passwd_home, list)
+}
+
+pub use muya_peer::folder_probe::ProbeFn as FolderProbeFn;
+
+/// A probe whose result frame has not been sent yet. Whoever removes the entry (the probe thread when the listing
+/// ends, or `interrupt_probes`) sends the one result frame, so a connection never gets two for one request.
+struct PendingProbe {
+    conn: u64,
+    folder: String,
+    client: Arc<Client>,
+}
+
+struct ProbeState(Mutex<Arc<muya_peer::folder_probe::FolderProbes>>);
+
+impl Default for ProbeState {
+    fn default() -> Self {
+        Self(Mutex::new(Arc::new(muya_peer::folder_probe::FolderProbes::new(default_prober(), muya_peer::folder_probe::PROBE_DEADLINE))))
+    }
+}
+
 /// A session's VT snapshot that a planned `muyad` exit left here (P1.7). Memory only, wiped when dropped.
 struct ParkSlot {
     seq: u64,
@@ -222,6 +261,8 @@ pub struct Daemon {
     /// Parked snapshots by session uuid; held only until the next muyad link has had its chance to take them.
     parks: Mutex<std::collections::HashMap<String, ParkSlot>>,
     next_conn: AtomicU64,
+    probes: ProbeState,
+    pending_probes: Mutex<Vec<PendingProbe>>,
 }
 
 impl Daemon {
@@ -240,6 +281,11 @@ impl Daemon {
     /// For library users (tests) whose own executable is not muya-ptyd and cannot serve `--exec-with-ctty`.
     pub fn set_helper(&self, path: &std::path::Path) {
         *self.helper.lock().unwrap() = Some(path.to_owned());
+    }
+
+    /// Replaces the folder prober and its deadline (tests; the default is [`default_prober`]).
+    pub fn set_folder_prober(&self, prober: FolderProbeFn, deadline: Duration) {
+        *self.probes.0.lock().unwrap() = Arc::new(muya_peer::folder_probe::FolderProbes::new(prober, deadline));
     }
 
     #[cfg(feature = "test-hooks")]
@@ -503,6 +549,24 @@ impl Daemon {
                     let _ = client.send(&Frame::Control(refusal));
                     continue;
                 }
+                if matches!(frame, Frame::Control(Control::Upgrade | Control::Handoff { .. })) && role == Role::Muyad {
+                    self.interrupt_probes();
+                }
+                if let Frame::Control(Control::FolderProbe { folder }) = &frame {
+                    match self.begin_folder_probe(&client, role, conn, folder) {
+                        Err(refusal) => {
+                            let _ = client.send(&refusal);
+                        }
+                        Ok(start) => {
+                            // The Ok goes out before any result frame can: the listing starts only after it.
+                            let _ = client.send(&Frame::Control(Control::Ok));
+                            if start {
+                                self.run_folder_probe(&client, conn, folder);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if matches!(frame, Frame::Control(Control::Upgrade)) {
                     self.upgrade(&client, role);
                     continue;
@@ -519,6 +583,61 @@ impl Daemon {
                     return;
                 }
             }
+        }
+    }
+
+    /// Validates a `FolderProbe` and registers it as pending. `Ok(true)`: start the listing; `Ok(false)`: this
+    /// connection already waits for that folder (the result frame is idempotent per folder).
+    fn begin_folder_probe(&self, client: &Arc<Client>, role: Role, conn: u64, folder: &str) -> Result<bool, Frame> {
+        if role != Role::Muyad {
+            return Err(error(ErrorCode::BadRequest, "only muyad probes folders"));
+        }
+        if !muya_proto::PROBE_FOLDERS.contains(&folder) {
+            return Err(error(ErrorCode::BadRequest, "folder must be documents, desktop or downloads"));
+        }
+        let mut pending = self.pending_probes.lock().unwrap();
+        if pending.iter().any(|p| p.conn == conn && p.folder == folder) {
+            return Ok(false);
+        }
+        pending.push(PendingProbe { conn, folder: folder.to_owned(), client: client.clone() });
+        Ok(true)
+    }
+
+    /// The listing blocks for as long as the macOS dialog is up, so it has its own thread; session I/O,
+    /// `Spawn`, `List`, `Handoff` and `Upgrade` are served meanwhile.
+    fn run_folder_probe(self: &Arc<Self>, client: &Arc<Client>, conn: u64, folder: &str) {
+        let (d, client, folder) = (self.clone(), client.clone(), folder.to_owned());
+        std::thread::spawn(move || {
+            let probes = d.probes.0.lock().unwrap().clone();
+            let status = probes.probe(&folder);
+            d.finish_probe(&client, conn, &folder, status.as_str());
+        });
+    }
+
+    fn finish_probe(&self, client: &Arc<Client>, conn: u64, folder: &str, status: &str) {
+        let mine = {
+            let mut pending = self.pending_probes.lock().unwrap();
+            pending.iter().position(|p| p.conn == conn && p.folder == folder && Arc::ptr_eq(&p.client, client)).map(|i| pending.remove(i))
+        };
+        if let Some(p) = mine {
+            let _ = p.client.send(&Frame::Control(Control::FolderProbeResult {
+                folder: p.folder,
+                status: status.to_owned(),
+                bundle_id: BUNDLE_ID.to_owned(),
+            }));
+        }
+    }
+
+    /// Before `Upgrade` or `Handoff` acts: every pending probe is answered `interrupted` (the dialog may stay up and
+    /// macOS still records the answer; the new image knows nothing of this probe).
+    fn interrupt_probes(&self) {
+        let all: Vec<PendingProbe> = std::mem::take(&mut *self.pending_probes.lock().unwrap());
+        for p in all {
+            let _ = p.client.send(&Frame::Control(Control::FolderProbeResult {
+                folder: p.folder,
+                status: "interrupted".into(),
+                bundle_id: BUNDLE_ID.to_owned(),
+            }));
         }
     }
 
