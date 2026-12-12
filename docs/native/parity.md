@@ -219,7 +219,7 @@ Evidence = an automated test id or a screenshot path. Status values: `todo`, `wi
 | ⌘K command palette | docs/native/inventory-frontend.md:161 | Faz 4 | verified | native/app/verify-pages.sh (Command palette); native/app/screenshots/pages-palette-dark.png |
 | ⌘1-9 Nth agent as listed | docs/native/inventory-frontend.md:162 | Faz 2 | verified | native/app/verify-p3.sh (Cmd+1/2/3 select, Cmd+9 beyond the list does nothing); Tests/P3Tests.swift |
 | ⌥⌘1-9 Nth workspace, ⌥⌘0 all workspaces | docs/native/inventory-frontend.md:163 | Faz 2 | todo | key map unit-tested (Tests/P3Tests.swift); the native app has no workspace scope to switch yet |
-| ⌘B toggle agents panel, ⌥⌘B toggle inspector | docs/native/inventory-frontend.md:164 | Faz 2 | verified | native/app/verify-p3.sh (Cmd+B and Cmd+Opt+B toggle); screenshots/p3-sidebar-hidden.png |
+| ⇧⌘B toggle agents panel, ⌥⌘B toggle inspector (⌘B has no action) | docs/native/inventory-frontend.md:164 | Faz 2 | verified | native/app/verify-p3.sh (Cmd+Shift+B and Cmd+Opt+B toggle, Cmd+B does nothing); screenshots/p3-sidebar-hidden.png |
 | ⌘T new blank terminal in the selected path | docs/native/inventory-frontend.md:165 | Faz 2 | verified | native/app/verify-p3.sh (Cmd+T opens one more terminal) |
 | ⌘⇧D split the Control terminal area | docs/native/inventory-frontend.md:166 | Faz 2 | verified | Split opens a clone terminal next to the selected one (Sources/App/SplitControl.swift, SplitPanes.swift, Logic/SplitLogic.swift; Tests/SplitTests.swift; native/app/verify-split.sh PASS in the real app) |
 | ⌘Enter maximize focused grid panel | docs/native/inventory-frontend.md:167 | Faz 2 | verified | native/app/verify-p3.sh (Cmd+Enter in the grid leaves it for the focused session) |

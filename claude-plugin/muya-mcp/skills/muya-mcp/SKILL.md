@@ -235,7 +235,7 @@ schema; `run_tool(id, arguments?)` runs a tool by id and returns exactly what th
 - **A tool that is in your tool list is called directly by its name**, never through `run_tool`. A client's permission rules and hooks
   are keyed on the tool name it sees: a rule for `mcp__muya-mcp__get_secret` does not fire for a call made through
   `mcp__muya-mcp__run_tool`, and an allow rule for `mcp__muya-mcp__run_tool` allows every Muya tool. Operators who write permission rules
-  should cover `mcp__muya-mcp__run_tool` too. Use `run_tool` only for a tool that is not listed (the operator can switch to Compact on the MCP Gateway card in Muya's Resources → MCPs, which lists only 7 tools).
+  should cover `mcp__muya-mcp__run_tool` too. Use `run_tool` only for a tool that is not listed (the operator can switch to Compact on the MCP Gateway card on Muya's MCP page (the MCP item in the rail), which lists only 7 tools).
 - `run_tool` argument mistakes are the tool's own: `arguments` (not `args`) holds the tool's arguments; a missing required key gives the
   tool's own error text.
 - Calls of the three meta-tools are recorded (tool name, outcome, duration, argument names and sizes, never values) in `~/.claude/muya-audit/`; direct calls are not.

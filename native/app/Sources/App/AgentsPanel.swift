@@ -175,6 +175,10 @@ final class AgentsPanel: FillView {
     var splitGroups: () -> [SplitGroup] = { [] }
     var splitCollapsed: () -> Set<String> = { [] }
     var onToggleGroup: ((String) -> Void)?
+    /// Terminal groups (PRD terminal-groups): the stored groups, the header press, and the header's context menu.
+    var tgroups: () -> [TerminalGroup] = { [] }
+    var onToggleTGroup: ((String) -> Void)?
+    var tgroupMenu: ((String) -> NSMenu)?
     var onSelectGroup: ((String) -> Void)?
     var onGroup: ((UInt64, UInt64) -> Void)?   // dragged session id, target session id (middle of a row)
     var onReorder: ((UInt64, UInt64) -> Void)?   // dragged session id, target session id (top / bottom quarter)
@@ -273,7 +277,7 @@ final class AgentsPanel: FillView {
         // Selection is not part of the structure: a switch only repaints the old and the new card.
         let held = placeholders(), line = restoreLine(), offered = restoreOffered()
         let sig = all.enumerated().map { i, s in "\(s.id)|\(s.name)|\(s.cwd)|\(s.state.text)|\(groups[i])|\(isPinned(s))|\(recent.contains(i))" }.joined(separator: "\n")
-            + "|r:\(line ?? "-")|\(offered)|" + held.map { "\($0.uuid)|\($0.state)" }.joined(separator: ",") + "|\(filter)|\(Int(bounds.width))|" + splitGroups().map { "\($0.id):\($0.keys.joined(separator: ","))" }.joined(separator: ";") + "|\(splitCollapsed().sorted())"
+            + "|r:\(line ?? "-")|\(offered)|" + held.map { "\($0.uuid)|\($0.state)" }.joined(separator: ",") + "|\(filter)|\(Int(bounds.width))|" + splitGroups().map { "\($0.id):\($0.keys.joined(separator: ","))" }.joined(separator: ";") + "|\(splitCollapsed().sorted())|" + tgroups().map { "\($0.id):\($0.name):\($0.collapsed):\($0.keys.joined(separator: ","))" }.joined(separator: ";")
         guard sig != signature else {
             if selectedID != sel?.id {
                 selectedID = sel?.id
@@ -281,6 +285,8 @@ final class AgentsPanel: FillView {
                 for case let c as AgentCard in doc.subviews { c.selected = c.session === sel }
                 let groups = splitGroups()
                 for case let r as SplitGroupRow in doc.subviews { r.selected = sel.map { s in groups.first { $0.id == r.groupID }?.keys.contains(SplitModel.key(s)) ?? false } ?? false }
+                let tg = tgroups()
+                for case let r as TerminalGroupRow in doc.subviews { r.selected = sel.map { s in tg.first { $0.id == r.groupID }?.keys.contains(SplitModel.key(s)) ?? false } ?? false }
             }
             return
         }
@@ -343,11 +349,70 @@ final class AgentsPanel: FillView {
             }
         }
         let groupsNow = splitGroups(), collapsedNow = splitCollapsed()
-        let groupedKeys = Set(groupsNow.flatMap(\.keys))
+        let tgroupsNow = tgroups()
+        let tgroupKeys = Set(tgroupsNow.flatMap(\.keys))
+        let groupedKeys = Set(groupsNow.flatMap(\.keys)).union(tgroupKeys)
         let matches = { (i: Int) in self.filter == .all || (self.filter == .recent ? recent.contains(i) : groups[i] == (self.filter == .waiting ? .waiting : .working)) }
         let items = Array(zip(all, groups).enumerated().filter { matches($0.offset) && !groupedKeys.contains(SplitModel.key($0.element.0)) }.map { ($0.element.0, $0.element.1) })
+        // GROUPS: a group shows when any member in the scope passes the filter; it then lists all its in-scope members (units, list order).
+        let liveKeys = all.map { SplitModel.key($0) }
+        let shownTGroups: [(TerminalGroup, [SessionModel])] = tgroupsNow.compactMap { g in
+            let members = TerminalGroupLogic.units(g, live: liveKeys, splits: groupsNow).flatMap { u -> [String] in
+                switch u { case .session(let k): return [k]; case .split(_, let ks): return ks }
+            }.compactMap { k in all.first { SplitModel.key($0) == k } }
+            guard !members.isEmpty, members.contains(where: { m in all.firstIndex { $0 === m }.map(matches) ?? false }) else { return nil }
+            return (g, members)
+        }
+        if !shownTGroups.isEmpty {
+            first = false
+            let l = FrameText("GROUPS", font: ThemeFont.sans(11, .semibold), color: .textStrong)
+            l.frame = NSRect(x: 16, y: y + 2, width: width - 32, height: 16); doc.addSubview(l); y += 26
+            for (g, members) in shownTGroups {
+                let unitCount = TerminalGroupLogic.units(g, live: liveKeys, splits: groupsNow).count
+                let row = TerminalGroupRow(group: g, members: members, unitCount: unitCount, selected: sel.map { s in g.keys.contains(SplitModel.key(s)) } ?? false)
+                row.frame = NSRect(x: 10, y: y, width: width - 21, height: TerminalGroupRow.height)
+                row.onToggle = { [weak self] in self?.onToggleTGroup?(g.id) }
+                row.onMenu = { [weak self] e, v in if let m = self?.tgroupMenu?(g.id) { NSMenu.popUpContextMenu(m, with: e, for: v) } }
+                doc.addSubview(row); y += TerminalGroupRow.height + 2
+                if !g.collapsed {
+                    var ruleH: CGFloat = 0
+                    for u in TerminalGroupLogic.units(g, live: liveKeys, splits: groupsNow) {
+                        switch u {
+                        case .session(let k):
+                            guard let s = all.first(where: { SplitModel.key($0) == k }) else { continue }
+                            let gr = group(of: s)
+                            doc.addSubview(card(s, gr, x: 24, w: width - 35))
+                            let step = AgentCard.pitch(gr, compact: compactAll)
+                            y += step; ruleH += step
+                            onScreen.append(s)
+                        case .split(let sid, let ks):
+                            // A split inside a group: its header at depth 1, its panes at depth 2 (one place, never again under SPLITS).
+                            let panes = ks.compactMap { k in all.first { SplitModel.key($0) == k } }
+                            let sCollapsed = collapsedNow.contains(sid)
+                            let srow = SplitGroupRow(id: sid, members: panes, collapsed: sCollapsed, selected: sel.map { s in ks.contains(SplitModel.key(s)) } ?? false)
+                            srow.frame = NSRect(x: 24, y: y, width: width - 35, height: SplitGroupRow.height)
+                            srow.onToggle = { [weak self] in self?.onToggleGroup?(sid) }
+                            srow.onSelect = { [weak self] in self?.onSelectGroup?(sid) }
+                            srow.onDropSession = { [weak self] from in self?.onGroupInto?(from, sid) }
+                            doc.addSubview(srow); y += SplitGroupRow.height + 2; ruleH += SplitGroupRow.height + 2
+                            if !sCollapsed {
+                                for s in panes {
+                                    let gr = group(of: s)
+                                    doc.addSubview(card(s, gr, x: 38, w: width - 49))
+                                    let step = AgentCard.pitch(gr, compact: compactAll)
+                                    y += step; ruleH += step
+                                    onScreen.append(s)
+                                }
+                            }
+                        }
+                    }
+                    let rule = FillView(.border); rule.frame = NSRect(x: 17, y: y - ruleH - 2, width: 1, height: ruleH); doc.addSubview(rule)
+                }
+            }
+        }
         // A split shows when any of its sessions matches the filter (AgentList.tsx groupsShown); all its sessions are listed under it.
         let shownGroups = groupsNow.filter { g in
+            guard !g.keys.contains(where: { tgroupKeys.contains($0) }) else { return false }   // a split inside a terminal group renders under its group (PRD §5)
             let idx = g.keys.compactMap { k in all.firstIndex { SplitModel.key($0) == k } }
             return !idx.isEmpty && idx.contains(where: matches)
         }
@@ -398,10 +463,41 @@ final class AgentsPanel: FillView {
     }
 
     #if MUYA_TEST_HOOKS
+    /// tgroup-rows: one line per list row, top to bottom (section titles, group headers, split headers, cards with their depth).
+    func debugRows() -> [String] {
+        reloadNow()
+        func depth(_ v: NSView) -> Int { v.frame.minX < 20 ? 0 : v.frame.minX < 34 ? 1 : 2 }
+        return doc.subviews.sorted { $0.frame.minY < $1.frame.minY }.compactMap { v in
+            if let t = v as? FrameText, t.frame.minX == 16, t.frame.height == 16, t.text == t.text.uppercased(), t.text.count < 20 { return "section \(t.text)" }
+            if let r = v as? TerminalGroupRow { return "group \(r.groupID) count=\(r.units) waiting=\(r.waiting) \(r.collapsed ? "collapsed" : "expanded") sel=\(r.selected ? 1 : 0) icon=terminalGroup" }
+            if let r = v as? SplitGroupRow { return "split \(r.groupID) depth=\(depth(r))" }
+            if let c = v as? AgentCard { return "card \(c.session.id) depth=\(depth(c))" }
+            return nil
+        }
+    }
+    /// tgroup-filter N: leave filter tab N selected (agents-filter puts the selection back).
+    func debugSetFilter(_ i: Int) { guard segmented.options.indices.contains(i) else { return }; segmented.selected = i; segmented.onChange?(i) }
+    func debugAX(_ gid: String) -> String? {
+        for case let r as TerminalGroupRow in doc.subviews where r.groupID == gid {
+            return "role=\(r.accessibilityRole()?.rawValue ?? "-") label=\(r.accessibilityLabel() ?? "-") expanded=\(r.collapsed ? 0 : 1)"
+        }
+        return nil
+    }
     /// agents-scroll [y]: scroll the list to y (when given); "scrollY docHeight viewportHeight".
     func debugScroll(_ y: CGFloat?) -> String {
         if let y { scroll.contentView.scroll(to: NSPoint(x: 0, y: y)); scroll.reflectScrolledClipView(scroll.contentView) }
         return "\(Int(scroll.contentView.bounds.origin.y)) \(Int(doc.frame.height)) \(Int(scroll.contentSize.height))"
+    }
+    /// agents-filter [index]: select a filter tab (when given); "width= right= stable= tip=" — the tabs stay inside the track and the
+    /// layout does not move when the selection changes.
+    func debugFilter(_ pick: Int?) -> String {
+        if let pick, segmented.options.indices.contains(pick) { segmented.selected = pick }
+        segmented.displayIfNeeded()
+        let before = segmented.rects(), keep = segmented.selected
+        segmented.selected = (keep + 1) % max(1, segmented.options.count)
+        let after = segmented.rects(); segmented.selected = keep
+        let right = before.map(\.maxX).max() ?? 0
+        return "width=\(Int(segmented.bounds.width)) right=\(Int(ceil(right))) stable=\(before == after) tip=\(segmented.toolTip == nil ? "none" : "set")"
     }
     #endif
 
@@ -451,23 +547,38 @@ final class FilterTabs: NSControl {
     override var isFlipped: Bool { true }
     override func accessibilityValue() -> Any? { options.indices.contains(selected) ? options[selected] : nil }
     private func font(_ active: Bool) -> NSFont { ThemeFont.sans(12, active ? .medium : .regular) }
-    private func rects() -> [NSRect] {
-        let inner = NSRect(x: 3, y: 3, width: bounds.width - 6, height: bounds.height - 6)
-        let natural = options.enumerated().map { ceil(($1 as NSString).size(withAttributes: [.font: font($0 == selected)]).width) + 8 }
-        let extra = max(0, inner.width - 4 * CGFloat(options.count - 1) - natural.reduce(0, +)) / CGFloat(max(1, options.count))
+    /// Every tab is measured in the active weight, so changing the selection never moves the others; when the column is narrower than the
+    /// labels, the tabs shrink in proportion and draw truncated instead of running past the track.
+    func rects() -> [NSRect] {
+        let inner = NSRect(x: 3, y: 3, width: max(0, bounds.width - 6), height: bounds.height - 6)
+        let gaps = 4 * CGFloat(max(0, options.count - 1))
+        let natural = options.map { ceil(($0 as NSString).size(withAttributes: [.font: font(true)]).width) + 8 }
+        let sum = natural.reduce(0, +), room = max(0, inner.width - gaps)
+        let widths = sum <= room ? natural.map { $0 + (room - sum) / CGFloat(max(1, options.count)) } : natural.map { floor($0 * room / max(1, sum)) }
         var x = inner.minX
-        return natural.map { w in defer { x += w + extra + 4 }; return NSRect(x: x, y: inner.minY, width: w + extra, height: inner.height) }
+        return widths.map { w in defer { x += w + 4 }; return NSRect(x: x, y: inner.minY, width: w, height: inner.height) }
+    }
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        needsDisplay = true
     }
     override func draw(_ dirtyRect: NSRect) {
         let track = NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8)
         Theme.dynamic(.bgSegment).setFill(); track.fill()
+        let para = NSMutableParagraphStyle(); para.lineBreakMode = .byTruncatingTail; para.alignment = .center
+        var truncated = false
         for (i, r) in rects().enumerated() {
             let active = i == selected
             if active { Theme.dynamic(.bgSegmentActive).setFill(); NSBezierPath(roundedRect: r, xRadius: 6, yRadius: 6).fill() }
-            let a: [NSAttributedString.Key: Any] = [.font: font(active), .foregroundColor: Theme.dynamic(active ? .textStrong : .textTertiary)]
+            let a: [NSAttributedString.Key: Any] = [.font: font(active), .foregroundColor: Theme.dynamic(active ? .textStrong : .textTertiary), .paragraphStyle: para]
             let t = options[i] as NSString, sz = t.size(withAttributes: a)
-            t.draw(at: NSPoint(x: r.midX - sz.width / 2, y: r.midY - sz.height / 2), withAttributes: a)
+            let box = r.insetBy(dx: 4, dy: 0)
+            if sz.width > box.width { truncated = true }
+            t.draw(with: NSRect(x: box.minX, y: r.midY - sz.height / 2, width: box.width, height: sz.height),
+                   options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: a)
         }
+        let tip = truncated ? options.joined(separator: " · ") : nil
+        if toolTip != tip { toolTip = tip }
     }
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
@@ -479,6 +590,48 @@ final class FilterTabs: NSControl {
 
 /// The one collapsible row of a split group in the agent list (today's GroupRow): chevron, a dot for the most urgent member state, the split icon,
 /// the first pane's name and "· N panes". A session dropped on it joins the split.
+/// The header of a terminal group (PRD terminal-groups): chevron, state dot, folder icon, name, "N members · W waiting". Same 34 pt geometry
+/// as `SplitGroupRow`; a click anywhere toggles the group (it has no view of its own to select).
+final class TerminalGroupRow: NSView {
+    static let height: CGFloat = 34
+    let groupID: String, name: String, collapsed: Bool, waiting: Int, units: Int
+    private let dot: Theme.Token
+    var selected: Bool { didSet { if selected != oldValue { needsDisplay = true } } }
+    var onToggle: (() -> Void)?
+    var onMenu: ((NSEvent, NSView) -> Void)?
+    init(group: TerminalGroup, members: [SessionModel], unitCount: Int, selected: Bool) {
+        groupID = group.id; name = group.name; collapsed = group.collapsed; units = unitCount; self.selected = selected
+        waiting = members.filter { $0.exited == nil && $0.screen?.permission == true }.count
+        let working = members.contains { $0.exited == nil && $0.screen?.working == true }
+        dot = waiting > 0 ? .warning : working ? .success : .textFaint
+        super.init(frame: .zero)
+        setAccessibilityElement(true); setAccessibilityRole(.button)
+        setAccessibilityLabel("Group \(name), \(TerminalGroupLogic.tailText(units: units, waiting: waiting).replacingOccurrences(of: " · ", with: ", ")), \(collapsed ? "collapsed" : "expanded")")
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        let p = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 8, yRadius: 8)
+        if selected { Theme.dynamic(.bgSelected).setFill(); p.fill(); Theme.dynamic(.borderSelected).setStroke(); p.stroke() }
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.saveGState(); ctx.translateBy(x: 12 + 5, y: bounds.midY); ctx.rotate(by: collapsed ? 0 : .pi / 2); ctx.translateBy(x: -5, y: -5)
+            ThemeIcons.draw(.chevronRight, in: ctx, size: 10, color: Theme.dynamic(.textMuted)); ctx.restoreGState()
+            ctx.saveGState(); ctx.translateBy(x: 49, y: bounds.midY - 7); ThemeIcons.draw(.terminalGroup, in: ctx, size: 14, color: Theme.dynamic(.textMuted)); ctx.restoreGState()
+        }
+        Theme.dynamic(dot).setFill(); NSBezierPath(ovalIn: NSRect(x: 32, y: bounds.midY - 4, width: 8, height: 8)).fill()
+        let ps = NSMutableParagraphStyle(); ps.lineBreakMode = .byTruncatingTail
+        let tail = "· \(TerminalGroupLogic.tailText(units: units, waiting: waiting))" as NSString, tf = ThemeFont.sans(11)
+        let tw = tail.size(withAttributes: [.font: tf]).width
+        tail.draw(at: NSPoint(x: bounds.width - 10 - tw, y: bounds.midY - 7), withAttributes: [.font: tf, .foregroundColor: Theme.dynamic(.textMuted)])
+        (name as NSString).draw(in: NSRect(x: 69, y: bounds.midY - 8, width: max(0, bounds.width - 69 - 16 - tw), height: 16), withAttributes: [.font: ThemeFont.sans(13, .semibold), .foregroundColor: Theme.dynamic(.text), .paragraphStyle: ps])
+    }
+    override func mouseDown(with event: NSEvent) { onToggle?() }
+    override func rightMouseDown(with event: NSEvent) { onMenu?(event, self) }
+    override func accessibilityPerformPress() -> Bool { onToggle?(); return true }
+    override func isAccessibilityExpanded() -> Bool { !collapsed }
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
+}
+
 final class SplitGroupRow: NSView {
     static let height: CGFloat = 34
     let groupID: String, names: [String], collapsed: Bool
@@ -493,7 +646,7 @@ final class SplitGroupRow: NSView {
     init(id: String, members: [SessionModel], collapsed: Bool, selected: Bool) {
         self.groupID = id; self.names = members.map(\.name); self.collapsed = collapsed; self.selected = selected
         let waiting = members.contains { $0.exited == nil && $0.screen?.permission == true }
-        let working = members.contains { $0.exited == nil && ($0.screen?.busy == true || $0.screen?.activity != nil) }
+        let working = members.contains { $0.exited == nil && $0.screen?.working == true }   // background agents count, as on the cards
         dot = waiting ? .warning : working ? .success : .textFaint
         super.init(frame: .zero)
         setAccessibilityElement(true); setAccessibilityRole(.button)

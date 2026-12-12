@@ -4,6 +4,36 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [5.0.16] - 2026-12-12
+
+### Added
+
+- **Muya asks for folder access once, up front.** macOS used to ask about Documents, Desktop and Downloads one at a time,
+  in the middle of your work. Now a card on first launch explains what is coming and asks for the three folders in one go.
+  After this update the card appears once on first launch, and terminals you already have open keep working. Settings now
+  has a Folder Access section, under Startup, that shows each folder's state with Allow access, Ask again and Open Settings. If you said
+  "Don't Allow" earlier, the card can ask again, and it tells you when macOS has to be told in System Settings instead.
+- **Terminal groups.** Right-click a terminal and choose "Group…" to bundle terminals into a named group. The group shows as a
+  folder row under a GROUPS heading at the top of the agents list, collapses with one click, and its header shows when a member
+  waits for you. A split can sit inside a group. Groups are remembered across restarts and updates; ⌘1-9 still counts the cards you see
+  from top to bottom.
+- **Colours and fonts in the Aa popover.** Pick the terminal colours and the font from the same popover as the text size, and
+  choose the terminal's font family.
+- **An MCP page in the rail.** MCP servers and the gateway card have their own place in the left rail.
+
+### Changed
+
+- **⇧⌘B shows and hides the Agents panel.** Plain ⌘B no longer does anything, so it cannot reach a terminal by accident. The
+  View menu shows the new shortcut.
+
+### Fixed
+
+- **A Claude tab's title follows /rename again.**
+- **A session stays "Working" while its background shells or agents run**, and a scrolled-up Claude session keeps its agent count.
+- **The agents filter tabs fit the column** instead of spilling over its edge.
+
 ## [5.0.15] - 2026-12-10
 
 ### Added

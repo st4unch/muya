@@ -32,6 +32,7 @@ final class ShortcutRouter: NSObject {
         }
         TerminalView.onFontStep = { [weak self] d in self?.stepFont(d) }
         applyFont(controller.store.prefs.int("terminalFontSize"))
+        applyFontFamily(controller.store.prefs.string("terminalFontFamily"), persist: false)
         TerminalSchemeState.set(controller.store.prefs.string("terminalScheme"))
     }
 
@@ -48,6 +49,7 @@ final class ShortcutRouter: NSObject {
             return e
         }
         if let a = RailKeys.action(k), !overlayOpen, performRail(a) { return nil }   // ⌃⌥ arrows: the sessions rail; nothing else with ⌃⌥ is taken
+        if k.cmd, AppShortcuts.swallowsPlainCommandB(k) { return nil }   // D1: the monitor is the only acting layer; no menu, no terminal, palette open or not
         guard k.cmd, !overlayOpen else { return e }
         if k.chars == "s", !k.shift, !k.alt, !k.ctrl {
             let c = controller
@@ -192,6 +194,15 @@ final class ShortcutRouter: NSObject {
         for t in controller.tileView.tiles { t.terminal.needsLayout = true; t.terminal.requestDraw() }
     }
 
+    /// Terminal font family (the Aa popover's FONTS list). Empty or nil = the default JetBrains Mono. A stored name that no longer
+    /// passes the check stays in the prefs (the font comes back when it is reinstalled); the renderer falls back meanwhile.
+    func applyFontFamily(_ name: String?, persist: Bool = true) {
+        let f = name ?? ""
+        if persist { controller.store.prefs.set("terminalFontFamily", f) }
+        controller.terminal.renderer.setFontFamily(f.isEmpty ? nil : f)
+        for t in controller.tileView.tiles { t.terminal.needsLayout = true; t.terminal.requestDraw() }
+    }
+
     // MARK: Files from Finder (get_startup_files / apex://open-file)
 
     /// Paths from Finder: opened at once when the window is up, else kept for `windowReady`.
@@ -236,6 +247,6 @@ final class QuitHintView: NSView {
 }
 
 extension MainController {
-    /// The View menu's ⌘B item (`toggleSidebar` is not an Objective-C method).
+    /// The View menu's ⇧⌘B item (`toggleSidebar` is not an Objective-C method).
     @objc func toggleAgentsPanel() { toggleSidebar() }
 }

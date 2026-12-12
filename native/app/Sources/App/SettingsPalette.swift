@@ -49,6 +49,8 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     private(set) lazy var peers = PairedMacsSection(store: store, host: { [unowned self] in self.window })
     /// Settings > Privacy (FullDiskAccessUI.swift): the optional Full Disk Access row.
     private(set) lazy var fda = MainActor.assumeIsolated { FDASection() }
+    /// Settings > Privacy > Folder access (FolderAccessUI.swift), above the Full Disk Access rows.
+    private(set) lazy var folderAccess = MainActor.assumeIsolated { FolderAccessSection() }
 
     /// Modal width of today's SettingsModal (modalKit ModalShell).
     static let modalWidth: CGFloat = 480
@@ -134,6 +136,9 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         blocks.append(ThemedText.label("Notes"))
         blocks.append(ModalLayout.rowsBox([ModalLayout.settingRow(title: "Notes vault", helper: "The Obsidian vault that notes are read from.", control: vault)]))
         sectionStarts.insert(blocks.count)
+        let folderStart = blocks.count
+        blocks.append(contentsOf: MainActor.assumeIsolated { folderAccess.blocks() })   // Folder access sits above the Full Disk Access rows
+        sectionStarts.insert(blocks.count)
         let fdaBlocks = MainActor.assumeIsolated { fda.blocks() }
         privacyAnchor = fdaBlocks.first
         blocks.append(contentsOf: fdaBlocks)
@@ -157,6 +162,10 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             let v = Kit.vstack(part, spacing: 10); v.translatesAutoresizingMaskIntoConstraints = false
             for blk in part { blk.translatesAutoresizingMaskIntoConstraints = false; blk.widthAnchor.constraint(equalTo: v.widthAnchor).isActive = true }
             sectionViews.append(v)
+        }
+        // Folder access moves up under Startup: the first column is the short one, so the dialog stays as low as before (ui-502).
+        if let k = starts.firstIndex(of: folderStart), let after = sectionViews.indices.first(where: { $0 >= 2 }), k > after {
+            sectionViews.insert(sectionViews.remove(at: k), at: after)
         }
         for c in [leftCol, midCol, rightCol, farCol] {   // a column is as tall as its sections, never stretched to the other one
             c.translatesAutoresizingMaskIntoConstraints = false
@@ -308,6 +317,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         beta.reload()
         peers.reload()
         MainActor.assumeIsolated { fda.reload() }
+        MainActor.assumeIsolated { folderAccess.reload() }
         loading = true
         for row in SettingsSchema.rows where row.store == "ui" { show(row, store.prefs.get(row.id)) }
         loading = false

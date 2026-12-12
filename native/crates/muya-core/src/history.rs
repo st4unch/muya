@@ -94,6 +94,11 @@ fn scan_names(
 /// The session's name, cached per transcript. A transcript only ever grows, so when
 /// it got longer only the new tail is read; anything else (shrunk, rewritten) rescans.
 fn session_name(path: &Path, len: u64, mtime: i64) -> Option<String> {
+    session_name_ranked(path, len, mtime).map(|(_, n)| n)
+}
+
+/// `session_name` with the rank of the record it came from (index into NAME_RECORDS).
+fn session_name_ranked(path: &Path, len: u64, mtime: i64) -> Option<(usize, String)> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, NameScan>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let prev = cache.lock().ok().and_then(|c| c.get(path).cloned());
@@ -110,11 +115,74 @@ fn session_name(path: &Path, len: u64, mtime: i64) -> Option<String> {
             best: scan_names(path, 0, None),
         },
     };
-    let name = scan.best.as_ref().map(|(_, n)| n.clone());
+    let name = scan.best.clone();
     if let Ok(mut c) = cache.lock() {
         c.insert(path.to_path_buf(), scan);
     }
     name
+}
+
+/// The registry's agent-session-id rule (muyad registry.rs): it is joined into a file name.
+fn safe_session_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The name the user gave each live session (`/rename`, else the agent name), keyed by Claude
+/// session id. Claude's `ai-title` is its own summary, not a rename, so it is never returned.
+pub fn user_session_titles(ids: &[String]) -> HashMap<String, String> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return HashMap::new();
+    };
+    user_titles_in(&Path::new(&home).join(".claude/projects"), ids)
+}
+
+fn user_titles_in(projects: &Path, ids: &[String]) -> HashMap<String, String> {
+    // id -> transcript, so a poll stats one file per session instead of listing every project.
+    static WHERE: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+    let known = WHERE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut out = HashMap::new();
+    let Ok(root) = projects.canonicalize() else {
+        return out;
+    };
+    for id in ids.iter().filter(|i| safe_session_id(i)).take(64) {
+        let file = format!("{id}.jsonl");
+        let cached = known
+            .lock()
+            .ok()
+            .and_then(|k| k.get(id).cloned())
+            .filter(|p| p.starts_with(&root) && p.is_file());
+        let found = cached.or_else(|| {
+            std::fs::read_dir(projects)
+                .ok()?
+                .filter_map(|d| d.ok())
+                .map(|d| d.path().join(&file))
+                .find(|p| p.is_file())
+        });
+        let Some(path) = found.and_then(|p| checked_transcript_path_in(projects, &p).ok()) else {
+            continue;
+        };
+        if let Ok(mut k) = known.lock() {
+            k.insert(id.clone(), path.clone());
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as i64);
+        if let Some((rank, name)) = session_name_ranked(&path, meta.len(), mtime) {
+            if rank < 2 {
+                out.insert(id.clone(), name);
+            }
+        }
+    }
+    out
 }
 
 /// Pull `"cwd":"..."` from the first chunk of a JSONL transcript (cheap — no full parse).
@@ -745,6 +813,57 @@ mod tests {
         std::fs::write(&none, "{\"type\":\"user\"}\n").unwrap();
         let (l, m) = meta(&none);
         assert_eq!(session_name(&none, l, m), None);
+    }
+
+    #[test]
+    fn user_titles_follow_a_rename_skip_the_ai_title_and_refuse_unsafe_ids() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        std::fs::create_dir_all(projects.join("-w-a")).unwrap();
+        std::fs::create_dir_all(projects.join("-w-b")).unwrap();
+        let a = projects.join("-w-a/sid-a.jsonl");
+        std::fs::write(&a, "{\"type\":\"ai-title\",\"aiTitle\":\"Auto\"}\n").unwrap();
+        std::fs::write(
+            projects.join("-w-b/sid-b.jsonl"),
+            "{\"type\":\"agent-name\",\"agentName\":\"agent b\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("secret.jsonl"),
+            "{\"type\":\"custom-title\",\"customTitle\":\"leak\"}\n",
+        )
+        .unwrap();
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let t = user_titles_in(&projects, &ids(&["sid-a", "sid-b", "missing"]));
+        assert_eq!(t.get("sid-a"), None, "an ai-title is not a rename");
+        assert_eq!(t.get("sid-b").map(String::as_str), Some("agent b"));
+        assert_eq!(t.len(), 1);
+
+        // `/rename` appends a custom-title: the next poll sees it (from the cached location).
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&a)
+            .unwrap()
+            .write_all(b"{\"type\":\"custom-title\",\"customTitle\":\"release\"}\n")
+            .unwrap();
+        let t = user_titles_in(&projects, &ids(&["sid-a"]));
+        assert_eq!(t.get("sid-a").map(String::as_str), Some("release"));
+
+        // Ids are joined into a path: anything but the registry's id shape is ignored.
+        let t = user_titles_in(
+            &projects,
+            &ids(&[
+                "../secret",
+                "..",
+                "-w-a/sid-a",
+                "",
+                "a/../../secret",
+                ".hidden",
+            ]),
+        );
+        assert!(t.is_empty(), "{t:?}");
     }
 
     #[test]

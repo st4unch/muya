@@ -23,7 +23,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const PROTO_MAJOR: u16 = 1;
-pub const PROTO_MINOR: u16 = 4;
+pub const PROTO_MINOR: u16 = 5;
 /// Oldest minor of the same major a server still serves. A hello below it is `Incompatible`.
 pub const MINOR_FLOOR: u16 = 0;
 /// First minor that understands [`Control::Detach`].
@@ -34,6 +34,12 @@ pub const MINOR_RPC: u16 = 2;
 pub const MINOR_UPGRADE: u16 = 3;
 /// Handoff, Park, Unpark and the uuid fields (PRD update-keeps-sessions §2.1).
 pub const MINOR_HANDOFF: u16 = 4;
+/// `FolderProbe` / `FolderProbeResult` (PRD folder-access): the daemon asks macOS for one protected folder.
+pub const MINOR_FOLDER_ACCESS: u16 = 5;
+/// The folder names a `FolderProbe` may carry; the daemons derive the paths themselves (D8).
+pub const PROBE_FOLDERS: [&str; 3] = ["documents", "desktop", "downloads"];
+/// The statuses a `FolderProbeResult` may carry.
+pub const PROBE_STATUSES: [&str; 6] = ["granted", "denied", "missing", "error", "skipped", "interrupted"];
 /// Bound of one parked VT snapshot (D14): muyad's 5.5 MB scrollback plus encoding overhead; larger -> `TooLarge`.
 pub const PARK_MAX_BYTES: usize = 8 << 20;
 
@@ -262,6 +268,14 @@ pub enum Control {
     Unpark { uuid: String },
     Parked { seq: u64, snapshot: String },
     NotParked,
+
+    /// (minor >= 5, muyad -> ptyd, role Muyad) Lists one protected folder (`documents` | `desktop` | `downloads`) of the
+    /// account's home from inside ptyd, so macOS attributes the access to the process that parents every shell.
+    /// Answered at once with [`Control::Ok`]; the answer follows later as [`Control::FolderProbeResult`].
+    FolderProbe { folder: String },
+    /// (minor >= 5, ptyd -> the requesting muyad connection only) Unsolicited, like `Exited`. `status` is one of
+    /// [`PROBE_STATUSES`]; `bundle_id` is the daemon's own embedded identity.
+    FolderProbeResult { folder: String, status: String, bundle_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -393,6 +407,7 @@ pub fn min_minor(c: &Control) -> u16 {
         | Control::Unpark { .. }
         | Control::Parked { .. }
         | Control::NotParked => MINOR_HANDOFF,
+        Control::FolderProbe { .. } | Control::FolderProbeResult { .. } => MINOR_FOLDER_ACCESS,
         _ => 0,
     }
 }
@@ -625,7 +640,7 @@ mod tests {
     #[test]
     fn hello_wire_format_is_stable() {
         let json = serde_json::to_string(&hello(Role::Muyad, "b")).unwrap();
-        assert_eq!(json, r#"{"type":"hello","major":1,"minor":4,"role":"muyad","build":"b"}"#);
+        assert_eq!(json, r#"{"type":"hello","major":1,"minor":5,"role":"muyad","build":"b"}"#);
     }
 
     /// `Detach` is a minor-1 addition: it round-trips, and a minor-0 hello still negotiates.
@@ -739,7 +754,92 @@ mod tests {
         assert_eq!(hello_minor(&Control::List), 0);
     }
 
+    /// Every `Control` variant that existed at 1.4, with non-trivial field values.
+    fn golden_1_4_cases() -> Vec<Control> {
+        let session = SessionInfo { id: 3, pid: 99, cols: 80, rows: 24, end_seq: 1234, exited: Some(1), cwd: "/w".into(), uuid: Some("u".into()) };
+        let live = LiveSession { id: 3, pid: 99, cwd: "/w".into(), claude_session_id: Some("c".into()), exited: None };
+        let ver = |m: u16| Version { major: 1, minor: m, build: "b".into() };
+        vec![
+            Control::Hello { major: 1, minor: 4, role: Role::Muyad, build: "b".into() },
+            Control::Welcome { major: 1, minor: 4, server_build: "b".into() },
+            Control::Error { code: ErrorCode::BadRequest, message: "m".into(), detail: None },
+            Control::Error {
+                code: ErrorCode::Incompatible,
+                message: "m".into(),
+                detail: Some(Box::new(Incompat { daemon: ver(4), client: ver(0), required: ver(0), speak: ver(4), sessions: vec![live.clone()] })),
+            },
+            Control::Spawn { argv: vec!["sh".into()], cwd: "/w".into(), env: vec![("A".into(), "B".into())], cols: 80, rows: 24, uuid: Some("u".into()) },
+            Control::Spawn { argv: vec!["sh".into()], cwd: "/w".into(), env: vec![], cols: 80, rows: 24, uuid: None },
+            Control::Spawned { id: 3, pid: 99 },
+            Control::List,
+            Control::Sessions { sessions: vec![session] },
+            Control::Attach { id: 3 },
+            Control::Attached { id: 3, start_seq: 1, end_seq: 9, modes: "m".into() },
+            Control::Detach { id: 3 },
+            Control::Resize { id: 3, cols: 100, rows: 30 },
+            Control::Resync { id: 3 },
+            Control::Signal { id: 3, signal: 15 },
+            Control::Close { id: 3 },
+            Control::Key { id: 3, key: "enter".into(), mods: MOD_CTRL, text: Some("t".into()) },
+            Control::Key { id: 3, key: "a".into(), mods: 0, text: None },
+            Control::Paste { id: 3, text: "p".into() },
+            Control::Mouse { id: 3, col: 1, row: 2, button: "left".into(), action: "press".into(), mods: 0 },
+            Control::Inspect { id: 3 },
+            Control::Inspected { modes: "m".into(), fingerprint: "f".into(), screen: "s".into() },
+            Control::Ok,
+            Control::Exited { id: 3, status: 0 },
+            Control::Screen { id: 3, state: "{}".into() },
+            Control::Event { name: "n".into(), payload: "{}".into() },
+            Control::Rpc { req: 7, method: "a.b".into(), params: "{}".into() },
+            Control::RpcReply { req: 7, ok: true, result: "{}".into() },
+            Control::RpcCancel { req: 7 },
+            Control::Upgrade,
+            Control::Upgrading { plan: vec![live], ptyd_restarting: true },
+            Control::Handoff { exe: "/A/muya-ptyd".into(), cdhash: Some("00".repeat(20)) },
+            Control::Handoff { exe: "/A/muya-ptyd".into(), cdhash: None },
+            Control::HandoffStarting { sessions: 3, schema: 1 },
+            Control::HandoffRefused { reason: HandoffRefusal::Busy, detail: "d".into() },
+            Control::HandoffRefused { reason: HandoffRefusal::ExecFailed, detail: String::new() },
+            Control::Park { uuid: "u".into(), seq: 7, snapshot: "AAE=".into() },
+            Control::Unpark { uuid: "u".into() },
+            Control::Parked { seq: 7, snapshot: "AAE=".into() },
+            Control::NotParked,
+        ]
+    }
+
+    /// AC23: every 1.4 frame serializes byte-identically (fixture generated from the 1.4 code, one JSON per line).
+    #[test]
+    fn every_1_4_control_serializes_byte_identically() {
+        let fixture: Vec<&str> = include_str!("../tests/fixtures/golden_1_4.jsonl").lines().collect();
+        let cases = golden_1_4_cases();
+        assert_eq!(fixture.len(), cases.len());
+        for (c, want) in cases.iter().zip(fixture) {
+            assert_eq!(serde_json::to_string(c).unwrap(), want);
+            assert_eq!(&serde_json::from_str::<Control>(want).unwrap(), c);
+        }
+    }
+
     /// AC10: 1.4 wire shapes (PRD update-keeps-sessions §2.1). These are frozen once released.
+    /// AC1: the folder probe pair is a 1.5 message and has a stable shape.
+    #[test]
+    fn folder_probe_pair_needs_minor_5_and_has_stable_shapes() {
+        assert_eq!(PROTO_MINOR, 5);
+        let probe = Control::FolderProbe { folder: "documents".into() };
+        let result = Control::FolderProbeResult { folder: "desktop".into(), status: "granted".into(), bundle_id: "com.staunch.muya.ptyd".into() };
+        assert_eq!(min_minor(&probe), 5);
+        assert_eq!(min_minor(&result), 5);
+        assert_eq!(serde_json::to_string(&probe).unwrap(), r#"{"type":"folder_probe","folder":"documents"}"#);
+        assert_eq!(
+            serde_json::to_string(&result).unwrap(),
+            r#"{"type":"folder_probe_result","folder":"desktop","status":"granted","bundle_id":"com.staunch.muya.ptyd"}"#
+        );
+        for c in [probe, result] {
+            roundtrip(Frame::Control(c.clone()));
+            assert!(matches!(needs_minor(&c, MINOR_HANDOFF), Some(Control::Error { code: ErrorCode::BadRequest, .. })));
+            assert!(needs_minor(&c, MINOR_FOLDER_ACCESS).is_none());
+        }
+    }
+
     #[test]
     fn handoff_messages_have_stable_wire_shapes() {
         let cases: Vec<(Control, &str)> = vec![
@@ -782,7 +882,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&ErrorCode::TooLarge).unwrap(), r#""too_large""#);
         assert_eq!(serde_json::to_string(&ErrorCode::Busy).unwrap(), r#""busy""#);
         assert_eq!(serde_json::from_str::<ErrorCode>(r#""busy""#).unwrap(), ErrorCode::Busy);
-        assert_eq!(PROTO_MINOR, MINOR_HANDOFF);
+        assert!(PROTO_MINOR >= MINOR_HANDOFF);
     }
 
     /// AC10: without a uuid a message keeps the 1.3 shape byte for byte, so N-1 peers are unaffected.

@@ -5,19 +5,23 @@
 import AppKit
 
 extension DebugServer {
+    /// The page the hooks without a tab act on (PRD ui5016 D6): Resources at start; `mcp-open` and the hooks that name the MCPs tab move it.
+    nonisolated(unsafe) static var addressedMCP = false
+    @MainActor var addressedPage: ResourcesPage { Self.addressedMCP ? controller.mcpPage : controller.resourcesPage }
+
     func runInventory(_ cmd: String, _ arg: String) -> String? {
         MainActor.assumeIsolated { runInventoryMain(cmd, arg) }
     }
 
     @MainActor
     private func runInventoryMain(_ cmd: String, _ arg: String) -> String? {
-        let p = controller.resourcesPage
+        let p = addressedPage
         func clean(_ s: String) -> String { s.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: "⏎") }
         func tab(_ name: String) -> ResourceTab? { ResourceTab.allCases.first { $0.title.lowercased() == name.lowercased() } }
         switch cmd {
         case "ping": return "pong"
         case "inv-state":
-            let s = p.inventory
+            let s = p.model.inventory
             var out = ["mode=\(p.inventoryMode == .inventory ? "inventory" : "fallback") state=\(s?.state ?? "-") generation=\(s.map { String($0.generation) } ?? "-") refreshing=\(s?.refreshing ?? false) enabled=\(s?.enabled ?? false) roots=\(s?.roots.count ?? 0) items=\(s?.items.count ?? 0) warnings=\(s?.warnings.count ?? 0) loading=\(p.inventoryLoading) error=\(p.inventoryError ?? "-") tab=\(p.tab.title) workspace=\(p.workspace ?? "all") view=\(p.comparing ? "compare" : "list")"]
             for r in s?.roots ?? [] { out.append("root \(r)") }
             let lookup = Dictionary(uniqueKeysWithValues: (s?.tools ?? []).map { ($0.tool, $0.lookup) })
@@ -28,6 +32,8 @@ extension DebugServer {
         case "inv-rows":
             // inv-rows <skills|agents|hooks|mcps|plugins>: the rows the page renders for that tab now
             guard let t = tab(arg) else { return "error: inv-rows skills|agents|hooks|mcps|plugins" }
+            let p = t == .mcps ? controller.mcpPage : controller.resourcesPage
+            Self.addressedMCP = t == .mcps
             if t == .plugins && p.inventoryMode == .fallback { return "count=0 tab=Plugins hidden=yes" }
             p.select(tab: t)
             let rows = p.renderedRows
@@ -38,16 +44,18 @@ extension DebugServer {
             p.setComparing(arg == "compare"); return "ok"
         case "inv-compare":
             guard let t = tab(arg), let s = p.inventory else { return "error: no inventory or tab" }
+            Self.addressedMCP = t == .mcps
             let roots = s.roots
             let m = InventoryLogic.compare(InventoryLogic.items(s, tab: t, root: nil, query: p.query), roots: roots)
             return (["roots " + roots.map { ($0 as NSString).lastPathComponent }.joined(separator: " ")] + m.map { "\(clean($0.item.name)) (\($0.item.origin)) | " + $0.cells.map { $0 ?? "-" }.joined(separator: " | ") }).joined(separator: "\n")
-        case "inv-perf": return "listBuilds=\(p.listBuilds) lastListBuildMs=\(String(format: "%.1f", p.lastListBuildMs))"
+        case "inv-perf": return "listBuilds=\(p.listBuilds) lastListBuildMs=\(String(format: "%.1f", p.lastListBuildMs)) loads=\(p.model.loads) sameModel=\(controller.resourcesPage.model === controller.mcpPage.model ? "yes" : "no")"
         case "gw-card":
             // the MCP Gateway card: where it sits, the switch, the helper, the error line, and the five fields of each row
-            p.window?.layoutIfNeeded()
-            let g = p.gatewayCard, col = p.listColumnView
+            controller.mcpPage.window?.layoutIfNeeded()
+            let mp = controller.mcpPage
+            let g = mp.gatewayCard, col = mp.listColumnView
             // window coordinates are y-up: "above" is a larger y
-            let above = g.convert(g.bounds, to: nil).minY >= p.listRowsView.convert(p.listRowsView.bounds, to: nil).maxY - 0.5
+            let above = g.convert(g.bounds, to: nil).minY >= mp.listRowsView.convert(mp.listRowsView.bounds, to: nil).maxY - 0.5
             let position = g.isHidden ? "hidden" : (col.subviews.first === g && above ? "first" : "other")
             var out = ["position=\(position) mode=\(g.currentMode) helper=\(g.helperVisible ? "visible" : "hidden") rows=\(g.rowFields.count) switch=\(g.switchEnabled ? "enabled" : "disabled") error=\(clean(g.errorShown))"]
             out.append("note \(clean(g.listNote))")
@@ -57,7 +65,7 @@ extension DebugServer {
         case "gw-mode":
             // gw-mode <full|compact>: the same path a click on the switch takes
             guard GatewayCardLogic.modes.contains(arg) else { return "error: gw-mode full|compact" }
-            p.gatewayCard.pick(arg); return "ok"
+            controller.mcpPage.gatewayCard.pick(arg); return "ok"
         case "inv-click":
             // inv-click <n>: clicks the n-th rendered row the way a mouse does; answers the time the click took on the main thread
             guard let n = Int(arg), p.renderedRows.indices.contains(n) else { return "error: inv-click <row index>" }
@@ -72,9 +80,9 @@ extension DebugServer {
             sc.contentView.scroll(to: NSPoint(x: 0, y: max(0, total - visible))); sc.reflectScrolledClipView(sc.contentView)
             return "scroll=yes docH=\(Int(total)) visH=\(Int(visible)) offset=\(Int(sc.contentView.bounds.origin.y))"
         case "inv-refresh": p.refreshInventory(); return "ok"
-        case "inv-focus": p.windowFocused(); return "ok"
+        case "inv-focus": controller.resourcesPage.windowFocused(); controller.mcpPage.windowFocused(); return "ok"
         case "inv-dump":
-            let s = p.inventory
+            let s = p.model.inventory
             return (s?.items ?? []).map { i in
                 ["id=\(i.id)", "tool=\(i.tool)", "kind=\(i.kind)", "name=\(clean(i.name))", "origin=\(i.origin)", "state=\(i.state)", "root=\(i.root)", "rootStates=\(i.rootStates.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ","))",
                  "stale=\(i.stale)", "diag=\(i.diagnostics.joined(separator: ","))", "file=\(i.file)", "desc=\(clean(i.description))", "pluginScope=\(i.pluginScope)", "pluginId=\(i.pluginId)", "command=\(clean(i.command))", "urlHost=\(i.urlHost)", "script=\(i.script)",

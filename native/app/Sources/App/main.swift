@@ -202,7 +202,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         arrow("Rail: Menu Page", #selector(MainController.railShowMenuPage), NSRightArrowFunctionKey)
         view.addItem(.separator())
         view.addItem(withTitle: "Command Palette", action: #selector(MainController.togglePalette), keyEquivalent: "k").target = controller
-        view.addItem(withTitle: "Agents Panel", action: #selector(MainController.toggleAgentsPanel), keyEquivalent: "b").target = controller
+        let agents = view.addItem(withTitle: "Agents Panel", action: #selector(MainController.toggleAgentsPanel), keyEquivalent: "b")
+        agents.keyEquivalentModifierMask = [.command, .shift]; agents.target = controller
         let insp = view.addItem(withTitle: "Inspector", action: #selector(MainController.toggleInspector), keyEquivalent: "b")
         insp.keyEquivalentModifierMask = [.command, .option]; insp.target = controller
         view.addItem(withTitle: "Terminals", action: #selector(MainController.showControl), keyEquivalent: "") // ⌘0 is the font reset.target = controller
@@ -210,6 +211,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sess.keyEquivalentModifierMask = [.command, .shift]; sess.target = controller
         let sched = view.addItem(withTitle: "Schedules", action: #selector(MainController.showSchedules), keyEquivalent: "e")
         sched.keyEquivalentModifierMask = [.command, .shift]; sched.target = controller
+        let mcpItem = view.addItem(withTitle: "MCP", action: #selector(MainController.showMCP), keyEquivalent: "")
+        mcpItem.keyEquivalentModifierMask = []; mcpItem.target = controller
         let ssh = view.addItem(withTitle: "SSH & Passwords", action: #selector(MainController.showSSH), keyEquivalent: "h")
         ssh.keyEquivalentModifierMask = [.command, .shift]; ssh.target = controller
         let res = view.addItem(withTitle: "Resources", action: #selector(MainController.showResources), keyEquivalent: "r")

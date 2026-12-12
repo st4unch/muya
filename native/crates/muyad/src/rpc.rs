@@ -96,6 +96,12 @@ struct PlanStatusParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct TitlesParams {
+    ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct TranscriptParams {
     session_id: String,
     cwd: String,
@@ -447,6 +453,14 @@ impl Rpc {
         {
             return Err(format!("BadRequest: {method} is app-only"));
         }
+        // A probe can raise a macOS consent dialog: only the app (the person) may start one.
+        if method == "folder_access.probe" && caller != crate::rpc_bridge::Caller::Operator {
+            return Err("BadRequest: folder_access.probe is app-only".into());
+        }
+        // Tab names are the app's: no agent needs other sessions' titles.
+        if method == "sessions.titles" && caller != crate::rpc_bridge::Caller::Operator {
+            return Err(format!("BadRequest: {method} is app-only"));
+        }
         if let Some(bridge) = &self.bridge {
             if let Some(r) = crate::rpc_bridge::call(bridge, method, caller, || parse_or_default::<Value>(params)) {
                 return r;
@@ -571,6 +585,10 @@ impl Rpc {
                 v["ptyd_linked"] = json!(linked);
                 Ok(v)
             }
+            "folder_access.probe" => {
+                let m = self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?;
+                m.folder_access_probe(params, cancel)
+            }
             "upgrade.begin" => self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.upgrade_begin(),
             "sessions.annotate" => {
                 let p: crate::registry::Annotate = serde_json::from_str(params).map_err(|e| format!("BadRequest: {e}"))?;
@@ -627,6 +645,11 @@ impl Rpc {
                     let lines = m.screen_lines(p.id).ok_or("no such session")?;
                     Ok(json!({ "lines": crate::tail_lines(lines, p.lines.unwrap_or(20).clamp(1, 200)) }))
                 })
+            }
+            // The app's tab names follow a Claude `/rename` (classic parity): the user-given title of each live session.
+            "sessions.titles" => {
+                let p: TitlesParams = parse(params)?;
+                to_value(&history::user_session_titles(&p.ids))
             }
             "agents.list" => {
                 let p: AgentsParams = parse_or_default(params)?;

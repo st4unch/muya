@@ -24,6 +24,7 @@
 //   ac-paste-file <path>           paste a file into the selected session through the real input path (AC62)
 //   ac-rename <id> <name> | ac-pin <id> | ac-pins   set a name, toggle a pin, list the pinned names (AC11 read-back)
 //   history-hash <session id> [tail <n>]  muyad's full history of a session: lines + hash (AC42; needs a test-hooks muyad)
+//   ac-claude-titles [state]        run the Claude `/rename` follow-up now (no 20 s wait) / ids of tabs renamed in Muya
 
 import AppKit
 import CryptoKit
@@ -77,6 +78,9 @@ extension DebugServer {
             guard let id = UInt64(arg), let s = store.sessions.first(where: { $0.id == id }) else { return "error: ac-pin <id>" }
             c.togglePin(s); return "ok"
         case "ac-pins": return c.pinnedNames().joined(separator: ",")
+        case "ac-claude-titles":
+            if arg == "state" { return "renamed=" + store.sessions.filter { store.ui.renamed.contains($0.uiKey) }.map { "\($0.id)" }.joined(separator: ",") }
+            store.followClaudeTitles(force: true); return "ok"
         case "history-hash":
             // muyad's full history text for a session (debug.history, a test-hooks daemon): "lines=<n> hash=<h>".
             let w = arg.split(separator: " ")

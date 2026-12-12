@@ -96,7 +96,7 @@ public enum AppShortcut: Equatable, Sendable {
     case selectAgent(Int)
     /// ⌥⌘1-9: the Nth workspace; ⌥⌘0 (`nil`): all workspaces.
     case selectWorkspace(Int?)
-    case toggleAgentsPanel      // ⌘B
+    case toggleAgentsPanel      // ⇧⌘B (⌘B has no action)
     case toggleInspector        // ⌥⌘B
     case newTerminal            // ⌘T
     case splitTerminalArea      // ⌘⇧D
@@ -110,13 +110,22 @@ public enum AppShortcuts {
     /// resolution: while a file with unsaved edits is on screen ⌘S saves it, wherever the keyboard focus is; otherwise it is Sessions.
     public static func commandSSaves(editorVisible: Bool, dirty: Bool) -> Bool { editorVisible && dirty }
 
+    /// Plain ⌘B is consumed with no action: the menu's ⇧⌘B item must not catch it, and the terminal must not see it.
+    public static func swallowsPlainCommandB(_ k: KeyChord) -> Bool {
+        k.cmd && !k.shift && !k.alt && !k.ctrl && k.keyCode == VK.b
+    }
+
     public static func action(_ k: KeyChord) -> AppShortcut? {
         guard k.cmd, !k.ctrl else { return nil }
         // ⌘⇧D (⌘D alone stays Ctrl+D for the terminal).
-        if k.shift, !k.alt { return k.chars == "d" ? .splitTerminalArea : k.chars == "t" ? .reopenClosedTab : nil }
+        // ⇧⌘B: Agents Panel, by key code like the other panel toggles.
+        if k.shift, !k.alt {
+            if k.keyCode == VK.b { return .toggleAgentsPanel }
+            return k.chars == "d" ? .splitTerminalArea : k.chars == "t" ? .reopenClosedTab : nil
+        }
         if k.shift { return nil }
-        // Panel toggles use the key code: ⌥B types "∫" on macOS.
-        if k.keyCode == VK.b { return k.alt ? .toggleInspector : .toggleAgentsPanel }
+        // Panel toggles use the key code: ⌥B types "∫" on macOS. Plain ⌘B is deliberately unbound.
+        if k.keyCode == VK.b { return k.alt ? .toggleInspector : nil }
         if k.alt { // ⌥⌘0-9 by key code, so the number row works on every layout
             guard let n = VK.digit(k.keyCode) else { return nil }
             return .selectWorkspace(n == 0 ? nil : n)

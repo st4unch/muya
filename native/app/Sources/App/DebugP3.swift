@@ -33,6 +33,21 @@ extension DebugServer {
         case "p3-selectall": c.terminal.selectAll(nil); return "ok"
         case "p3-focus-none": c.window.makeFirstResponder(nil); return "ok"
         case "p3-focus-terminal": c.window.makeFirstResponder(c.terminal); return "ok"
+        case "menu-keys":
+            // menu-keys <combo>: titles of the menu items whose key equivalent + modifier mask match the combo exactly (comma-joined).
+            guard let (_, flags, chars) = Self.parseCombo(arg) else { return "error: bad combo" }
+            let want = flags.intersection([.command, .shift, .option, .control])
+            func walk(_ m: NSMenu) -> [String] {
+                m.items.flatMap { i -> [String] in
+                    let hit = !i.keyEquivalent.isEmpty && i.keyEquivalent.lowercased() == chars && i.keyEquivalentModifierMask.intersection([.command, .shift, .option, .control]) == want
+                    return (hit ? [i.title] : []) + (i.submenu.map(walk) ?? [])
+                }
+            }
+            return NSApp.mainMenu.map { walk($0).joined(separator: ",") } ?? ""
+        case "menu-items":
+            // menu-items <menu title>: one `title|key|mask` line per item of that main-menu (mask is the modifier raw value)
+            guard let m = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == arg }) else { return "error: no such menu" }
+            return m.items.filter { !$0.isSeparatorItem }.map { "\($0.title)|\($0.keyEquivalent)|\($0.keyEquivalent.isEmpty ? 0 : $0.keyEquivalentModifierMask.rawValue)" }.joined(separator: "\n")
         case "p3-open": sc.receive(paths: [arg]); return "ok"
         default: return nil
         }

@@ -30,11 +30,18 @@ final class FileNode {
 }
 
 enum FileTreeModel {
+    /// Told about a listing that failed (path, error); set once by the app.
+    nonisolated(unsafe) static var onListFailure: ((String, Error) -> Void)?
+
     /// Lists one directory: folders first, then files, each group sorted like Finder (case-insensitive, numeric-aware).
     /// Hidden = dot-files; they are dropped unless `showHidden`.
     static func list(_ dir: URL, showHidden: Bool, ignored: Set<String> = []) -> [FileNode] {
         let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return [] }
+        let names: [String]
+        do { names = try fm.contentsOfDirectory(atPath: dir.path) } catch {
+            onListFailure?(dir.path, error)   // EPERM on one of the three protected folders is recorded, never probed (FolderAccess.passiveDenied)
+            return []
+        }
         var nodes: [FileNode] = []
         for n in names {
             if !showHidden && n.hasPrefix(".") { continue }

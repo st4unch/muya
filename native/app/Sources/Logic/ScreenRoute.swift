@@ -5,7 +5,7 @@
 import Foundation
 
 public enum RailTarget: String, CaseIterable, Sendable {
-    case control = "Control", files = "Files", sessions = "Sessions", queue = "Queue", kanban = "Kanban", resources = "Resources", ssh = "SSH", schedules = "Schedules"
+    case control = "Control", files = "Files", sessions = "Sessions", queue = "Queue", kanban = "Kanban", resources = "Resources", ssh = "SSH", schedules = "Schedules", mcp = "MCP"
 }
 
 public struct ScreenRoute: Equatable, Sendable {
@@ -37,6 +37,7 @@ public struct ScreenRoute: Equatable, Sendable {
         guard let page else { return filesMode ? .files : .control }
         switch page {
         case "queue": return queueTab == "kanban" ? .kanban : .queue
+        case "mcp": return .mcp
         default: return RailTarget(rawValue: page.prefix(1).uppercased() + page.dropFirst()) ?? (page == "ssh" ? .ssh : .control)
         }
     }

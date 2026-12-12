@@ -120,8 +120,13 @@ key cmd+3; check "Cmd+3 selects the 3rd agent" "$(st selected)" "${ids[2]}"
 key cmd+1; check "Cmd+1 selects the 1st agent" "$(st selected)" "${ids[0]}"
 key cmd+9; check "Cmd+9 with 3 agents does nothing" "$(st selected)" "${ids[0]}"
 check "sidebar starts shown" "$(st sidebar)" "shown"
-key cmd+b; check "Cmd+B hides the agents panel" "$(st sidebar)" "hidden"; shot sidebar-hidden
-key cmd+b; check "Cmd+B shows it again" "$(st sidebar)" "shown"
+key cmd+shift+b; check "Cmd+Shift+B hides the agents panel" "$(st sidebar)" "hidden"; shot sidebar-hidden
+key cmd+shift+b; check "Cmd+Shift+B shows it again" "$(st sidebar)" "shown"
+dbg p3-focus-terminal >/dev/null; b0=$(dbg metrics | sed -n 's/.*"bytes_in_selected":\([0-9]*\).*/\1/p')
+key cmd+b 0.6; check "Cmd+B leaves the agents panel alone" "$(st sidebar)" "shown"
+check "Cmd+B writes nothing into the terminal" "$(dbg metrics | sed -n 's/.*"bytes_in_selected":\([0-9]*\).*/\1/p')" "$b0"
+check "menu-keys shift+cmd+b is Agents Panel" "$(dbg 'menu-keys shift+cmd+b')" "Agents Panel"
+check "menu-keys cmd+b is empty" "$(dbg 'menu-keys cmd+b')" ""
 first=$(st inspector)
 key cmd+opt+b; second=$(st inspector)
 [ "$first" != "$second" ] && ok "Cmd+Opt+B toggles the inspector ($first -> $second)" || bad "Cmd+Opt+B: inspector stayed $first"
@@ -161,7 +166,8 @@ dbg "p3-createfile $DEV/home/p3/created.txt" >/dev/null
 check "New File creates the empty file" "$([ -f "$DEV/home/p3/created.txt" ] && [ ! -s "$DEV/home/p3/created.txt" ] && echo yes)" "yes"
 check "and opens it in the viewer" "$(st viewer)" "shown"; dbg viewer-close >/dev/null
 printf "a\nb\nc\nd\n" > "$DEV/home/p3/finder.txt"; dbg "p3-open $DEV/home/p3/finder.txt" >/dev/null; sleep 0.3
-check "a file handed over by Finder opens (apex://open-file)" "$(dbg viewer | grep -c "5 lines")" "1"; dbg viewer-close >/dev/null
+# The viewer note is "Plain text · UTF-8 · LF" (no line count): prove the right file opened from the editor itself.
+check "a file handed over by Finder opens (apex://open-file)" "$(dbg editor-state | grep -c "path=finder.txt .* len=8 ")" "1"; dbg viewer-close >/dev/null
 
 echo "== Cmd+Q: hint on the first press, quit on a second one within 700 ms"
 key cmd+q 0.5; check "first Cmd+Q shows the hint" "$(st quithint)" "true"; shot quit-hint

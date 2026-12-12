@@ -12,18 +12,25 @@ extension DebugServer {
     @MainActor
     private func runP7Main(_ cmd: String, _ arg: String) -> String? {
         let c = controller
-        let p = c.resourcesPage
+        let p = addressedPage
         switch cmd {
+        case "mcp-open":
+            // mcp-open: shows the MCP page and addresses it (PRD ui5016 D6)
+            c.showPage(c.mcpPage); Self.addressedMCP = true
+            return "ok"
         case "resources-open":
-            // resources-open [skills|agents|hooks|mcps|marketplace]
+            // resources-open [skills|agents|hooks|marketplace]: the MCPs moved to their own page
+            if arg.lowercased() == "mcps" { return "error: mcps moved, use mcp-open" }
+            let p = c.resourcesPage
+            Self.addressedMCP = false
             c.showPage(p)
             if let t = ResourceTab.allCases.first(where: { $0.title.lowercased() == arg.lowercased() }) { p.select(tab: t) }
             return "ok"
         case "resources-query": p.setQuery(arg); return "ok"
-        case "resources-market": p.select(tab: .marketplace); return "ok"
+        case "resources-market": Self.addressedMCP = false; c.resourcesPage.select(tab: .marketplace); return "ok"
         case "resources-kind":
             // resources-kind skills|mcps (marketplace section)
-            p.select(tab: .marketplace); p.setKind(arg == "mcps" ? 1 : 0); return "ok"
+            Self.addressedMCP = false; c.resourcesPage.select(tab: .marketplace); c.resourcesPage.setKind(arg == "mcps" ? 1 : 0); return "ok"
         case "resources-select":
             // resources-select <index> of the visible rows, in order
             guard let i = Int(arg), let k = p.visibleKeys[safe: i] else { return "error: no such row" }
@@ -36,7 +43,7 @@ extension DebugServer {
         case "resources-install-plugin": p.installPlugin(); return "ok"
         case "resources-state":
             let f = ResourcesLogic.filtered(p.resources, tab: p.tab, query: p.query)
-            return "tab=\(p.tab.title) loading=\(p.loading) error=\(p.error ?? "-") skills=\(f.skills.count) agents=\(f.agents.count) hooks=\(f.hooks.count) mcps=\(f.mcps.count) market=\(p.marketSkills.count)/\(p.marketMcps.count) marketLoading=\(p.marketLoading) marketError=\(p.marketError ?? "-") selected=\(p.selectedKey ?? "-") file=\(p.fileText?.prefix(40).replacingOccurrences(of: "\n", with: "⏎") ?? "-") plugin=\(p.pluginInstalling ? "installing" : p.pluginResult.map { ($0.ok ? "ok:" : "fail:") + $0.message } ?? "-")"
+            return "tab=\(p.tab.title) tabs=\(p.visibleTabs.map(\.title).joined(separator: ",")) loading=\(p.loading) error=\(p.error ?? "-") skills=\(f.skills.count) agents=\(f.agents.count) hooks=\(f.hooks.count) mcps=\(f.mcps.count) market=\(p.marketSkills.count)/\(p.marketMcps.count) marketLoading=\(p.marketLoading) marketError=\(p.marketError ?? "-") selected=\(p.selectedKey ?? "-") file=\(p.fileText?.prefix(40).replacingOccurrences(of: "\n", with: "⏎") ?? "-") plugin=\(p.pluginInstalling ? "installing" : p.pluginResult.map { ($0.ok ? "ok:" : "fail:") + $0.message } ?? "-")"
         case "slash-open": if !c.slashPopover.isOpen { c.toggleSlash() }; return "ok"
         case "slash-type": c.slashPopover.type(arg); return "ok"
         case "slash-key":

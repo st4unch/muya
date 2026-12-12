@@ -92,11 +92,15 @@ enum ModalLayout {
     }
 
     /// Title + helper on the left, `control` on the right: the Settings row (bold 13 title, 12 helper, control top-right).
-    static func settingRow(title: String, helper: String?, control: NSView, controlBelow: Bool = false) -> NSView {
+    static func settingRow(title: String, helper: String?, helperField: NSTextField? = nil, control: NSView, controlBelow: Bool = false) -> NSView {
         let t = ThemedText.title(title)
         t.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         var texts: [NSView] = [t]
-        if let helper, !helper.isEmpty {
+        if let helperField {   // a helper line the caller keeps and updates (it may be hidden while empty)
+            helperField.preferredMaxLayoutWidth = 360
+            helperField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            texts.append(helperField)
+        } else if let helper, !helper.isEmpty {
             let h = ThemedText.helper(helper)
             h.maximumNumberOfLines = 0; h.preferredMaxLayoutWidth = 360
             h.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)

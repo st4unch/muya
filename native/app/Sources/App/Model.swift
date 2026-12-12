@@ -11,7 +11,9 @@ struct ScreenSummary: Equatable {
     var busy = false
     /// Background agents still running (daemon `subagents`); the session is working while > 0.
     var subagents = 0
-    var working: Bool { busy || activity != nil || subagents > 0 }
+    /// Background shells / monitors Claude's footer reports ("1 shell, 2 monitors"); working while set.
+    var background: String?
+    var working: Bool { busy || activity != nil || subagents > 0 || background != nil }
     var mode = "default"
     var modeDetected = false
     var agentKind: String?
@@ -35,6 +37,7 @@ struct ScreenSummary: Equatable {
         if let a = obj["activity"] as? [String: Any] { activity = a["verb"] as? String }
         busy = (obj["busy"] as? Bool) ?? false
         subagents = (obj["subagents"] as? Int) ?? 0
+        background = obj["background"] as? String
         mode = (obj["mode"] as? String) ?? "default"
         modeDetected = (obj["modeDetected"] as? Bool) ?? false
         agentKind = obj["agentKind"] as? String
@@ -99,7 +102,7 @@ final class SessionModel {
         if let code = exited { return ("Exited (\(code))", Token.stateExited) }
         guard let s = screen else { return (agentKind == "codex" ? "Codex" : "Shell", Token.stateIdle) }
         if s.permission { return ("Needs permission", Token.statePermission) }
-        if s.working { return ("Working" + (s.activity.map { " · \($0)" } ?? (s.subagents > 0 ? " · \(s.subagents) subagent\(s.subagents == 1 ? "" : "s") running" : "")), Token.stateBusy) }
+        if s.working { return ("Working" + (s.activity.map { " · \($0)" } ?? (s.subagents > 0 ? " · \(s.subagents) subagent\(s.subagents == 1 ? "" : "s") running" : (s.background.map { " · \($0) running" } ?? ""))), Token.stateBusy) }
         if agentKind == "codex" { return ("Codex", Token.stateIdle) }
         if s.modeDetected { return ("Claude · \(s.mode)", Token.stateClaude) }
         return ("Shell", Token.stateIdle)
@@ -174,6 +177,8 @@ final class Store: @unchecked Sendable {
     var connection: MuyadConnection? // AC19/AC21 (ServiceGate) reads it
     let restore = RestoreTracker()
     var claudeAgentRows: ((@escaping @MainActor ([AgentRow]) -> Void) -> Void)?
+    /// The Claude `/rename` follow-up (ClaudeTitles.swift): when it last ran, and whether a run is still out.
+    var titlePoll = (at: Date.distantPast, busy: false, misses: 0)
     /// Input typed while muyad restarts (RestartDialog.swift `holdOrSend`), main thread only.
     var inputHold = InputHold()
     /// Test hook (D28 negative control): the pre-fix behaviour, no proof of a new service before the hold ends.
@@ -776,6 +781,7 @@ final class Store: @unchecked Sendable {
 
     func rename(_ s: SessionModel, to name: String) {
         setName(s, name)
+        if uiMigrated, !ui.renamed.contains(s.uiKey) { ui.renamed.append(s.uiKey); saveUISoon() }
         delegate?.store(self, didUpdate: s)
     }
 
@@ -783,6 +789,7 @@ final class Store: @unchecked Sendable {
         for s in sessions where s.exited == nil {
             if let d = SessionModel.currentDirectory(of: s.pid), d != s.cwd { s.cwd = d; delegate?.store(self, didUpdate: s) }
         }
+        followClaudeTitles()
     }
 
     /// muyad keeps the roots in memory and never reads the app's state (muyad lib.rs `spawn_cwds`), so without this
@@ -966,9 +973,9 @@ extension Store {
 
     func forgetUI(_ key: String) {
         guard uiMigrated else { return }
-        let groupsBefore = ui.groups
+        let groupsBefore = ui.groups, tgroupsBefore = ui.tgroups
         if ui.closed(key) { saveUINow() }
-        if ui.groups != groupsBefore { onUIGroupsChanged?() }
+        if ui.groups != groupsBefore || ui.tgroups != tgroupsBefore { onUIGroupsChanged?() }
     }
 
     // MARK: Pins follow the session (AC33); before the migration they are names, as in 5.0.12.
@@ -994,11 +1001,28 @@ extension Store {
     func loadGroups() -> [SplitGroup] { uiMigrated ? ui.groups : legacyUI.groups }
 
     func saveGroups(_ groups: [SplitGroup]) {
-        if uiMigrated { if ui.groups != groups { ui.groups = groups; saveUISoon() }; return }
+        if uiMigrated {
+            let before = ui
+            ui.groups = groups
+            ui.tgroups = TerminalGroupLogic.absorb(ui.tgroups, splits: groups)
+            if ui != before { saveUISoon() }
+            return
+        }
         legacyUI.groups = groups
         guard legacyWrites else { return }
         let data = try? JSONSerialization.data(withJSONObject: SplitLogic.encode(groups))
         legacy.set(PrefKeys.splitGroups, data.flatMap { String(data: $0, encoding: .utf8) })
+    }
+
+    // MARK: Terminal groups (PRD terminal-groups); before the migration there are none (no uuid keys to hold them).
+
+    func loadTerminalGroups() -> [TerminalGroup] { uiMigrated ? ui.tgroups : [] }
+
+    /// Stored against the stored split groups, so a split stays whole inside one group (I1).
+    func saveTerminalGroups(_ groups: [TerminalGroup]) {
+        guard uiMigrated else { return }
+        let next = TerminalGroupLogic.absorb(groups, splits: ui.groups)
+        if ui.tgroups != next { ui.tgroups = next; saveUISoon() }
     }
 
     // MARK: Persistence
@@ -1042,12 +1066,12 @@ extension Store {
         }
         guard r.ready, !restoring else { uiGCReport = "skipped: \(r.ready ? "a restore is running" : r.reason)"; return }
         let keep = Set(r.entries.map(\.uuid)).union(sessions.map(\.uiKey)).union(placeholders)
-        let groupsBefore = ui.groups
+        let groupsBefore = ui.groups, tgroupsBefore = ui.tgroups
         let gone = SessionUIMigration.collect(&ui, keep: keep)
         uiGCReport = "ran: removed \(gone.count)\(gone.isEmpty ? "" : " " + gone.joined(separator: ","))"
         guard !gone.isEmpty else { return }
         saveUINow()
-        if ui.groups != groupsBefore { onUIGroupsChanged?() }
+        if ui.groups != groupsBefore || ui.tgroups != tgroupsBefore { onUIGroupsChanged?() }
         delegate?.storeDidChangeSessions(self)
     }
 }

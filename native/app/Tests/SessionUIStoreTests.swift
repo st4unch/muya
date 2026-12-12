@@ -265,4 +265,21 @@ func runSessionUIStoreTests() {
         let keyed = e
         check(e.adoptKey(runtime: "5:500", uuid: u1, started: 77, fresh: true) == u1 && e == keyed, "a fresh adoption of a uuid-keyed session changes nothing")
     }
+
+    test("session ui: the renamed-in-Muya flag persists, follows a uuid re-key and goes on Close") {
+        var s = SessionUIState()
+        s.migrated = SessionUIState.marker
+        s.renamed = [u1]
+        guard case let .ok(back) = SessionUIState.decode(s.encoded()) else { check(false, "decodes"); return }
+        check(back.renamed == [u1], "round trip")
+        var plain = SessionUIState(); plain.migrated = SessionUIState.marker
+        check(!String(decoding: plain.encoded(), as: UTF8.self).contains("renamed"), "no key while empty: existing files are not rewritten")
+        var p = SessionUIState()
+        check(p.adoptKey(runtime: "3:300", uuid: nil, started: 9) == "3:300", "buffered")
+        p.renamed = ["3:300"]
+        check(p.adoptKey(runtime: "3:300", uuid: u2, started: 9) == u2 && p.renamed == [u2], "re-keyed with the uuid")
+        check(p.closed(u2) && p.renamed.isEmpty, "Close forgets it")
+        guard case let .ok(junk) = SessionUIState.decode(Data("{\"schema\":1,\"renamed\":[\"../x\",\"\(u3)\"]}".utf8)) else { check(false, "decodes"); return }
+        check(junk.renamed == [u3], "only uuids are read back")
+    }
 }

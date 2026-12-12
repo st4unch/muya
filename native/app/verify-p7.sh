@@ -30,7 +30,7 @@ chmod +x "$H/.local/bin/claude"
 printf 'export PATH="$HOME/.local/bin:$PATH"\n' > "$H/.zprofile"
 cat > "$H/.local/bin/claude" <<'F'
 #!/bin/sh
-case "$1" in agents) echo '[]';; plugin) [ "$2" = "--help" ] && exit 0; echo "$@" >> "$HOME/plugin.log";; *) printf '%s' "$1" > "$HOME/create.log";; esac
+case "$1" in --version) echo "claude 0.0";; agents) echo '[]';; plugin) [ "$2" = "--help" ] && exit 0; echo "$@" >> "$HOME/plugin.log";; *) for last; do :; done; printf '%s' "$last" > "$HOME/create.log";; esac   # the request is the last argument (a permission-mode flag may come first)
 F
 FAILS=0
 dbg() { printf '%s\n' "$1" | nc -U -w 20 "$DEV/app-debug.sock"; }
@@ -47,7 +47,7 @@ shot "$W" "p7-resources-dark"
 dbg "appearance light" >/dev/null; sleep 1; shot "$W" "p7-resources-light"
 dbg "resources-query rev" >/dev/null; sleep 0.5; has "search narrows skills" "$(dbg resources-state)" "skills=1"
 dbg "resources-query " >/dev/null
-dbg "resources-open mcps" >/dev/null; sleep 0.5; has "mcp listed" "$(dbg resources-state)" "mcps=1"
+dbg "mcp-open" >/dev/null; sleep 0.5; has "mcp listed" "$(dbg resources-state)" "mcps=1"
 dbg "resources-open marketplace" >/dev/null; sleep 6
 dbg "resources-install-plugin" >/dev/null; sleep 5
 S=$(dbg resources-state); echo "$S"; has "plugin installed via fake claude" "$S" "plugin=ok:muya-mcp plugin installed."

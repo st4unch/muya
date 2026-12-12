@@ -95,6 +95,9 @@ extension MainController {
         }
         agentsPanel.onNew = { [weak self] in self?.newSession() }
         agentsPanel.onRename = { [weak self] s in self?.renameDialog(s) }
+        agentsPanel.tgroups = { [unowned self] in store.loadTerminalGroups() }
+        agentsPanel.onToggleTGroup = { [weak self] gid in self?.toggleTerminalGroup(gid) }
+        agentsPanel.tgroupMenu = { [weak self] gid in self?.tgroupHeaderMenu(gid) ?? NSMenu() }
         agentsPanel.menuFor = { [weak self] s in self?.sessionMenu(for: s) ?? NSMenu() }
         sessionBar.onMore = { [weak self] anchor in
             guard let self, let s = self.store.selected else { return }
@@ -121,6 +124,7 @@ extension MainController {
         case .sessions: showPage(sessionsPage)
         case .queue: showPage(queuePage); queuePage.select(tab: .queue); refreshFrame()
         case .kanban: showPage(queuePage); queuePage.select(tab: .kanban); refreshFrame()   // the rail follows the tab, which is set after the page is shown
+        case .mcp: showPage(mcpPage)
         case .resources: showPage(resourcesPage)   // not showResources(): that one toggles, a rail click on the active item must stay
         case .ssh: showPage(sshPage)
         case .schedules: showPage(schedulesPage)
@@ -181,7 +185,7 @@ extension MainController {
         filesHome.isHidden = !ScreenRoute(page: page == nil ? nil : "page", filesMode: filesMode).filesEmptyStateVisible(fileOpen: !viewer.isHidden)
         filesHome.count = viewer.isHidden ? 0 : 1
         f.rail.active = page == nil ? (filesMode ? .files : .control) : page === sessionsPage ? .sessions : page === schedulesPage ? .schedules : page === sshPage ? .ssh
-            : page === queuePage ? (queuePage.tab == .kanban ? .kanban : .queue) : (String(describing: type(of: page!)).contains("Resources") ? .resources : nil)
+            : page === queuePage ? (queuePage.tab == .kanban ? .kanban : .queue) : (page === resourcesPage ? .resources : page === mcpPage ? .mcp : nil)
         // Pages (Sessions, Queue, SSH …) take the whole width in today's Muya: the agents panel is only beside the terminals.
         if let side = rootSplit.arrangedSubviews.first {
             let hide = sidebarCollapsed || currentPage != nil || gridMode   // the grid takes the width, like today's GridScreen
@@ -309,6 +313,7 @@ extension MainController {
         item("Duplicate") { [weak self] in self?.store.spawn(cwd: s.cwd, name: "\(s.name) (copy)") }
         item("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: s.cwd)]) }
         item("Schedule…") { [weak self] in self?.openSessionSchedule(s) }
+        addTerminalGroupItems(to: m, for: s)
         m.addItem(.separator())
         item("Close agent", red: true) { [weak self] in self?.store.close(s) }
         return m
@@ -372,6 +377,7 @@ extension MainController {
     func appearancePopover(_ rect: NSRect) {
         let sh = delegate.shortcuts!
         appearancePop = AppearancePopover.show(in: window, from: frameView.footer, rect: rect, size: sh.fontSize, spacing: Double(terminal.renderer.shared.lineSpacing), scheme: TerminalSchemeState.id,
+                               family: store.prefs.string("terminalFontFamily"), colorsOpen: !store.prefs.bool("appearanceColorsClosed"), fontsOpen: store.prefs.bool("appearanceFontsOpen"),
                                onSize: { n in sh.applyFont(n) },
                                onSpacing: { [weak self] l in
                                    guard let self else { return }
@@ -379,7 +385,12 @@ extension MainController {
                                    self.terminal.renderer.setLineSpacing(CGFloat(l))
                                    for t in self.tileView.tiles { t.terminal.needsLayout = true; t.terminal.requestDraw() }
                                },
-                               onScheme: { [weak self] id in self?.setTerminalScheme(id) })
+                               onScheme: { [weak self] id in self?.setTerminalScheme(id) },
+                               onFont: { name in sh.applyFontFamily(name) },
+                               onSections: { [weak self] colors, fonts in
+                                   self?.store.prefs.set("appearanceColorsClosed", !colors)
+                                   self?.store.prefs.set("appearanceFontsOpen", fonts)
+                               })
     }
 
     /// Colour scheme of every terminal (muya.terminalPrefs.scheme): remembered, and all terminals + their padding repaint.

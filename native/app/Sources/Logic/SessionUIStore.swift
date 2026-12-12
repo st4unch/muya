@@ -13,6 +13,12 @@ public struct SessionUIState: Equatable, Sendable {
     public var openers: [String: String] = [:]
     public var selected: String?
     public var groups: [SplitGroup] = []
+    /// Sessions renamed in Muya: their name no longer follows a Claude `/rename` (ClaudeTitleLogic).
+    public var renamed: [String] = []
+    /// Terminal groups of the agent list (PRD terminal-groups).
+    public var tgroups: [TerminalGroup] = []
+    /// Top-level keys this build does not know, kept as canonical JSON fragments and written back untouched (D11).
+    public var unknown: [String: Data] = [:]
     /// State buffered under a session's runtime key (`id:pid`) until its uuid is known, with the leader's start time (µs),
     /// so it survives an app quit and is flushed only onto the same process (phase-3-plan §2).
     public var pending: [String: UInt64] = [:]
@@ -20,7 +26,7 @@ public struct SessionUIState: Equatable, Sendable {
     public init() {}
 
     public var uuids: Set<String> {
-        Set(names.keys).union(order).union(pins).union(openers.keys).union(selected.map { [$0] } ?? []).union(groups.flatMap(\.keys))
+        Set(names.keys).union(order).union(pins).union(openers.keys).union(selected.map { [$0] } ?? []).union(groups.flatMap(\.keys)).union(renamed).union(tgroups.flatMap(\.keys))
     }
 
     /// Everything about `uuid` goes; a group left with one member dissolves. True when something changed.
@@ -28,9 +34,10 @@ public struct SessionUIState: Equatable, Sendable {
     public mutating func forget(_ uuid: String) -> Bool {
         let before = self
         names[uuid] = nil; openers[uuid] = nil
-        order.removeAll { $0 == uuid }; pins.removeAll { $0 == uuid }
+        order.removeAll { $0 == uuid }; pins.removeAll { $0 == uuid }; renamed.removeAll { $0 == uuid }
         if selected == uuid { selected = nil }
         groups = SplitLogic.removeFromGroups(groups, uuid)
+        tgroups = TerminalGroupLogic.remove(tgroups, key: uuid)
         pending[uuid] = nil
         return self != before
     }
@@ -42,8 +49,16 @@ public struct SessionUIState: Equatable, Sendable {
         if let o = openers.removeValue(forKey: old), openers[new] == nil { openers[new] = o }
         order = Self.unique(order.map { $0 == old ? new : $0 })
         pins = Self.unique(pins.map { $0 == old ? new : $0 })
+        renamed = Self.unique(renamed.map { $0 == old ? new : $0 })
         if selected == old { selected = new }
         groups = groups.map { SplitGroup(id: $0.id, keys: Self.unique($0.keys.map { $0 == old ? new : $0 })) }.filter { $0.keys.count > 1 }
+        // Exclusive (I2): when `new` is already in a group, `old` is dropped rather than rewritten.
+        let newTaken = tgroups.contains { $0.keys.contains(new) }
+        tgroups = tgroups.map { g in
+            var g = g
+            g.keys = Self.unique(newTaken ? g.keys.filter { $0 != old } : g.keys.map { $0 == old ? new : $0 })
+            return g
+        }.filter { !$0.keys.isEmpty }
         pending[old] = nil
     }
 
@@ -98,9 +113,15 @@ public struct SessionUIState: Equatable, Sendable {
         d["names"] = names.filter { keep($0.key) }
         d["order"] = order.filter(keep)
         d["pins"] = pins.filter(keep)
+        if !renamed.isEmpty { d["renamed"] = renamed.filter(keep) }
         d["openers"] = openers.filter { keep($0.key) }
         if let s = selected, keep(s) { d["selected"] = s }
         d["groups"] = SplitLogic.encode(groups.map { SplitGroup(id: $0.id, keys: $0.keys.filter(keep)) }.filter { $0.keys.count > 1 })
+        let tg = TerminalGroupLogic.encode(tgroups, keep: keep)
+        if !tg.isEmpty { d["tgroups"] = tg }
+        for (k, frag) in unknown where d[k] == nil {
+            if let v = try? JSONSerialization.jsonObject(with: frag, options: .fragmentsAllowed) { d[k] = v }
+        }
         if !buffered.isEmpty { d["pending"] = buffered.mapValues { NSNumber(value: $0) } }
         return (try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys, .prettyPrinted])) ?? Data()
     }
@@ -119,11 +140,20 @@ public struct SessionUIState: Equatable, Sendable {
         s.names = ((d["names"] as? [String: String]) ?? [:]).filter { ok($0.key) }
         s.order = ((d["order"] as? [String]) ?? []).filter(ok)
         s.pins = ((d["pins"] as? [String]) ?? []).filter(ok)
+        s.renamed = ((d["renamed"] as? [String]) ?? []).filter(ok)
         s.openers = ((d["openers"] as? [String: String]) ?? [:]).filter { ok($0.key) }
         s.selected = (d["selected"] as? String).flatMap { ok($0) ? $0 : nil }
         s.groups = (SplitLogic.decode(d["groups"]) ?? []).map { SplitGroup(id: $0.id, keys: $0.keys.filter(ok)) }.filter { $0.keys.count > 1 }
+        s.tgroups = TerminalGroupLogic.decode(d["tgroups"], ok: ok)
+        // A split stays whole inside one group (I1), checked against the STORED splits.
+        s.tgroups = TerminalGroupLogic.absorb(s.tgroups, splits: s.groups)
+        for (k, v) in d where !Self.knownKeys.contains(k) {
+            if let frag = try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys, .fragmentsAllowed]) { s.unknown[k] = frag }
+        }
         return .ok(s)
     }
+
+    static let knownKeys: Set<String> = ["schema", "migrated", "names", "order", "pins", "renamed", "openers", "selected", "groups", "tgroups", "pending"]
 
     /// The daemon's form (`muya_proto::is_uuid`): lowercase v4, RFC 4122 variant.
     public static func isUUID(_ s: String) -> Bool {
