@@ -435,7 +435,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     func entry(id: String) -> HistoryEntry? { entries.first { $0.sessionId == id || $0.sessionId.hasPrefix(id) } }
 
     func resume(_ e: HistoryEntry) {
-        guard let cmd = SessionsLogic.resumeCommand(e.sessionId, mode: store.permissionMode) else { status.stringValue = "This session id cannot be resumed safely."; return }
+        guard let cmd = SessionsLogic.resumeCommand(e.sessionId, mode: store.permissionMode, claude: store.claudeProgram) else { status.stringValue = "This session id cannot be resumed safely."; return }
         let cwd = FileManager.default.fileExists(atPath: e.cwd) ? e.cwd : store.home
         store.openShell(cwd: cwd, name: "↻ \(e.displayName)", typing: cmd, launch: .claude(mode: store.permissionMode, resume: e.sessionId))
         onResume?(e)
@@ -547,7 +547,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
                 }))
             } else if a.attachable {
                 acts.append(("Attach", .ghost, { [weak self] in
-                    guard let self, let cmd = AgentsLogic.attachCommand(a.attachId ?? a.sessionId) else { return }
+                    guard let self, let cmd = AgentsLogic.attachCommand(a.attachId ?? a.sessionId, claude: self.store.claudeProgram) else { return }
                     self.store.openShell(cwd: cwd, name: a.name, typing: cmd); self.onClose?()
                 }))
                 acts.append(("Stop", .danger, { [weak self] in

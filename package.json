@@ -1,7 +1,7 @@
 {
   "name": "muya",
   "private": true,
-  "version": "5.0.16",
+  "version": "5.0.17",
   "type": "module",
   "scripts": {
     "dev": "vite",

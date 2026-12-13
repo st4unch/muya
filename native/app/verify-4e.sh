@@ -212,7 +212,10 @@ kill "$APP_PID" 2>/dev/null
 for _ in $(seq 20); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.25; done
 start_app; sleep 3
 expect "the daemon came back empty: the saved Claude session was reopened" "$(dbg resume-state)" "resumed=Zebra live"
-wait_for "...by typing claude --resume" "dbg text" "claude --resume '11111111-aaaa-4bbb-8ccc-000000000001'" 8
+# The shell's PATH puts the OLD claude (rejects --json) first. The launch runs inside `shell -c`, so its text never reaches the
+# screen: what proves it is WHICH claude ran and with what. The capable one logs its argv; the old one prints 2.1.78.
+wait_for "...by running the probed claude with --resume (it logged its argv)" "cat '$HOMEDIR/claude-argv.log' 2>/dev/null" "--resume 11111111-aaaa-4bbb-8ccc-000000000001 --permission-mode" 8
+refuse "...and the old claude first on the shell's PATH did not run" "$(dbg text)" "2.1.78"
 close_all
 dbg "settings-open" >/dev/null; dbg "settings-set resumeOnLaunch off" >/dev/null; dbg "settings-close" >/dev/null
 kill "$APP_PID" 2>/dev/null

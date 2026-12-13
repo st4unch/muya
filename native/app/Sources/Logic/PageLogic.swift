@@ -111,9 +111,10 @@ public enum SessionsLogic {
     }
 
     /// `claude --resume '<id>' <flag of the stored mode>`; nil when the id could break out of the quotes.
-    public static func resumeCommand(_ id: String, mode: String? = nil) -> String? {
+    /// `claude` is the program word: the bare name, or the quoted absolute path of the CLI muyad probed (`NewAgentCommand.claudeProgram`).
+    public static func resumeCommand(_ id: String, mode: String? = nil, claude: String = "claude") -> String? {
         guard !id.isEmpty, id.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else { return nil }
-        return "claude --resume '\(id)' \(NewAgentCommand.flag(for: mode))"
+        return "\(claude) --resume '\(id)' \(NewAgentCommand.flag(for: mode))"
     }
 
     /// Default file name of an export: the session label with runs of odd characters turned into `-`.

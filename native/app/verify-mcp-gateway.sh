@@ -2,6 +2,8 @@
 # PRD docs/prd-mcp-gateway.md AC-41 / section 16.7: the MCP gateway, live. A throwaway stack (own HOME, own sockets, own daemons)
 # serves the broker; the sidecar named by MUYA_GW_SIDECAR (default: the native sidecar, built here) is driven over stdio.
 #   MUYA_GW_SIDECAR=<file>     the sidecar under test; set and not an executable file = FAIL, never a fallback
+#   MUYA_GW_BASE_DIR / MUYA_GW_BASE_REF   step 13's BASE release daemons: a directory that has them (default native/target/base-bin),
+#                              else they are built from the commit MUYA_GW_BASE_REF (default ce8c3b9) by scripts/build-daemons-at.sh
 #   MUYA_GW_RELEASE_CHECK=1    evidence step of docs/native/release.md: steps 0-11, SKIP for 12 and 13; builds no daemon and
 #                              starts the muyad + muya-ptyd that lie beside the sidecar; never reads native/target/base-bin
 # Stops only the pids it started. No kill-by-name.
@@ -51,6 +53,20 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+# Step 8 needs the broker to find this Claude session: it runs `claude agents --json` and matches the session's pid to the
+# caller's ancestors. The broker runs under a FAKE HOME, where ~/.local/bin (the usual home of the current claude) does not
+# exist, and a stale claude earlier on PATH (an old Homebrew one) rejects `--json`: the broker then finds no session and the
+# audit lines carry an empty id. So pick, from THIS environment, the first claude that really answers `agents --json`
+# (capability, not presence) and put its folder first on the broker's PATH.
+CLAUDE_DIR=""
+if [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
+  for c in $(type -aP claude 2>/dev/null) "$HOME/.local/bin/claude" "$HOME/.local/share/claude/bin/claude" /opt/homebrew/bin/claude /usr/local/bin/claude; do
+    [ -x "$c" ] || continue
+    if "$c" agents --json </dev/null 2>/dev/null | python3 -I -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null; then CLAUDE_DIR=$(dirname "$c"); break; fi
+  done
+  if [ -z "$CLAUDE_DIR" ]; then bad "step 8 needs a claude that answers 'agents --json' (none found: the broker could not verify this session)"; exit 1; fi
+fi
+
 # start_stack NAME MUYAD PTYD → sets STACK_HOME, STACK_SOCK, appends the pids it started to PIDS.
 start_stack() {
   local name=$1 muyad=$2 ptyd=$3 dir=$WORK/$1
@@ -62,7 +78,7 @@ start_stack() {
   MUYA_PTYD_EXIT_WITH_PARENT=1 "$ptyd" --socket "$dir/p.sock" >"$dir/ptyd.log" 2>&1 &
   PIDS+=($!); STACK_PTYD=$!
   for _ in $(seq 100); do [ -S "$dir/p.sock" ] && break; sleep 0.1; done
-  env HOME="$dir/home" PATH="$PATH" TMPDIR="$dir" MUYA_SSH_BROKER_SOCK="$STACK_SOCK" ${extra[@]+"${extra[@]}"} \
+  env HOME="$dir/home" PATH="${CLAUDE_DIR:+$CLAUDE_DIR:}$PATH" TMPDIR="$dir" MUYA_SSH_BROKER_SOCK="$STACK_SOCK" ${extra[@]+"${extra[@]}"} \
     "$muyad" --socket "$dir/m.sock" --ptyd "$dir/p.sock" --broker --state-dir "$dir" >"$dir/muyad.log" 2>&1 &
   PIDS+=($!); STACK_MUYAD=$!
   for _ in $(seq 150); do [ -S "$STACK_SOCK" ] && break; sleep 0.1; done
@@ -78,8 +94,13 @@ kill "$STACK_MUYAD" "$STACK_PTYD" 2>/dev/null
 if [ "$RC" = 1 ]; then
   echo "SKIP step 13 muyad memory (release-check mode: compares with the BASE daemons)"
 else
-  BASE_DIR=$NATIVE/target/base-bin
-  if [ ! -x "$BASE_DIR/muyad" ]; then bad "step 13 the BASE release muyad is missing at native/target/base-bin"; else
+  # The BASE release daemons (the commit before the gateway: ce8c3b9, overridable with MUYA_GW_BASE_REF) are a build product, not
+  # a checked-in file: a fresh checkout builds them once into native/target/base-bin (MUYA_GW_BASE_DIR points at a ready copy).
+  BASE_DIR=${MUYA_GW_BASE_DIR:-$NATIVE/target/base-bin}
+  if [ ! -x "$BASE_DIR/muyad" ] || [ ! -x "$BASE_DIR/muya-ptyd" ]; then
+    bash "$NATIVE/scripts/build-daemons-at.sh" "${MUYA_GW_BASE_REF:-ce8c3b9}" "$BASE_DIR" || bad "step 13 the BASE release daemons could not be built at $BASE_DIR"
+  fi
+  if [ ! -x "$BASE_DIR/muyad" ] || [ ! -x "$BASE_DIR/muya-ptyd" ]; then bad "step 13 the BASE release muyad + muya-ptyd are missing at $BASE_DIR"; else
     new=(); base=()
     for i in 1 2 3; do
       for kind in new base; do

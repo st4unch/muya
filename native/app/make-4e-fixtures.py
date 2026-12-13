@@ -80,7 +80,7 @@ with open(old, "w") as fh:
     fh.write("#!/bin/sh\nif [ \"$2\" = \"--json\" ]; then echo 'error: unknown option --json' >&2; exit 1; fi\necho 2.1.78\n")
 fake = os.path.join(home, ".local", "bin", "claude")
 with open(fake, "w") as fh:
-    fh.write("#!/bin/sh\nif [ \"$1\" = agents ]; then cat \"$HOME/agents.json\" 2>/dev/null || echo '[]'; exit 0; fi\nsleep 2\necho '{\"result\":\"fake run ok\",\"is_error\":false}'\n")
+    fh.write("#!/bin/sh\nif [ \"$1\" = agents ]; then cat \"$HOME/agents.json\" 2>/dev/null || echo '[]'; exit 0; fi\nprintf \"%s\\n\" \"$*\" >> \"$HOME/claude-argv.log\"\nsleep 2\necho '{\"result\":\"fake run ok\",\"is_error\":false}'\n")
 perm = os.path.join(home, "permission.py")
 with open(perm, "w") as fh:
     fh.write('''import sys, tty, termios

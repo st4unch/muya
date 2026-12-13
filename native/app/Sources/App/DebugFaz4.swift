@@ -190,7 +190,7 @@ extension DebugServer {
         case "prompt-answer-state": return "fallbacks=\(c.store.promptAnswerFallbacks) stuck=\(c.store.promptAnswerStuck)"
         case "resume-state": return "resumed=\(c.resumedAtLaunch.joined(separator: ",")) saved=\(c.resume.saved.map(\.sessionId).joined(separator: ","))"
         case "migration-state": return c.migrationOutcome.map { "\($0)" } ?? "pending"
-        case "sched-events": return "events=\(c.store.eventsSeen) eventReloads=\(sc.eventReloads) pollReloads=\(sc.pollReloads)"
+        case "sched-events": return "events=\(sc.changeEventsSeen) allEvents=\(c.store.eventsSeen) eventReloads=\(sc.eventReloads) pollReloads=\(sc.pollReloads)"
         case "spotlight-info": return "started=\(c.spotlight.started)"
         case "licences-text": return String(SettingsController.licencesText().prefix(200))
         case "licences-open": c.settings.show(); c.settings.showLicences(); return c.settings.licencesSheet == nil ? "error" : "ok"

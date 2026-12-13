@@ -229,6 +229,19 @@ final class Store: @unchecked Sendable {
     /// Settings > Default permission mode as stored ("" when never set); every command that starts Claude passes it to NewAgentCommand.flag(for:).
     var permissionMode: String { prefs.string("permissionMode") }
 
+    /// The `claude` muyad found AND probed (`agents.bins`: the first one that answers `agents --json`, not the first on PATH).
+    private(set) var claudeBin: String?
+    /// What a typed Claude command starts with: that CLI's quoted path, else the bare name until muyad has answered.
+    var claudeProgram: String { NewAgentCommand.claudeProgram(claudeBin) }
+    /// Asks muyad once per connection; `done` runs after the answer (or failure: the bare name then stays).
+    func loadClaudeBin(_ done: (() -> Void)? = nil) {
+        if claudeBin != nil { done?(); return }
+        call("agents.bins") { [weak self] r in
+            if case let .success(v) = r, let d = v as? [String: Any], let p = d["claude"] as? String, p.hasPrefix("/") { self?.claudeBin = p }
+            done?()
+        }
+    }
+
     /// Dev-only mock mode (MUYA_MOCK=1 with MUYA_DEBUG_SOCKET): `Mock.swift` seeds sessions without a daemon so screenshots
     /// can be compared with the web UI's mock data (ui-diff measures style, not content).
     private(set) var mockMode = false
@@ -285,6 +298,7 @@ final class Store: @unchecked Sendable {
             for info in list.sorted(by: { $0.id < $1.id }) { try adopt(info) }
             applySavedOrder()
             connected = true
+            loadClaudeBin()
             pushWorkspaceRoots()
             delegate?.store(self, connectionChanged: true, message: "")
             delegate?.storeDidChangeSessions(self)
@@ -580,7 +594,7 @@ final class Store: @unchecked Sendable {
 
     /// Sessions keep the size muyad has until a view shows them; then they take that view's grid.
     func ensureSize(_ s: SessionModel, cols: Int, rows: Int) {
-        guard !viewSizesHeld, s.exited == nil, s.replica.cols != cols || s.replica.rows != rows else { return }
+        guard !viewSizesHeld, GridPlan.isUsableTerminalSize(cols: cols, rows: rows), s.exited == nil, s.replica.cols != cols || s.replica.rows != rows else { return }
         resize(s, cols: cols, rows: rows)
     }
 

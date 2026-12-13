@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # PRD update-keeps-sessions Phase 1 (P1.8): each scenario (see RUN) runs the real same-path update on its own throwaway stack.
-# Needs the test-hooks daemons and the hooks app; MUYA_OLD_BIN_DIR = unsigned v5.0.12 muyad + muya-ptyd; SCENARIOS="main pause" runs a subset.
+# Needs the test-hooks daemons and the hooks app; MUYA_OLD_BIN_DIR = unsigned v5.0.12 muyad + muya-ptyd (unset: built from the
+# tag v5.0.12 by scripts/build-daemons-at.sh into native/target/old-bin-v5.0.12, once); SCENARIOS="main pause" runs a subset.
 # Negative controls: MUYAD_ENV="MUYA_TEST_NO_SELF_STALE=1 MUYA_TEST_BEGIN_SKIPS_SUPERVISE=1" (D26/D27) or APP_ENV=MUYA_TEST_NO_INSTANCE_GUARD=1 (D28) must make a scenario FAIL.
 # IGNORE_OCCLUSION=0 (the app acts on AppKit's occlusion reports) must make main-hidden FAIL: a window off screen is detached (AC24).
 # IGNORE_KEYS=0 (key events reach the test copy) must make main-hidden FAIL: keystrokes typed on this Mac would land in its sessions.
@@ -9,7 +10,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 NATIVE=$(cd .. && pwd)
 BIN=${MUYA_BIN_DIR:-$NATIVE/target/debug}
 APP=${MUYA_APP_BIN:-$PWD/build/MuyaNative.app/Contents/MacOS/MuyaNative}
-OLD_BIN=${MUYA_OLD_BIN_DIR:-}
+OLD_BIN=${MUYA_OLD_BIN_DIR:-}   # unset: the from-5.0.12 scenario builds the tag's daemons itself (native/target/old-bin-v5.0.12)
 RUN=${SCENARIOS:-main main-hidden main-late-app ptyd-only-swap updater-exit nopark nohandoff pause muyad-restart begin-wait-auto begin-wait-dialog rollback crash-after-exec from-5.0.12 idle-gate idle-timeout idle-abandon idle-both}
 [ -x "$BIN/muyad" ] && [ -x "$BIN/muya-ptyd" ] && [ -x "$APP" ] || { echo "build first: (cd native && cargo build -p muyad -p muya-ptyd --features test-hooks) && native/app/build.sh"; exit 1; }
 . "$PWD/lib-hooks-daemons.sh"; ensure_hooks_daemons "$BIN" "$NATIVE" || exit 1
@@ -522,6 +523,10 @@ scenario_crash_after_exec() {
 # ---- scenario: from-5.0.12 (AC11 + AC12) ---------------------------------------------------------------------------------------------
 scenario_from_5012() {
   echo "== from-5.0.12: both daemons are protocol-1.3 builds of tag v5.0.12"
+  if [ -z "$OLD_BIN" ]; then
+    OLD_BIN=$NATIVE/target/old-bin-v5.0.12
+    if [ ! -x "$OLD_BIN/muyad" ] || [ ! -x "$OLD_BIN/muya-ptyd" ]; then bash "$NATIVE/scripts/build-daemons-at.sh" v5.0.12 "$OLD_BIN" || { bad "the v5.0.12 daemons could not be built"; return; }; fi
+  fi
   if [ -z "$OLD_BIN" ] || [ ! -x "$OLD_BIN/muyad" ] || [ ! -x "$OLD_BIN/muya-ptyd" ]; then bad "MUYA_OLD_BIN_DIR is not set to a directory with the v5.0.12 muyad + muya-ptyd (unsigned build from the tag)"; return; fi
   stack from5012 "$OLD_BIN"; launch_jobs; app_start 0
   open_idle; open_count; local ex; ex=$(new_session); typecmd "$ex" "exit 3"; sleep 1

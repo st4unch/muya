@@ -18,7 +18,7 @@ STATE=$WORK/muya-native-dev.state
 cleanup() { ./run-dev.sh stop >/dev/null 2>&1 || true; rm -rf "$WORK"; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-./run-dev.sh start >/dev/null || exit 1
+PATH=/usr/bin:/bin:/usr/sbin:/sbin ./run-dev.sh start >/dev/null || exit 1
 . "$STATE"
 dbg() { printf '%s\n' "$1" | nc -U -w 6 "$DEV/app-debug.sock"; }
 wait_app() { for _ in $(seq 100); do [ -S "$DEV/app-debug.sock" ] && [ -n "$(dbg windowid 2>/dev/null)" ] && break; sleep 0.1; done; }
@@ -36,17 +36,20 @@ mkdir -p "$HOMEDIR/proj"
 BYPASS="--dangerously-skip-permissions"
 
 # `claude` in the throwaway HOME is a logger: it records the argv the shell really ran it with (the typed command line).
+# It answers `agents --json` (with an empty list) so muyad counts it as a usable CLI: the app types the path of the claude muyad
+# probed, and the stack starts with a minimal PATH so no real claude of the machine running the test is found first.
 mkdir -p "$HOMEDIR/.local/bin"
 LOG=$HOMEDIR/claude-argv.log
 : > "$LOG"
-printf '#!/bin/sh\nprintf "%%s\\n" "$*" | cut -c1-160 >> "%s"\n[ "$1" = "--hold" ] && sleep 120\nexit 0\n' "$LOG" > "$HOMEDIR/.local/bin/claude"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" | cut -c1-160 >> "%s"\n[ "$1" = agents ] && { echo "[]"; exit 0; }\n[ "$1" = "--hold" ] && sleep 120\nexit 0\n' "$LOG" > "$HOMEDIR/.local/bin/claude"
 chmod +x "$HOMEDIR/.local/bin/claude"
 
 newshell() { local out id; out=$(dbg "new $HOMEDIR/proj"); id=$(echo "$out" | awk '{print $2}'); dbg "select $id" >/dev/null; sleep 1.2; echo "$id"; }
 sheet_cmd() { dbg newagent-state | sed -n 's/.*command=\(.*\) error=.*/\1/p'; }
-# argv lines `claude` was run with since the mark.
+# argv lines `claude` was run with since the mark. The app itself runs `claude agents --json` now and then to list the live
+# sessions (it logs here too, at moments the test does not control); that is not a launch, so it is not counted as one.
 mark() { wc -l < "$LOG" | tr -d ' '; }
-since() { tail -n +$(($1 + 1)) "$LOG"; }
+since() { tail -n +$(($1 + 1)) "$LOG" | grep -v '^agents --json'; }
 openset() { dbg settings-open >/dev/null; sleep 0.5; dbg settings-close >/dev/null; }
 
 # One full pass: $1 = label, $2 = flag every path must carry, $3 = a flag that must NOT appear.
@@ -116,7 +119,7 @@ dbg "settings-set permissionMode Bypass permissions" >/dev/null
 sleep 2.5   # prefs.json is written after a debounce
 grep -q '"permissionMode" *: *"bypass"' "$PREFS" && ok "prefs.json holds bypass" || bad "prefs.json lacks bypass: $(cat "$PREFS" 2>/dev/null | head -c 300)"
 kill "$APP_PID" 2>/dev/null; sleep 1.5
-./run-dev.sh app >/dev/null; . "$STATE"
+PATH=/usr/bin:/bin:/usr/sbin:/sbin ./run-dev.sh app >/dev/null; . "$STATE"
 wait_app; sleep 2; openset
 check "the setting survived the restart" "$(dbg "settings-get permissionMode")" "Bypass permissions"
 dbg newagent-open >/dev/null; sleep 0.5

@@ -280,7 +280,7 @@ expect "M3 all Allowed: Done + Not now" "$(st cardPrimary) $(st cardSecondary)" 
 dbg "folder-access-click card done" >/dev/null; dbg "folder-access-sim clear" >/dev/null
 
 echo "=== AC16: Full Disk Access is untouched"
-BASE=${FA_BASE:-origin/main}
+BASE=${FA_BASE:-v5.0.15} # the release before the folder card shipped: the proof is relative to it, not to whatever main is now
 cd "$ROOT"
 D=$(git diff --stat "$BASE" -- native/app/Sources/Logic/FullDiskAccess.swift native/app/Sources/App/FullDiskAccessUI.swift)
 expect "AC16 FullDiskAccess.swift and FullDiskAccessUI.swift: empty diff" "$D" ""

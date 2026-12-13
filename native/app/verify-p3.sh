@@ -109,7 +109,34 @@ dbg 'type "x"' >/dev/null; sleep 0.4
 case "$(dbg text)" in *'^C'*) bad "Cmd+C with selection must not interrupt" ;; *) ok "Cmd+C with selection does not interrupt" ;; esac
 # Cmd+Shift+C types the claude launch command (cat -v shows it without running it).
 fresh; key cmd+shift+c 0.6
-check "Cmd+Shift+C types the claude command" "$(dbg text | sed -n 1p)" "claude --permission-mode auto^M"
+# The typed command starts with the CLI muyad probed (agents.bins, the same RPC the app asks), single-quoted: never a bare `claude`
+# a stale one first on the shell's PATH could answer to.
+PROBED=$(python3 - "$DEV/muyad.sock" <<'PY'
+import json, socket, struct, sys
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.settimeout(8)
+def frame(body): return struct.pack(">I", len(body) + 1) + bytes([1]) + body
+s.sendall(frame(json.dumps({"type": "hello", "major": 1, "minor": 3, "role": "app", "build": "verify-p3"}).encode()))
+s.sendall(frame(json.dumps({"type": "rpc", "req": 1, "method": "agents.bins", "params": "{}"}).encode()))
+buf = b""
+while True:
+    d = s.recv(65536)
+    if not d: sys.exit(2)
+    buf += d
+    while len(buf) >= 4:
+        n = struct.unpack(">I", buf[:4])[0]
+        if len(buf) < 4 + n: break
+        f, buf = buf[4:4 + n], buf[4 + n:]
+        if f[0] != 1: continue
+        c = json.loads(f[1:])
+        if c.get("type") == "rpc_reply":
+            r = c["result"]
+            print((json.loads(r) if isinstance(r, str) else r).get("claude") or "")
+            sys.exit(0)
+        if c.get("type") == "error": print(c, file=sys.stderr); sys.exit(1)
+PY
+)
+case "$PROBED" in /*) ok "muyad probed a claude: $PROBED" ;; *) bad "muyad did not report a probed claude: [$PROBED]" ;; esac
+check "Cmd+Shift+C types the claude command" "$(dbg text | sed -n 1p)" "'$PROBED' --permission-mode auto^M"
 
 echo "== app shortcuts"
 for id in $(dbg sessions | cut -f1); do dbg "close $id" >/dev/null; done; sleep 0.5

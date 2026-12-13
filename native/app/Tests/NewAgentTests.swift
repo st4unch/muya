@@ -105,4 +105,22 @@ func runPaletteFilesTests() {
         }
         check(AgentsLogic.attachCommand("abc") == "claude attach 'abc'", "attach has no flag")
     }
+
+    test("typed Claude commands use the CLI muyad probed, not whatever claude the shell's PATH finds first") {
+        let p = NewAgentCommand.claudeProgram("/h/.local/bin/claude")
+        check(p == "'/h/.local/bin/claude'", p)
+        check(NewAgentCommand.claudeProgram(nil) == "claude" && NewAgentCommand.claudeProgram("claude") == "claude", "no absolute path: the bare name")
+        check(NewAgentCommand.claudeProgram("/it's/claude") == "'/it'\\''s/claude'", "a quote in the path is escaped")
+        check(SessionsLogic.resumeCommand("abc-1", mode: "plan", claude: p) == "'/h/.local/bin/claude' --resume 'abc-1' --permission-mode plan", "resume")
+        check(AgentsLogic.attachCommand("abc", claude: p) == "'/h/.local/bin/claude' attach 'abc'", "attach")
+        check(SplitLogic.cloneSpec(name: "n", agent: "claude", sessionId: "abc-1", sessionCwd: nil, mode: "plan", claude: p).command == "'/h/.local/bin/claude' --resume 'abc-1' --fork-session --permission-mode plan", "fork")
+        check(SplitLogic.cloneSpec(name: "n", agent: "claude", sessionId: nil, sessionCwd: nil, mode: "plan", claude: p).command == "'/h/.local/bin/claude' --permission-mode plan", "fresh clone")
+        let o = OpenAgentSession(payload: "{\"name\":\"w\",\"unattended\":false}")!
+        check(o.command(openerName: nil, mode: "plan", claude: p) == "'/h/.local/bin/claude' --permission-mode plan --name 'w'", "open_session")
+        let live = LiveSession(id: 2, pid: 102, cwd: "/w", claudeSessionId: "c-1")
+        check(ResumeStep.steps([live], home: "/h", mode: "plan", claude: p) { _ in true }.first?.command == "'/h/.local/bin/claude' --resume 'c-1' --permission-mode plan", "restart resume")
+        // The typed form must still read back as a Claude launch (restore, exit diagnosis).
+        check(RestoreLogic.claudeLaunch("'/h/.local/bin/claude' --resume 'c-1' --permission-mode plan") == AgentLaunch(kind: "claude", mode: "plan", agentId: "c-1"), "restore parses the absolute form")
+        check(ExitDiag.isClaudeCommand("'/h/.local/bin/claude' --resume 'c-1'") && ExitDiag.resumeId("'/h/.local/bin/claude' --resume 'c-1'") == "c-1", "exit diagnosis parses it")
+    }
 }

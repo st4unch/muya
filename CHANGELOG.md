@@ -6,6 +6,14 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.0.17] - 2026-12-13
+
+### Fixed
+
+- **Claude sessions use the up-to-date Claude CLI.** Sessions that Muya opens (resume, attach, split, ⇧⌘C, and agents' open_session) now use the newest Claude CLI that works on your Mac, the same one New agent uses, not an older `claude` that happens to be first on the shell's PATH.
+- **The selected terminal keeps its screen after a restart.** After Muya restarts, the selected terminal no longer pushes its screen into scrollback.
+- **The Schedules list no longer misses a refresh** when other background events arrive.
+
 ## [5.0.16] - 2026-12-12
 
 ### Added

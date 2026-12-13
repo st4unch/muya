@@ -110,6 +110,10 @@ func runThemeTests() {
         check(f.count == 1 && f[0].0 == "Context" && f[0].1.contains { $0.label == "Context size" } && !f[0].1.contains { $0.label == "Model" }, "filter is case-insensitive and drops empty groups")
         check(StatusFieldCatalog.filtered("zzz").isEmpty, "no match")
     }
+    test("a transient one-row pane is never pushed to a terminal (the relaunched selected session lost its screen)") {
+        check(!GridPlan.isUsableTerminalSize(cols: 114, rows: 1) && !GridPlan.isUsableTerminalSize(cols: 1, rows: 14), "1 row / 1 column")
+        check(GridPlan.isUsableTerminalSize(cols: 105, rows: 14) && GridPlan.isUsableTerminalSize(cols: 2, rows: 2), "a real pane")
+    }
     test("grid plan: layouts, waiting first, picked cells, swap/append, cell rectangles") {
         check(GridChoice.allCases.map(\.capacity) == [1, 2, 4, 6] && GridChoice.threeByTwo.shape == (3, 2) && GridChoice.oneByTwo.label == "1×2", "capacities and labels")
         let ids: [UInt64] = [1, 2, 3, 4, 5, 6, 7]

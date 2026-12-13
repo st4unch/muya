@@ -226,7 +226,7 @@ final class TerminalView: MTKView, NSTextInputClient {
         case .write(let s): store.sendText(s)
         case .copyOrInterrupt: if copySelection() == nil { store.sendText("\u{03}") }
         case .launchClaude:
-            let cmd = "claude \(NewAgentCommand.flag(for: store.permissionMode))"
+            let cmd = "\(store.claudeProgram) \(NewAgentCommand.flag(for: store.permissionMode))"
             // Typed into whatever runs in the tab: only a shell at its prompt turns the line into a Claude launch.
             let g = store.selected.flatMap { $0.exited == nil ? Store.ttyGroups($0.pid) : nil }
             let atPrompt = AgentLiveness.atPrompt(shellGroup: g?.shell, foreground: g?.foreground)

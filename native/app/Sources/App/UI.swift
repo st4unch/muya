@@ -583,10 +583,15 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
                                     existingFolders: { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0, isDirectory: &d) && d.boolValue })
         let codexPlan = ResumeLogic.plan(saved: resume.savedCodex.filter { UUID(uuidString: $0.sessionId) != nil }, enabled: store.prefs.bool("resumeOnLaunch"), liveTerminals: open,
                                          existingFolders: { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0, isDirectory: &d) && d.boolValue })
-        for e in plan {
-            guard let cmd = SessionsLogic.resumeCommand(e.sessionId, mode: store.permissionMode) else { continue }
-            store.openShell(cwd: e.cwd, name: "↻ \(e.name.isEmpty ? String(e.sessionId.prefix(8)) : e.name)", typing: cmd, launch: .claude(mode: store.permissionMode, resume: e.sessionId))
-            resumedAtLaunch.append(e.name)
+        if !plan.isEmpty {
+            store.loadClaudeBin { [weak self] in
+                guard let self else { return }
+                for e in plan {
+                    guard let cmd = SessionsLogic.resumeCommand(e.sessionId, mode: self.store.permissionMode, claude: self.store.claudeProgram) else { continue }
+                    self.store.openShell(cwd: e.cwd, name: "↻ \(e.name.isEmpty ? String(e.sessionId.prefix(8)) : e.name)", typing: cmd, launch: .claude(mode: self.store.permissionMode, resume: e.sessionId))
+                    self.resumedAtLaunch.append(e.name)
+                }
+            }
         }
         if !codexPlan.isEmpty {
             store.call("agents.codex_bin") { [weak self] result in

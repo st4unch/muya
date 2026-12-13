@@ -61,18 +61,12 @@ pub fn claude_bin() -> &'static str {
 /// OWN login shell resolves whatever *they* actually configured.
 fn resolve_claude_bin() -> String {
     let candidates = claude_candidates();
-    // First candidate that can actually answer `agents --json` wins.
-    for c in &candidates {
-        if supports_agents_json(c) {
-            return c.clone();
-        }
+    if let Some(best) = pick_capable_claude(&candidates, supports_agents_json) {
+        return best;
     }
     // Nothing works — return the first one that at least exists so the caller's
     // error message names a real path, else a bare "claude" for a clean not-found.
-    candidates
-        .into_iter()
-        .find(|c| c != "claude" && std::path::Path::new(c).is_file())
-        .unwrap_or_else(|| "claude".to_string())
+    candidates.into_iter().next().unwrap_or_else(|| "claude".to_string())
 }
 
 /// The first `claude` that accepts `probe` (e.g. `["plugin", "--help"]`) with exit 0. Same
@@ -91,25 +85,69 @@ pub fn claude_bin_supporting(probe: &[&str]) -> Option<String> {
 }
 
 fn claude_candidates() -> Vec<String> {
-    // Candidates in preference order. EXISTING is not good enough — each is probed
-    // for the capability we actually need (see `supports_agents_json`).
-    let mut candidates: Vec<String> = vec!["claude".to_string()];
-    if let Some(path) = claude_via_login_shell() {
-        candidates.push(path);
+    claude_candidates_from(
+        claude_via_login_shell(),
+        std::env::var_os("PATH"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// Every distinct, existing `claude` file, absolute, in preference order: the login shell's answer,
+/// each dir on the process PATH, then the usual install dirs ($HOME from the environment, never a
+/// hard-coded user). Bare names are never returned: the path probed must be the path used.
+fn claude_candidates_from(
+    login: Option<String>,
+    path: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Vec<String> {
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(l) = login {
+        paths.push(l.into());
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        for rel in [".local/bin/claude", ".local/share/claude/bin/claude"] {
-            candidates.push(
-                std::path::Path::new(&home)
-                    .join(rel)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+    if let Some(p) = path {
+        paths.extend(std::env::split_paths(&p).filter(|d| d.is_absolute()).map(|d| d.join("claude")));
+    }
+    if let Some(h) = home {
+        let h = std::path::PathBuf::from(h);
+        for rel in [".local/bin/claude", ".claude/local/claude", ".local/share/claude/bin/claude"] {
+            paths.push(h.join(rel));
         }
     }
-    candidates.push("/opt/homebrew/bin/claude".to_string());
-    candidates.push("/usr/local/bin/claude".to_string());
-    candidates
+    paths.push("/opt/homebrew/bin/claude".into());
+    paths.push("/usr/local/bin/claude".into());
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for p in paths {
+        if !p.is_file() {
+            continue;
+        }
+        let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            out.push(p.to_string_lossy().into_owned());
+        }
+    }
+    out
+}
+
+/// Probe every candidate for the capability Muya needs; of those that pass, the highest `--version`
+/// wins (ties keep preference order). Returns exactly the string that was probed.
+fn pick_capable_claude(candidates: &[String], capable: impl Fn(&str) -> bool) -> Option<String> {
+    let mut best: Option<(String, (u64, u64, u64))> = None;
+    for c in candidates.iter().filter(|c| capable(c)) {
+        let v = claude_version_of(c).unwrap_or((0, 0, 0));
+        if best.as_ref().is_none_or(|(_, bv)| v > *bv) {
+            best = Some((c.clone(), v));
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
+fn claude_version_of(bin: &str) -> Option<(u64, u64, u64)> {
+    let out = Command::new(bin).arg("--version").stdin(std::process::Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_cli_version(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Does this `claude` actually support `agents --json`, the one call Muya's whole
@@ -416,14 +454,15 @@ pub fn claude_usable() -> Option<String> {
     static OK: OnceLock<Mutex<Option<String>>> = OnceLock::new();
     let slot = OK.get_or_init(|| Mutex::new(None));
     if let Some(p) = slot.lock().ok().and_then(|g| g.clone()) {
-        return Some(p);
+        if std::path::Path::new(&p).is_file() {
+            return Some(p);
+        }
     }
-    let found = claude_candidates().into_iter().find(|c| supports_agents_json(c))?;
-    let abs = if found.contains('/') { found } else { bin_via_login_shell(&found).unwrap_or(found) };
+    let found = pick_capable_claude(&claude_candidates(), supports_agents_json)?;
     if let Ok(mut g) = slot.lock() {
-        *g = Some(abs.clone());
+        *g = Some(found.clone());
     }
-    Some(abs)
+    Some(found)
 }
 
 /// Tauri command: live Claude Code sessions from `claude agents --json`.
@@ -837,5 +876,63 @@ mod tests {
             cached_elapsed * 5 < spawn_elapsed,
             "cached branch lookup should skip the git spawn (cached {cached_elapsed:?} vs spawn {spawn_elapsed:?})"
         );
+    }
+
+    /// A fake `claude` in `dir` reporting `version`; `agents --json` works only when `modern`.
+    fn fake_claude(dir: &std::path::Path, version: &str, modern: bool) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join("claude");
+        let agents = if modern { "echo '[]'" } else { "echo 'unknown option --json' >&2; exit 1" };
+        std::fs::write(
+            &p,
+            format!("#!/bin/sh\ncase \"$1\" in --version) echo '{version} (Claude Code)';; agents) {agents};; *) exit 1;; esac\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("muya-claude-pick-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn a_stale_claude_first_on_path_loses_to_the_capable_one() {
+        let root = tmp("stale");
+        let stale = fake_claude(&root.join("brew"), "2.1.78", false);
+        let good = fake_claude(&root.join("local"), "99.1.0", true);
+        let path = std::env::join_paths([root.join("brew"), root.join("local")]).unwrap();
+        let cands = claude_candidates_from(Some(stale.clone()), Some(path), None);
+        assert_eq!(cands[..2], [stale.clone(), good.clone()], "preference order: PATH order");
+        let picked = pick_capable_claude(&cands, supports_agents_json);
+        assert_eq!(picked, Some(good), "must return the very path that passed the probe");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_stale_claude_is_unusable() {
+        let root = tmp("only-stale");
+        let stale = fake_claude(&root.join("brew"), "2.1.78", false);
+        assert_eq!(pick_capable_claude(&[stale], supports_agents_json), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_highest_capable_version_wins_and_home_dirs_are_searched() {
+        let root = tmp("versions");
+        let older = fake_claude(&root.join("a"), "2.1.300", true);
+        let home = root.join("home");
+        let newer = fake_claude(&home.join(".local/bin"), "99.1.0", true);
+        let cands = claude_candidates_from(
+            None,
+            Some(root.join("a").into_os_string()),
+            Some(home.into_os_string()),
+        );
+        assert!(cands.contains(&older) && cands.contains(&newer));
+        assert_eq!(pick_capable_claude(&cands, supports_agents_json), Some(newer));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

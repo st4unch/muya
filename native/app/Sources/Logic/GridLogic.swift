@@ -11,6 +11,12 @@ enum GridChoice: String, CaseIterable {
 }
 
 enum GridPlan {
+    /// Whether a view's grid is a size worth giving a running terminal. While the window is being laid out (a relaunch restores
+    /// the selected session first) a pane can be a single row tall for a moment: pushing that to the PTY shrinks the shell's
+    /// screen to one line, its whole content goes to the scrollback and the prompt redraws on an empty screen (found by
+    /// verify-ac9: the selected session's screen differed after a relaunch). A terminal under two rows is never wanted.
+    static func isUsableTerminalSize(cols: Int, rows: Int) -> Bool { cols >= 2 && rows >= 2 }
+
     /// The sessions the cells show, in cell order. `picked` (the operator's own choice per cell) wins over the list order; with
     /// `waitingFirst` the waiting ones come first; the selected session is always among them when it exists.
     static func visible(ids: [UInt64], waiting: Set<UInt64>, waitingFirst: Bool, picked: [UInt64]?, selected: UInt64?, capacity: Int) -> [UInt64] {

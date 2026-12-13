@@ -45,6 +45,10 @@ enum NewAgentCommand {
         return "\(bin) \(flag)"
     }
 
+    /// The word a typed Claude command starts with. A shell's own PATH may put a stale `claude` first (a Homebrew 2.1.78 ahead of the
+    /// current one), so every command the app types uses the CLI muyad found AND probed (`agents.bins`), like the New agent sheet.
+    static func claudeProgram(_ path: String?) -> String { path.flatMap { $0.hasPrefix("/") ? singleQuote($0) : nil } ?? "claude" }
+
     static func singleQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
     /// "" for Terminal (no command). kind: 0 Claude Code, 1 opencode, 2 Terminal, 3 Codex.

@@ -151,12 +151,12 @@ public enum SplitLogic {
         // A fork gets a new conversation id, so the source's id is never the clone's.
         public var launch: AgentLaunch? = nil
     }
-    public static func claudeBase(mode: String? = nil) -> String { "claude \(NewAgentCommand.flag(for: mode))" }
+    public static func claudeBase(mode: String? = nil, claude: String = "claude") -> String { "\(claude) \(NewAgentCommand.flag(for: mode))" }
     public static let opencodeBase = "opencode --auto"
     public static func isSafeSessionId(_ id: String) -> Bool {
         !id.isEmpty && id.unicodeScalars.allSatisfy { ("A" ... "Z").contains($0) || ("a" ... "z").contains($0) || ("0" ... "9").contains($0) || $0 == "." || $0 == "_" || $0 == "-" }
     }
-    public static func cloneSpec(name: String, agent: String?, sessionId: String?, sessionCwd: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default") -> SplitClone {
+    public static func cloneSpec(name: String, agent: String?, sessionId: String?, sessionCwd: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default", claude: String = "claude") -> SplitClone {
         guard let agent else { return SplitClone(name: name, command: nil, forked: false) }
         if agent == "codex" {
             let bin = NewAgentCommand.codexBase(path: codexPath, mode: codexMode)
@@ -165,10 +165,10 @@ public enum SplitLogic {
             return SplitClone(name: "\(name) (fork)", command: cmd, forked: true, launch: .codex(mode: codexMode))
         }
         if agent == "claude", let id = sessionId, isSafeSessionId(id) {
-            let fork = "claude --resume \(OpenAgentSession.quote(id)) --fork-session \(NewAgentCommand.flag(for: mode))"
+            let fork = "\(claude) --resume \(OpenAgentSession.quote(id)) --fork-session \(NewAgentCommand.flag(for: mode))"
             return SplitClone(name: "\(name) (fork)", command: sessionCwd.map { "cd \(OpenAgentSession.quote($0)) && \(fork)" } ?? fork, forked: true, launch: .claude(mode: mode))
         }
-        return SplitClone(name: name, command: agent == "opencode" ? opencodeBase : claudeBase(mode: mode), forked: false, launch: agent == "opencode" ? nil : .claude(mode: mode))
+        return SplitClone(name: name, command: agent == "opencode" ? opencodeBase : claudeBase(mode: mode, claude: claude), forked: false, launch: agent == "opencode" ? nil : .claude(mode: mode))
     }
 
     /// Pane widths as fractions that sum to 1: the divider between pane i and i+1 moved by `delta` (fraction of the width), each pane >= `minFraction`.
@@ -207,7 +207,7 @@ public struct OpenAgentSession: Equatable, Sendable {
     }
 
     /// The shell command of the new session. `openerName`: the opener's tab name, when known.
-    public func command(openerName: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default") -> String {
+    public func command(openerName: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default", claude: String = "claude") -> String {
         if agent == "codex" {
             let bin = NewAgentCommand.codexBase(path: codexPath, mode: codexMode)
             let prompt = (initialMessage ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -217,7 +217,7 @@ public struct OpenAgentSession: Equatable, Sendable {
         let headless = agent == "claude" && unattended
         var base: String
         if agent == "claude" {
-            base = SplitLogic.claudeBase(mode: mode)
+            base = SplitLogic.claudeBase(mode: mode, claude: claude)
             if headless {
                 let report = openedBy.map { "If you hit any problem or need a decision you can't make, ask \(who) that opened you, not the operator: send_to_session(target: \"\($0)\", deliver: \"muya\"). When you finish, report there too with a short summary of what you did." }
                     ?? "Put a short summary of what you did, or what blocks you, in your final answer."

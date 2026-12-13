@@ -136,6 +136,9 @@ final class SchedulesPage: PageView {
     private var eventCoalesce: Timer?
     /// Reloads caused by a daemon `schedules-changed` event / by the fallback poll (verification and diagnostics).
     private(set) var eventReloads = 0
+    /// `schedules-changed` events seen. The poll below falls back on THIS count: any other daemon event (a terminal starting, a
+    /// session closing) says nothing about whether the daemon announces schedule changes.
+    private(set) var changeEventsSeen = 0
     private(set) var pollReloads = 0
     var onScheduledPrompt: (() -> Void)?
     private(set) var editor: ScheduleEditor?
@@ -283,7 +286,7 @@ final class SchedulesPage: PageView {
         // slow safety refresh once events flow.
         poll = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             guard let self else { return }
-            if self.store.eventsSeen == 0 || Date().timeIntervalSince(self.lastReload) > 60 { self.pollReloads += 1; self.reload(keepSelection: true) }
+            if self.changeEventsSeen == 0 || Date().timeIntervalSince(self.lastReload) > 60 { self.pollReloads += 1; self.reload(keepSelection: true) }
         }
         poll?.tolerance = 1
     }
@@ -291,7 +294,9 @@ final class SchedulesPage: PageView {
     override func didHide() { shown = false; poll?.invalidate(); poll = nil; eventCoalesce?.invalidate() }
 
     @objc private func daemonEvent(_ n: Notification) {
-        guard shown, (n.userInfo?["name"] as? String) == "schedules-changed" else { return }
+        guard (n.userInfo?["name"] as? String) == "schedules-changed" else { return }
+        changeEventsSeen += 1
+        guard shown else { return }
         eventCoalesce?.invalidate()
         // A run writes several things in a row: one reload for the burst.
         eventCoalesce = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: false) { [weak self] _ in self?.eventReloads += 1; self?.reload(keepSelection: true) }
