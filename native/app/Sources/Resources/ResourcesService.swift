@@ -78,7 +78,7 @@ final class ResourcesService {
     }
 
     func installMuyaPlugin(agent: String = "claude", _ done: @escaping @MainActor (Result<String, RpcFailure>) -> Void) {
-        rpc.call(agent == "codex" ? "resources.install_muya_codex_mcp" : "resources.install_muya_plugin", [:]) { done($0.map { ($0 as? String) ?? "" }) }
+        rpc.call(agent == "codex" ? "resources.install_muya_codex_mcp" : agent == "opencode" ? "resources.install_muya_opencode_mcp" : "resources.install_muya_plugin", [:]) { done($0.map { ($0 as? String) ?? "" }) }
     }
 
     /// Custom commands and skills found on disk; a failure just means none (the built-ins still show).

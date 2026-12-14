@@ -100,6 +100,21 @@ pub fn call(
 ) -> Option<Result<Value, String>> {
     let from = |f: &dyn Fn(Value) -> Result<Value, String>| Some(parse(params).and_then(f));
     match method {
+        // New agent > opencode > Branch: the operator picked this folder in the sheet, so (unlike `git.create_worktree`, which
+        // serves agents and needs a Muya workspace) any existing git folder is accepted. Same helper, same `.env` copy.
+        "agents.create_worktree" => from(&|v| {
+            let cwd = v["cwd"].as_str().filter(|c| std::path::Path::new(c).is_absolute()).ok_or("Choose a folder.")?;
+            let branch = v["branch"].as_str().ok_or("Missing branch name.")?;
+            let top = std::process::Command::new("git").args(["-C", cwd, "rev-parse", "--show-toplevel"]).output().map_err(|e| format!("git not found: {e}"))?;
+            if !top.status.success() {
+                return Err("This folder is not a git repository.".into());
+            }
+            let top = String::from_utf8_lossy(&top.stdout).trim().to_string();
+            // A subfolder of the repo opens in the same subfolder of the new worktree.
+            let rel = std::path::Path::new(cwd).strip_prefix(&top).map(|r| r.to_path_buf()).unwrap_or_default();
+            let wt = muya_core::fs::create_worktree(top, branch.to_string())?;
+            Ok(json!(std::path::Path::new(&wt).join(rel).to_string_lossy()))
+        }),
         "agents.codex_bin" => Some(Ok(json!(muya_core::codex::usable()))),
         "agents.codex_transcript" => from(&|v| {
             let id = v["sessionId"].as_str().ok_or("Missing Codex conversation id.")?;

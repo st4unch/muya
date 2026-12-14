@@ -84,9 +84,25 @@ pub fn codex_flags(mode: Option<&str>) -> &'static str {
     }
 }
 
+/// The app's opencode mode table (`NewAgentCommand.opencodeBase`): the env override and flag follow from the annotated mode,
+/// so the stored argv stays `opencode --session <id>`.
+pub fn opencode_env_flag(mode: Option<&str>) -> (Option<&'static str>, &'static str) {
+    match mode {
+        Some("ask") => (Some("{\"edit\":\"ask\",\"bash\":\"ask\"}"), ""),
+        Some("acceptEdits") => (Some("{\"edit\":\"allow\",\"bash\":\"ask\"}"), ""),
+        Some("plan") => (None, " --agent plan"),
+        Some("bypass") => (None, " --auto"),
+        _ => (None, ""),
+    }
+}
+
 /// The login shell's resume command from allow-listed tokens; `Ok(None)` = a plain shell. `Err` (`argv_refused`): the
 /// facts are not `authentic` ([`facts_authentic`]) or fail the allow-list now, and the caller restores a plain shell.
 pub fn resume_command(e: &Entry, codex_bin: Option<&str>, authentic: bool) -> Result<Option<String>, String> {
+    resume_command_with(e, codex_bin, None, authentic)
+}
+
+pub fn resume_command_with(e: &Entry, codex_bin: Option<&str>, opencode_bin: Option<&str>, authentic: bool) -> Result<Option<String>, String> {
     let Some(argv) = &e.resume_argv else { return Ok(None) };
     if e.kind == Kind::Shell {
         return Ok(None);
@@ -109,6 +125,16 @@ pub fn resume_command(e: &Entry, codex_bin: Option<&str>, authentic: bool) -> Re
             };
             let flags = codex_flags(e.permission_mode.as_deref());
             if flags.is_empty() { format!("{bin} resume {}", quote(id)) } else { format!("{bin} resume {flags} {}", quote(id)) }
+        }
+        Kind::Opencode => {
+            let id = argv.last().expect("validated");
+            let bin = match opencode_bin {
+                Some(p) if p.starts_with('/') => quote(p),
+                _ => "opencode".to_owned(),
+            };
+            let (env, flag) = opencode_env_flag(e.permission_mode.as_deref());
+            let prefix = env.map_or_else(String::new, |j| format!("env OPENCODE_PERMISSION={} OPENCODE_CONFIG_CONTENT={} ", quote(j), quote(&format!(r#"{{"permission":{j}}}"#))));
+            format!("{prefix}{bin} --session {}{flag}", quote(id))
         }
         _ => argv.iter().map(|t| quote(t)).collect::<Vec<_>>().join(" "),
     }))
@@ -373,7 +399,8 @@ impl Muyad {
             h.read(&e.uuid)
         });
         let bin = if e.kind == Kind::Codex { codex_bin.get_or_init(|| muya_core::codex::usable().map(str::to_owned)).as_deref() } else { None };
-        let (argv, refused) = match resume_command(e, bin, facts_authentic(hub, e)) {
+        let oc_bin = if e.kind == Kind::Opencode { muya_core::opencode::opencode_usable() } else { None };
+        let (argv, refused) = match resume_command_with(e, bin, oc_bin.as_deref(), facts_authentic(hub, e)) {
             Ok(Some(cmd)) => (launch_argv(&crate::login_shell(), &cmd), None),
             Ok(None) => (Vec::new(), None),
             Err(why) => (Vec::new(), Some(why)),
@@ -584,6 +611,25 @@ mod tests {
         );
         let d = entry(Kind::Codex, None, Some(&["codex", "resume", "abc-1"]));
         assert_eq!(resume_command(&d, None, true).unwrap().unwrap(), "codex resume 'abc-1'");
+        // opencode: the env override and the flag follow from the annotated mode; the stored argv stays `opencode --session <id>`.
+        let oc = |mode: Option<&str>| entry(Kind::Opencode, mode, Some(&["opencode", "--session", "abc-1"]));
+        let run = |e: &Entry, bin: Option<&str>| resume_command_with(e, None, bin, true).unwrap().unwrap();
+        assert_eq!(run(&oc(None), None), "opencode --session 'abc-1'");
+        assert_eq!(run(&oc(Some("plan")), None), "opencode --session 'abc-1' --agent plan");
+        assert_eq!(run(&oc(Some("bypass")), Some("/o/bin/opencode")), "'/o/bin/opencode' --session 'abc-1' --auto");
+        assert_eq!(
+            run(&oc(Some("acceptEdits")), None),
+            "env OPENCODE_PERMISSION='{\"edit\":\"allow\",\"bash\":\"ask\"}' OPENCODE_CONFIG_CONTENT='{\"permission\":{\"edit\":\"allow\",\"bash\":\"ask\"}}' opencode --session 'abc-1'"
+        );
+        assert_eq!(
+            run(&oc(Some("ask")), None),
+            "env OPENCODE_PERMISSION='{\"edit\":\"ask\",\"bash\":\"ask\"}' OPENCODE_CONFIG_CONTENT='{\"permission\":{\"edit\":\"ask\",\"bash\":\"ask\"}}' opencode --session 'abc-1'"
+        );
+        let mut planted = oc(None);
+        planted.agent_session_id = Some("--auto".into());
+        planted.resume_argv = Some(vec!["opencode".into(), "--session".into(), "--auto".into()]);
+        assert!(resume_command_with(&planted, None, None, true).is_err(), "an id that looks like an option never reaches the line");
+        assert!(resume_command_with(&entry(Kind::Opencode, None, Some(&["opencode", "--auto", "--session", "abc-1"])), None, None, true).is_err(), "only the allow-listed shape");
         assert_eq!(resume_command(&entry(Kind::Shell, None, None), None, true).unwrap(), None);
         assert_eq!(resume_command(&entry(Kind::Claude, None, None), None, true).unwrap(), None, "no resume facts: a shell");
         // A registry edited on disk is checked again before anything runs.

@@ -15,8 +15,22 @@ cleanup() { ./run-dev.sh stop >/dev/null 2>&1 || true; rm -rf "$WORK"; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM   # Ctrl-C / kill: leave through the EXIT trap so the stack is stopped
 mkdir -p build screenshots; [ -x build/cg-key ] || swiftc -O -o build/cg-key tools/cg-key.swift || exit 1
+# The stack runs under a throwaway HOME, where ~/.local/bin (the usual home of the current claude) does not exist, and a stale claude
+# earlier on PATH (an old Homebrew one) rejects `agents --json`: muyad then probes no claude at all. Put, from THIS environment, the first
+# claude that really answers `agents --json` (capability, not presence) first on the stack's PATH. None answering stays a FAIL below.
+for c in $(type -aP claude 2>/dev/null) "$HOME/.local/bin/claude" "$HOME/.local/share/claude/bin/claude" /opt/homebrew/bin/claude /usr/local/bin/claude; do
+  [ -x "$c" ] || continue
+  if "$c" agents --json </dev/null 2>/dev/null | python3 -I -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null; then export PATH="$(dirname "$c"):$PATH"; break; fi
+done
 ./run-dev.sh start >/dev/null || exit 1
 . "$STATE"
+# opencode 2.x keeps one managed background service per machine on a fixed port. The throwaway HOME must not meet the operator's own
+# service there (`opencode session list` then waits ~20 s and agents.bins, which probes it, answers late): give it a port of its own.
+if command -v opencode >/dev/null 2>&1; then
+  OC_PORT=$((49000 + RANDOM % 900)); export OPENCODE_DISABLE_AUTOUPDATE=1
+  HOME="$DEV/home" opencode service set port "$OC_PORT" >/dev/null 2>&1 || true
+  trap 'HOME="$DEV/home" opencode service stop >/dev/null 2>&1 || true; ./run-dev.sh stop >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
+fi
 dbg() { printf '%s\n' "$1" | nc -U -w 6 "$DEV/app-debug.sock"; }
 for _ in $(seq 80); do [ -S "$DEV/app-debug.sock" ] && [ -n "$(dbg windowid 2>/dev/null)" ] && break; sleep 0.1; done
 fails=0

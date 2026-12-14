@@ -4,7 +4,8 @@
 # · split-state untouched (AC-14) · order and collapse (AC-15) · no rebuild on select (AC-16) · restart (AC-17).
 # Phase 2 steps: the Group sheet (AC-10, AC-11 through the sheet) · old-daemon and newer-schema controls (AC-18).
 set -uo pipefail
-cd "$(dirname "$0")"
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"  # absolute, so the re-run below survives the cd
+cd "$(dirname "$SELF")"
 # `verify-groups.sh restore`: AC-17 daemon-side restore, on the stack of verify-update-keeps-sessions.sh (the verify-session-identity.sh
 # crash path): ptyd is killed, the sessions come back with new ids and pids, and a restored member is still in its group, by uuid.
 if [ "${1:-}" = restore ]; then
@@ -319,6 +320,6 @@ has "session-ui.json of schema 2: tgroup-state enabled=0" "$(dbg tgroup-state)" 
 check "schema 2: sheet open answers error" "$(gs "open $A" | cut -c1-6)" "error:"
 cleanup; trap - EXIT
 echo "== AC-17 restore (separate stack)"
-bash "$0" restore || fails=$((fails + 1))
+bash "$SELF" restore || fails=$((fails + 1))
 echo "$fails failure(s)"
 exit $((fails > 0))

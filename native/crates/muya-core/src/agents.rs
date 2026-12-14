@@ -511,10 +511,17 @@ pub fn list_agent_sessions_fresh(include_all: Option<bool>) -> Result<Vec<AgentS
 }
 
 fn fetch_agent_sessions(include_all: Option<bool>) -> Result<Vec<AgentSession>, String> {
-    let claude = fetch_claude_sessions(include_all);
     let include_codex = include_all.unwrap_or(false);
-    let mut other = if include_codex { crate::codex::list_sessions() } else { Vec::new() };
-    other.extend(crate::opencode::list_sessions().into_iter().map(map_opencode));
+    // opencode is asked at the same time as Claude and waits at most a moment (opencode.rs `Refresher`): a slow or stuck
+    // opencode never delays the Claude rows.
+    let (claude, opencode, codex) = std::thread::scope(|s| {
+        let oc = s.spawn(crate::opencode::list_sessions);
+        let cx = s.spawn(move || if include_codex { crate::codex::list_sessions() } else { Vec::new() });
+        let claude = fetch_claude_sessions(include_all);
+        (claude, oc.join().unwrap_or_default(), cx.join().unwrap_or_default())
+    });
+    let mut other = codex;
+    other.extend(opencode.into_iter().map(map_opencode));
     let mut sessions = match claude {
         Ok(rows) => rows,
         Err(_) if !other.is_empty() || crate::codex::usable().is_some() => Vec::new(),
@@ -612,6 +619,7 @@ mod tests {
             title: "refactor auth".into(),
             created_at: "1750000000000".into(),
             directory: String::new(),
+            created_ms: None,
         });
         // The row must say which CLI it came from — every action on it (resume,
         // stop) spells its flags differently per agent.
@@ -637,6 +645,7 @@ mod tests {
             title: String::new(),
             created_at: String::new(),
             directory: String::new(),
+            created_ms: None,
         });
         assert_eq!(row.name, "xyz", "a nameless row is unusable in a list");
     }

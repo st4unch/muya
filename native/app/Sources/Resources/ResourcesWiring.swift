@@ -24,6 +24,15 @@ enum ResourcesPageFactory {
                     c.store.openShell(cwd: c.store.home, name: name, typing: "\(base) -- \(NewAgentCommand.singleQuote(prompt))", agent: "codex", launch: .codex(mode: mode))
                 }
             }
+            page.openOpencode = { [unowned c] name, prompt in
+                c.store.call("agents.bins") { [weak c] result in
+                    guard let c, case let .success(value) = result, let bin = (value as? [String: Any])?["opencode"] as? String else { return }
+                    c.showPage(nil)
+                    let mode = c.store.prefs.string("opencodePermissionMode")
+                    let base = NewAgentCommand.opencodeBase(path: bin, mode: mode)
+                    c.store.openShell(cwd: c.store.home, name: name, typing: "\(base) --prompt \(NewAgentCommand.singleQuote(prompt))", agent: "opencode", launch: .opencode(mode: mode))
+                }
+            }
             page.permissionMode = { [unowned c] in c.store.permissionMode }
             page.report = { [unowned c] text in
                 // Today's page shows an alert; a sheet-less line in the log keeps the debug runs unblocked.

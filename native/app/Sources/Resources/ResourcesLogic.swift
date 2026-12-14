@@ -81,8 +81,18 @@ enum ResourcesLogic {
     static let skillInstallLabel = "Install to ~/.claude/skills/"
     static let mcpInstallLabel = "Add to ~/.claude/.mcp.json"
 
+    static func agentTitle(_ agent: String) -> String { agent == "codex" ? "Codex" : agent == "opencode" ? "opencode" : "Claude Code" }
+
     /// What the prompt typed in "Create with Claude" turns into (the wrapper text of today's modal).
     static func createPrompt(kind: String, request: String, agent: String = "claude") -> String {
+        if agent == "opencode" {
+            return """
+            Create an opencode-compatible \(kind.lowercased()) for the request below. Use opencode's documented user-scoped format and location (~/.config/opencode/: skills/<name>/SKILL.md, agents/<name>.md, commands/<name>.md, or the mcp section of opencode.json). Preserve unrelated configuration and verify the resulting files before reporting what changed.
+
+            Request:
+            \(request)
+            """
+        }
         if agent == "codex" {
             return """
             Create a Codex-compatible \(kind.lowercased()) for the request below. Use Codex's documented user-scoped format and location. Preserve unrelated configuration and verify the resulting files before reporting what changed.

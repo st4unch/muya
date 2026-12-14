@@ -108,7 +108,7 @@ pub fn muya_tools_json() -> Value {
             },
             {
                 "name": "list_sessions",
-                "description": "List the OTHER Claude Code sessions currently running in Muya, with the names the operator gave them (e.g. 'password hardening', 'frontend refactor'), their working directory and status. Use this whenever the user refers to another session by name ('tell the password-hardening session…', 'what is the migration session doing?') — Muya's names are authoritative, so this is how you find the right target among many sessions. The entry marked 'this is you' is your own session. A session stuck waiting on something (e.g. a permission prompt) is flagged with what it's waiting on — you can usually unblock it with send_to_session(deliver:\"keys\") to type the answer (e.g. the option number, or \"y\") into its terminal verbatim (deliver:\"muya\" would break it — that mode wraps the text as a chat message).",
+                "description": "List the OTHER Claude Code sessions currently running in Muya, with the names the operator gave them (e.g. 'password hardening', 'frontend refactor'), their working directory and status. Use this whenever the user refers to another session by name ('tell the password-hardening session…', 'what is the migration session doing?') — Muya's names are authoritative, so this is how you find the right target among many sessions. The entry marked 'this is you' is your own session. A session stuck waiting on something (e.g. a permission prompt) is flagged with what it's waiting on — you can usually unblock it with send_to_session(deliver:\"keys\") to type the answer (e.g. the option number, or \"y\") into its terminal verbatim (deliver:\"muya\" would break it — that mode wraps the text as a chat message). Sessions and terminal tabs are different things: a plain tab where `codex` or another CLI was started by hand is a terminal tab, not a session — address it with send_terminal.",
                 "inputSchema": { "type": "object", "additionalProperties": false }
             },
             {
@@ -167,7 +167,7 @@ pub fn muya_tools_json() -> Value {
             },
             {
                 "name": "send_terminal",
-                "description": "Type a command into ONE terminal tab — a shell or a Claude/agent tab — as raw text followed by Enter (a paste, so control characters are neutralised). This is NOT send_to_session's chat message: nothing is wrapped or tagged, the text lands exactly as given. `target` is a terminal name or id (open_terminal's result, or a Claude session name/id); an ambiguous name returns the candidates — ask, never guess. A terminal waiting on a permission prompt is refused (Enter there would answer the prompt) unless you pass include_waiting; to answer a prompt on purpose use send_to_session(deliver:\"keys\"). Limit 16 KiB.",
+                "description": "Type a command into ONE terminal tab — a shell or a Claude/agent tab — as raw text followed by Enter (a paste, so control characters are neutralised). This is NOT send_to_session's chat message: nothing is wrapped or tagged, the text lands exactly as given. `target` is a terminal name or id (open_terminal's result, or a Claude session name/id); an ambiguous name returns the candidates — ask, never guess. A terminal waiting on a permission prompt is refused (Enter there would answer the prompt) unless you pass include_waiting; to answer a prompt on purpose use send_to_session(deliver:\"keys\"). Limit 16 KiB. A tab whose foreground process is codex/opencode (kind \"codex\") is still a terminal tab, not a session: it is reachable here, not through send_to_session.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -507,13 +507,13 @@ pub fn muya_tools_json() -> Value {
             },
             {
                 "name": "schedule_create",
-                "description": "Create a scheduled prompt for Claude Code or Codex. Only create a schedule when the user asks for it. The prompt runs in folder with the chosen model and effort. Enabling bypass removes approval checks.",
+                "description": "Create a scheduled prompt for Claude Code, Codex or opencode. Only create a schedule when the user asks for it. The prompt runs in folder with the chosen model and effort. Enabling bypass removes approval checks.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "name": { "type": "string", "description": "Short name shown on the card." },
                         "prompt": { "type": "string", "description": "The prompt for the selected agent." },
-                        "provider": { "type": "string", "enum": ["claude", "codex"], "description": "Agent for the headless run. Defaults to claude." },
+                        "provider": { "type": "string", "enum": ["claude", "codex", "opencode"], "description": "Agent for the headless run. Defaults to claude." },
                         "folder": { "type": "string", "description": "Absolute path of an existing folder to run in." },
                         "schedule": {
                     "type": "object",
@@ -548,7 +548,7 @@ pub fn muya_tools_json() -> Value {
                         "schedule_ref": { "type": "string", "description": "The schedule's id or its exact name (case-insensitive), from schedules_list." },
                         "name": { "type": "string", "description": "Short name shown on the card." },
                         "prompt": { "type": "string", "description": "The prompt for the selected agent." },
-                        "provider": { "type": "string", "enum": ["claude", "codex"], "description": "Agent for the headless run. Defaults to claude." },
+                        "provider": { "type": "string", "enum": ["claude", "codex", "opencode"], "description": "Agent for the headless run. Defaults to claude." },
                         "folder": { "type": "string", "description": "Absolute path of an existing folder to run in." },
                         "schedule": {
                     "type": "object",

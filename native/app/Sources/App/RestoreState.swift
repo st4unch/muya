@@ -197,6 +197,10 @@ extension Store {
                 if self.sessions.filter({ $0.uuid == nil }).count < before { self.annotatePass() }
             }
         }
+        // opencode names no session on a fresh start: muyad reads the id off the process (or the one new session of its folder).
+        for s in mine where s.agentLaunch?.kind == "opencode" && s.agentLaunch?.agentId == nil {
+            if let id = s.screen?.agentSessionId, RestoreLogic.safeId(id) { s.agentLaunch?.agentId = id }
+        }
         for s in mine {
             guard let uuid = s.uuid, let want = s.agentLaunch else { continue }
             guard want != s.annotated, let params = RestoreLogic.annotateParams(uuid: uuid, launch: want) else { continue }

@@ -126,7 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         guard let c = controller else { return }
         c.resume.rememberAtQuit()
-        if c.store.connected { c.resume.rememberCodex(c.store.sessions) }
+        if c.store.connected { c.resume.rememberCodex(c.store.sessions); c.resume.rememberOpencode(c.store.sessions) }
         c.store.flushPrefs()
     }
 

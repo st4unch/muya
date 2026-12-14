@@ -19,6 +19,8 @@ final class NewAgentSheet: NSObject {
     private let name = Kit.field("Tab name", label: "Agent name")
     private let mode = ThemedSelect(NewAgentCommand.modes.map(\.label), selected: 0)
     private let codexMode = ThemedSelect(NewAgentCommand.codexModes.map(\.label), selected: 0)
+    private let ocMode = ThemedSelect(NewAgentCommand.opencodeModes.map(\.label), selected: 0)
+    private let ocHint = ThemedText.helper("")
     private let codexManager = NSButton(checkboxWithTitle: "Open the Codex agent command center", target: nil, action: nil)
     private let codexWorktree = NSButton(checkboxWithTitle: "Create an isolated worktree", target: nil, action: nil)
     private let codexHint = ThemedText.helper("")
@@ -34,6 +36,7 @@ final class NewAgentSheet: NSObject {
     private var codexPath: String?
     private var checkedCodex = false
     private let branch = Kit.field("feature/my-task", label: "Branch")
+    private let branchHelper = ThemedText.helper("Creates an isolated git worktree")
     private let prompt = DialogTextView()
     private let filesLabel = ThemedText.helper("")
     private let error = NSTextField(wrappingLabelWithString: "")
@@ -97,6 +100,15 @@ final class NewAgentSheet: NSObject {
         for control in [codexManager, codexWorktree] { control.target = self; control.action = #selector(kindChanged) }
         let codexBlock = Kit.vstack([FieldBox(codexMode), codexHint, codexManager, codexWorktree], spacing: 8)
         FieldBoxFill.fill(codexBlock)
+        ocMode.plain = true
+        ocMode.selected = ocMode.titles.firstIndex(of: NewAgentCommand.opencodeMode(for: store.prefs.string("opencodePermissionMode")).label) ?? 0
+        ocMode.onChange = { [weak self] _ in self?.kindChanged() }
+        for n in [NSControl.textDidChangeNotification, NSComboBox.selectionDidChangeNotification] {
+            NotificationCenter.default.addObserver(forName: n, object: workspace, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.refreshBranch() } }
+        }
+        ocMode.setSpokenLabel("opencode permissions")
+        let ocBlock = Kit.vstack([FieldBox(ocMode), ocHint], spacing: 8)
+        FieldBoxFill.fill(ocBlock)
         let filesRow = Kit.hstack([addFiles, filesLabel], spacing: 10)
 
         f.body.spacing = 16   // NewAgentModal.tsx: body gap 16, group gap 6 + the label's line (modalKit's Group uses 20 / 8)
@@ -105,8 +117,9 @@ final class NewAgentSheet: NSObject {
         let g1 = grp("Workspace", wsRow); f.add(g1)
         f.add(grp("Name (optional)", FieldBox(name)))
         let g3 = grp("Permission mode", modeBlock); groups["mode"] = g3; f.add(g3)
+        let ocGroup = grp("Permission mode", ocBlock); groups["ocmode"] = ocGroup; f.add(ocGroup)
         let codexGroup = grp("Codex options", codexBlock); groups["codex"] = codexGroup; f.add(codexGroup)
-        let g4 = grp("Branch (optional)", FieldBox(branch), helper: ThemedText.helper("Creates an isolated git worktree")); groups["branch"] = g4; f.add(g4)
+        let g4 = grp("Branch (optional)", FieldBox(branch), helper: branchHelper); groups["branch"] = g4; f.add(g4)
         let g5 = grp("Initial prompt (optional)", promptFrame); groups["prompt"] = g5; f.add(g5)
         let g6 = grp("Files", filesRow); groups["files"] = g6; f.add(g6)
         f.add(error)
@@ -144,6 +157,8 @@ final class NewAgentSheet: NSObject {
         let claude = kind == 0, terminal = kind == 2, codex = kind == 3
         let managerOnly = (claude && manager.state == .on) || (codex && codexManager.state == .on)
         groups["codex"]?.isHidden = !codex
+        groups["ocmode"]?.isHidden = kind != 1
+        ocHint.stringValue = NewAgentCommand.opencodeModes[ocMode.selected].hint
         codexMode.isEnabled = codexManager.state != .on
         codexWorktree.isEnabled = codexManager.state != .on
         codexHint.stringValue = NewAgentCommand.codexModes[codexMode.selected].hint
@@ -151,16 +166,27 @@ final class NewAgentSheet: NSObject {
         channelsRow?.isHidden = manager.state == .on
         let m = pickedMode
         modeHint.stringValue = manager.state == .on ? "Not used by the agents manager" : m.hint
-        groups["branch"]?.isHidden = !claude
+        groups["branch"]?.isHidden = !(claude || kind == 1)
+        refreshBranch()
         groups["prompt"]?.isHidden = terminal || managerOnly
         groups["files"]?.isHidden = terminal || managerOnly
         launch.title = "Launch agent"
         launch.isEnabled = !codex || checkedCodex
     }
 
+    /// Claude and opencode both take a Branch. Muya makes the worktree for opencode (which has no flag for it), so the field needs a git folder.
+    private func refreshBranch() {
+        guard kind == 1 else { branch.isEnabled = true; branchHelper.stringValue = "Creates an isolated git worktree"; return }
+        let ws = (workspace.stringValue.trimmingCharacters(in: .whitespaces) as NSString).expandingTildeInPath
+        let ok = GitFolder.isRepo(ws)
+        branch.isEnabled = ok
+        if !ok { branch.stringValue = "" }
+        branchHelper.stringValue = ok ? "Muya creates an isolated git worktree and starts opencode in it" : "Branch needs a git repository. This folder is not one."
+    }
+
     private func browse() {
         let p = NSOpenPanel(); p.title = "Select workspace folder"; p.canChooseDirectories = true; p.canChooseFiles = false; p.allowsMultipleSelection = false
-        p.beginSheetModal(for: panel) { [weak self] r in if r == .OK, let u = p.url { self?.workspace.stringValue = u.path } }
+        p.beginSheetModal(for: panel) { [weak self] r in if r == .OK, let u = p.url { self?.workspace.stringValue = u.path; self?.refreshBranch() } }
     }
 
     private func addFiles() {
@@ -174,7 +200,7 @@ final class NewAgentSheet: NSObject {
 
     /// The command Launch would type (empty for Terminal) — shown by the test hook.
     var command: String {
-        let m = kind == 3 ? NewAgentCommand.codexModes[codexMode.selected] : pickedMode
+        let m = kind == 3 ? NewAgentCommand.codexModes[codexMode.selected] : kind == 1 ? NewAgentCommand.opencodeModes[ocMode.selected] : pickedMode
         return NewAgentCommand.build(kind: kind, mode: m.value, agentsManager: (kind == 3 ? codexManager : manager).state == .on, branch: branch.stringValue, prompt: prompt.string, files: files, channels: channels.state == .on && channelsOk == true, claudePath: bins?.claude, opencodePath: bins?.opencode, codexPath: codexPath, codexWorktree: codexWorktree.state == .on)
     }
 
@@ -182,6 +208,7 @@ final class NewAgentSheet: NSObject {
     var agentLaunch: AgentLaunch? {
         switch kind {
         case 0: return manager.state == .on ? AgentLaunch(kind: "claude", mode: nil, agentId: nil) : .claude(mode: pickedMode.value)
+        case 1: return .opencode(mode: NewAgentCommand.opencodeModes[ocMode.selected].value)
         case 3: return .codex(mode: codexManager.state == .on ? nil : NewAgentCommand.codexModes[codexMode.selected].value)
         default: return nil
         }
@@ -238,6 +265,29 @@ final class NewAgentSheet: NSObject {
         if kind == 3 {
             let fallback = URL(fileURLWithPath: ws).lastPathComponent
             store.openShell(cwd: ws, name: title.isEmpty ? fallback : title, typing: cmd, agent: "codex", launch: agentLaunch)
+        } else if kind == 1 {
+            let fallback = URL(fileURLWithPath: ws).lastPathComponent
+            let b = branch.stringValue.trimmingCharacters(in: .whitespaces)
+            guard !b.isEmpty else {
+                store.openShell(cwd: ws, name: title.isEmpty ? fallback : title, typing: cmd, agent: "opencode", launch: agentLaunch)
+                close(); return
+            }
+            // opencode has no worktree flag: Muya makes the worktree (same helper and .env copy as Claude's) and starts opencode inside it.
+            // The shell's folder is the worktree, so a restart reopens it there.
+            launch.isEnabled = false
+            store.call("agents.create_worktree", ["cwd": ws, "branch": b]) { [weak self] r in
+                guard let self else { return }
+                switch r {
+                case .success(let v):
+                    guard let wt = v as? String else { self.launch.isEnabled = true; self.showError("Could not create the worktree."); return }
+                    self.store.openShell(cwd: wt, name: title.isEmpty ? b : title, typing: cmd, agent: "opencode", launch: self.agentLaunch)
+                    self.close()
+                case .failure(let e):
+                    self.launch.isEnabled = true
+                    self.showError(GitFolder.worktreeMessage(describe(e), branch: b))
+                }
+            }
+            return
         } else {
             let s = store.spawn(cwd: ws, name: title.isEmpty ? nil : title)
             if !cmd.isEmpty { store.sendText(cmd + "\n") }
@@ -250,10 +300,11 @@ final class NewAgentSheet: NSObject {
     func debugSet(_ field: String, _ value: String) -> Bool {
         switch field {
         case "kind": guard let i = ["claude", "opencode", "terminal", "codex"].firstIndex(of: value) else { return false }; tabs.selected = i
-        case "workspace": workspace.stringValue = value
+        case "workspace": workspace.stringValue = value; refreshBranch()
         case "name": name.stringValue = value
         case "mode": guard let i = mode.titles.firstIndex(of: value) else { return false }; mode.selected = i
         case "manager": (kind == 3 ? codexManager : manager).state = value == "on" ? .on : .off
+        case "opencode-mode": guard let i = ocMode.titles.firstIndex(of: value) else { return false }; ocMode.selected = i
         case "codex-mode": guard let i = codexMode.titles.firstIndex(of: value) else { return false }; codexMode.selected = i
         case "codex-worktree": codexWorktree.state = value == "on" ? .on : .off
         case "channels": channels.state = value == "on" && channelsOk == true ? .on : .off
@@ -264,7 +315,7 @@ final class NewAgentSheet: NSObject {
         kindChanged(); return true
     }
 
-    func debugState() -> String { "channelsOk=\(channelsOk.map(String.init(describing:)) ?? "nil") kind=\(kind) workspace=\(workspace.stringValue) command=\(command) error=\(error.isHidden ? "" : error.stringValue)" }
+    func debugState() -> String { "branchVisible=\(!(groups["branch"]?.isHidden ?? true)) branchEnabled=\(branch.isEnabled) branchHelp=[\(branchHelper.stringValue)] error=[\(error.isHidden ? "" : error.stringValue)] ocModes=\(NewAgentCommand.opencodeModes.map(\.label).joined(separator: ",")) channelsOk=\(channelsOk.map(String.init(describing:)) ?? "nil") kind=\(kind) workspace=\(workspace.stringValue) command=\(command) error=\(error.isHidden ? "" : error.stringValue)" }
 }
 
 /// Makes every arranged subview of a vertical stack span its width.

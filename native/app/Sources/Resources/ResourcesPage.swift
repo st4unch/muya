@@ -90,6 +90,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     /// Opens a terminal running `command` (Create with Claude).
     var openTerminal: (String, String, AgentLaunch?) -> Void = { _, _, _ in }
     var openCodex: (String, String) -> Void = { _, _ in }
+    var openOpencode: (String, String) -> Void = { _, _ in }
     /// Settings > Default permission mode (the stored value).
     var permissionMode: () -> String = { "" }
     /// Asks the user (a sheet or alert text); tests and verify scripts replace it.
@@ -351,7 +352,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
             guard let self else { return }
             self.installing = nil
             switch r {
-            case .success: self.report("✓ Installed \(s.name) for \(agent == "codex" ? "Codex" : "Claude Code")."); self.reload()
+            case .success: self.report("✓ Installed \(s.name) for \(ResourcesLogic.agentTitle(agent))."); self.reload()
             case let .failure(e): self.report("Error: \(e.message)"); self.render()
             }
         }
@@ -363,7 +364,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
             guard let self else { return }
             self.installing = nil
             switch r {
-            case .success: self.report("✓ Installed \(m.name) for \(agent == "codex" ? "Codex" : "Claude Code")."); self.reload()
+            case .success: self.report("✓ Installed \(m.name) for \(ResourcesLogic.agentTitle(agent))."); self.reload()
             case let .failure(e): self.report("Error: \(e.message)"); self.render()
             }
         }
@@ -529,7 +530,10 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         let codex = ThemedButton("Install in Codex", style: .ghost)
         codex.onClick = { [weak self] in self?.installPlugin(agent: "codex") }
         codex.isEnabled = !pluginInstalling
-        var views: [NSView] = [title, body, Kit.hstack([b, codex], spacing: 8)]
+        let opencode = ThemedButton("Install in opencode", style: .ghost)
+        opencode.onClick = { [weak self] in self?.installPlugin(agent: "opencode") }
+        opencode.isEnabled = !pluginInstalling
+        var views: [NSView] = [title, body, Kit.hstack([b, codex, opencode], spacing: 8)]
         if let r = pluginResult {
             let l = NSTextField(wrappingLabelWithString: (r.ok ? "✓ " : "✗ ") + r.message); l.font = .systemFont(ofSize: 11); l.textColor = Theme.dynamic(r.ok ? .successText : .dangerText); views.append(l)
         }
@@ -709,6 +713,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         }
         v.append(wideButton(installing == s.name ? "Loading…" : ResourcesLogic.skillInstallLabel, enabled: installing != s.name && !s.githubUrl.isEmpty) { [weak self] in self?.install(skill: s) })
         v.append(wideButton("Install in Codex", enabled: installing != s.name && !s.githubUrl.isEmpty, primary: false) { [weak self] in self?.install(skill: s, agent: "codex") })
+        v.append(wideButton("Install in opencode", enabled: installing != s.name && !s.githubUrl.isEmpty, primary: false) { [weak self] in self?.install(skill: s, agent: "opencode") })
         return panel(v)
     }
 
@@ -719,6 +724,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         if !m.command.isEmpty {
             v.append(wideButton(installing == m.name ? "Ekleniyor…" : ResourcesLogic.mcpInstallLabel, enabled: installing != m.name) { [weak self] in self?.install(mcp: m) })
             v.append(wideButton("Install in Codex", enabled: installing != m.name, primary: false) { [weak self] in self?.install(mcp: m, agent: "codex") })
+            v.append(wideButton("Install in opencode", enabled: installing != m.name, primary: false) { [weak self] in self?.install(mcp: m, agent: "opencode") })
         } else if ResourcesLogic.isHttps(m.source) {
             v.append(wideButton("Open on Glama.ai", enabled: true, primary: false) { if let u = URL(string: m.source), ResourcesLogic.isHttps(m.source) { NSWorkspace.shared.open(u) } })
         }
@@ -758,13 +764,17 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
             openCodex("Create \(kind)", ResourcesLogic.createPrompt(kind: kind, request: request, agent: agent))
             return
         }
+        if agent == "opencode" {
+            openOpencode("Create \(kind)", ResourcesLogic.createPrompt(kind: kind, request: request, agent: agent))
+            return
+        }
         let mode = permissionMode()
         openTerminal("Create \(kind)", ResourcesLogic.createCommand(prompt: ResourcesLogic.createPrompt(kind: kind, request: request), mode: mode), .claude(mode: mode))
     }
 
     func showCreate() {
         guard let win = window, createSheet == nil else { return }
-        let agent = ThemedSegmented(options: ["Claude Code", "Codex"]); agent.setAccessibilityLabel("Agent")
+        let agent = ThemedSegmented(options: ["Claude Code", "Codex", "opencode"]); agent.setAccessibilityLabel("Agent")
         let kind = ThemedSegmented(options: ["Skill", "Agent", "Hook", "MCP"]); kind.setAccessibilityLabel("What to create")
         let text = DialogTextView(); text.isRichText = false; text.font = .systemFont(ofSize: 13); text.setAccessibilityLabel("What should the agent create?")
         let sc = NSScrollView(); sc.documentView = text; sc.hasVerticalScroller = true; sc.borderType = .lineBorder
@@ -783,7 +793,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
             guard !req.isEmpty else { hint.stringValue = "Please describe what you want to create."; hint.textColor = Theme.dynamic(.dangerText); return }
             let k = ["Skill", "Agent", "Hook", "MCP"][kind.selected]
             win.endSheet(sheet); self?.createSheet = nil
-            self?.createWith(kind: k, request: req, agent: agent.selected == 1 ? "codex" : "claude")
+            self?.createWith(kind: k, request: req, agent: ["claude", "codex", "opencode"][agent.selected])
         }
         createSheet = sheet
         win.beginSheet(sheet)

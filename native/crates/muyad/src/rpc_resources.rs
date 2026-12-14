@@ -123,6 +123,7 @@ pub fn call(
             .and_then(|a| match a.agent.as_deref() {
                 None | Some("claude") => core_fs::install_skill(a.name, a.github_url),
                 Some("codex") => core_fs::install_codex_skill(a.name, a.github_url),
+                Some("opencode") => core_fs::install_opencode_skill(a.name, a.github_url),
                 Some(_) => Err("Unknown skill installation target.".into()),
             })
             .map(|()| Value::Null),
@@ -130,6 +131,7 @@ pub fn call(
             .and_then(|a| match a.agent.as_deref() {
                 None | Some("claude") => core_fs::install_mcp(a.name, a.command, a.args),
                 Some("codex") => muya_core::codex::install_mcp(a.name, a.command, a.args),
+                Some("opencode") => core_fs::install_opencode_mcp(a.name, a.command, a.args),
                 Some(_) => Err("Unknown MCP installation target.".into()),
             })
             .map(|()| Value::Null),
@@ -141,6 +143,14 @@ pub fn call(
                 muya_core::codex::install_mcp("muya-mcp".into(), path.to_string_lossy().into_owned(), vec![])
             })
             .map(|()| json!("Muya MCP server installed in Codex.")),
+        "resources.install_muya_opencode_mcp" => std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| muya_core::app_location::stable_mcp_binary(&exe))
+            .and_then(|path| {
+                if !path.is_file() { return Err("The Muya MCP helper is missing from this build.".into()); }
+                core_fs::install_opencode_mcp("muya-mcp".into(), path.to_string_lossy().into_owned(), vec![])
+            })
+            .map(|()| json!("Muya MCP server installed in opencode.")),
         "resources.install_muya_plugin" => {
             block_on(core_fs::install_muya_plugin()).map(Value::String)
         }

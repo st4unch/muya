@@ -72,6 +72,19 @@ final class ResumeService: @unchecked Sendable {
 
     var savedCodex: [ResumeEntry] { ((prefs.get("lastCodexSessions") as? [[String: Any]]) ?? []).compactMap(ResumeEntry.init(json:)) }
 
+    var savedOpencode: [ResumeEntry] { ((prefs.get("lastOpencodeSessions") as? [[String: Any]]) ?? []).compactMap(ResumeEntry.init(json:)) }
+
+    /// opencode tabs whose conversation muyad could name (the process says it, or one new session of the folder).
+    func rememberOpencode(_ sessions: [SessionModel]) {
+        guard prefs.bool("resumeOnLaunch") else { return }
+        let rows = sessions.compactMap { session -> ResumeEntry? in
+            guard session.exited == nil, session.agentKind == "opencode",
+                  let id = session.screen?.agentSessionId, RestoreLogic.safeId(id) else { return nil }
+            return ResumeEntry(sessionId: id, cwd: session.cwd, name: session.name)
+        }
+        prefs.set("lastOpencodeSessions", rows.map(\.json))
+    }
+
     func rememberCodex(_ sessions: [SessionModel]) {
         guard prefs.bool("resumeOnLaunch") else { return }
         let rows = sessions.compactMap { session -> ResumeEntry? in

@@ -100,7 +100,7 @@ final class SessionBar: FillView {
         name.text = s.name
         let isClaude = s.agentKind == "claude"
         let branch = AgentsLogic.branch(of: s.cwd)
-        kindLabel.text = s.agentKind == "codex" ? "Codex ·" : s.kind == "opencode" ? "opencode ·" : isClaude ? "Claude Code ·" : "Terminal ·"
+        kindLabel.text = s.agentKind == "codex" ? "Codex ·" : s.kind == "opencode" || s.agentKind == "opencode" ? "opencode ·" : isClaude ? "Claude Code ·" : "Terminal ·"
         kindIcon.isHidden = false
         (kindIcon.icon, kindIcon.color) = s.kindIconChoice; kindIcon.toolTip = s.openedByTooltip
         sub.text = s.cwd.abbreviatingHome(home) + (branch.isEmpty || branch == "—" ? "" : " · " + branch)

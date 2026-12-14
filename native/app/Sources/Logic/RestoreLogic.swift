@@ -82,6 +82,9 @@ public struct AgentLaunch: Equatable, Sendable {
     public static func codex(mode stored: String?, resume id: String? = nil) -> AgentLaunch {
         AgentLaunch(kind: "codex", mode: NewAgentCommand.codexMode(for: stored).value, agentId: id.flatMap { RestoreLogic.safeId($0) ? $0 : nil })
     }
+    public static func opencode(mode stored: String?, resume id: String? = nil) -> AgentLaunch {
+        AgentLaunch(kind: "opencode", mode: NewAgentCommand.opencodeMode(for: stored).value, agentId: id.flatMap { RestoreLogic.safeId($0) ? $0 : nil })
+    }
     public static let shell = AgentLaunch(kind: "shell", mode: nil, agentId: nil)
 }
 
@@ -299,6 +302,9 @@ public enum RestoreLogic {
         case "codex":
             p["permission_mode"] = NewAgentCommand.codexMode(for: l.mode).value
             if let id { p["agent_session_id"] = id; p["resume_argv"] = ["codex", "resume", id] }
+        case "opencode":
+            p["permission_mode"] = NewAgentCommand.opencodeMode(for: l.mode).value
+            if let id { p["agent_session_id"] = id; p["resume_argv"] = ["opencode", "--session", id] }
         case "shell": break
         default: return nil
         }

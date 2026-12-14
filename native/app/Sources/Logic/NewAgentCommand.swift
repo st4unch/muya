@@ -45,6 +45,40 @@ enum NewAgentCommand {
         return "\(bin) \(flag)"
     }
 
+    /// opencode has no sandbox and no "ask outside the workspace" mode. What it really has: its own config (the default), the
+    /// `OPENCODE_PERMISSION` override (observed with 1.18.32: `edit`/`bash` set to ask or allow), the read-only Plan agent
+    /// (`--agent plan`) and `--auto`. Only those are offered.
+    static let opencodeModes: [Mode] = [
+        Mode(value: "default", label: "opencode defaults", hint: "Use the permissions configured in opencode", flag: ""),
+        Mode(value: "ask", label: "Ask first", hint: "Ask before every edit and shell command", flag: ""),
+        Mode(value: "acceptEdits", label: "Accept edits", hint: "Edits are auto-approved, shell commands ask", flag: ""),
+        Mode(value: "plan", label: "Plan", hint: "Read-only Plan agent, no changes", flag: "--agent plan"),
+        Mode(value: "bypass", label: "Bypass permissions", hint: "Auto-approve everything not explicitly denied", flag: "--auto"),
+    ]
+    static func opencodeMode(for stored: String?) -> Mode { opencodeModes.first { $0.value == stored } ?? opencodeMode(bypass: ()) }
+    /// A fresh install (nothing stored) or an unknown value starts opencode with `--auto`, as every release before the mode setting did; "opencode defaults" stays selectable.
+    private static func opencodeMode(bypass: Void) -> Mode { opencodeModes.first { $0.value == "bypass" }! }
+    /// The `OPENCODE_PERMISSION` JSON of a mode, nil when the mode needs none.
+    static func opencodePermissionEnv(for stored: String?) -> String? {
+        switch opencodeMode(for: stored).value {
+        case "ask": return "{\"edit\":\"ask\",\"bash\":\"ask\"}"
+        case "acceptEdits": return "{\"edit\":\"allow\",\"bash\":\"ask\"}"
+        default: return nil
+        }
+    }
+    /// opencode 2.x ignores OPENCODE_PERMISSION (it is gone from the binary); the same policy as inline config (OPENCODE_CONFIG_CONTENT) is what it reads, and 1.x reads both.
+    /// `[env OPENCODE_PERMISSION='…' OPENCODE_CONFIG_CONTENT='…'] opencode [--session <id>] [mode flag]`.
+    static func opencodeBase(path: String? = nil, mode: String = "bypass", resume id: String? = nil) -> String {
+        let bin = path.flatMap { $0.hasPrefix("/") ? singleQuote($0) : nil } ?? "opencode"
+        var parts: [String] = []
+        if let env = opencodePermissionEnv(for: mode) { parts += ["env", "OPENCODE_PERMISSION=\(singleQuote(env))", "OPENCODE_CONFIG_CONTENT=\(singleQuote("{\"permission\":\(env)}"))"] }
+        parts.append(bin)
+        if let id { parts += ["--session", singleQuote(id)] }
+        let flag = opencodeMode(for: mode).flag
+        if !flag.isEmpty { parts.append(flag) }
+        return parts.joined(separator: " ")
+    }
+
     /// The word a typed Claude command starts with. A shell's own PATH may put a stale `claude` first (a Homebrew 2.1.78 ahead of the
     /// current one), so every command the app types uses the CLI muyad found AND probed (`agents.bins`), like the New agent sheet.
     static func claudeProgram(_ path: String?) -> String { path.flatMap { $0.hasPrefix("/") ? singleQuote($0) : nil } ?? "claude" }
@@ -55,7 +89,7 @@ enum NewAgentCommand {
     static let channelFlag = "--dangerously-load-development-channels server:muya-mcp" // src/lib/statusline.ts CHANNEL_FLAG
 
     static func build(kind: Int, mode: String, agentsManager: Bool, branch: String, prompt: String, files: [String], channels: Bool = false, claudePath: String? = nil, opencodePath: String? = nil, codexPath: String? = nil, codexWorktree: Bool = false) -> String {
-        let claudeCmd = claudePath.map(singleQuote) ?? "claude", opencodeCmd = opencodePath.map(singleQuote) ?? "opencode"
+        let claudeCmd = claudePath.map(singleQuote) ?? "claude"
         if kind == 2 { return "" }
         if kind == 0 && agentsManager { return "\(claudeCmd) agents" }
         let arg = (files.map { "@\($0)" } + [prompt.trimmingCharacters(in: .whitespacesAndNewlines)]).filter { !$0.isEmpty }.joined(separator: " ")
@@ -65,7 +99,7 @@ enum NewAgentCommand {
             return arg.isEmpty ? base : "\(base) -- \(singleQuote(arg))"
         }
         let flag = Self.flag(for: mode)
-        var base = kind == 1 ? "\(opencodeCmd) --auto" : (channels ? "\(claudeCmd) \(channelFlag) \(flag)" : "\(claudeCmd) \(flag)")
+        var base = kind == 1 ? opencodeBase(path: opencodePath, mode: mode) : (channels ? "\(claudeCmd) \(channelFlag) \(flag)" : "\(claudeCmd) \(flag)")
         let b = branch.trimmingCharacters(in: .whitespaces)
         if kind == 0, !b.isEmpty { base += " --worktree \(singleQuote(b))" }
         if arg.isEmpty { return base }

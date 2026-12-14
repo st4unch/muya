@@ -1,4 +1,4 @@
-"""Steps 1-12 of native/app/verify-mcp-gateway.sh (docs/prd-mcp-gateway.md section 16.7), driven through the real sidecar
+"""Steps 1-12 (and 14, read_session on a Codex tab) of native/app/verify-mcp-gateway.sh (docs/prd-mcp-gateway.md section 16.7), driven through the real sidecar
 over stdio against the throwaway stack the shell wrapper started. Prints one PASS/FAIL/SKIP line per step; exit 1 on a FAIL."""
 import json, os, statistics, subprocess, sys, time
 
@@ -135,6 +135,35 @@ finally:
     os.chmod(AUDIT, 0o700)
 check("error" not in r and r["result"] == direct["result"], "step 11 run_tool still succeeds with an unwritable audit directory", r)
 m.close()
+
+# ---- read_session on a Codex tab (5.0.18) ----------------------------------------------------------------------
+# A terminal whose process is named `codex` is classified kind "codex" by muyad; its conversation is no Claude transcript, so
+# read_session must hand back its screen (not the "terminal tab ... send_terminal" error). The fake codex is a tiny compiled
+# program (a copied system binary would be killed by code-signing; a script shows up as its interpreter).
+work = os.path.join(os.path.dirname(HOME), "fakecodex")
+os.makedirs(work, exist_ok=True)
+src = os.path.join(work, "codex.c")
+with open(src, "w") as f:
+    f.write('#include <stdio.h>\n#include <unistd.h>\nint main(void){puts("OpenAI Codex");puts("FAKE-CODEX-SCREEN-LINE");fflush(stdout);sleep(120);return 0;}\n')
+built = subprocess.run(["cc", "-o", os.path.join(work, "codex"), src], capture_output=True).returncode == 0
+check(built, "step 14 the fake codex program compiles", "cc failed")
+if built:
+    rs = Sidecar()
+    rs.send("initialize", {"protocolVersion": "2025-11-25"})
+    opened = json.loads(rs.call("open_terminal", {"name": "gwx codex tab", "cwd": CWD, "command": os.path.join(work, "codex")}))
+    got, kind = "", ""
+    for _ in range(40):
+        time.sleep(0.5)
+        r = json.loads(rs.call("read_session", {"target": "gwx codex tab"}))
+        txt = r.get("result", {}).get("content", [{}])[0].get("text", "")
+        kind = r.get("result", {}).get("structuredContent", {}).get("session", {}).get("kind", "")
+        if "FAKE-CODEX-SCREEN-LINE" in txt and kind == "codex":   # muyad classifies the tab a moment after it starts
+            got = txt
+            break
+    check("FAKE-CODEX-SCREEN-LINE" in got and kind == "codex",
+          "step 14 read_session on a codex-kind tab returns its screen text", (opened, r))
+    rs.call("close_session", {"target": "gwx codex tab"})
+    rs.close()
 
 # ---- steps 12 (latency) ---------------------------------------------------------------------------------------
 if RELEASE_CHECK:

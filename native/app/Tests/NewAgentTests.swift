@@ -35,14 +35,48 @@ func runNewAgentTests() {
         check(NewAgentCommand.build(kind: 0, mode: "bypass", agentsManager: false, branch: "", prompt: "", files: [], channels: true) == "claude \(flag) --dangerously-skip-permissions", "bypass + channel")
         check(NewAgentCommand.build(kind: 0, mode: "auto", agentsManager: false, branch: "", prompt: "go", files: [], channels: true) == "claude \(flag) --permission-mode auto 'go'", "channel + prompt")
         check(NewAgentCommand.build(kind: 0, mode: "auto", agentsManager: true, branch: "", prompt: "", files: [], channels: true) == "claude agents", "agents manager has no channel")
-        check(NewAgentCommand.build(kind: 1, mode: "auto", agentsManager: false, branch: "", prompt: "", files: [], channels: true) == "opencode --auto", "opencode has no channel")
+        check(NewAgentCommand.build(kind: 1, mode: "auto", agentsManager: false, branch: "", prompt: "", files: [], channels: true) == "opencode --auto", "opencode has no channel; a Claude mode value is not an opencode mode")
+    }
+
+    test("new agent: opencode worktree needs a git folder, git errors become plain messages") {
+        let d = NSTemporaryDirectory() + "gf-\(UUID().uuidString)"
+        try? FileManager.default.createDirectory(atPath: d + "/repo/.git", withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: d + "/repo/sub", withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: d + "/plain", withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: d) }
+        check(GitFolder.isRepo(d + "/repo") && GitFolder.isRepo(d + "/repo/sub"), "a repo and its subfolder")
+        check(!GitFolder.isRepo(d + "/plain") && !GitFolder.isRepo(d + "/missing") && !GitFolder.isRepo(""), "plain, missing and empty are not repos")
+        check(GitFolder.worktreeMessage("git worktree add failed: 'main' is already checked out at '/r'", branch: "main") == "Branch main is already checked out in another worktree. Pick a different branch name.", "checked out")
+        check(GitFolder.worktreeMessage("'/x' already exists", branch: "b") == "A worktree for b already exists. Pick a different branch name.", "exists")
+        check(GitFolder.worktreeMessage("boom", branch: "b") == "Could not create the worktree: boom", "other")
+    }
+
+    test("new agent: opencode modes map to what opencode really supports") {
+        let ids = NewAgentCommand.opencodeModes.map(\.value)
+        check(ids == ["default", "ask", "acceptEdits", "plan", "bypass"], "exactly the five real modes")
+        func oc(_ m: String, _ prompt: String = "", path: String? = nil) -> String { NewAgentCommand.build(kind: 1, mode: m, agentsManager: false, branch: "x", prompt: prompt, files: [], opencodePath: path) }
+        check(oc("default") == "opencode", "default adds nothing, branch is ignored")
+        check(oc("ask") == "env OPENCODE_PERMISSION='{\"edit\":\"ask\",\"bash\":\"ask\"}' OPENCODE_CONFIG_CONTENT='{\"permission\":{\"edit\":\"ask\",\"bash\":\"ask\"}}' opencode", "ask")
+        check(oc("acceptEdits") == "env OPENCODE_PERMISSION='{\"edit\":\"allow\",\"bash\":\"ask\"}' OPENCODE_CONFIG_CONTENT='{\"permission\":{\"edit\":\"allow\",\"bash\":\"ask\"}}' opencode", "accept edits")
+        check(oc("plan") == "opencode --agent plan", "plan")
+        check(oc("bypass", "go") == "opencode --auto --prompt 'go'", "bypass + prompt")
+        check(oc("plan", path: "/o/bin/opencode") == "'/o/bin/opencode' --agent plan", "probed binary")
+        check(NewAgentCommand.opencodeMode(for: "manual").value == "bypass" && NewAgentCommand.opencodeMode(for: nil).value == "bypass" && NewAgentCommand.opencodeMode(for: "default").value == "default", "a fresh install or unknown value is Bypass; opencode defaults stays selectable")
+        check(NewAgentCommand.opencodeBase() == "opencode --auto", "no mode given launches with --auto as before")
+        check(NewAgentCommand.opencodeBase(mode: "ask", resume: "ses_abc") == "env OPENCODE_PERMISSION='{\"edit\":\"ask\",\"bash\":\"ask\"}' OPENCODE_CONFIG_CONTENT='{\"permission\":{\"edit\":\"ask\",\"bash\":\"ask\"}}' opencode --session 'ses_abc'", "resume")
+        check(NewAgentCommand.build(kind: 0, mode: "plan", agentsManager: false, branch: "", prompt: "", files: []) == "claude --permission-mode plan", "claude unchanged")
+        check(NewAgentCommand.codexBase(mode: "bypass") == "codex --dangerously-bypass-approvals-and-sandbox", "codex unchanged")
+        let p = RestoreLogic.annotateParams(uuid: "u", launch: .opencode(mode: "plan", resume: "ses_abc"))!
+        check((p["kind"] as? String) == "opencode" && (p["permission_mode"] as? String) == "plan" && (p["agent_session_id"] as? String) == "ses_abc" && (p["resume_argv"] as? [String]) == ["opencode", "--session", "ses_abc"], "annotate facts")
+        let q = RestoreLogic.annotateParams(uuid: "u", launch: .opencode(mode: "bypass"))!
+        check(q["resume_argv"] == nil && q["agent_session_id"] == nil, "no id, no resume argv")
     }
 
     test("new agent: --worktree branch, with a quote in the name") {
         check(b(branch: "feature/my-task") == "claude --permission-mode auto --worktree 'feature/my-task'", "branch")
         check(b(branch: "a'b") == "claude --permission-mode auto --worktree 'a'\\''b'", "quote in the branch")
         check(b(branch: "  ") == "claude --permission-mode auto", "blank branch ignored")
-        check(b(1, branch: "x") == "opencode --auto", "opencode has no worktree flag")
+        check(b(1, branch: "x") == "opencode --auto", "opencode has no worktree flag (Muya makes the worktree, the command is unchanged)")
     }
 
     test("new agent: a hostile prompt reaches the program as one argument and runs nothing (real /bin/sh)") {

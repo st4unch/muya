@@ -6,6 +6,37 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.0.18] - 2026-12-14
+
+### Added
+
+- **opencode now works like Claude Code and Codex.** Everything you can do with the other two agents is wired up for opencode:
+  - **Permission modes.** New agent offers the same permission modes for opencode; the fresh-install default is Bypass.
+  - **Worktree from the Branch field.** Fill in Branch in New agent and Muya makes and owns a worktree for the opencode session, like it does for Claude.
+  - **Reopen after a restart.** Open opencode tabs come back after Muya restarts or updates, in the same conversation.
+  - **Schedules.** A scheduled prompt can run opencode (`opencode run`, with its JSON output read back into the run history).
+  - **Resources.** Install skills and MCP servers for opencode from Resources, and create new ones with opencode.
+  - **Live status.** The agent card shows Working and waiting-for-permission live, as it does for Claude and Codex.
+- **Clearer MCP errors when a terminal tab is addressed as a session.** If an agent calls `read_session`, `send_to_session`,
+  `close_session`, `compact_session` or `usage` with the name of a plain terminal tab, the error now says it is a terminal tab and
+  which tools to use for it, instead of "no running session matches".
+
+### Fixed
+
+- **opencode is found the way your shell finds it.** Muya looks in the PATH it was started with first, so an opencode installed
+  in an unusual place is found. A TUI started by its absolute path is recognised, and its conversation stays attached.
+- **A fresh opencode install is not reported as broken.** An empty session list (a new HOME prints nothing) now counts as a working opencode.
+- **Secret tools work from opencode and Codex tabs.** `run_with_secrets`, `http_request` and secret placeholders in typed text
+  were refused inside an opencode or Codex tab Muya opened ("not running under a Claude session"). They now accept any caller
+  that runs inside a Muya-launched Claude, Codex or opencode tab; plain shell tabs and outside programs are still refused.
+- **opencode 2.x permission modes.** opencode 2.x ignores `OPENCODE_PERMISSION`; Muya now passes the mode through
+  `OPENCODE_CONFIG_CONTENT` as well. For opencode tabs Muya opens, this replaces a value you set there yourself.
+- **`read_session` reads Codex and opencode tabs.** It returns the tab's screen instead of an error.
+- **A slow or stuck opencode or Codex no longer delays Claude.** Their session lists are refreshed in the background with an
+  8-second limit, and the last good list is shown meanwhile.
+- **Settings fits a 1080p screen again.** Codex and opencode permission modes share one section.
+- **Maintenance:** the terminal-groups check script now works when started by a relative path; the update hand-off ledger records the 5.0.17 build.
+
 ## [5.0.17] - 2026-12-13
 
 ### Fixed

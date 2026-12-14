@@ -490,8 +490,9 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
     let timeout = Kit.field("30", label: "Timeout in minutes")
     let model = Kit.field("Default", label: "Model")
     let effort = ThemedSelect(["Default", "Low", "Medium", "High", "Xhigh", "Max"], selected: 0)
-    private let provider = ThemedSelect(["Claude Code", "Codex"], selected: 0)
+    private let provider = ThemedSelect(["Claude Code", "Codex", "opencode"], selected: 0)
     private var chromeRow: NSView?
+    private var effortRow: NSView?
     private var promptHelp: NSTextField?
     let save: ModalButton
     private var timeFields: [NSTextField] = []
@@ -523,7 +524,7 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
         provider.setAccessibilityLabel("Agent")
         provider.onChange = { [weak self] _ in
             guard let self else { return }
-            if self.provider.selected == 1 && self.draft.provider != "codex" { self.bypass.isOn = false }
+            if self.provider.selected != 0 && self.draft.provider == "claude" { self.bypass.isOn = false }
             self.controlChanged()
         }
         effort.plain = true; effort.setAccessibilityLabel("Effort")
@@ -608,12 +609,14 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
         if draft.target == nil {
             let chromeRow = ModalLayout.settingRow(title: "Browser (Claude in Chrome)", helper: nil, control: chrome)
             self.chromeRow = chromeRow
+            let effortRow = ModalLayout.settingRow(title: "Effort", helper: nil, control: FieldBox(effort, width: 120))
+            self.effortRow = effortRow
             options += [
                 ModalLayout.settingRow(title: "Skip permission prompts", helper: nil, control: bypass),
                 chromeRow,
                 ModalLayout.settingRow(title: "Timeout (minutes)", helper: nil, control: FieldBox(timeout, width: 84)),
                 ModalLayout.settingRow(title: "Model", helper: "Leave blank to use the selected agent’s default", control: FieldBox(model, width: 180)),
-                ModalLayout.settingRow(title: "Effort", helper: nil, control: FieldBox(effort, width: 120)),
+                effortRow,
             ]
         }
         frame.add(ModalLayout.rowsBox(options, inset: NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)))
@@ -646,7 +649,7 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
         date.stringValue = draft.date
         timeout.stringValue = "\(draft.timeoutMin)"
         model.stringValue = draft.model
-        provider.selected = draft.provider == "codex" ? 1 : 0
+        provider.selected = ["claude", "codex", "opencode"].firstIndex(of: draft.provider) ?? 0
         effort.selected = max(0, ScheduleDraft.efforts.firstIndex(of: draft.effort) ?? 0)
         for b in dayButtons { b.state = draft.days.contains(b.tag) ? .on : .off }
         rebuildTimes()
@@ -665,7 +668,7 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
         draft.times = timeFields.map { $0.stringValue.trimmingCharacters(in: .whitespaces) }
         draft.days = Set(dayButtons.filter { $0.state == .on }.map(\.tag))
         draft.enabled = enabled.isOn; draft.bypass = bypass.isOn; draft.chrome = chrome.isOn
-        draft.provider = provider.selected == 1 ? "codex" : "claude"
+        draft.provider = ["claude", "codex", "opencode"][max(0, min(provider.selected, 2))]
         draft.model = model.stringValue.trimmingCharacters(in: .whitespaces)
         draft.effort = ScheduleDraft.efforts[max(0, min(effort.selected, ScheduleDraft.efforts.count - 1))]
     }
@@ -683,9 +686,10 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
         }
         collect()
         if draft.target == nil {
-            let codex = draft.provider == "codex"
-            chromeRow?.isHidden = codex
-            promptHelp?.stringValue = codex ? "Runs as codex exec in the folder below, with your Codex settings, MCP servers and skills." : "Runs as claude -p in the folder below, with your Claude settings, MCP servers and skills."
+            let codex = draft.provider == "codex", opencode = draft.provider == "opencode"
+            chromeRow?.isHidden = codex || opencode
+            effortRow?.isHidden = opencode   // opencode's variants are provider-specific; Muya sends none
+            promptHelp?.stringValue = opencode ? "Runs as opencode run in the folder below, with your opencode config, MCP servers and skills." : codex ? "Runs as codex exec in the folder below, with your Codex settings, MCP servers and skills." : "Runs as claude -p in the folder below, with your Claude settings, MCP servers and skills."
         }
         summary.stringValue = draft.summary
         promptHint.isHidden = !prompt.string.isEmpty
@@ -765,9 +769,9 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
         case "bypass": bypass.isOn = value == "on"
         case "chrome": chrome.isOn = value == "on"
         case "provider":
-            guard value == "claude" || value == "codex" else { return false }
-            provider.selected = value == "codex" ? 1 : 0
-            if value == "codex" && draft.provider != "codex" { bypass.isOn = false }
+            guard let i = ["claude", "codex", "opencode"].firstIndex(of: value) else { return false }
+            provider.selected = i
+            if i != 0 && draft.provider == "claude" { bypass.isOn = false }
         default: return false
         }
         syncVisibility()

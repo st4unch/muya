@@ -236,11 +236,13 @@ pub struct TerminalInfo {
     /// The tab's name: the one `open_terminal` gave, a Claude session's own name, else its folder.
     pub name: String,
     pub cwd: String,
-    /// "claude" (a Claude conversation runs in it) or "shell".
+    /// "claude" (a Claude conversation runs in it), "codex", "opencode" or "shell".
     pub kind: String,
     pub claude_session_id: Option<String>,
     /// Why the terminal is blocked, e.g. "permission prompt".
     pub waiting_for: Option<String>,
+    /// The tab's own process (what Muya spawned in the PTY); every process the agent starts descends from it.
+    pub pid: Option<i32>,
 }
 
 /// Default for [`BrokerHost::list_agent_sessions_fresh`]: `claude agents --json` (+ opencode),
@@ -448,11 +450,42 @@ fn session_by_ancestry(sessions: &[AgentSession], chain: &[i32]) -> Option<(Stri
     })
 }
 
+/// The Codex / opencode tab whose own process is an ancestor of `chain[0]`: the identity is the tab's
+/// (`<kind>-tab-<terminal id>`), since those agents have no `claude agents` row with a pid. Only a tab Muya
+/// itself runs an agent in counts (kind "codex" / "opencode" with a known pid); a shell tab never matches.
+fn tab_by_ancestry(tabs: &[TerminalInfo], chain: &[i32]) -> Option<(String, i32)> {
+    tabs.iter().find_map(|t| {
+        let p = t.pid.filter(|p| *p > 1)?;
+        (matches!(t.kind.as_str(), "codex" | "opencode") && chain.contains(&p))
+            .then(|| (format!("{}-tab-{}", t.kind, t.id), p))
+    })
+}
+
+/// Where the peer `pid` sits: under a Claude session (registry pid), else under a Codex/opencode tab Muya launched.
+/// Returns the identity and the process it was found under. Blocking work runs off the async threads.
+async fn resolve_by_ancestry<H: BrokerHost>(host: &H, pid: i32) -> Option<(String, i32)> {
+    let chain = ancestors_via(pid, parent_of);
+    let c2 = chain.clone();
+    let claude = tokio::task::spawn_blocking(move || {
+        H::list_agent_sessions_fresh(None)
+            .ok()
+            .and_then(|v| session_by_ancestry(&v, &c2))
+    })
+    .await
+    .ok()
+    .flatten();
+    if claude.is_some() {
+        return claude;
+    }
+    let tabs = blocking(|| host.terminal_list()).unwrap_or_default();
+    tab_by_ancestry(&tabs, &chain)
+}
+
 /// Ties a socket peer to a Claude session by its process ancestry alone, so a caller is identified whether or
 /// not its sidecar holds a channel subscription (that needs the optional `--dangerously-load-development-channels`
 /// flag, which most sessions are not started with). Nothing the caller sends is trusted: the broker reads the
 /// peer's parents from the kernel and the Claude pids from the registry. Empty when no Claude session is above it.
-async fn bind_by_ancestry<H: BrokerHost>(pid: i32) -> String {
+async fn bind_by_ancestry<H: BrokerHost>(host: &H, pid: i32) -> String {
     if pid <= 1 {
         return String::new();
     }
@@ -473,15 +506,7 @@ async fn bind_by_ancestry<H: BrokerHost>(pid: i32) -> String {
     if missed {
         return String::new();
     }
-    let found = tokio::task::spawn_blocking(move || {
-        let chain = ancestors_via(pid, parent_of);
-        H::list_agent_sessions_fresh(None)
-            .ok()
-            .and_then(|v| session_by_ancestry(&v, &chain))
-    })
-    .await
-    .ok()
-    .flatten();
+    let found = resolve_by_ancestry(host, pid).await;
     match found {
         Some((sid, claude)) => {
             if let Ok(mut m) = ANCESTRY_BOUND.lock() {
@@ -1253,29 +1278,19 @@ fn valid_env_name(n: &str) -> bool {
 
 const RUN_OUTPUT_CAP: usize = 256 * 1024;
 
-/// The CLI form (muyactl from a session terminal): tie the peer to a Claude session through its ancestry.
+/// The CLI form (muyactl from a session terminal): tie the peer to a Claude session or a Codex/opencode tab through its ancestry.
 /// A request from a verified sidecar already has its caller and passes untouched.
-async fn bind_cli_caller<H: BrokerHost>(req: &mut BrokerReq, what: &str) -> Result<(), String> {
+async fn bind_cli_caller<H: BrokerHost>(host: &H, req: &mut BrokerReq, what: &str) -> Result<(), String> {
     if !is_unverified(req) {
         return Ok(());
     }
     let pid = req.caller_pid.unwrap_or(0);
-    let found = tokio::task::spawn_blocking(move || {
-        let chain = ancestors_via(pid, parent_of);
-        H::list_agent_sessions_fresh(None)
-            .ok()
-            .and_then(|v| session_by_ancestry(&v, &chain))
-            .map(|(id, _)| id)
-    })
-    .await
-    .ok()
-    .flatten();
-    match found {
-        Some(id) => {
+    match resolve_by_ancestry(host, pid).await {
+        Some((id, _)) => {
             req.caller = id;
             Ok(())
         }
-        None => Err(format!("{what} needs a verified Muya session: this caller is not running under a Claude session")),
+        None => Err(format!("{what} needs a verified Muya session: this caller is not running inside a Muya agent tab (Claude, Codex or opencode)")),
     }
 }
 
@@ -1283,7 +1298,7 @@ async fn bind_cli_caller<H: BrokerHost>(req: &mut BrokerReq, what: &str) -> Resu
 /// environment / stdin only. The command is an argv array (never a shell string built from values);
 /// a placeholder in it is refused (visible to `ps`). The response is redacted by the caller.
 async fn handle_run_with_secrets<H: BrokerHost>(host: &H, req: &mut BrokerReq) -> String {
-    if let Err(e) = bind_cli_caller::<H>(req, "run_with_secrets").await {
+    if let Err(e) = bind_cli_caller::<H>(host, req, "run_with_secrets").await {
         return err_resp(e);
     }
     let argv = match req
@@ -1416,7 +1431,7 @@ fn http_url_allowed(url: &reqwest::Url) -> Result<(), String> {
 /// substituted here; the agent gets status, headers and body with every secret value redacted by the caller.
 /// Redirects are not followed (a redirect could carry the secret to another host).
 async fn handle_http_request<H: BrokerHost>(host: &H, req: &mut BrokerReq) -> String {
-    if let Err(e) = bind_cli_caller::<H>(req, "http_request").await {
+    if let Err(e) = bind_cli_caller::<H>(host, req, "http_request").await {
         return err_resp(e);
     }
     let Some(url_t) = req.url.clone().filter(|u| !u.trim().is_empty()) else {
@@ -1558,7 +1573,7 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
     req.caller = verified_caller(pid);
     if req.caller.is_empty() {
         if let Some(p) = pid {
-            req.caller = bind_by_ancestry::<H>(p).await;
+            req.caller = bind_by_ancestry(host, p).await;
         }
     }
     req.caller_pid = pid;
@@ -1644,7 +1659,7 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
         "read_session" => redact_resp(host, handle_read_session(host, &req).await),
         "send_to_session" => handle_send_to_session(host, &req).await,
         "compact_session" => handle_compact_session(host, &req).await,
-        "usage" => handle_usage::<H>(&req).await,
+        "usage" => handle_usage::<H>(host, &req).await,
         "open_terminal" => handle_open_terminal(host, &req),
         "send_terminal" => handle_send_terminal(host, &req),
         "broadcast" => handle_broadcast(host, &req),
@@ -2650,11 +2665,16 @@ async fn handle_read_session<H: BrokerHost>(host: &H, req: &BrokerReq) -> String
     let query = req.query.clone();
     let terms = blocking(|| host.terminal_list()).unwrap_or_default();
     let shells = shell_sessions(&terms);
+    let terms_for_hint = terms.clone();
     let resolved = tokio::task::spawn_blocking(move || -> Result<AgentSession, String> {
         let sessions = merge_sessions(running_sessions::<H>(), shells)?;
         let pairs = session_pairs(&sessions);
         match resolve_target(&target, &pairs) {
-            TargetMatch::None => Err(format!("no running session matches '{target}'")),
+            TargetMatch::None => match agent_terminal_session(&target, &terms_for_hint) {
+                // A Codex/opencode tab has no transcript Muya reads: its screen is what there is to read.
+                Some(s) => Ok(s),
+                None => Err(no_session_msg(&target, &terms_for_hint)),
+            },
             TargetMatch::Many(idxs) => Err(format!(
                 "'{target}' matches {} sessions ({}) — ask the operator which one and pass its exact name or id",
                 idxs.len(),
@@ -2673,10 +2693,11 @@ async fn handle_read_session<H: BrokerHost>(host: &H, req: &BrokerReq) -> String
         Err(e) => return err_resp(format!("read task failed: {e}")),
     };
     if let Some(tid) = shell_terminal_id(&s.id) {
+        let tab_kind = if s.agent.is_empty() { "shell".to_string() } else { s.agent.clone() };
         // A plain shell has no transcript: hand back what its terminal shows, scrollback included.
         let Some(text) = blocking(|| host.terminal_text(tid)) else {
             return err_resp(format!(
-                "'{}' is a shell tab and this Muya cannot read its terminal output right now",
+                "'{}' is a {tab_kind} tab and this Muya cannot read its terminal output right now",
                 s.name
             ));
         };
@@ -2685,7 +2706,7 @@ async fn handle_read_session<H: BrokerHost>(host: &H, req: &BrokerReq) -> String
         let (content, truncated) = tail_text(&text, lines, query.as_deref());
         return json!({
             "ok": true,
-            "session": { "id": s.id, "name": s.name, "cwd": s.worktree, "status": s.status, "kind": "shell" },
+            "session": { "id": s.id, "name": s.name, "cwd": s.worktree, "status": s.status, "kind": tab_kind },
             "content": content,
             "lines": lines,
             "truncated": truncated,
@@ -2820,11 +2841,12 @@ async fn handle_compact_session<H: BrokerHost>(host: &H, req: &BrokerReq) -> Str
     let from = req.caller.clone();
     let line = compact_line(req.instructions.as_deref());
 
+    let terms_for_hint = blocking(|| host.terminal_list()).unwrap_or_default();
     let resolved = tokio::task::spawn_blocking(move || -> Result<AgentSession, String> {
         let sessions = running_sessions::<H>()?;
         let pairs = session_pairs(&sessions);
         match resolve_target(&target, &pairs) {
-            TargetMatch::None => Err(format!("no running session matches '{target}'")),
+            TargetMatch::None => Err(no_session_msg(&target, &terms_for_hint)),
             TargetMatch::Many(idxs) => Err(format!(
                 "'{target}' matches {} sessions ({}) — ask the operator which one and pass its exact name or id",
                 idxs.len(),
@@ -2924,7 +2946,7 @@ fn usage_from_status(
 
 /// `usage`: Claude Code's `/usage` numbers (5-hour / weekly limits) from the
 /// status-line JSON Muya already captures per tab — no screen scraping.
-async fn handle_usage<H: BrokerHost>(req: &BrokerReq) -> String {
+async fn handle_usage<H: BrokerHost>(host: &H, req: &BrokerReq) -> String {
     let want = match req
         .target
         .as_deref()
@@ -2934,11 +2956,12 @@ async fn handle_usage<H: BrokerHost>(req: &BrokerReq) -> String {
         None => None,
         Some(t) => {
             let t = t.to_string();
+            let terms_for_hint = blocking(|| host.terminal_list()).unwrap_or_default();
             let r = tokio::task::spawn_blocking(move || -> Result<String, String> {
                 let sessions = running_sessions::<H>()?;
                 let pairs = session_pairs(&sessions);
                 match resolve_target(&t, &pairs) {
-                    TargetMatch::None => Err(format!("no running session matches '{t}'")),
+                    TargetMatch::None => Err(no_session_msg(&t, &terms_for_hint)),
                     TargetMatch::Many(idxs) => Err(format!(
                         "'{t}' matches {} sessions ({}) — pass its exact name or id",
                         idxs.len(),
@@ -3004,11 +3027,12 @@ async fn handle_send_to_session<H: BrokerHost>(host: &H, req: &BrokerReq) -> Str
     let terms = blocking(|| host.terminal_list()).unwrap_or_default();
     let shells = shell_sessions(&terms);
 
+    let terms_for_hint = terms.clone();
     let resolved = tokio::task::spawn_blocking(move || -> Result<(String, String, String, String), String> {
         let sessions = merge_sessions(running_sessions::<H>(), shells)?;
         let pairs = session_pairs(&sessions);
         match resolve_target(&target, &pairs) {
-            TargetMatch::None => Err(format!("no running session matches '{target}'")),
+            TargetMatch::None => Err(no_session_msg(&target, &terms_for_hint)),
             TargetMatch::Many(idxs) => Err(format!(
                 "'{target}' matches {} sessions ({}) — ask the operator which one and pass its exact name or id",
                 idxs.len(),
@@ -3534,14 +3558,15 @@ async fn handle_close_session<H: BrokerHost>(host: &H, req: &BrokerReq) -> Strin
         _ => return err_resp("`close_session` requires a `target` (session name or id)"),
     };
 
-    let shells = shell_sessions(&blocking(|| host.terminal_list()).unwrap_or_default());
+    let terms = blocking(|| host.terminal_list()).unwrap_or_default();
+    let shells = shell_sessions(&terms);
     let resolved = tokio::task::spawn_blocking({
         let target = target.clone();
         move || -> Result<(String, String), String> {
             let sessions = merge_sessions(running_sessions::<H>(), shells)?;
             let pairs = session_pairs(&sessions);
             match resolve_target(&target, &pairs) {
-                TargetMatch::None => Err(format!("no running session matches '{target}'")),
+                TargetMatch::None => Err(no_session_msg(&target, &terms)),
                 TargetMatch::Many(idxs) => Err(format!(
                     "'{target}' matches {} sessions ({}) — ask the operator which one and pass its exact name or id",
                     idxs.len(),
@@ -3644,6 +3669,37 @@ fn resolve_terminal(target: &str, terms: &[TerminalInfo]) -> TargetMatch {
         .map(|x| (x.id.to_string(), x.name.clone()))
         .collect();
     resolve_target(t, &pairs)
+}
+
+/// The error for a `target` that matches no session. A terminal tab is not a session (a tab whose foreground
+/// process is `codex`, or any tab Muya does not list as a session): when the target names one, say so and point
+/// at `send_terminal` instead of the bare "no running session matches".
+fn no_session_msg(target: &str, terms: &[TerminalInfo]) -> String {
+    match resolve_terminal(target, terms) {
+        TargetMatch::One(i) => format!(
+            "'{}' is a terminal tab (id {}, kind {}), not a Claude session — read_session reads its screen, send_terminal types into it",
+            terms[i].name, terms[i].id, terms[i].kind
+        ),
+        _ => format!("no running session matches '{target}'"),
+    }
+}
+
+/// A Codex or opencode tab as a readable pseudo-session (`shell:<terminal id>`, agent = its kind): their
+/// conversations are not Claude transcripts, so `read_session` reads the terminal's screen and scrollback.
+fn agent_terminal_session(target: &str, terms: &[TerminalInfo]) -> Option<AgentSession> {
+    let TargetMatch::One(i) = resolve_terminal(target, terms) else { return None };
+    let t = &terms[i];
+    if t.kind != "codex" && t.kind != "opencode" {
+        return None;
+    }
+    Some(AgentSession {
+        id: format!("{SHELL_ID_PREFIX}{}", t.id),
+        name: t.name.clone(),
+        worktree: t.cwd.clone(),
+        status: "idle".into(),
+        agent: t.kind.clone(),
+        ..Default::default()
+    })
 }
 
 fn terminal_json(t: &TerminalInfo) -> serde_json::Value {
@@ -5406,6 +5462,7 @@ mod tests {
             kind: kind.into(),
             claude_session_id: claude.map(Into::into),
             waiting_for: waiting.map(Into::into),
+            pid: None,
         }
     }
 
@@ -5996,6 +6053,7 @@ mod tests {
             kind: "claude".into(),
             claude_session_id: Some(sid.into()),
             waiting_for: None,
+            pid: None,
         }
     }
     fn tracked(cwd: &str, appears: bool, submits: bool) -> TermHost {
@@ -7086,6 +7144,47 @@ mod tests {
         assert_eq!(session_by_ancestry(&[session_with_pid("no-pid", None)], &[900, 500]), None);
     }
 
+    fn tab(id: u64, kind: &str, pid: Option<i32>) -> TerminalInfo {
+        let mut t = mkterm(id, "t", "/t/anc", "");
+        t.kind = kind.into();
+        t.claude_session_id = None;
+        t.pid = pid;
+        t
+    }
+
+    #[test]
+    fn tab_ancestry_matches_only_a_codex_or_opencode_tab_with_a_known_pid_above_the_caller() {
+        let tabs = vec![tab(1, "shell", Some(400)), tab(2, "opencode", Some(500)), tab(3, "codex", Some(600)), tab(4, "codex", None)];
+        // mcp sidecar 900 <- opencode 700 <- tab leader 500
+        assert_eq!(tab_by_ancestry(&tabs, &[900, 700, 500]), Some(("opencode-tab-2".into(), 500)));
+        assert_eq!(tab_by_ancestry(&tabs, &[900, 600]), Some(("codex-tab-3".into(), 600)));
+        // under a plain shell tab, under no tab, or with a pid-less tab: refused
+        assert_eq!(tab_by_ancestry(&tabs, &[900, 400]), None);
+        assert_eq!(tab_by_ancestry(&tabs, &[900, 123]), None);
+        assert_eq!(tab_by_ancestry(&[tab(5, "opencode", None)], &[900, 1, 0]), None);
+    }
+
+    /// `run_with_secrets` from an opencode / Codex tab Muya launched was refused as "not running under a Claude
+    /// session": their registry rows carry no pid. A caller under a tab of that kind is now bound to the tab;
+    /// one under a shell tab, or under nothing, stays refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_with_secrets_is_allowed_under_an_opencode_or_codex_tab_only() {
+        let _serial = IDENTITY_TESTS.lock().await;
+        let me = std::process::id() as i32;
+        let line = r#"{"op":"run_with_secrets","argv":["/bin/echo","hi"],"cwd":"/tmp"}"#;
+        for (kind, pid, expect_ok) in [("opencode", Some(me), true), ("codex", Some(me), true), ("shell", Some(me), false), ("opencode", Some(me + 100_000), false)] {
+            forget_identity(me);
+            let h = term_host(vec![tab(9, kind, pid)]);
+            let out: serde_json::Value = serde_json::from_str(&handle_request_from(&h, line, Some(me)).await).unwrap();
+            forget_identity(me);
+            assert_eq!(out["ok"], expect_ok, "{kind} {pid:?}: {out}");
+            if !expect_ok {
+                let e = out["error"].as_str().unwrap();
+                assert!(e.contains("Muya agent tab") && !e.contains("under a Claude session"), "{e}");
+            }
+        }
+    }
+
     /// The shipped bug: identity came only from a channel subscription, which most sessions never open (it needs
     /// the optional --dangerously-load-development-channels flag), so every caller was "unverified" and
     /// broadcast / session messaging were dead. A caller under a Claude process is now bound without one.
@@ -7239,4 +7338,77 @@ mod tests {
         assert_eq!(verified_caller(Some(me)), "");
     }
 
+
+    #[test]
+    fn read_session_reads_the_screen_of_codex_and_opencode_tabs() {
+        let mut h = term_host(vec![
+            term(51, "rdxx codex tab", "codex", None, None),
+            term(52, "rdxx oc tab", "opencode", None, None),
+            term(53, "rdxx claude tab", "claude", None, None),
+        ]);
+        h.shown = (1..=900).map(|i| format!("screen {i}")).collect::<Vec<_>>().join("\n");
+        let run = |target: &str, limit: Option<u32>| -> serde_json::Value {
+            let mut req: BrokerReq = serde_json::from_value(
+                json!({"op":"read_session","target":target,"limit":limit}),
+            )
+            .unwrap();
+            req.caller = String::new();
+            serde_json::from_str(&futures_lite_block(handle_read_session(&h, &req))).unwrap()
+        };
+        for (target, kind) in [("rdxx codex tab", "codex"), ("51", "codex"), ("rdxx oc tab", "opencode"), ("52", "opencode")] {
+            let r = run(target, None);
+            assert_eq!(r["ok"], true, "{target}: {r}");
+            assert_eq!(r["session"]["kind"], kind, "{target}: {r}");
+            let c = r["content"].as_str().unwrap();
+            assert!(c.ends_with("screen 900") && c.lines().count() == 100, "{target}: {c}");
+        }
+        // Same cap as a shell: never more than MAX_SHELL_READ_LINES.
+        let r = run("51", Some(200));
+        assert_eq!(r["content"].as_str().unwrap().lines().count(), MAX_SHELL_READ_LINES);
+        assert_eq!(r["truncated"], true);
+        // A Claude tab is not read from the screen.
+        let r = run("rdxx claude tab", None);
+        assert_eq!(r["ok"], false, "{r}");
+    }
+
+    #[test]
+    fn a_terminal_tab_target_gets_a_terminal_hint_not_no_session() {
+        let h = term_host(vec![
+            term(41, "hintxx codex tab", "codex", None, None),
+            term(42, "hintxx plain", "shell", None, None),
+        ]);
+        let run = |op: &str, target: &str| -> serde_json::Value {
+            let mut req: BrokerReq = serde_json::from_value(
+                json!({"op":op,"target":target,"text":"hi","deliver":"keys"}),
+            )
+            .unwrap();
+            req.caller = String::new();
+            let out = futures_lite_block(async {
+                match op {
+                    "send_to_session" => handle_send_to_session(&h, &req).await,
+                    "read_session" => handle_read_session(&h, &req).await,
+                    "compact_session" => handle_compact_session(&h, &req).await,
+                    "usage" => handle_usage(&h, &req).await,
+                    _ => handle_close_session(&h, &req).await,
+                }
+            });
+            serde_json::from_str(&out).unwrap()
+        };
+        for op in ["send_to_session", "close_session", "compact_session", "usage"] {
+            for target in ["hintxx codex tab", "41"] {
+                let r = run(op, target);
+                let e = r["error"].as_str().unwrap_or_default();
+                assert_eq!(r["ok"], false, "{op} {target}: {r}");
+                assert!(
+                    e.contains("terminal tab") && e.contains("send_terminal") && e.contains("read_session"),
+                    "{op} {target}: {e}"
+                );
+            }
+            let r = run(op, "hintxx-nothing");
+            assert!(
+                r["error"].as_str().unwrap().contains("no running session matches"),
+                "{op}: {r}"
+            );
+        }
+    }
 }

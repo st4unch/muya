@@ -100,10 +100,11 @@ final class SessionModel {
     /// State label + colour token for the sidebar row.
     var state: (text: String, color: NSColor) {
         if let code = exited { return ("Exited (\(code))", Token.stateExited) }
-        guard let s = screen else { return (agentKind == "codex" ? "Codex" : "Shell", Token.stateIdle) }
+        guard let s = screen else { return (agentKind == "codex" ? "Codex" : agentKind == "opencode" ? "opencode" : "Shell", Token.stateIdle) }
         if s.permission { return ("Needs permission", Token.statePermission) }
         if s.working { return ("Working" + (s.activity.map { " · \($0)" } ?? (s.subagents > 0 ? " · \(s.subagents) subagent\(s.subagents == 1 ? "" : "s") running" : (s.background.map { " · \($0) running" } ?? ""))), Token.stateBusy) }
         if agentKind == "codex" { return ("Codex", Token.stateIdle) }
+        if agentKind == "opencode" { return ("opencode" + (s.mode == "plan" ? " · plan" : ""), Token.stateIdle) }
         if s.modeDetected { return ("Claude · \(s.mode)", Token.stateClaude) }
         return ("Shell", Token.stateIdle)
     }
@@ -125,7 +126,7 @@ extension SessionModel {
         if openedBy != nil { return (.agentOpened, Theme.dynamic(.agentClaude)) }
         if agentKind == "codex" { return (.codexKind, Theme.dynamic(.accent)) }
         let isClaude = agentKind == "claude"
-        return (kind == "opencode" ? .opencodeKind : isClaude ? .claudeKind : .terminalKind, Theme.dynamic(kind == "opencode" ? .agentOpencode : isClaude ? .agentClaude : .accent))
+        return (kind == "opencode" || agentKind == "opencode" ? .opencodeKind : isClaude ? .claudeKind : .terminalKind, Theme.dynamic(kind == "opencode" || agentKind == "opencode" ? .agentOpencode : isClaude ? .agentClaude : .accent))
     }
     var openedByTooltip: String? { SessionOrigin.tooltip(openedBy: openedBy) }
 }
@@ -544,6 +545,7 @@ final class Store: @unchecked Sendable {
                 }
                 if s.screen?.agentKind == "codex", sum.agentKind == nil, s.kind == "codex" { s.kind = nil }
                 s.screen = sum
+                if s.agentLaunch?.kind == "opencode", s.agentLaunch?.agentId == nil, sum.agentSessionId != nil { self.annotateSoon() }
                 self.delegate?.store(self, didUpdate: s)
                 self.evaluateAutoAllow()
             }
@@ -775,6 +777,7 @@ final class Store: @unchecked Sendable {
         guard let s = spawn(cwd: cwd, name: name), let conn = connection else { return }
         if let agent { s.kind = agent; delegate?.store(self, didUpdate: s) }
         if agent == "codex" { noteAgentLaunch(s, launch: launch, command: command, codex: true) }
+        if agent == "opencode", launch != nil { noteAgentLaunch(s, launch: launch, command: command) }
         conn.send(.paste(id: s.id, text: command))
         conn.send(.key(id: s.id, key: "enter", mods: 0, text: nil))
     }

@@ -96,7 +96,10 @@ fn start(tag: &str) -> Daemons {
 /// Runs the sidecar against the broker socket with the given JSON-RPC lines; returns one reply
 /// line per request id (stdin stays open until all replies arrived).
 fn mcp(bin: &Path, sock: &Path, lines: &[&str]) -> Vec<String> {
+    // Its own HOME: the sidecar reads mcpToolMode from ~/.claude/muya-app.json, and a machine whose operator chose
+    // compact mode would otherwise answer a different tools/list than the snapshot.
     let mut child = Command::new(bin)
+        .env("HOME", sock.parent().unwrap())
         .env("MUYA_SSH_BROKER_SOCK", sock)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

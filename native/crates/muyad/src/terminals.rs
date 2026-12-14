@@ -36,6 +36,7 @@ impl Muyad {
                 .ask(info.id, |reply| Cmd::Screen { reply })
                 .and_then(|s| serde_json::from_str(&s).ok());
             let codex = screen.as_ref().is_some_and(|s| s["agentKind"] == "codex");
+            let opencode = screen.as_ref().is_some_and(|s| s["agentKind"] == "opencode");
             let prompt = screen.as_ref().is_some_and(|s| !s["permission"].is_null());
             let waiting_for = if prompt {
                 Some("permission prompt".to_string())
@@ -51,9 +52,10 @@ impl Muyad {
                 id: info.id,
                 name,
                 cwd,
-                kind: if codex { "codex" } else if agent.is_some() { "claude" } else { "shell" }.into(),
+                kind: if codex { "codex" } else if opencode { "opencode" } else if agent.is_some() { "claude" } else { "shell" }.into(),
                 claude_session_id: agent.map(|a| a.id.clone()),
                 waiting_for,
+                pid: Some(info.pid),
             });
         }
         Ok(out)

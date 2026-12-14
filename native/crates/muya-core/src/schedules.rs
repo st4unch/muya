@@ -90,6 +90,7 @@ pub enum Provider {
     #[default]
     Claude,
     Codex,
+    Opencode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -388,6 +389,59 @@ fn codex_args(job: &Job) -> Vec<String> {
     }
     args.extend(["--".into(), job.prompt.clone()]);
     args
+}
+
+/// `opencode run --format json`. Headless: an "ask" permission is auto-rejected by opencode itself (observed 1.18.32), so
+/// the non-bypass run is the analogue of Claude's `acceptEdits`: edits allowed, shell commands and the rest ask (= refused).
+/// `effort` has no opencode counterpart (its `--variant` names are provider-specific), so it is not sent.
+pub const OPENCODE_SCHEDULE_PERMISSION: &str = r#"{"edit":"allow","bash":"ask"}"#;
+
+pub fn opencode_args(job: &Job) -> Vec<String> {
+    let mut args: Vec<String> = vec!["run".into(), "--format".into(), "json".into()];
+    if job.bypass {
+        args.push("--auto".into());
+    }
+    if !job.model.trim().is_empty() {
+        args.extend(["-m".into(), job.model.trim().into()]);
+    }
+    args.extend(["--".into(), job.prompt.clone()]);
+    args
+}
+
+/// Status, cost and reply of a finished `opencode run --format json` (one JSON event per line: `step_start`, `text`,
+/// `step_finish` with `reason` and `cost`, `error`). Success = exit 0, no `error` event and a final `step_finish` that
+/// is not a tool-call hand-off. The reply is the text of the last step.
+pub fn classify_opencode(exit_code: Option<i32>, stdout: &str, stderr: &str) -> (RunStatus, Option<f64>, String) {
+    let mut reply: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let (mut finished, mut cost) = (false, 0.0f64);
+    for ev in stdout.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
+        match ev["type"].as_str() {
+            Some("step_start") => {
+                reply.clear();
+                finished = false;
+            }
+            Some("text") => reply.extend(ev["part"]["text"].as_str().map(str::to_owned)),
+            Some("step_finish") => {
+                cost += ev["part"]["cost"].as_f64().unwrap_or(0.0);
+                finished = ev["part"]["reason"].as_str() != Some("tool-calls");
+            }
+            Some("error") => {
+                let e = &ev["error"];
+                errors.push(e["data"]["message"].as_str().or_else(|| e["name"].as_str()).unwrap_or("opencode reported an error.").to_owned());
+            }
+            _ => {}
+        }
+    }
+    let ok = exit_code == Some(0) && finished && errors.is_empty();
+    let mut messages = if ok { vec![reply.join("\n")] } else { errors };
+    if !ok && !stderr.trim().is_empty() {
+        messages.push(stderr.trim().to_owned());
+    }
+    if !ok && messages.is_empty() {
+        messages.push("opencode did not complete the scheduled run.".into());
+    }
+    (if ok { RunStatus::Success } else { RunStatus::Failed }, (cost > 0.0).then_some(cost), truncate(messages.join("\n\n")))
 }
 
 fn classify_codex(exit_code: Option<i32>, stdout: &str, stderr: &str) -> (RunStatus, Option<f64>, String) {
@@ -1402,6 +1456,7 @@ impl ScheduleState {
                 .map(|e| e.clone())
                 .unwrap_or_default();
             type Classify = fn(Option<i32>, &str, &str) -> (RunStatus, Option<f64>, String);
+            let opencode_bin = if job.provider == Provider::Opencode { crate::opencode::opencode_bin() } else { String::new() };
             let (bin, args, classify_run): (_, _, Classify) = match job.provider {
                 Provider::Claude => (
                     crate::agents::claude_bin(),
@@ -1409,7 +1464,22 @@ impl ScheduleState {
                     classify,
                 ),
                 Provider::Codex => (crate::codex::usable().unwrap_or("codex"), codex_args(&job), classify_codex),
+                Provider::Opencode => (
+                    opencode_bin.as_str(),
+                    opencode_args(&job),
+                    classify_opencode,
+                ),
             };
+            let mut env = env;
+            if job.provider == Provider::Opencode {
+                // An unattended run must not upgrade the binary it is running from.
+                env.insert("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into());
+                if !job.bypass {
+                    env.insert("OPENCODE_PERMISSION".into(), OPENCODE_SCHEDULE_PERMISSION.into());
+                    // opencode 2.x dropped OPENCODE_PERMISSION: the same policy as inline config (1.x reads this too).
+                    env.insert("OPENCODE_CONFIG_CONTENT".into(), format!(r#"{{"permission":{OPENCODE_SCHEDULE_PERMISSION}}}"#));
+                }
+            }
             let timeout = std::time::Duration::from_secs(u64::from(job.timeout_min) * 60);
             let cloexec = state.inner.lock().map(|g| g.role == Role::Daemon).unwrap_or(false);
             let ran = if cloexec {
@@ -2421,5 +2491,67 @@ mod daemon_tests {
         assert_eq!(run.status, RunStatus::Failed);
         assert_eq!(run.output, "The session “shell” is no longer running.");
         assert_eq!(run.exit_code, None);
+    }
+}
+
+#[cfg(test)]
+mod opencode_tests {
+    use super::*;
+
+    fn job(bypass: bool, model: &str) -> Job {
+        Job { id: "i".into(), name: "n".into(), prompt: "do it".into(), folder: "/".into(), schedule: Schedule::Interval { minutes: 60 }, enabled: true, timeout_min: 30, bypass, agent: false, provider: Provider::Opencode, model: model.into(), effort: "high".into(), chrome: false, target: None, created: 0, updated: 0 }
+    }
+
+    #[test]
+    fn the_provider_name_on_the_wire_is_opencode() {
+        assert_eq!(serde_json::to_value(Provider::Opencode).unwrap(), serde_json::json!("opencode"));
+        assert_eq!(serde_json::from_value::<Provider>(serde_json::json!("opencode")).unwrap(), Provider::Opencode);
+        assert_eq!(serde_json::from_value::<Provider>(serde_json::json!("codex")).unwrap(), Provider::Codex, "codex unchanged");
+    }
+
+    #[test]
+    fn args_are_run_json_with_the_prompt_after_a_double_dash() {
+        assert_eq!(opencode_args(&job(false, "")), ["run", "--format", "json", "--", "do it"]);
+        assert_eq!(opencode_args(&job(true, " opencode/big-pickle ")), ["run", "--format", "json", "--auto", "-m", "opencode/big-pickle", "--", "do it"]);
+    }
+
+    // Captured from `opencode run --format json` 1.18.32 (2026-12-13), shortened.
+    const OK: &str = concat!(
+        r#"{"type":"step_start","sessionID":"ses_1","part":{"type":"step-start"}}"#, "\n",
+        r#"{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"OK"}}"#, "\n",
+        r#"{"type":"step_finish","sessionID":"ses_1","part":{"reason":"stop","type":"step-finish","cost":0.002}}"#, "\n",
+    );
+
+    #[test]
+    fn a_finished_run_reports_its_reply_and_cost() {
+        let (st, cost, text) = classify_opencode(Some(0), OK, "");
+        assert_eq!((st, cost, text.as_str()), (RunStatus::Success, Some(0.002), "OK"));
+    }
+
+    #[test]
+    fn only_the_last_step_is_the_reply() {
+        let two = format!(
+            "{}{}",
+            concat!(
+                r#"{"type":"step_start","part":{}}"#, "\n",
+                r#"{"type":"text","part":{"text":"let me run it"}}"#, "\n",
+                r#"{"type":"step_finish","part":{"reason":"tool-calls","cost":0}}"#, "\n",
+            ),
+            OK
+        );
+        assert_eq!(classify_opencode(Some(0), &two, "").2, "OK");
+    }
+
+    #[test]
+    fn an_error_event_or_a_cut_off_run_is_a_failure_with_its_message() {
+        let bad = r#"{"type":"error","error":{"name":"UnknownError","data":{"message":"Unexpected server error."}}}"#;
+        let (st, _, text) = classify_opencode(Some(1), bad, "");
+        assert_eq!((st, text.as_str()), (RunStatus::Failed, "Unexpected server error."));
+        let cut = r#"{"type":"step_start","part":{}}"#;
+        assert_eq!(classify_opencode(Some(0), cut, "").0, RunStatus::Failed, "no step_finish: not complete");
+        let (st, _, text) = classify_opencode(Some(1), "", "boom");
+        assert_eq!((st, text.as_str()), (RunStatus::Failed, "boom"));
+        assert_eq!(classify_opencode(Some(1), OK, "").0, RunStatus::Failed, "a non-zero exit wins");
+        assert!(classify_opencode(None, "", "").2.contains("did not complete"));
     }
 }

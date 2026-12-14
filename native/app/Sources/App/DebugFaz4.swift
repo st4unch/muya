@@ -29,7 +29,18 @@ extension DebugServer {
         case "newagent-launch": c.newAgentSheet?.launchTapped(); return "ok"
         case "codex-terminal-state":
             guard let s = c.store.selected else { return "none" }
-            return "kind=\(s.agentKind ?? "-") daemonKind=\(s.screen?.agentKind ?? "-")"
+            return "kind=\(s.agentKind ?? "-") daemonKind=\(s.screen?.agentKind ?? "-") daemonSessionId=\(s.screen?.agentSessionId ?? "-") mode=\(s.screen?.mode ?? "-") busy=\(s.screen?.busy ?? false) permission=\(s.screen?.permission ?? false) state=\(s.state.text)"
+        case "rpc-json":   // rpc-json <method> <json params>: one daemon call with parameters, answered as JSON
+            let parts = arg.split(separator: " ", maxSplits: 1).map(String.init)
+            guard parts.count == 2, let conn = c.store.connection,
+                  let params = try? JSONSerialization.jsonObject(with: Data(parts[1].utf8)) as? [String: Any] else { return "error: rpc-json <method> <json object>" }
+            switch Store.blockingCall(conn, parts[0], params, timeout: 40) {
+            case let .success(v): return (try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys, .fragmentsAllowed])).map { String(decoding: $0, as: UTF8.self) } ?? "null"
+            case let .failure(e): return "error: \(e)"
+            }
+        case "opencode-agent":   // opencode-agent build|plan: what the mode chip's menu does on the selected tab
+            guard let s = c.store.selected, s.agentKind == "opencode" else { return "error: no opencode tab" }
+            c.switchOpencodeAgent(of: s, to: arg); return "ok"
         case "newagent-state": return c.newAgentSheet?.debugState() ?? "none"
         case "notifications-open": if c.notificationsPopover == nil { c.showNotifications() }; return c.notificationsPopover == nil ? "error" : "ok"
         case "popover-close": c.notificationsPopover?.close(); return "ok"

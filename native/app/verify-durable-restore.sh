@@ -8,7 +8,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 NATIVE=$(cd .. && pwd)
 BIN=${MUYA_BIN_DIR:-$NATIVE/target/debug}
 APP=${MUYA_APP_BIN:-$PWD/build/MuyaNative.app/Contents/MacOS/MuyaNative}
-RUN=${SCENARIOS:-unit annotate-facts ptyd-crash singular at-rest app-closes-mid-restore second-app-completes control-durable-off reboot failed-handoff crash-after-exec shutdown-order no-key suspension reboot-optout muyad-dies-mid-restore}
+RUN=${SCENARIOS:-unit annotate-facts ptyd-crash opencode-restore singular at-rest app-closes-mid-restore second-app-completes control-durable-off reboot failed-handoff crash-after-exec shutdown-order no-key suspension reboot-optout muyad-dies-mid-restore}
 [ -x "$BIN/muyad" ] && [ -x "$BIN/muya-ptyd" ] && [ -x "$APP" ] || { echo "build first: (cd native && cargo build -p muyad -p muya-ptyd --features test-hooks) && native/app/build.sh"; exit 1; }
 . "$PWD/lib-hooks-daemons.sh"; ensure_hooks_daemons "$BIN" "$NATIVE" || exit 1
 fails=0; skips=0; passes=0; ALLW=""; W=""; ORIG_HOME=$HOME
@@ -254,6 +254,47 @@ scenario_ptyd_crash() {
   local la lb; la=$(grep -- "--resume $CL_A " "$W/claude-argv.log" | sed 's/^[0-9]* //'); lb=$(grep -- "--resume $CL_B" "$W/claude-argv.log" | sed 's/^[0-9]* //')
   check "AC17 resume flags kept" "$la|$lb" "--resume $CL_A --permission-mode plan|--resume $CL_B --dangerously-skip-permissions"
   local nid; nid=$(id_of_uuid "$MARKU"); check "AC22 output restored (ptyd-crash)" "$(hist_has "$nid" "$MARK")" "yes"
+  down
+}
+
+# ---- opencode-restore: an opencode tab comes back with its conversation and its permission mode (PRD opencode-parity AC3.1-3.2) ----
+scenario_opencode_restore() {
+  echo "== opencode-restore: two opencode tabs (plan, ask) with known conversations, kill -9 of the stack's ptyd, no click"
+  stack opencode-restore
+  # A shim that proves what the restore typed: argv and the permission env, then it stays alive like a TUI.
+  cat > "$W/bin/opencode" <<EOS
+#!/bin/sh
+case "\$1" in --version) echo 1.0.0-test; exit 0 ;; session) echo "[]"; exit 0 ;; esac
+echo "\$\$ PERM=\${OPENCODE_PERMISSION:-} \$*" >> "$W/opencode-argv.log"
+echo "\$* \$(pwd -P)" >> "$W/opencode-cwd.log"
+exec sleep 100000
+EOS
+  chmod +x "$W/bin/opencode"
+  # w1 is a git worktree, the way New agent > opencode > Branch leaves it: the tab's folder is the worktree.
+  mkdir -p "$W/home/w1main"; git -C "$W/home/w1main" init -q -b main; git -C "$W/home/w1main" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+  git -C "$W/home/w1main" worktree add -q -b feature/oc "$W/home/w1" 
+  muyad_env MUYA_TEST_RESTORE_SPAWN_PAUSE_MS=400; launch_jobs; app_start; wait_conn || bad "app not connected"
+  local a b ua ub; CLAUDE_N=0
+  a=$(dbg "restore-open-opencode $W/home/w1 plan ses_planA1" | awk '{print $2}'); b=$(dbg "restore-open-opencode $W/home/w2 ask ses_askB2" | awk '{print $2}')
+  [ -n "$a" ] && [ -n "$b" ] || bad "opencode tabs did not open: [$a] [$b]"
+  wait_log "$W/opencode-argv.log" "ses_askB2" 100 || bad "the shim never ran"
+  ua=$(uuid_of "$a"); ub=$(uuid_of "$b")
+  wait_ann "$a" "opencode/plan/ses_planA1|opencode/plan/ses_planA1" || true
+  wait_ann "$b" "opencode/ask/ses_askB2|opencode/ask/ses_askB2" || true
+  check "the app annotated the opencode launch (plan)" "$(ann "$a")" "opencode/plan/ses_planA1|opencode/plan/ses_planA1"
+  check "registry kind:id (plan)" "$(regfield "$ua" kind):$(regfield "$ua" agent_session_id)" "opencode:ses_planA1"
+  check "registry kind:id (ask)" "$(regfield "$ub" kind):$(regfield "$ub" agent_session_id)" "opencode:ses_askB2"
+  settle 2; : > "$W/opencode-argv.log"
+  samp_start; kill_ptyd >/dev/null
+  wait_restored 2 90 || echo "   not restored: live=$(live_n) $(dbg restore-state)"
+  samp_stop
+  for _ in $(seq 60); do [ "$(grep -c . "$W/opencode-argv.log" 2>/dev/null)" -ge 2 ] && break; sleep 0.2; done
+  local la lb; la=$(grep -- "ses_planA1" "$W/opencode-argv.log" | sed 's/^[0-9]* //'); lb=$(grep -- "ses_askB2" "$W/opencode-argv.log" | sed 's/^[0-9]* //')
+  check "plan tab resumed with its conversation and agent" "$la" "PERM= --session ses_planA1 --agent plan"
+  check "ask tab resumed with its conversation and permission override" "$lb" 'PERM={"edit":"ask","bash":"ask"} --session ses_askB2'
+  check "each conversation resumed once" "$(grep -c ses_planA1 "$W/opencode-argv.log"):$(grep -c ses_askB2 "$W/opencode-argv.log")" "1:1"
+  local wcwd; wcwd=$(grep -- "ses_planA1" "$W/opencode-cwd.log" | tail -1 | awk '{print $NF}')
+  check "worktree tab reopened in the same worktree after the restart (and not in the main checkout)" "$(basename "$wcwd"):$(grep -c "ses_planA1.*w1$" "$W/opencode-cwd.log")" "w1:2"
   down
 }
 
@@ -589,7 +630,7 @@ echo "daemons under test: $SNAP_SHA"
 [ "$(strings -a "$TOOLS/snap/muyad" | grep -c MUYA_TEST_DISABLE_DURABLE_RESTORE)" -ge 1 ] && ok "preflight: the muyad under test carries the hooks" || { bad "preflight: this muyad has no test hooks (build with --features test-hooks)"; echo "RESULT: FAIL ($fails)"; exit "$fails"; }
 for sc in $RUN; do
   fn=""; case "$sc" in
-    unit) fn=scenario_unit ;; ptyd-crash) fn=scenario_ptyd_crash ;; singular) fn=scenario_singular ;; at-rest) fn=scenario_at_rest ;;
+    unit) fn=scenario_unit ;; ptyd-crash) fn=scenario_ptyd_crash ;; opencode-restore) fn=scenario_opencode_restore ;; singular) fn=scenario_singular ;; at-rest) fn=scenario_at_rest ;;
     app-closes-mid-restore) fn=scenario_app_closes ;; second-app-completes) fn=scenario_second_app ;; control-durable-off) fn=scenario_control_off ;;
     reboot) fn=scenario_reboot ;; failed-handoff) fn=scenario_failed_handoff ;; crash-after-exec) fn=scenario_crash_after_exec ;;
     shutdown-order) fn=scenario_shutdown_order ;; no-key) fn=scenario_no_key ;; suspension) fn=scenario_suspension ;;

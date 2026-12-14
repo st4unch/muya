@@ -36,7 +36,7 @@ Press **+** (or **New agent**), pick a folder, and choose a tab:
 | Tab | What it starts |
 |---|---|
 | **Claude Code** | `claude` with the permission mode you pick, optionally in its own git worktree (Branch field), with an initial prompt and attached files |
-| **opencode** | `opencode`, with an initial prompt |
+| **opencode** | `opencode` with the permission mode you pick, optionally in its own git worktree (Branch field), with an initial prompt |
 | **Terminal** | a plain shell |
 | **Codex** | `codex` with its own permission choices, optionally in an isolated worktree, or Codex's agent command center |
 
@@ -70,16 +70,16 @@ Muya treats all three CLIs as first-class tabs, and every agent is reachable by 
 | Capability | Claude Code | Codex | opencode |
 |---|---|---|---|
 | Launch from **New agent** (with initial prompt and files) | Yes | Yes | Yes |
-| Own permission mode at launch | Manual, Accept edits, Plan, Auto, Bypass | Codex defaults, Read only, Workspace write, Automatic review, Bypass | Not yet (started with its own `--auto`) |
-| Default permission mode in Settings | Yes | Yes (separate *Codex permission mode*) | Not yet |
-| Change the mode of a running session | Yes (composer mode chip steps Claude's Shift+Tab cycle) | Yes (chip opens Codex's own `/permissions`) | Not yet |
-| Git worktree | Yes (Branch field → `--worktree`) | Yes (*Create an isolated worktree*) | Not yet |
+| Own permission mode at launch | Manual, Accept edits, Plan, Auto, Bypass | Codex defaults, Read only, Workspace write, Automatic review, Bypass | opencode defaults, Ask first, Accept edits, Plan (the read-only Plan agent), Bypass (`--auto`) |
+| Default permission mode in Settings | Yes | Yes (separate *Codex permission mode*) | Yes (separate *opencode permission mode*; a fresh install starts with Bypass, `--auto`; *opencode defaults* is one click away) |
+| Change the mode of a running session | Yes (composer mode chip steps Claude's Shift+Tab cycle) | Yes (chip opens Codex's own `/permissions`) | Build / Plan only (the chip presses Tab). Ask, Accept edits and Bypass are read once at launch by opencode, so they are fixed for the session |
+| Git worktree | Yes (Branch field → `--worktree`) | Yes (*Create an isolated worktree*) | Yes (Branch field; Muya creates the worktree, since opencode has no option for it) |
 | Sessions page: list and Resume | Yes (plus Attach, Stop, transcript search, `.md` export) | Yes (plus View and `.md` export) | List and Resume |
 | Split (⌘⇧D) | Forks the conversation | Forks the conversation | Fresh pane, no fork |
-| Reopen after restart | Yes, conversation resumed | Yes, conversation resumed | Not yet |
-| Live status (Working / waiting for you) | Yes | Not yet (shown as "Codex") | Not yet |
-| Schedules (headless runs) | Yes (`claude -p`, Chrome and MCP options) | Yes (`codex exec`, with your Codex settings, MCP servers and skills) | Not yet |
-| Resources page (skills, agents, hooks, MCP servers, plugins) | Read, install, create | Read, install (*Install in Codex*), create | Read only |
+| Reopen after restart | Yes, conversation resumed | Yes, conversation resumed | Yes, conversation resumed with its mode, once Muya can tell which conversation the tab holds (started with `--session`, or the one new session of its folder) |
+| Live status (Working / waiting for you) | Yes | Not yet (shown as "Codex") | Working while opencode shows `esc interrupt`; "Needs permission" while its permission dialog is open (no auto-allow) |
+| Schedules (headless runs) | Yes (`claude -p`, Chrome and MCP options) | Yes (`codex exec`, with your Codex settings, MCP servers and skills) | Yes (`opencode run --format json`; edits allowed and other actions refused, or `--auto` with *Skip permission prompts*) |
+| Resources page (skills, agents, hooks, MCP servers, plugins) | Read, install, create | Read, install (*Install in Codex*), create | Read, install (*Install in opencode*), create |
 | Slash commands (**/ Commands** picker) | Built-ins plus your own | Built-ins | Built-ins |
 | MCP control (`open_session`, `read_session`, `send_to_session`, …) | Yes, including unattended sessions | Yes (`open_session` with `agent: "codex"`) | Yes (`open_session` with `agent: "opencode"`) |
 
@@ -124,7 +124,7 @@ Run a prompt in a folder every few minutes, hourly, daily, on weekdays or **once
 
 ### Resources — everything your agents can use
 
-One list of every MCP server, skill, agent, hook and plugin that Claude Code, Codex and opencode find in their config, with a Workspace picker and a Compare view. Install community skills and MCP servers for Claude Code or Codex, install Muya's own plugin, or let an agent scaffold a new resource. The scan runs in the background, so the window never freezes.
+One list of every MCP server, skill, agent, hook and plugin that Claude Code, Codex and opencode find in their config, with a Workspace picker and a Compare view. Install community skills and MCP servers for Claude Code, Codex or opencode, install Muya's own plugin, or let an agent scaffold a new resource. The scan runs in the background, so the window never freezes.
 
 ### MCP — Muya as a gateway
 

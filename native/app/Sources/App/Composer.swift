@@ -93,9 +93,9 @@ final class Composer: FillView {
         let claude = s?.screen?.modeDetected == true
         text.placeholder = s.map { $0.agentKind != nil ? "Message \($0.name)… ( / commands, @ files )" : "Run a shell command in \($0.name)…" } ?? ""
         modeChip?.removeFromSuperview(); modeChip = nil
-        if let s, (claude || s.screen?.agentKind == "codex"), s.exited == nil {
+        if let s, (claude || s.screen?.agentKind == "codex" || s.screen?.agentKind == "opencode"), s.exited == nil {
             let mode = s.screen?.mode ?? "default"
-            let title = s.agentKind == "codex" ? "Permissions" : "Mode: \(PermissionModes.chipLabel(mode)) ▾"
+            let title = s.agentKind == "codex" ? "Permissions" : s.agentKind == "opencode" ? "Agent: \(mode == "plan" ? "Plan" : "Build") ▾" : "Mode: \(PermissionModes.chipLabel(mode)) ▾"
             let p = ComposerChip(title, danger: PermissionModes.isBypass(mode))   // today's MODE_LABEL; click opens the picker
             p.onClick = { [weak self, weak p] in if let p { self?.onModeMenu?(p) } }
             addSubview(p); modeChip = p

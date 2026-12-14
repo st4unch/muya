@@ -24,11 +24,18 @@ ok() { echo "PASS $1"; }
 bad() { echo "FAIL $1"; fails=$((fails + 1)); }
 cleanup() {
   [ -n "${PID:-}" ] && kill "$PID" 2>/dev/null
+  [ -z "${OC_PORT:-}" ] || HOME="$FAKE" opencode service stop >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+# opencode 2.x keeps one managed service per machine on a fixed port; under a fake HOME `opencode session list` meets the operator's
+# own service there and waits ~20 s, longer than the probes below allow. Give this HOME a port of its own.
+if command -v opencode >/dev/null 2>&1; then
+  export OPENCODE_DISABLE_AUTOUPDATE=1
+  OC_PORT=$((49000 + RANDOM % 900)); HOME="$FAKE" opencode service set port "$OC_PORT" >/dev/null 2>&1 || true
+fi
 env HOME="$FAKE" CLAUDE_CONFIG_DIR="$HOME/.claude" TMPDIR="$WORK" \
   "$MUYAD" --socket "$WORK/muyad.sock" --ptyd "$WORK/ptyd.sock" --broker --state-dir "$WORK" \
   >"$WORK/muyad.log" 2>&1 &

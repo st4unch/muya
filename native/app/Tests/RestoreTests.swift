@@ -154,7 +154,7 @@ func runRestoreTests() {
         check((e?["resume_argv"] as? [String]) == ["codex", "resume", "t-1"] && e?["permission_mode"] as? String == "readOnly", "codex: flags derived by muyad")
         let f = RestoreLogic.annotateParams(uuid: "u", launch: AgentLaunch(kind: "codex", mode: nil, agentId: nil))
         check(f?["permission_mode"] as? String == "default" && f?["resume_argv"] == nil, "codex default")
-        check(RestoreLogic.annotateParams(uuid: "u", launch: AgentLaunch(kind: "opencode", mode: nil, agentId: nil)) == nil, "an unknown kind is never annotated")
+        check(RestoreLogic.annotateParams(uuid: "u", launch: AgentLaunch(kind: "other", mode: nil, agentId: nil)) == nil, "an unknown kind is never annotated")
     }
     test("restore: the session uuid survives the wire") {
         let f = Frame.control(.sessions([SessionInfo(id: 2, pid: 5, cols: 80, rows: 24, endSeq: 0, exited: nil, cwd: "/w", uuid: "0f8e2f3a-1b2c-4d5e-8f90-a1b2c3d4e5f6")]))

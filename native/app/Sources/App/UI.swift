@@ -583,6 +583,18 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
                                     existingFolders: { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0, isDirectory: &d) && d.boolValue })
         let codexPlan = ResumeLogic.plan(saved: resume.savedCodex.filter { UUID(uuidString: $0.sessionId) != nil }, enabled: store.prefs.bool("resumeOnLaunch"), liveTerminals: open,
                                          existingFolders: { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0, isDirectory: &d) && d.boolValue })
+        let opencodePlan = ResumeLogic.plan(saved: resume.savedOpencode.filter { RestoreLogic.safeId($0.sessionId) }, enabled: store.prefs.bool("resumeOnLaunch"), liveTerminals: open,
+                                            existingFolders: { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0, isDirectory: &d) && d.boolValue })
+        if !opencodePlan.isEmpty {
+            store.call("agents.bins") { [weak self] result in
+                guard let self, case let .success(value) = result, let bin = (value as? [String: Any])?["opencode"] as? String else { return }
+                let mode = self.store.prefs.string("opencodePermissionMode")
+                for e in opencodePlan {
+                    self.store.openShell(cwd: e.cwd, name: "↻ \(e.name)", typing: NewAgentCommand.opencodeBase(path: bin, mode: mode, resume: e.sessionId), agent: "opencode", launch: .opencode(mode: mode, resume: e.sessionId))
+                    self.resumedAtLaunch.append(e.name)
+                }
+            }
+        }
         if !plan.isEmpty {
             store.loadClaudeBin { [weak self] in
                 guard let self else { return }

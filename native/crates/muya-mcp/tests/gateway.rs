@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 const SIDECAR: &str = env!("CARGO_BIN_EXE_muya-ssh-mcp");
 /// FNV-1a of the Phase 2 list (45 tools + three meta-tools); the Phase 1 value was 865da32e (progress file).
-const PHASE_2_HASH: &str = "9b1dc852";
+const PHASE_2_HASH: &str = "5b8be47f";
 const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes idle";
 
 fn repo_file(rel: &str) -> PathBuf {

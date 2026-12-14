@@ -358,6 +358,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             if row.id == "claudeCleanupDays" { p.selectItem(withTitle: SettingsSchema.cleanupLabel(days: (value as? NSNumber)?.intValue)) }
             if row.id == "permissionMode" { p.selectItem(withTitle: NewAgentCommand.mode(for: value as? String).label) }
             if row.id == "codexPermissionMode" { p.selectItem(withTitle: NewAgentCommand.codexMode(for: value as? String).label) }
+            if row.id == "opencodePermissionMode" { p.selectItem(withTitle: NewAgentCommand.opencodeMode(for: value as? String).label) }
         case (.text, let f as NSTextField): f.stringValue = (value as? String) ?? ""
         default: break
         }
@@ -444,6 +445,9 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             stored[id] = v
         case "codexPermissionMode":
             store.prefs.set(id, NewAgentCommand.codexModes.first { $0.label == v }?.value ?? "default")
+            stored[id] = v
+        case "opencodePermissionMode":
+            store.prefs.set(id, NewAgentCommand.opencodeModes.first { $0.label == v }?.value ?? "default")
             stored[id] = v
         case _ where row.store == "ui":
             store.prefs.set(id, v == "on")

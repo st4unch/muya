@@ -235,7 +235,16 @@ pub fn run(
             if codex.is_none() && codex_probe_until.is_none() && lines.iter().any(|line| line.contains("OpenAI Codex") || line.contains("Welcome to Codex")) {
                 codex_probe_until = Some(last_parse + std::time::Duration::from_secs(3));
             }
-            let state = if let Some(codex) = codex {
+            let opencode = if codex.is_none() { muya_core::opencode::terminal(pid) } else { None };
+            let state = if let Some(oc) = opencode {
+                // Never pass an opencode dialog to the Claude auto-allow parser: its answer keys are not Claude's.
+                let scr = muya_core::opencode::parse_screen(&lines);
+                let mut v = serde_json::json!({"agentKind": "opencode", "agentSessionId": oc.session_id, "busy": scr.busy, "mode": scr.agent.as_deref().unwrap_or("default")});
+                if let Some(target) = scr.permission {
+                    v["permission"] = serde_json::json!({"tool": "opencode", "target": target, "question": "Permission required", "options": []});
+                }
+                v.to_string()
+            } else if let Some(codex) = codex {
                 codex_probe_until = None;
                 // Never pass a Codex prompt to the Claude auto-allow parser.
                 let busy = lines.iter().any(|line| line.contains("Working (") && line.contains("esc to interrupt"));

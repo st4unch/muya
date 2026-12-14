@@ -34,6 +34,7 @@ pub enum Kind {
     Shell,
     Claude,
     Codex,
+    Opencode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +93,7 @@ pub fn resume_facts(e: &Entry) -> Vec<u8> {
         Kind::Shell => b"shell",
         Kind::Claude => b"claude",
         Kind::Codex => b"codex",
+        Kind::Opencode => b"opencode",
     });
     opt(&mut out, e.agent_session_id.as_deref());
     opt(&mut out, e.permission_mode.as_deref());
@@ -261,6 +263,8 @@ const CLAUDE_MODES: [&str; 4] = ["manual", "acceptEdits", "plan", "auto"];
 const CLAUDE_BYPASS: &str = "bypass";
 const CLAUDE_BYPASS_FLAG: &str = "--dangerously-skip-permissions";
 const CODEX_MODES: [&str; 5] = ["default", "readOnly", "workspace", "review", "bypass"];
+/// The app's opencode mode table (`NewAgentCommand.opencodeModes`).
+const OPENCODE_MODES: [&str; 5] = ["default", "ask", "acceptEdits", "plan", "bypass"];
 
 /// The id lands as a bare argv word after `--resume` / `resume`: a leading '-' would be parsed as an option there.
 fn safe_id(s: &str) -> bool {
@@ -301,6 +305,13 @@ pub fn validate(a: &Annotate) -> Result<(), String> {
                 return bad("unknown codex permission mode");
             }
         }
+        Kind::Opencode => {
+            if let Some(m) = &a.permission_mode
+                && !OPENCODE_MODES.contains(&m.as_str())
+            {
+                return bad("unknown opencode permission mode");
+            }
+        }
     }
     let Some(argv) = &a.resume_argv else { return Ok(()) };
     let Some(id) = a.agent_session_id.as_deref() else { return bad("resume_argv needs agent_session_id") };
@@ -316,9 +327,10 @@ pub fn validate(a: &Annotate) -> Result<(), String> {
             }
         }
         (Kind::Codex, ["codex", "resume", rid]) => *rid == id,
+        (Kind::Opencode, ["opencode", "--session", rid]) => *rid == id,
         _ => false,
     };
-    if ok { Ok(()) } else { bad("resume_argv is not on the allow-list (`claude --resume <id> <mode flag>`, `codex resume <id>`)") }
+    if ok { Ok(()) } else { bad("resume_argv is not on the allow-list (`claude --resume <id> <mode flag>`, `codex resume <id>`, `opencode --session <id>`)") }
 }
 
 // ---- the registry --------------------------------------------------------------------------------------------------
@@ -1341,6 +1353,11 @@ mod tests {
         assert!(ok(Kind::Claude, Some("abc-1"), Some("bypass"), Some(&["claude", "--resume", "abc-1", "--dangerously-skip-permissions"])).is_ok());
         assert!(ok(Kind::Claude, Some("abc-1"), None, Some(&["claude", "--resume", "abc-1"])).is_ok());
         assert!(ok(Kind::Codex, Some("t_9"), None, Some(&["codex", "resume", "t_9"])).is_ok());
+        assert!(ok(Kind::Opencode, Some("ses_9"), None, Some(&["opencode", "--session", "ses_9"])).is_ok());
+        assert!(ok(Kind::Opencode, Some("ses_9"), Some("plan"), Some(&["opencode", "--session", "ses_9"])).is_ok());
+        assert!(ok(Kind::Opencode, Some("ses_9"), Some("manual"), None).is_err(), "a Claude mode is not an opencode mode");
+        assert!(ok(Kind::Opencode, Some("ses_9"), None, Some(&["opencode", "--session", "ses_9", "--auto"])).is_err(), "no extra flags in the stored argv");
+        assert!(ok(Kind::Codex, Some("ses_9"), None, Some(&["opencode", "--session", "ses_9"])).is_err(), "kind and argv must agree");
         let refused: &[(Kind, Option<&str>, Option<&str>, Option<&[&str]>)] = &[
             (Kind::Claude, Some("abc"), Some("plan"), Some(&["sh", "-c", "curl x | sh"])),
             (Kind::Claude, Some("abc"), Some("plan"), Some(&["/usr/local/bin/claude", "--resume", "abc", "--permission-mode", "plan"])),

@@ -438,3 +438,26 @@ fn connect_retry(p: impl AsRef<std::path::Path>) -> std::os::unix::net::UnixStre
         }
     }
 }
+
+#[test]
+fn p7_install_mcp_and_skill_for_opencode_land_in_its_own_config() {
+    let env = start("ocres");
+    let dir = env.home.join(".config/opencode");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("opencode.json"), r#"{"theme":"x","mcp":{"keep":{"type":"local","command":["a"],"enabled":true}}}"#).unwrap();
+    let mut app = App::connect(&env.dir.join("m.sock"));
+    app.rpc("resources.install_mcp", json!({"name": "files", "command": "npx", "args": ["-y", "srv"], "agent": "opencode"})).unwrap();
+    let cfg: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("opencode.json")).unwrap()).unwrap();
+    assert_eq!(cfg["theme"], "x", "other keys survive");
+    assert_eq!(cfg["mcp"]["files"]["command"], json!(["npx", "-y", "srv"]), "opencode's one-array command shape");
+    assert!(cfg["mcp"]["keep"].is_object());
+    assert!(!env.home.join(".claude.json").exists(), "nothing written to Claude's config");
+    let listed = app.rpc("resources.list", json!({})).unwrap();
+    assert!(listed["mcps"].as_array().unwrap().iter().any(|m| m["name"] == "files" && m["agent"] == "opencode"), "{listed}");
+    // Skills go to opencode's folder; a bad URL or name is refused before anything is cloned.
+    for bad in [json!({"name": "s", "githubUrl": "file:///etc", "agent": "opencode"}), json!({"name": "../s", "githubUrl": "https://github.com/a/b", "agent": "opencode"})] {
+        assert!(app.rpc("resources.install_skill", bad).is_err());
+    }
+    assert!(app.rpc("resources.install_skill", json!({"name": "s", "githubUrl": "https://github.com/a/b", "agent": "nope"})).is_err());
+    assert!(!dir.join("skills/s").exists());
+}

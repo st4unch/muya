@@ -44,6 +44,13 @@ extension DebugServer {
             store.openShell(cwd: w[0], name: (w[0] as NSString).lastPathComponent, typing: w[1], agent: cmd == "restore-open-codex" ? "codex" : nil)
             guard let s = store.sessions.first(where: { !before.contains($0.id) }) else { return "error: not opened" }
             return "ok \(s.id)"
+        case "restore-open-opencode":   // <cwd> <mode> <session id>: an opencode tab started the way the New agent sheet starts one
+            let w = arg.split(separator: " ").map(String.init)
+            guard w.count == 3 else { return "error: restore-open-opencode <cwd> <mode> <id>" }
+            let before = Set(store.sessions.map(\.id))
+            store.openShell(cwd: w[0], name: (w[0] as NSString).lastPathComponent, typing: NewAgentCommand.opencodeBase(mode: w[1], resume: w[2]), agent: "opencode", launch: .opencode(mode: w[1], resume: w[2]))
+            guard let s = store.sessions.first(where: { !before.contains($0.id) }) else { return "error: not opened" }
+            return "ok \(s.id)"
         case "restore-keylaunch":   // ⌘⇧C on the selected tab, through the terminal's own key action
             return c.terminal.performKeyAction(KeyChord(keyCode: 8, chars: "c", cmd: true, shift: true)) ? "ok" : "error: no key action"
         case "restore-annotations":

@@ -49,10 +49,7 @@ pub fn usable() -> Option<&'static str> {
             ["codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex"].map(str::to_string),
         );
         candidates.into_iter().find(|bin| {
-            command(bin)
-                .args(["app-server", "--help"])
-                .stdin(Stdio::null())
-                .output()
+            crate::opencode::output_capped(command(bin).args(["app-server", "--help"]), crate::opencode::CLI_TIMEOUT)
                 .is_ok_and(|out| out.status.success())
         })
     })
@@ -150,34 +147,23 @@ fn map_thread(thread: &Value) -> Option<AgentSession> {
     })
 }
 
-type ThreadCache = Option<(Instant, Vec<AgentSession>)>;
-
+/// The Codex thread list. Like opencode's (`opencode::Refresher`), it never holds a caller up: the app-server round trip
+/// (hard limit 4 s in `request`) runs on a background thread, the first caller waits at most `CALLER_WAIT`, later callers get
+/// the last good list at once, and a failed refresh keeps that list.
 pub fn list_sessions() -> Vec<AgentSession> {
-    static CACHE: Mutex<ThreadCache> = Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, rows)) = &*cache {
-        if at.elapsed() < Duration::from_secs(15) {
-            return rows.clone();
+    static LIST: OnceLock<crate::opencode::Refresher<Vec<AgentSession>>> = OnceLock::new();
+    LIST.get_or_init(|| crate::opencode::Refresher::new(Vec::new())).get(crate::opencode::CALLER_WAIT, |prev| {
+        match list_sessions_uncached() {
+            Some(rows) => (rows, Duration::from_secs(15)),
+            None => (prev, Duration::from_secs(10)),
         }
-    }
-    let rows = request(
-        "thread/list",
-        json!({"limit": 100, "currentAccountOnly": true}),
-    )
-    .ok()
-    .and_then(|result| {
-        result["data"]
-            .as_array()
-            .map(|threads| threads.iter().filter_map(map_thread).collect())
-    });
-    let rows = rows.unwrap_or_else(|| {
-        cache
-            .as_ref()
-            .map(|(_, rows)| rows.clone())
-            .unwrap_or_default()
-    });
-    *cache = Some((Instant::now(), rows.clone()));
-    rows
+    })
+}
+
+fn list_sessions_uncached() -> Option<Vec<AgentSession>> {
+    request("thread/list", json!({"limit": 100, "currentAccountOnly": true}))
+        .ok()
+        .and_then(|result| result["data"].as_array().map(|threads| threads.iter().filter_map(map_thread).collect()))
 }
 
 pub fn transcript(id: &str) -> Result<String, String> {

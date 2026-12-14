@@ -226,10 +226,11 @@ pub fn create_worktree(repo: String, branch: String) -> Result<String, String> {
             .output()
             .map_err(|e| format!("git worktree add failed: {e}"))?;
         if !retry.status.success() {
-            return Err(format!(
-                "git worktree add failed: {}",
-                String::from_utf8_lossy(&add.stderr)
-            ));
+            // When the first try failed because the branch exists, the second one says why it cannot be used either
+            // ("already checked out at …"); otherwise the first message is the useful one.
+            let first = String::from_utf8_lossy(&add.stderr);
+            let why = if first.contains("already exists") { String::from_utf8_lossy(&retry.stderr) } else { first };
+            return Err(format!("git worktree add failed: {}", why.trim().trim_start_matches("fatal: ")));
         }
     }
 
@@ -1408,6 +1409,11 @@ pub fn install_codex_skill(name: String, github_url: String) -> Result<(), Strin
     install_skill_for(name, github_url, ".agents/skills")
 }
 
+/// opencode loads user skills from `~/.config/opencode/skills/<name>/` (the folder its own install creates).
+pub fn install_opencode_skill(name: String, github_url: String) -> Result<(), String> {
+    install_skill_for(name, github_url, ".config/opencode/skills")
+}
+
 fn install_skill_for(name: String, github_url: String, directory: &str) -> Result<(), String> {
     let name = crate::validate::valid_name(&name, "name")?;
     let github_url = crate::validate::valid_git_url(&github_url)?;
@@ -2250,6 +2256,18 @@ mod tests {
         assert!(String::from_utf8_lossy(&list.stdout).contains(&wt));
         remove_worktree(wt.clone()).unwrap();
         assert!(!Path::new(&wt).exists(), "worktree dir removed");
+    }
+
+    #[test]
+    fn worktree_refusals_say_why() {
+        let r = init_repo();
+        let head = String::from_utf8_lossy(&Command::new("git").args(["-C", &r.path, "branch", "--show-current"]).output().unwrap().stdout).trim().to_string();
+        let e = create_worktree(r.path.clone(), head).unwrap_err();
+        assert!(e.contains("already checked out") || e.contains("already used by worktree"), "{e}");
+        let wt = create_worktree(r.path.clone(), "feature/twice".into()).unwrap();
+        let e = create_worktree(r.path.clone(), "feature/twice".into()).unwrap_err();
+        assert!(e.contains("already exists") || e.contains("already checked out") || e.contains("already used by worktree"), "{e}");
+        remove_worktree(wt).unwrap();
     }
 
     #[test]
