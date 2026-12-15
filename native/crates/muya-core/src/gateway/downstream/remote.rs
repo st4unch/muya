@@ -276,6 +276,38 @@ pub(super) fn vet_addresses(host: &str, addresses: &[SocketAddr]) -> Result<()> 
     Ok(())
 }
 
+async fn lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    #[cfg(test)]
+    if let Some(found) = test_dns::answer(host, port) {
+        return Ok(found);
+    }
+    Ok(tokio::net::lookup_host((host, port)).await?.collect())
+}
+
+/// Unit tests answer chosen names with chosen addresses, so the connect-time check runs on the real path without
+/// touching DNS. Each test uses its own name; any other name resolves normally.
+#[cfg(test)]
+pub(super) mod test_dns {
+    use std::{
+        collections::HashMap,
+        net::{IpAddr, SocketAddr},
+        sync::Mutex,
+    };
+
+    static ANSWERS: Mutex<Option<HashMap<String, Vec<IpAddr>>>> = Mutex::new(None);
+
+    pub(in super::super) fn set(host: &str, addresses: &[&str]) {
+        let parsed = addresses.iter().map(|a| a.parse().unwrap()).collect();
+        ANSWERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(host.to_ascii_lowercase(), parsed);
+    }
+
+    pub(super) fn answer(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+        let answers = ANSWERS.lock().unwrap();
+        let found = answers.as_ref()?.get(&host.to_ascii_lowercase())?;
+        Some(found.iter().map(|ip| SocketAddr::new(*ip, port)).collect())
+    }
+}
+
 pub(super) async fn client(url: &Url, headers: HeaderMap) -> Result<Client> {
     let host = url.host_str().ok_or_else(blocked)?;
     let port = url.port_or_known_default().ok_or_else(blocked)?;
@@ -289,10 +321,9 @@ pub(super) async fn client(url: &Url, headers: HeaderMap) -> Result<Client> {
         .connect_timeout(Duration::from_secs(5))
         .default_headers(headers);
     if ip_literal(url).is_none() {
-        let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        let addresses = lookup(host, port)
             .await
-            .map_err(|_| Failure::unavailable("The remote address did not resolve."))?
-            .collect();
+            .map_err(|_| Failure::unavailable("The remote address did not resolve."))?;
         vet_addresses(host, &addresses)?;
         // Fix the checked addresses for the lifetime of this connection.
         builder = builder.resolve_to_addrs(host, &addresses);
