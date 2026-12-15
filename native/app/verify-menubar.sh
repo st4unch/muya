@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # The menu bar icon and what the red close button does, against the real app with real daemons:
 #
 #   1 the icon is in the menu bar, with classic's three items

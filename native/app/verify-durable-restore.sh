@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: headless
 # PRD update-keeps-sessions Phase 2 (P2.7): durable restore, one scenario per AC group, each on its own throwaway stack.
 # Needs the test-hooks daemons and the hooks app. SCENARIOS="ptyd-crash reboot" runs a subset; UKS_KEEP=<dir> keeps each stack's logs.
 # Negative control: MUYAD_ENV="MUYA_TEST_DISABLE_DURABLE_RESTORE=1" must turn every restore check red (scenario control-durable-off asserts it in-script).

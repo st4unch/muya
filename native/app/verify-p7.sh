@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # P7 check in the REAL app against a dev stack (throwaway HOME): Resources page (local lists, file text, search,
 # marketplace, plugin install through a fake `claude` in the temp HOME) and the slash popover, dark + light shots.
 set -uo pipefail

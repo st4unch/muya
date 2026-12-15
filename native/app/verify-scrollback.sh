@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Scrollback while the program keeps writing: the view must stay where the operator left it.
 #
 # The operator's complaint (2026-11-26): "session çalışırken yukarıya kaydırdığımda ekran aşağıya force ediyor" —

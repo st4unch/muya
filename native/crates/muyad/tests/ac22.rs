@@ -268,7 +268,9 @@ fn mcp(bin: &Path, sock: &Path, calls: &[(&str, serde_json::Value)]) -> Vec<serd
 
 fn payload(r: &serde_json::Value) -> serde_json::Value {
     assert!(r["isError"].as_bool() != Some(true), "tool error: {r}");
-    serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap()
+    let structured = &r["structuredContent"];
+    assert!(structured.is_object(), "schedule result is missing JSON: {r}");
+    structured.clone()
 }
 
 #[test]
@@ -338,16 +340,9 @@ fn schedule_tools_work_through_the_real_sidecar() {
     wait_for("history entry", Duration::from_secs(10), || {
         !runs(&env, &id).is_empty()
     });
-    let hist = payload(
-        &mcp(
-            &bin,
-            &sock,
-            &[(
-                "schedule_history",
-                serde_json::json!({ "schedule_ref": id }),
-            )],
-        )[0],
-    );
+    let history = mcp(&bin, &sock, &[("schedule_history", serde_json::json!({"schedule_ref": id}))]);
+    assert!(history[0]["content"][0]["text"].as_str().unwrap().contains("runs[1]{started,ended,durationMs,status,exitCode,costUsd,trigger,output}:"));
+    let hist = payload(&history[0]);
     assert_eq!(hist["totalRuns"], 1, "{hist}");
     assert_eq!(hist["runs"][0]["status"], "success");
     assert_eq!(hist["runs"][0]["trigger"], "manual");

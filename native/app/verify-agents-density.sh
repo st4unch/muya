@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # The agents list must be as dense as today's Muya (src/redesign/AgentList.tsx):
 #   1 an IDLE session is ONE line (38 pt, 42 pt pitch), not the three-line card Muya 5 drew
 #   2 a working / waiting session keeps the three-line card (76 pt, 80 pt pitch)

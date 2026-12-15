@@ -9,7 +9,7 @@ use crate::muya_tools::muya_tools_json;
 pub const SERVER: &str = "muya";
 
 /// One tool as the gateway shows it. Later sources of tools join through this same shape (D30).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct CatalogEntry {
     pub id: String,
     pub server: String,

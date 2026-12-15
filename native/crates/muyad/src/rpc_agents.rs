@@ -185,6 +185,7 @@ pub fn vault_lock(
 ) -> Result<Value, String> {
     muya_core::credstore::lock_store(vault)?;
     if let Some(m) = muyad {
+        if let Some(gateway) = m.gateway() { gateway.vault_locked(); }
         m.emit_event("muya://vault-locked", &Value::Null)?;
     }
     Ok(Value::Null)

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # The three 5.0.2 UI fixes, proved in the dev MOCK app (no daemon, mock data only, the app renders its own
 # windows so this works with a locked screen):
 #   1. Settings grows sideways: 1..3 columns, no vertical scrolling once the window is wide enough.

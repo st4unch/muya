@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # PRD update-keeps-sessions Phase 1 (P1.8): each scenario (see RUN) runs the real same-path update on its own throwaway stack.
 # Needs the test-hooks daemons and the hooks app; MUYA_OLD_BIN_DIR = unsigned v5.0.12 muyad + muya-ptyd (unset: built from the
 # tag v5.0.12 by scripts/build-daemons-at.sh into native/target/old-bin-v5.0.12, once); SCENARIOS="main pause" runs a subset.

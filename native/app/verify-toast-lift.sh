@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # The toast cards lifted above a dialog (ModalScrim) are panels of the Muya window: they show while the app is active and are
 # hidden when another app comes forward (never floating over it), and the toast is back in the window after the dialog closes.
 #   TMPDIR=<private dir> native/app/verify-toast-lift.sh [path/to/MuyaNative.app]

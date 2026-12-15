@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Drives the real New Agent, Settings, Schedules and terminal views in an isolated desktop app (PRD opencode-parity).
 # Default: a compiled fixture named `opencode` (the daemon finds the TUI by process name, so a script would not do) records its
 # argv and permission env, answers `session list`, `run --format json`, and acts as a TUI whose footer follows the real one
@@ -9,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 WORK=$(mktemp -d /tmp/muya-opencode.XXXXXX)
 export TMPDIR=$WORK MUYAD_ARGS="--broker --scheduler"
-cleanup() { [ -z "${OC_PORT:-}" ] || HOME="${DEV:-/nonexistent}/home" opencode service stop >/dev/null 2>&1 || true; ./run-dev.sh stop >/dev/null 2>&1 || true; rm -rf "$WORK"; }
+cleanup() { [ -z "${OC_PORT:-}" ] || HOME="${DEV:-/nonexistent}/home" opencode service stop </dev/null >/dev/null 2>&1 || true; [ -z "${OC_PORT:-}" ] || { . "$PWD/lib-ports.sh"; release_port "$OC_PORT"; }; ./run-dev.sh stop >/dev/null 2>&1 || true; rm -rf "$WORK"; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 REAL=0; [ "${1:-}" = "--real" ] && REAL=1
@@ -127,8 +128,8 @@ dbg "newagent-set workspace $WS" >/dev/null
 if [ "$REAL" = 1 ]; then
     # opencode 2.x keeps one managed background service per machine on a fixed port, and `session list` / the TUI start or reach
     # it. The throwaway HOME must not meet the operator's own service on that port: give it a port of its own, and stop only it.
-    OC_PORT=$((49000 + RANDOM % 900))
-    HOME="$DEV/home" opencode service set port "$OC_PORT" >/dev/null 2>&1 || true
+    . "$PWD/lib-ports.sh"; OC_PORT=$(claim_port 49000 900)
+    HOME="$DEV/home" opencode service set port "$OC_PORT" </dev/null >/dev/null 2>&1 || true
     await_debug "daemon resolves the installed opencode (a fresh HOME has no sessions: empty answer)" newagent-state "opencode'"
 else
     await_debug "daemon resolves the opencode executable to an absolute path" newagent-state "command='$WORK/bin/opencode'"

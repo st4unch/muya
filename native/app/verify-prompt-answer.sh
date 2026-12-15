@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: headless
 # A permission prompt Claude could not draw in full ("↑ 8 more lines") must still be seen by Muya, and answering it
 # must end with the prompt gone. Drives the REAL app and the REAL muyad on run-dev.sh's throwaway stack (own HOME,
 # own sockets) with a scripted TUI standing in for Claude (fake-prompt.py draws the operator's exact screen).
@@ -19,8 +20,8 @@ expect() { if [[ "$2" == *"$3"* ]]; then echo "PASS $1"; else echo "FAIL $1: got
 wait_for() { local out="" end=$((SECONDS + ${4:-12})); while [ $SECONDS -lt $end ]; do out=$(eval "$2"); [[ "$out" == *"$3"* ]] && { echo "PASS $1"; return; }; sleep 0.25; done; echo "FAIL $1: got '$out', wanted '$3'"; FAILS=$((FAILS + 1)); }
 
 eval "$(bash ../scripts/ghostty-env.sh)" || { echo "FAIL build environment"; exit 1; }
-(cd .. && cargo build -q -p muya-ptyd -p muyad) || { echo "FAIL could not build the daemons"; exit 1; }
-./build.sh >/dev/null 2>&1 || { echo "FAIL could not build the app"; exit 1; }   # a stale app is the usual false result
+[ -n "${MUYA_GATE_PREBUILT:-}" ] || (cd .. && cargo build -q -p muya-ptyd -p muyad) || { echo "FAIL could not build the daemons"; exit 1; }
+[ -n "${MUYA_GATE_PREBUILT:-}" ] || ./build.sh >/dev/null 2>&1 || { echo "FAIL could not build the app"; exit 1; }   # a stale app is the usual false result
 
 ./run-dev.sh start >/dev/null || { echo "FAIL dev stack did not start"; exit 1; }
 . "$STATE"

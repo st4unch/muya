@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Folder access (docs/prd-folder-access.md, app half): the offer rule on screen, the order of the probes, what an idle app never does,
 # Ask again and its fallback, the Settings pills, the FDA ordering, the real wire in a throwaway stack. Own throwaway HOME and sockets;
 # no probe, no tccutil and no listing ever touches the real home: the stack is not a real install, the daemons and the app are

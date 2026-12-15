@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub use muya_tool_catalog::SearchModel;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -25,6 +26,12 @@ pub struct AppPrefs {
     /// parse, so a slip in this hand-edited field cannot reset the two preferences above.
     #[serde(default = "full", deserialize_with = "lenient_mode")]
     pub mcp_tool_mode: String,
+    #[serde(default, deserialize_with = "lenient_search_model", skip_serializing_if = "Option::is_none")]
+    pub mcp_search_model: Option<SearchModel>,
+}
+
+fn lenient_search_model<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SearchModel>, D::Error> {
+    Ok(SearchModel::from_value(serde_json::Value::deserialize(d)?))
 }
 
 fn full() -> String {
@@ -48,6 +55,7 @@ impl Default for AppPrefs {
             keep_running_in_background: true,
             claude_status_in_footer: true,
             mcp_tool_mode: full(),
+            mcp_search_model: None,
         }
     }
 }
@@ -156,6 +164,30 @@ mod tests {
         write_at(&path, &off).unwrap();
         assert_eq!(read_at(&path), off);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn search_model_is_lenient_and_preserves_other_preferences() {
+        for model in [
+            serde_json::Value::Null,
+            serde_json::json!(false),
+            serde_json::json!({"cli": "unknown", "model": "example"}),
+            serde_json::json!({"cli": "claude", "model": "  "}),
+            serde_json::json!({"cli": "codex", "model": "example", "mode": "other"}),
+            serde_json::json!({"cli": "codex", "model": "example", "effort": []}),
+        ] {
+            let prefs: AppPrefs = serde_json::from_value(serde_json::json!({
+                "keepRunningInBackground": false, "mcpToolMode": "compact", "mcpSearchModel": model
+            })).unwrap();
+            assert!(prefs.mcp_search_model.is_none());
+            assert!(!prefs.keep_running_in_background);
+            assert_eq!(prefs.mcp_tool_mode, "compact");
+        }
+        assert!(AppPrefs::default().mcp_search_model.is_none());
+        let prefs: AppPrefs = serde_json::from_str(r#"{"mcpSearchModel":{"cli":"claude","model":"haiku"}}"#).unwrap();
+        assert_eq!(serde_json::to_value(prefs).unwrap()["mcpSearchModel"], serde_json::json!({
+            "cli": "claude", "model": "haiku", "effort": "low", "mode": "weak",
+        }));
     }
 
     #[test]

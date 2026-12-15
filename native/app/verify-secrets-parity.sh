@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # End to end (5.0.2 secrets parity): an OLD vault written by classic Muya's original code (tools/classic-vault) with
 # username + group opens in the real native app and shows its entries; Show / Copy / Edit / Delete / Lock work;
 # agents get a placeholder + usage text from get_secret and can call a local test server through http_request,

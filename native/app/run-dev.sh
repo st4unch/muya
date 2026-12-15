@@ -51,7 +51,9 @@ start_daemons() {
   # would meet the operator's own service there and wait ~20 s (agents.bins, the caller binding and the session list all call it):
   # give the stack a port of its own, and stop only that service with the stack.
   if command -v opencode >/dev/null 2>&1; then
-    OPENCODE_DISABLE_AUTOUPDATE=1 opencode service set port $((49000 + RANDOM % 900)) >/dev/null 2>&1 || true
+    # A claimed port, not RANDOM alone: parallel stacks (native/scripts/gate.sh) must never draw the same one (lib-ports.sh).
+    . "$HERE/lib-ports.sh"
+    OC_PORT=$(claim_port 49000 900) && echo "$OC_PORT" > "$DEV/oc-port" && OPENCODE_DISABLE_AUTOUPDATE=1 opencode service set port "$OC_PORT" </dev/null >/dev/null 2>&1 || true
   fi
   nohup "$BIN/muya-ptyd" --socket "$DEV/ptyd.sock" >"$DEV/ptyd.log" 2>&1 &
   PTYD_PID=$!
@@ -61,6 +63,7 @@ start_daemons() {
   # shellcheck disable=SC2086
   nohup "$BIN/muyad" --socket "$DEV/muyad.sock" --ptyd "$DEV/ptyd.sock" ${MUYAD_ARGS---broker} >"$DEV/muyad.log" 2>&1 &
   MUYAD_PID=$!
+  [ -s "$DEV/oc-port" ] && echo "$MUYAD_PID" > "/tmp/muya-port-claim.$(cat "$DEV/oc-port")/pid"   # the claim now lives as long as the stack
   for _ in $(seq 50); do [ -S "$DEV/muyad.sock" ] && break; sleep 0.1; done
   [ -S "$DEV/muyad.sock" ] || { say "muyad did not come up:"; cat "$DEV/muyad.log" >&2; save; exit 1; }
   APP_PID=
@@ -107,7 +110,8 @@ case "${1:-start}" in
     stop_pid "${APP_PID:-}" "MuyaNative"
     stop_pid "${MUYAD_PID:-}" "/muyad"
     stop_pid "${PTYD_PID:-}" "/muya-ptyd"
-    case "${DEV:-}" in */muya-dev.*) [ -d "$DEV/home" ] && command -v opencode >/dev/null 2>&1 && HOME="$DEV/home" OPENCODE_DISABLE_AUTOUPDATE=1 opencode service stop >/dev/null 2>&1 ;; esac
+    [ -s "${DEV:-/nonexistent}/oc-port" ] && { . "$HERE/lib-ports.sh"; release_port "$(cat "$DEV/oc-port")"; }
+    case "${DEV:-}" in */muya-dev.*) [ -d "$DEV/home" ] && command -v opencode >/dev/null 2>&1 && HOME="$DEV/home" OPENCODE_DISABLE_AUTOUPDATE=1 opencode service stop </dev/null >/dev/null 2>&1 ;; esac
     [ -n "${DEV:-}" ] && case "$DEV" in */muya-dev.*) rm -rf "$DEV" ;; esac
     rm -f "$STATE"
     say "stopped"

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: headless
 # The background service is not running (launchd lost the job) or runs from a bundle that was moved to the Trash.
 # Fake HOME, own sockets, a tiny "launchd" (job.sh) that the app's "register again" command starts. Nothing of the real login items is touched.
 #   1 booted-out job: dead sockets left behind, no daemon -> the app clears them, registers the dead agents again, connects; pages never say "connection closed"

@@ -26,7 +26,15 @@ impl Daemons {
     }
     fn start_muyad(&mut self) {
         let _ = std::fs::remove_file(self.muyad_sock());
-        let child = Command::new(env!("CARGO_BIN_EXE_muyad")).arg("--socket").arg(self.muyad_sock()).arg("--ptyd").arg(self.ptyd_sock()).spawn().unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_muyad"))
+            .env("HOME", self.dir.join("home"))
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .arg("--socket")
+            .arg(self.muyad_sock())
+            .arg("--ptyd")
+            .arg(self.ptyd_sock())
+            .spawn()
+            .unwrap();
         self.muyad = Some(child);
     }
 }
@@ -48,8 +56,9 @@ fn start() -> Daemons {
     let ptyd_bin = Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name("muya-ptyd");
     assert!(ptyd_bin.exists(), "build ptyd first: cargo build -p muya-ptyd");
     let dir = PathBuf::from(format!("/tmp/muya-ac2-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("home")).unwrap();
     let ptyd = Command::new(ptyd_bin)
+            .env("HOME", dir.join("home"))
             .env("MUYA_PTYD_EXIT_WITH_PARENT", "1").arg("--socket").arg(dir.join("p.sock")).spawn().unwrap();
     wait_for(&dir.join("p.sock"));
     let mut d = Daemons { dir, ptyd, muyad: None };
@@ -135,8 +144,14 @@ fn sh(script: &str) -> Vec<String> {
 #[test]
 fn twenty_five_sessions_survive_kill_9_of_muyad_with_modes_intact() {
     let mut d = start();
-    wait_for(&d.muyad_sock());
-    let mut app = App::connect(&d.muyad_sock()).expect("muyad");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut app = loop {
+        if let Some(app) = App::connect(&d.muyad_sock()) {
+            break app;
+        }
+        assert!(Instant::now() < deadline, "muyad did not accept the app connection");
+        std::thread::sleep(Duration::from_millis(10));
+    };
 
     // Session 0: set the modes, push 12 MB so the setting bytes leave the 1 MB ring, then print
     // every input byte as hex.

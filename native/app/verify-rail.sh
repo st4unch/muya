@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Rail transitions and the FILES header against the dev stack (run-dev.sh): every rail item -> every rail item (8 x 8)
 # must show exactly the target's screen (no stale page, no stale Files screen), and the FILES header must collapse/expand
 # the tree in Control and in Files mode and keep that state across the rail. Screenshots dark + light into screenshots/.

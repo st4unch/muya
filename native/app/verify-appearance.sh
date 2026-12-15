@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # The Aa popover's COLORS / FONTS sections and the terminal font family (ui5016 AC16-AC23), on a REAL daemon + app in a throwaway
 # HOME (run-dev.sh): section state and its persistence, the card staying inside small windows, the FONTS list, the font switch in
 # every tile, the restart, the fallback for an unknown family and the way back to the default.

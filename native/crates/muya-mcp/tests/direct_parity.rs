@@ -82,6 +82,7 @@ fn run_once(bin: &Path, work: &Path, tool: &str, args: &Value, replies: HashMap<
     let stub = start_stub(work, replies, all_error);
     let mut child = Command::new(bin)
         .env_clear()
+        .env("MUYA_MCP_TEXT_FORMAT", "json")
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", work.join("home"))
         .env("MUYA_SSH_BROKER_SOCK", &stub.sock)

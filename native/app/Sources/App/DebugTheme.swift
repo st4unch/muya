@@ -199,6 +199,10 @@ extension DebugServer {
         case "toast-panels": let ps = NSApp.windows.filter { $0.identifier?.rawValue == "toast-lift" }; return "panels=\(ps.count) visible=\(ps.filter(\.isVisible).count) appActive=\(NSApp.isActive)"
         case "app-activate": NSApp.activate(ignoringOtherApps: true); return "appActive=\(NSApp.isActive)"
         case "toast-lift": ModalScrim.liftsToasts = arg != "off"; return "toastLift=\(ModalScrim.liftsToasts)"
+        case "session-header-hit":   // what a left click on the header's chevron reaches, and whether the "…" button can take clicks at all
+            let b = controller.sessionBar, f = b.collapseToggle.frame
+            let hit = b.hitTest(b.convert(NSPoint(x: f.midX, y: f.midY), to: b.superview)).map { String(describing: type(of: $0)) } ?? "none"
+            return "collapsed=\(b.collapsed) chevronHit=\(hit) moreHidden=\(b.moreButton.isHidden)"
         case "session-collapse": controller.sessionBar.collapseToggle.onClick?(); return "collapsed=\(controller.sessionBar.collapsed)"
         case "mode-menu": return PermissionModes.items.map(\.label).joined(separator: "|") + " current=" + (controller.store.selected?.screen?.mode ?? "-")
         case "window-rect":   // main window on screen as "x y w h" with a top-left origin (for screencapture -R, which also catches popovers and child windows)

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # End to end: Connect on the SSH page must land on the Control page with the new terminal selected (classic did; native
 # used to stay on the SSH page, so the operator thought nothing opened and connected again). Throwaway HOME dev stack;
 # the server is a "prompt" login to 127.0.0.1:1, so no password is involved and ssh just fails inside the new tab.

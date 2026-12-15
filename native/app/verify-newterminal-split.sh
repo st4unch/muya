@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # ⌘T opens a PLAIN terminal, never one inside a split.
 #
 # The bug: a split group was persisted by the daemon's session id alone ("1", "2"), and muya-ptyd hands out

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # P6 check: Review changes in the REAL app against a dev stack (throwaway HOME, own sockets/state dir) with a
 # SYNTHETIC repo: branch `feat` with 5 changed files vs main (and one uncommitted edit). Opens the dialog from the
 # Inspector, presses ] and [ as real key events, checks the footer / file / header counts after each, and takes

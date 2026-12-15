@@ -74,6 +74,30 @@ fn search_holdout() {
 }
 
 #[test]
+fn model_skips_every_successful_keyword_query() {
+    let (entries, index) = index();
+    let holdout: Vec<Value> = serde_json::from_str(include_str!("holdout.json")).unwrap();
+    let primary = SEARCH_TABLE.iter().copied().map(|(query, id)| (query, id, 3));
+    let held_out = holdout.iter().map(|row| (
+        row["query"].as_str().unwrap(), row["id"].as_str().unwrap(), 5,
+    ));
+    let mut passed = 0;
+    let mut min_score = f64::INFINITY;
+    for (query, id, limit) in primary.chain(held_out) {
+        if top(&entries, &index, query, limit).iter().any(|hit| hit == id) {
+            let hits = index.ranked(query, 20);
+            assert!(!muya_tool_catalog::weak_hits(&hits), "{query:?}: {hits:?}");
+            min_score = min_score.min(hits[0].score);
+            passed += 1;
+        }
+    }
+    println!("keyword successes: {passed}, lowest top score: {min_score:.4}");
+    for query in ["zxqv", "fanout", "rsync", "utilization", "unschedule", "unpairing"] {
+        assert!(muya_tool_catalog::weak_hits(&index.ranked(query, 20)), "{query:?}");
+    }
+}
+
+#[test]
 fn tokens_and_stop_words() {
     assert_eq!(tokenize("ssh_run  A-b, C9!"), ["ssh", "run", "a", "b", "c9"]);
     let (_, i) = index();

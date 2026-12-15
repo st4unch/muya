@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # End to end: a vault written by classic Muya's ORIGINAL code (tools/classic-vault) unlocks in the real native app through
 # its Password Store sheet, against a dev stack in a throwaway HOME. Checks the error texts (wrong password, no store),
 # that the secret is listed after unlocking, and that classic's code reads back what Native stored. Screenshots dark + light.

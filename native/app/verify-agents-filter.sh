@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # The agents filter tabs (All / Waiting N / Working N / Recent N) stay inside their track at any column width and
 # do not move when the selection changes; truncated labels get a tooltip. Plus a narrow screenshot. Own throwaway stack.
 set -uo pipefail

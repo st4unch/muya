@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # P4 (state restore) against the real app: throwaway stack, fake HOME, own sockets, kills only what it started.
 #   A. set UI state -> ui-prefs.json has today's keys/formats -> quit -> relaunch -> same state
 #   B. a migrated ui-prefs.json (webview formats, incl. keys native does not use) -> same state; foreign keys survive

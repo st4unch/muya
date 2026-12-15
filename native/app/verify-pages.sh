@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Faz 4a end-to-end check: Sessions, Schedules, Settings and the command palette of the native app against a
 # dev stack with muyad running the schedule timers (`--scheduler`), a throwaway HOME with SYNTHETIC transcripts
 # and a fake `claude`. Drives the real app through the debug socket, asserts, checks keyboard navigation and the

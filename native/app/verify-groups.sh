@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: headless
 # Terminal groups (PRD terminal-groups) against the real app: throwaway stack, fake HOME, own sockets; kills only what it started.
 # Phase 1 steps: menu (AC-9) · create via tgroup-create (AC-8, AC-11 shape) · add / remove (AC-12) · rename / ungroup / scope (AC-13)
 # · split-state untouched (AC-14) · order and collapse (AC-15) · no rebuild on select (AC-16) · restart (AC-17).
@@ -75,6 +76,13 @@ echo "== AC-9 menu"
 check "no group: Group… on, Add off, Remove absent" "$(dbg "tgroup-menu $A")" "Group…:on|Add to group:off[]|Remove from group:absent"
 SM=$(dbg session-menu)
 case "$SM" in "Pin|Rename…|Duplicate|Reveal in Finder|Schedule…|Group…|Add to group|"*) ok "session-menu keeps the old items in order" ;; *) bad "session-menu order: $SM" ;; esac
+# Session header: a left click on the chevron only collapses / expands (it once opened the session menu through an invisible "…" button
+# sitting over it while collapsed, 5.0.18); the "…" button exists only expanded, and the menu stays on right-click (the Agents rows, session-menu).
+check "header expanded: the chevron takes the click, \"…\" shown" "$(dbg session-header-hit)" "collapsed=false chevronHit=CollapseToggle moreHidden=false"
+dbg session-collapse >/dev/null; sleep 0.4
+check "header collapsed: the chevron takes the click, \"…\" hidden" "$(dbg session-header-hit)" "collapsed=true chevronHit=CollapseToggle moreHidden=true"
+dbg session-collapse >/dev/null; sleep 0.4
+check "header expanded again: \"…\" is back" "$(dbg session-header-hit)" "collapsed=false chevronHit=CollapseToggle moreHidden=false"
 check "no group section before any group" "$(rows | grep -c '^section GROUPS')" "0"
 
 echo "== create (AC-8, AC-11 shape)"

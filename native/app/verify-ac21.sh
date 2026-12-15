@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # AC21 end to end in the real app: muyad runs but its ptyd is not there (the state before the user approves the
 # background service in Login Items). The app must show the onboarding screen, the daemon must answer a session start with
 # the typed error, and starting ptyd (= approving) must continue the app by itself, same process, no relaunch.
@@ -10,7 +11,7 @@ HERE=$PWD
 NATIVE=$(cd .. && pwd)
 BIN=${MUYA_BIN_DIR:-$NATIVE/target/debug}
 APP_BIN=$HERE/build/MuyaNative.app/Contents/MacOS/MuyaNative
-export TMPDIR=/tmp/muya-ac1921; mkdir -p "$TMPDIR"
+export TMPDIR=$(mktemp -d /tmp/muya-ac1921.XXXXXX)   # its own dir per run: a fixed name collides with a parallel run or a leftover stack
 SHOTS=$HERE/screenshots; mkdir -p "$SHOTS"
 [ -x "$BIN/muyad" ] && [ -x "$BIN/muya-ptyd" ] && [ -x "$APP_BIN" ] || { echo "build first: cargo build -p muya-ptyd -p muyad; native/app/build.sh"; exit 1; }
 DEV=$(mktemp -d "$TMPDIR/ac21.XXXXXX"); DEV=$(cd "$DEV" && pwd -P)
@@ -19,7 +20,7 @@ printf "PROMPT='%%~ %%# '\nunsetopt BEEP PROMPT_SP\n" > "$HOMEDIR/.zshrc"
 MUYAD_PID=; PTYD_PID=; APP_PID=
 stop_pid() { local pid=$1 want=$2; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
   case "$(ps -o command= -p "$pid" 2>/dev/null)" in *"$want"*) kill "$pid" 2>/dev/null; sleep 0.5; kill -9 "$pid" 2>/dev/null || true ;; esac; }
-cleanup() { stop_pid "$APP_PID" MuyaNative; stop_pid "$PTYD_PID" /muya-ptyd; stop_pid "$MUYAD_PID" /muyad; rm -rf "$DEV"; }
+cleanup() { stop_pid "$APP_PID" MuyaNative; stop_pid "$PTYD_PID" /muya-ptyd; stop_pid "$MUYAD_PID" /muyad; rm -rf "$DEV"; rmdir "$TMPDIR" 2>/dev/null; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM   # Ctrl-C / kill: leave through the EXIT trap so the stack is stopped
 FAILS=0

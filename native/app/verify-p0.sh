@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # P0 verify sweep: re-runs the live scripts that back the "verified" rows (files, queue/branches/kanban, SSH
 # page) and probes the terminal key bytes against the dev stack. Rows whose spec the app does NOT meet
 # (Shift+Enter = \n, Option+arrows = ESC b/f, Cmd+R/K/L/A/E/D/U = Ctrl bytes) print GAP, not FAIL: they are

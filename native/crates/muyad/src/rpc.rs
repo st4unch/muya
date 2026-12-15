@@ -408,6 +408,11 @@ impl Rpc {
             }
             None => return Err("Type the master password.".into()),
         }
+        if let Some(app) = self.muyad.upgrade() {
+            if let Some(gateway) = app.gateway() {
+                gateway.vault_unlocked();
+            }
+        }
         Ok(json!({ "unlocked": true, "touchId": touch }))
     }
 
@@ -443,6 +448,69 @@ impl Rpc {
         r
     }
 
+    fn gateway_call(&self, method: &str, v: Value) -> Result<Value, String> {
+        use muya_core::gateway::downstream::{Client, ClientSource, Definition, Failure, Gateway};
+        let error = |e: Failure| format!("{}: {}", e.kind, e.message);
+        let app = self.muyad.upgrade().ok_or("Gateway unavailable")?;
+        let gateway = app.gateway().ok_or("Gateway unavailable")?;
+        let name = || v["name"].as_str().ok_or_else(|| "Server name required".to_string());
+        let definition = || serde_json::from_value::<Definition>(v["definition"].clone()).map_err(|_| "Invalid server definition".to_string());
+        let source = || serde_json::from_value::<ClientSource>(v["source"].clone()).map_err(|_| "Invalid client server".to_string());
+        match method {
+            "gateway.servers" => Ok(gateway.list()),
+            "gateway.audit_query" => Ok(json!({"records": muya_core::gateway::audit::query(
+                &muya_core::gateway::audit::audit_dir(), &v["filters"], v["limit"].as_u64().unwrap_or(80).min(100) as usize
+            )})),
+            "gateway.client_entries" => Ok(gateway.client_entries()),
+            "gateway.client_health" => run_async(async { Ok(gateway.client_health().await) }),
+            "gateway.client_toggle" => gateway.client_toggle(&source()?, v["enabled"].as_bool().ok_or("Enabled must be a boolean")?).map_err(error),
+            "gateway.client_hooks" => Ok(gateway.client_hooks()),
+            "gateway.client_hook_preview" | "gateway.client_hook_configure" => {
+                let client = serde_json::from_value::<Client>(v["client"].clone()).map_err(|_| "Invalid client")?;
+                let enabled = v["enabled"].as_bool().ok_or("Enabled must be a boolean")?;
+                if method == "gateway.client_hook_preview" {
+                    gateway.client_hook_preview(client, enabled).map_err(error)
+                } else {
+                    gateway.client_hook_configure(client, enabled, v["consentHash"].as_str()).map_err(error)
+                }
+            }
+            "gateway.client_preview" => gateway.client_preview(&source()?).map_err(error),
+            "gateway.client_move" => {
+                let source = source()?;
+                gateway.client_move(&source, v["consentHash"].as_str(), &self.vault).map_err(error)?;
+                let warning = run_async(async { gateway.discover(&source.name, self.vault.as_ref()).await.map_err(error) }).err();
+                Ok(json!({"servers": gateway.list()["servers"], "discoveryWarning": warning}))
+            }
+            "gateway.client_restore" => {
+                gateway.client_restore(name()?).map_err(error)?;
+                Ok(gateway.list())
+            }
+            "gateway.oauth_start" => run_async(async { gateway.oauth_start(name()?).await.map_err(error) }),
+            "gateway.server_preview" => Gateway::preview(&definition()?).map_err(error),
+            "gateway.server_save" => {
+                let definition = definition()?;
+                let name = definition.name.clone();
+                gateway.put(definition, v["consentHash"].as_str()).map_err(error)?;
+                let warning = run_async(async { gateway.discover(&name, self.vault.as_ref()).await.map_err(error) }).err();
+                Ok(json!({"servers":gateway.list()["servers"], "discoveryWarning":warning}))
+            }
+            "gateway.server_enabled" => {
+                gateway.enable(name()?, v["enabled"].as_bool().ok_or("Enabled must be a boolean")?).map_err(error)?;
+                Ok(gateway.list())
+            }
+            "gateway.server_remove" => {
+                gateway.remove(name()?).map_err(error)?;
+                Ok(gateway.list())
+            }
+            "gateway.server_discover" => {
+                let name = name()?;
+                run_async(async { gateway.discover(name, self.vault.as_ref()).await.map_err(error) })?;
+                Ok(gateway.list())
+            }
+            _ => Err("Unknown gateway operation".into()),
+        }
+    }
+
     fn call_routed(&self, caller: crate::rpc_bridge::Caller, method: &str, params: &str, cancel: &AtomicBool) -> Result<Value, String> {
         if vault_operator_only(method) && caller != crate::rpc_bridge::Caller::Operator {
             return Err("the Password Store's reveal / edit / export / import are operator-only: use the Password Store tab".into());
@@ -460,6 +528,22 @@ impl Rpc {
         // Tab names are the app's: no agent needs other sessions' titles.
         if method == "sessions.titles" && caller != crate::rpc_bridge::Caller::Operator {
             return Err(format!("BadRequest: {method} is app-only"));
+        }
+        if matches!(method, "gateway.search_models" | "gateway.search_test" | "gateway.search_status")
+            && caller != crate::rpc_bridge::Caller::Operator
+        {
+            return Err(format!("BadRequest: {method} is app-only"));
+        }
+        if matches!(method, "gateway.servers" | "gateway.oauth_start" | "gateway.audit_query" |
+            "gateway.client_entries" | "gateway.client_health" | "gateway.client_toggle" | "gateway.client_hooks" |
+            "gateway.client_hook_preview" | "gateway.client_hook_configure" | "gateway.client_preview" |
+            "gateway.client_move" | "gateway.client_restore" | "gateway.server_preview" | "gateway.server_save"
+            | "gateway.server_enabled" | "gateway.server_remove" | "gateway.server_discover")
+        {
+            if caller != crate::rpc_bridge::Caller::Operator {
+                return Err(format!("BadRequest: {method} is app-only"));
+            }
+            return self.gateway_call(method, parse_or_default(params)?);
         }
         if let Some(bridge) = &self.bridge {
             if let Some(r) = crate::rpc_bridge::call(bridge, method, caller, || parse_or_default::<Value>(params)) {
@@ -532,12 +616,20 @@ impl Rpc {
             "prefs.set" => {
                 let v: Value = parse(params)?;
                 // Checked before anything is written: a rejected mode applies none of the request's keys.
+                if let Some(model) = v.get("mcpSearchModel") {
+                    if caller != crate::rpc_bridge::Caller::Operator {
+                        return Err("BadRequest: model search settings are app-only".into());
+                    }
+                    if !model.is_null() && app_prefs::SearchModel::from_value(model.clone()).is_none() {
+                        return Err("BadRequest: invalid mcpSearchModel".into());
+                    }
+                }
                 if v.get("mcpToolMode").is_some_and(|m| !matches!(m.as_str(), Some("full" | "compact"))) {
                     return Err("BadRequest: mcpToolMode must be \"full\" or \"compact\"".to_string());
                 }
-                if ["keepRunningInBackground", "claudeStatusInFooter", "mcpToolMode"].iter().any(|k| v.get(k).is_some()) {
+                if ["keepRunningInBackground", "claudeStatusInFooter", "mcpToolMode", "mcpSearchModel"].iter().any(|k| v.get(k).is_some()) {
                     let mut cur = to_value(&app_prefs::app_prefs_get())?;
-                    for k in ["keepRunningInBackground", "claudeStatusInFooter", "mcpToolMode"] {
+                    for k in ["keepRunningInBackground", "claudeStatusInFooter", "mcpToolMode", "mcpSearchModel"] {
                         if let Some(x) = v.get(k) {
                             cur[k] = x.clone();
                         }
@@ -550,6 +642,16 @@ impl Rpc {
                 let mut out = to_value(&app_prefs::app_prefs_get())?;
                 out["claudeCleanupDays"] = json!(claude_settings::claude_cleanup_days_get());
                 Ok(out)
+            }
+            "gateway.search_models" => {
+                let v: Value = parse_or_default(params)?;
+                run_async(async { Ok(muya_core::gateway::rerank::models(v["refresh"].as_bool().unwrap_or(false)).await) })
+            }
+            "gateway.search_status" => Ok(muya_core::gateway::rerank::status()),
+            "gateway.search_test" => {
+                let prefs = app_prefs::app_prefs_get();
+                let model = prefs.mcp_search_model.ok_or("Select and save a model first.")?;
+                run_async(async { Ok(muya_core::gateway::rerank::test(model).await) })
             }
             // No caller guard (D17): the card reads this next to a switch that saves through `prefs.set`.
             "gateway.audit_tail" => {

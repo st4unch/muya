@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # AC19 end to end in the real app: the app is "newer" than the running daemons (debug `ac-skew on` announces another
 # protocol major). Expect: the restart dialog lists the live sessions; "Later" keeps all three sessions untouched (same
 # ids, same screen hash, still typeable); "Restart service" sends Upgrade, the daemons exit and a stand-in for launchd
@@ -10,7 +11,7 @@ HERE=$PWD
 NATIVE=$(cd .. && pwd)
 BIN=${MUYA_BIN_DIR:-$NATIVE/target/debug}
 APP_BIN=$HERE/build/MuyaNative.app/Contents/MacOS/MuyaNative
-export TMPDIR=/tmp/muya-ac1921; mkdir -p "$TMPDIR"
+export TMPDIR=$(mktemp -d /tmp/muya-ac1921.XXXXXX)   # its own dir per run: a fixed name collides with a parallel run or a leftover stack
 SHOTS=$HERE/screenshots; mkdir -p "$SHOTS"
 [ -x "$BIN/muyad" ] && [ -x "$BIN/muya-ptyd" ] && [ -x "$APP_BIN" ] || { echo "build first: cargo build -p muya-ptyd -p muyad; native/app/build.sh"; exit 1; }
 DEV=$(mktemp -d "$TMPDIR/ac19.XXXXXX"); DEV=$(cd "$DEV" && pwd -P)
@@ -22,7 +23,7 @@ keepalive() { ( while :; do HOME=$HOMEDIR PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@
 cleanup() {
   [ -n "$APP_PID" ] && case "$(ps -o command= -p "$APP_PID" 2>/dev/null)" in *MuyaNative*) kill "$APP_PID" 2>/dev/null ;; esac
   for l in "${LOOPS[@]:-}"; do [ -n "$l" ] || continue; pkill -P "$l" 2>/dev/null; kill "$l" 2>/dev/null; done
-  sleep 0.5; rm -rf "$DEV"
+  sleep 0.5; rm -rf "$DEV"; rmdir "$TMPDIR" 2>/dev/null
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM   # Ctrl-C / kill: leave through the EXIT trap so the stack is stopped

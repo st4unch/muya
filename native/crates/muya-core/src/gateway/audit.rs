@@ -4,11 +4,11 @@
 //! `YYYY-MM-DD.jsonl` are ever deleted, and the file name comes from the clock alone, never from a request.
 //! No thread, no timer: everything runs inside the caller's write.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -97,14 +97,23 @@ pub fn append_at(dir: &Path, now: DateTime<Utc>, line: &str, cap: u64, size_of: 
         return false;
     }
     let today = now.date_naive();
-    let first_today = pruned_days().lock().map(|mut m| m.insert(dir.to_path_buf(), today) != Some(today)).unwrap_or(false);
-    if first_today {
+    // Serialize the size check and append across the broker's audit writers.
+    let Ok(mut days) = pruned_days().lock() else { return false; };
+    if days.insert(dir.to_path_buf(), today) != Some(today) {
         prune(dir, today, cap, size_of);
     }
     let name = file_name(today);
     let path = dir.join(&name);
-    let existing = std::fs::metadata(&path).map(|m| size_of(&name, m.len())).unwrap_or(0);
-    if existing + line.len() as u64 + 1 > cap {
+    let total = std::fs::read_dir(dir).ok().into_iter().flatten().flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            day_of(name)?;
+            let metadata = entry.metadata().ok()?;
+            metadata.is_file().then(|| size_of(name, metadata.len()))
+        })
+        .fold(0u64, u64::saturating_add);
+    if total.saturating_add(line.len() as u64 + 1) > cap {
         return false;
     }
     let mut buf = Vec::with_capacity(line.len() + 1);
@@ -132,6 +141,76 @@ const TAIL_KEYS: [&str; 6] = ["ts", "session", "sessionVerified", "via", "tool",
 /// cut read is dropped. Lines that do not parse or are over 8 KiB are skipped. A missing or unreadable directory is
 /// an empty list. Only names that pass `day_of` are opened, as regular files, never through a symlink.
 pub fn tail(dir: &Path, limit: usize, max_bytes: u64) -> Vec<Value> {
+    read_recent(dir, limit, max_bytes, |record| {
+        if record.get("managed_by").is_some() { return None; }
+        Some(Value::Object(TAIL_KEYS.iter().map(|key| {
+            (key.to_string(), record.get(*key).cloned().unwrap_or(Value::Null))
+        }).collect()))
+    })
+}
+
+const PREVIEW_COUNT: usize = 128;
+const PREVIEW_CHARS: usize = 240;
+
+fn previews() -> &'static Mutex<VecDeque<(String, String)>> {
+    static PREVIEWS: OnceLock<Mutex<VecDeque<(String, String)>>> = OnceLock::new();
+    PREVIEWS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn remember_preview(record: &mut Value, request: &Value, timestamp: &str) {
+    if record["server"] == "muya" || record["via"] != "run_tool" {
+        return;
+    }
+    let Some(preview) = request["resultPreview"].as_str() else { return; };
+    let preview: String = preview.chars()
+        .filter(|character| !character.is_control() || *character == '\n')
+        .take(PREVIEW_CHARS).collect();
+    if preview.is_empty() {
+        return;
+    }
+    static ORDER: AtomicU64 = AtomicU64::new(0);
+    let key = format!("{timestamp}-{}", ORDER.fetch_add(1, Ordering::Relaxed));
+    if let Ok(mut items) = previews().lock() {
+        if items.len() == PREVIEW_COUNT {
+            items.pop_front();
+        }
+        items.push_back((key.clone(), preview));
+        record["previewId"] = serde_json::json!(key);
+    }
+}
+
+/// Operator-only filtering over recent audit files. Protect the UI response
+/// with a byte and record budget; the original card keeps its six-field shape.
+pub fn query(dir: &Path, filters: &Value, limit: usize) -> Vec<Value> {
+    const FILTERS: &[&str] = &["server", "tool", "session", "outcome"];
+    const EXTRA: &[&str] = &["server", "client", "durationMs", "argsSummary", "schemaMismatch", "resultBytes", "managed_by"];
+    read_recent(dir, limit.min(100), 2 * 1024 * 1024, |record| {
+        if !FILTERS.iter().all(|key| {
+            filters.get(key).and_then(Value::as_str)
+                .is_none_or(|value| record.get(*key).and_then(Value::as_str) == Some(value))
+        }) {
+            return None;
+        }
+        let mut row: serde_json::Map<String, Value> = TAIL_KEYS.iter().chain(EXTRA).filter_map(|key| {
+            record.get(*key).cloned().map(|value| (key.to_string(), value))
+        }).collect();
+        if let Some(key) = record.get("previewId").and_then(Value::as_str) {
+            if let Ok(items) = previews().lock() {
+                if let Some((_, preview)) = items.iter().find(|(id, _)| id == key) {
+                    row.insert("resultPreview".into(), serde_json::json!(preview));
+                }
+            }
+        }
+        Some(Value::Object(row))
+    })
+}
+
+fn read_recent(
+    dir: &Path,
+    limit: usize,
+    max_bytes: u64,
+    record: impl Fn(&serde_json::Map<String, Value>) -> Option<Value>,
+) -> Vec<Value> {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut days: Vec<(NaiveDate, PathBuf)> = rd
@@ -170,7 +249,7 @@ pub fn tail(dir: &Path, limit: usize, max_bytes: u64) -> Vec<Value> {
                 continue;
             }
             let Ok(Value::Object(rec)) = serde_json::from_slice::<Value>(line) else { continue };
-            out.push(Value::Object(TAIL_KEYS.iter().map(|k| (k.to_string(), rec.get(*k).cloned().unwrap_or(Value::Null))).collect()));
+            if let Some(value) = record(&rec) { out.push(value); }
         }
     }
     out
@@ -187,13 +266,50 @@ fn note_failure(failed: bool) {
 }
 
 /// Sanitize and write one record now. Never panics, never reports more than a bool.
-pub fn record_now(req: &Value, session: &str) -> bool {
+pub fn record_now(req: &Value, session: &str, search: Option<Value>) -> bool {
     let now = Utc::now();
     let ts = now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    let line = super::sanitize(req, session, &ts).to_string();
+    let mut record = super::sanitize(req, session, &ts);
+    remember_preview(&mut record, req, &ts);
+    if let Some(search) = search {
+        record["search"] = search;
+    }
+    let line = record.to_string();
     let ok = append_at(&audit_dir(), now, &line, CAP_BYTES, &|_, len| len);
     note_failure(!ok);
     ok
+}
+
+pub(super) fn record_hook(req: &Value, session: &str) -> bool {
+    let (Some(client @ ("claude" | "codex")), Some(server), Some(tool)) =
+        (req["client"].as_str(), req["server"].as_str(), req["tool"].as_str()) else { return false; };
+    if !super::is_name(server) || !super::is_name(tool)
+        || matches!(server, "muya" | "muya-mcp" | "muya-ssh-mcp") {
+        return false;
+    }
+    let now = Utc::now();
+    let row = serde_json::json!({
+        "v":1,"ts":now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+        "session":session,"sessionVerified":!session.is_empty(),
+        "client":client,"managed_by":client,"server":server,"tool":tool,"via":"PostToolUse",
+        "decision":"allow","outcome":if req["outcome"] == "tool_error" {"tool_error"} else {"ok"},
+        "durationMs":req["durationMs"].as_u64().filter(|duration| *duration <= 24 * 60 * 60 * 1000)
+    });
+    let ok = append_at(&audit_dir(), now, &row.to_string(), CAP_BYTES, &|_, len| len);
+    note_failure(!ok);
+    ok
+}
+
+pub(super) fn record_gateway_event(event: &str, fields: &Value) {
+    let now = Utc::now();
+    let mut record = fields.clone();
+    record["v"] = serde_json::json!(1);
+    record["ts"] = serde_json::json!(now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
+    record["via"] = serde_json::json!(event);
+    record["outcome"] = serde_json::json!("ok");
+    record["session"] = serde_json::json!("");
+    let ok = append_at(&audit_dir(), now, &record.to_string(), CAP_BYTES, &|_, len| len);
+    note_failure(!ok);
 }
 
 #[cfg(test)]

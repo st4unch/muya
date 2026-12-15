@@ -87,6 +87,41 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    func gateway(_ event: String, payload: String) {
+        guard !disabled, let data = payload.data(using: .utf8),
+              let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let server = fields["server"] as? String else { return }
+        let body: String
+        switch event {
+        case "muya://gateway-auth-expiry":
+            body = fields["level"] as? String == "seven_days" ? "\(server) expires in seven days." : "\(server) expires within one day."
+        case "muya://gateway-authenticated": body = "\(server) signed in."
+        case "muya://gateway-auth-expired": body = "\(server)'s login expired."
+        case "muya://gateway-login-needed": body = "\(server) needs login."
+        case "muya://gateway-tool-changed": body = "\(server) updated the definition of \(fields["tool"] as? String ?? "a tool")."
+        case "muya://gateway-server-error": body = "\(server) stopped after repeated failures."
+        default: return
+        }
+        NotificationCenter.default.post(name: .gatewayNotice, object: nil, userInfo: ["body": body])
+        guard event != "muya://gateway-authenticated", let center else { return }
+        let send: @Sendable () -> Void = {
+            let content = UNMutableNotificationContent()
+            content.title = "MCP Gateway"
+            content.body = body
+            content.threadIdentifier = "muya-gateway"
+            center.add(UNNotificationRequest(identifier: "gateway-\(server)-\(event)", content: content, trigger: nil))
+        }
+        let canAsk = mayAskForPermission
+        center.getNotificationSettings { settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral: send()
+            case .notDetermined where canAsk:
+                center.requestAuthorization(options: [.alert]) { granted, _ in if granted { send() } }
+            default: break
+            }
+        }
+    }
+
     private static func name(_ s: UNAuthorizationStatus) -> String {
         switch s {
         case .notDetermined: return "notDetermined"
@@ -143,4 +178,8 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
         if sem.wait(timeout: .now() + 3) == .timedOut { return "timeout" }
         return "delivered=\(rows.count)" + rows.map { "\n" + $0 }.joined()
     }
+}
+
+extension Notification.Name {
+    static let gatewayNotice = Notification.Name("MuyaGatewayNotice")
 }

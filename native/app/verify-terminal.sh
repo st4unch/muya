@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # End-to-end check of the terminal essentials against the dev stack (run-dev.sh): selection and
 # copy (drag, double, triple click), paste, mouse reporting vs Shift, scrollback, IME preedit with
 # the candidate-window anchor, and the 6-tile grid. Asserts what it can, and screenshots dark and

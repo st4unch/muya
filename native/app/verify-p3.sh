@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # P3 (app shell: shortcuts, menus, panel toggles) against the real app view: throwaway stack, fake HOME, own
 # sockets, kills only what it started. Keys are REAL CGEvents posted to the app's pid (tools/cg-key.swift), so they
 # take the whole path: NSApplication key monitor -> menu key equivalents -> window -> TerminalView.keyDown.

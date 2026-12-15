@@ -99,7 +99,8 @@ fn mcp(bin: &Path, sock: &Path, lines: &[&str]) -> Vec<String> {
     // Its own HOME: the sidecar reads mcpToolMode from ~/.claude/muya-app.json, and a machine whose operator chose
     // compact mode would otherwise answer a different tools/list than the snapshot.
     let mut child = Command::new(bin)
-        .env("HOME", sock.parent().unwrap())
+        .env("HOME", sock.parent().unwrap().join("home"))
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("MUYA_SSH_BROKER_SOCK", sock)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -210,8 +211,11 @@ fn schedule_model_and_effort_round_trip_and_the_sidecar_reports_its_version() {
     assert!(init["result"]["serverInfo"]["version"].as_str().unwrap().contains("+tools-"), "{}", r[0]);
     let c: serde_json::Value = serde_json::from_str(&r[1]).unwrap();
     assert_ne!(c["result"]["isError"], true, "{}", r[1]);
-    let list = r[2].replace("\\\"", "\"");
-    assert!(list.contains("\"model\": \"sonnet\"") && list.contains("\"effort\": \"low\""), "{}", r[2]);
+    let list: serde_json::Value = serde_json::from_str(&r[2]).unwrap();
+    let job = &list["result"]["structuredContent"]["jobs"][0];
+    assert_eq!((job["model"].as_str(), job["effort"].as_str()), (Some("sonnet"), Some("low")));
+    let text = list["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text, list["result"]["structuredContent"].to_string());
 }
 
 #[test]

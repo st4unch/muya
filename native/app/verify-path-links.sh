@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Terminal path links (classic's feature, in Muya Native) on a REAL daemon + app in a throwaway HOME (run-dev.sh): a shell prints
 # paths of a real file, a real directory and things that do not exist; the app must find the token under a cell, resolve it
 # (file / dir / none, relative against the shell's CURRENT directory, ~ against its home), underline it on hover, and open the

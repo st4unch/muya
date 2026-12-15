@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: headless
 # A caller must be tied to its own Claude session by process ancestry alone — no channel subscription,
 # which needs a flag most sessions are not started with. In 5.0.3 every caller counted as unverified:
 # `broadcast` was refused outright and every message arrived tagged as coming from an unverified session.
@@ -24,7 +25,7 @@ ok() { echo "PASS $1"; }
 bad() { echo "FAIL $1"; fails=$((fails + 1)); }
 cleanup() {
   [ -n "${PID:-}" ] && kill "$PID" 2>/dev/null
-  [ -z "${OC_PORT:-}" ] || HOME="$FAKE" opencode service stop >/dev/null 2>&1 || true
+  [ -z "${OC_PORT:-}" ] || { HOME="$FAKE" opencode service stop </dev/null >/dev/null 2>&1 || true; . "$PWD/app/lib-ports.sh"; release_port "$OC_PORT"; }
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -34,7 +35,7 @@ trap 'exit 130' INT TERM
 # own service there and waits ~20 s, longer than the probes below allow. Give this HOME a port of its own.
 if command -v opencode >/dev/null 2>&1; then
   export OPENCODE_DISABLE_AUTOUPDATE=1
-  OC_PORT=$((49000 + RANDOM % 900)); HOME="$FAKE" opencode service set port "$OC_PORT" >/dev/null 2>&1 || true
+  . "$PWD/app/lib-ports.sh"; OC_PORT=$(claim_port 49000 900); HOME="$FAKE" opencode service set port "$OC_PORT" </dev/null >/dev/null 2>&1 || true
 fi
 env HOME="$FAKE" CLAUDE_CONFIG_DIR="$HOME/.claude" TMPDIR="$WORK" \
   "$MUYAD" --socket "$WORK/muyad.sock" --ptyd "$WORK/ptyd.sock" --broker --state-dir "$WORK" \

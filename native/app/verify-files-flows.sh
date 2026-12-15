@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # The three everyday things a person does with a file, against the real app with real daemons:
 #
 #   1 a file opened from Finder ("Open With", double-click, a drop on the Dock icon) shows up in FILES

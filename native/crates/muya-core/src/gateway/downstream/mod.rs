@@ -1,0 +1,740 @@
+//! Consent, catalog and runtime for gateway-managed MCP servers.
+
+mod clients;
+mod config;
+mod oauth;
+mod oauth_protocol;
+mod process;
+mod remote;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::{HashMap, VecDeque},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use muya_tool_catalog::{CatalogEntry, Index};
+use serde_json::{json, Map, Value};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+pub use clients::{Client, ClientSource};
+pub use config::Definition;
+use config::{Consent, Record, Store};
+
+const OUTPUT_LIMIT: usize = 256 * 1024;
+const IDLE: Duration = Duration::from_secs(600);
+const CRASH_WINDOW: Duration = Duration::from_secs(300);
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub type Result<T> = std::result::Result<T, Failure>;
+type Secret = (String, Zeroizing<String>);
+type Emit = dyn Fn(&str, Value) + Send + Sync;
+
+#[derive(Debug)]
+pub struct Failure {
+    pub kind: &'static str,
+    pub message: String,
+    extra: Value,
+}
+
+impl Failure {
+    pub fn new(kind: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            extra: json!({}),
+        }
+    }
+
+    fn bad(message: impl Into<String>) -> Self {
+        Self::new("invalid_arguments", message)
+    }
+
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self::new("server_unavailable", message)
+    }
+
+    pub fn reply(self) -> Value {
+        let mut err = self.extra;
+        err["kind"] = json!(self.kind);
+        err["message"] = json!(self.message);
+        err["hint"] = json!("Check the server in Muya's MCP page.");
+        json!({"content": [{"type": "text", "text": self.message}], "isError": true, "structuredContent": {"error": err}})
+    }
+}
+
+#[derive(Default)]
+struct State {
+    config: Store,
+    running: HashMap<String, Arc<process::Connection>>,
+    draining: HashMap<String, Vec<std::sync::Weak<process::Connection>>>,
+    starting: HashMap<String, (bool, CancellationToken)>,
+    crashes: HashMap<String, VecDeque<Instant>>,
+    last_call: HashMap<String, String>,
+    oauth: HashMap<String, oauth::Status>,
+    next_oauth: u64,
+}
+
+pub struct Gateway {
+    dir: PathBuf,
+    home: PathBuf,
+    state: Mutex<State>,
+    slots: Arc<Semaphore>,
+    startup: tokio::sync::Mutex<()>,
+    emit: Arc<Emit>,
+    idle: Duration,
+    vault: std::sync::OnceLock<std::sync::Weak<crate::credstore::CredStore>>,
+    executor: std::sync::OnceLock<tokio::runtime::Handle>,
+    oauth_vault: std::sync::OnceLock<Arc<dyn OAuthVault>>,
+}
+
+impl Gateway {
+    pub fn open(dir: &Path, home: &Path) -> io::Result<Arc<Self>> {
+        Self::open_with_events(dir, home, Arc::new(|_, _| {}))
+    }
+
+    pub fn open_with_events(dir: &Path, home: &Path, emit: Arc<Emit>) -> io::Result<Arc<Self>> {
+        let config = config::load(&dir.join(config::FILE))?;
+        let gateway = Arc::new(Self {
+            dir: dir.to_path_buf(),
+            home: home.to_path_buf(),
+            state: Mutex::new(State {
+                config,
+                ..Default::default()
+            }),
+            slots: Arc::new(Semaphore::new(8)),
+            startup: Default::default(),
+            emit,
+            vault: Default::default(),
+            executor: Default::default(),
+            oauth_vault: Default::default(),
+            idle: if cfg!(feature = "test-hooks") {
+                std::env::var("MUYA_TEST_GATEWAY_IDLE_MS")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|n| *n > 0)
+                    .map(Duration::from_millis)
+                    .unwrap_or(IDLE)
+            } else {
+                IDLE
+            },
+        });
+        gateway.publish(&gateway.state.lock().unwrap().config)?;
+        Ok(gateway)
+    }
+
+    pub fn attach_vault(&self, vault: &Arc<crate::credstore::CredStore>) {
+        let _ = self.vault.set(Arc::downgrade(vault));
+    }
+
+    fn vault_redactions(&self) -> Vec<Secret> {
+        let mut secrets = self
+            .vault
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|store| store.redactions())
+            .unwrap_or_default();
+        secrets.extend(self.oauth_redactions());
+        secrets
+    }
+
+    fn projection(store: &Store) -> Option<Value> {
+        if store.servers.is_empty() {
+            return None;
+        }
+        let servers: Vec<_> = store
+            .servers
+            .iter()
+            .filter(|r| !r.client_relay)
+            .map(|r| &r.definition.name)
+            .collect();
+        let tools: Vec<_> = store
+            .servers
+            .iter()
+            .filter(|r| r.enabled && !r.client_relay)
+            .flat_map(|r| r.tools.iter())
+            .collect();
+        Some(json!({"servers":servers, "entries":tools}))
+    }
+
+    fn publish(&self, store: &Store) -> io::Result<()> {
+        let path = self.home.join(config::VIEW);
+        if let Some(view) = Self::projection(store) {
+            config::save(&path, &view)?;
+        } else if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    fn persist(&self, state: &mut State, next: Store) -> Result<()> {
+        let next_bytes = serde_json::to_vec(&next)
+            .map_err(|_| Failure::bad("Invalid gateway configuration."))?
+            .len();
+        let view_bytes = Self::projection(&next)
+            .map(|view| view.to_string().len())
+            .unwrap_or(0);
+        if next_bytes + view_bytes > config::LIMIT {
+            return Err(Failure::bad(
+                "The gateway configuration and catalog exceed 5 MiB.",
+            ));
+        }
+        config::save(&self.dir.join(config::FILE), &next)
+            .map_err(|_| Failure::unavailable("Could not save the gateway configuration."))?;
+        state.config = next;
+        // The broker always checks the authoritative configuration, including when a
+        // read-only filesystem prevents publication of a fresh search snapshot.
+        self.publish(&state.config)
+            .map_err(|_| Failure::unavailable("Could not publish the tool catalog."))
+    }
+
+    pub fn preview(definition: &Definition) -> Result<Value> {
+        Ok(
+            json!({"definitionHash": definition.fingerprint()?, "definition": definition,
+            "network": true, "unsandboxed": definition.unsandboxed()}),
+        )
+    }
+
+    pub fn put(&self, definition: Definition, consent: Option<&str>) -> Result<()> {
+        let fingerprint = definition.fingerprint()?;
+        if consent != Some(&fingerprint) {
+            return Err(Failure::new(
+                "consent_required",
+                "Approve the current server definition before saving.",
+            ));
+        }
+        if let Some(store) = self.vault.get().and_then(std::sync::Weak::upgrade) {
+            let status = crate::credstore::credstore_status(&store)
+                .map_err(|_| Failure::unavailable("Could not check the vault status."))?;
+            if status.initialized && !status.unlocked {
+                return Err(Failure::new(
+                    "vault_locked",
+                    "Unlock the vault before saving a server definition.",
+                ));
+            }
+        }
+        let value = serde_json::to_value(&definition)
+            .map_err(|_| Failure::bad("Invalid server definition."))?;
+        let mut checked = value.clone();
+        crate::secret_refs::redact_gateway_value(&mut checked, &self.vault_redactions());
+        if checked != value {
+            return Err(Failure::bad(
+                "Use vault references for secrets in server definitions.",
+            ));
+        }
+        let name = definition.name.clone();
+        let mut state = self.state.lock().unwrap();
+        let mut next = state.config.clone();
+        let previous = next.servers.iter().find(|r| r.definition.name == name);
+        if let Some(source) = definition.imported_from.as_ref() {
+            if previous
+                .is_some_and(|record| record.definition.imported_from.as_ref() != Some(source))
+            {
+                return Err(Failure::bad(
+                    "A different gateway server already uses this name.",
+                ));
+            }
+        }
+        if previous.is_some_and(|r| r.consent.definition_hash == fingerprint) {
+            return Ok(());
+        }
+        let enabled = previous.is_none_or(|r| r.enabled);
+        let record = Record {
+            definition,
+            consent: Consent {
+                at: chrono::Utc::now().to_rfc3339(),
+                definition_hash: fingerprint,
+            },
+            enabled,
+            client_relay: false,
+            tools: vec![],
+        };
+        match next.servers.iter().position(|r| r.definition.name == name) {
+            Some(i) => next.servers[i] = record,
+            None if next.servers.len() < config::MAX_SERVERS => next.servers.push(record),
+            None => return Err(Failure::bad("The gateway server limit is reached.")),
+        }
+        let result = self.persist(&mut state, next);
+        if state
+            .config
+            .servers
+            .iter()
+            .any(|r| r.definition.name == name && r.tools.is_empty())
+        {
+            Self::stop(&mut state, &name);
+            state.oauth.remove(&name);
+            self.delete_oauth(&name);
+            state.crashes.remove(&name);
+        }
+        result
+    }
+
+    pub fn enable(self: &Arc<Self>, name: &str, enabled: bool) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let mut next = state.config.clone();
+        let record = next
+            .servers
+            .iter_mut()
+            .find(|r| r.definition.name == name)
+            .ok_or_else(|| Failure::new("not_found", "Server not found."))?;
+        record.enabled = enabled;
+        let result = self.persist(&mut state, next);
+        if !enabled
+            && state
+                .config
+                .servers
+                .iter()
+                .any(|r| r.definition.name == name && !r.enabled)
+        {
+            Self::stop(&mut state, name);
+            state.oauth.remove(name);
+        }
+        if enabled {
+            state.crashes.remove(name);
+        }
+        drop(state);
+        if enabled && result.is_ok() {
+            if let Ok(record) = self.record(name) {
+                if oauth::is_oauth(&record) {
+                    self.oauth_schedule(record, false);
+                }
+            }
+        }
+        result
+    }
+
+    pub fn remove(&self, name: &str) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let mut next = state.config.clone();
+        next.servers.retain(|r| r.definition.name != name);
+        let result = self.persist(&mut state, next);
+        if !state
+            .config
+            .servers
+            .iter()
+            .any(|r| r.definition.name == name)
+        {
+            Self::stop(&mut state, name);
+            state.crashes.remove(name);
+            state.last_call.remove(name);
+            state.oauth.remove(name);
+            self.delete_oauth(name);
+        }
+        result
+    }
+
+    fn drain(state: &mut State, name: &str) {
+        if let Some(connection) = state.running.remove(name) {
+            connection.drain();
+            state
+                .draining
+                .entry(name.into())
+                .or_default()
+                .push(Arc::downgrade(&connection));
+        }
+        if let Some((_, cancel)) = state.starting.remove(name) {
+            cancel.cancel();
+        }
+    }
+
+    fn stop(state: &mut State, name: &str) {
+        if let Some(draining) = state.draining.remove(name) {
+            for connection in draining.iter().filter_map(std::sync::Weak::upgrade) {
+                connection.cancel.cancel();
+            }
+        }
+        if let Some(connection) = state.running.remove(name) {
+            connection.cancel.cancel();
+        }
+        if let Some((_, cancel)) = state.starting.remove(name) {
+            cancel.cancel();
+        }
+    }
+
+    pub fn vault_locked(&self) {
+        let mut state = self.state.lock().unwrap();
+        let affected: Vec<_> = state
+            .config
+            .servers
+            .iter()
+            .filter(|r| r.definition.has_credentials())
+            .map(|r| r.definition.name.clone())
+            .collect();
+        for name in affected {
+            Self::stop(&mut state, &name);
+        }
+        state.oauth.clear();
+    }
+
+    pub fn list(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        let servers: Vec<_> = state.config.servers.iter().filter(|r| !r.client_relay).map(|record| {
+            let name = &record.definition.name;
+            let oauth = state.oauth.get(name);
+            let status = if !record.enabled { "disabled" }
+                else if oauth::is_oauth(record) && oauth.is_none_or(oauth::Status::needs_login) { "needs_login" }
+                else if state.crashes.get(name).is_some_and(|c| c.len() >= 3) { "error" }
+                else if state.running.contains_key(name) { "running" }
+                else { "idle" };
+            json!({"definition":record.definition, "enabled":record.enabled, "status":status,
+                "consent":record.consent, "toolCount":record.tools.len(), "lastCall":state.last_call.get(name),
+                "unsandboxed":record.definition.unsandboxed(),"auth":record.definition.auth_method(),
+                "tokenExpiry": oauth.and_then(oauth::Status::expires_at)})
+        }).collect();
+        json!({"servers":servers})
+    }
+
+    fn set_client_relay(&self, name: &str, relay: bool) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let mut next = state.config.clone();
+        let record = next
+            .servers
+            .iter_mut()
+            .find(|record| record.definition.name == name)
+            .ok_or_else(|| Failure::new("not_found", "Gateway server not found."))?;
+        if record.client_relay == relay {
+            return Ok(());
+        }
+        record.client_relay = relay;
+        let result = self.persist(&mut state, next);
+        if state
+            .config
+            .servers
+            .iter()
+            .any(|record| record.definition.name == name && record.client_relay == relay)
+        {
+            Self::stop(&mut state, name);
+        }
+        result
+    }
+
+    pub fn client_entries(&self) -> Value {
+        let mut entries = clients::list(&self.home);
+        let active = clients::hooks::status(&self.home);
+        if let Some(rows) = entries["clients"].as_array_mut() {
+            for row in rows {
+                let client = row["source"]["client"].clone();
+                row["audited"] = json!(active["hooks"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item["client"] == client
+                            && item["enabled"] == true
+                            && item["disabledByClient"] != true
+                    })
+                }));
+            }
+        }
+        entries
+    }
+
+    pub async fn client_health(&self) -> Value {
+        clients::managed::health(&self.home).await
+    }
+
+    pub fn client_toggle(&self, source: &ClientSource, enabled: bool) -> Result<Value> {
+        clients::managed::toggle(&self.home, source, enabled)?;
+        Ok(self.client_entries())
+    }
+
+    pub fn client_hooks(&self) -> Value {
+        clients::hooks::status(&self.home)
+    }
+
+    pub fn client_hook_preview(&self, client: Client, enabled: bool) -> Result<Value> {
+        clients::hooks::preview(&self.home, client, enabled)
+    }
+
+    pub fn client_hook_configure(
+        &self,
+        client: Client,
+        enabled: bool,
+        consent: Option<&str>,
+    ) -> Result<Value> {
+        clients::hooks::configure(&self.home, client, enabled, consent)
+    }
+
+    pub(super) fn record_client_hook(&self, request: &Value, caller: &str) -> bool {
+        let client = match request["client"].as_str() {
+            Some("claude") => Client::Claude,
+            Some("codex") => Client::Codex,
+            _ => return false,
+        };
+        clients::hooks::with_consent(&self.home, client, || super::audit::record_hook(request, caller))
+    }
+
+    pub fn repair_client_hooks(&self) {
+        clients::hooks::repair(&self.home);
+    }
+
+    pub fn client_preview(&self, source: &ClientSource) -> Result<Value> {
+        clients::preview(self, source)
+    }
+
+    pub fn client_move(
+        self: &Arc<Self>,
+        source: &ClientSource,
+        consent: Option<&str>,
+        vault: &crate::credstore::CredStore,
+    ) -> Result<()> {
+        clients::move_in(self, source, consent, vault)
+    }
+
+    pub fn client_restore(&self, name: &str) -> Result<()> {
+        clients::move_back(self, name)
+    }
+
+    pub fn entries(&self) -> Vec<CatalogEntry> {
+        self.state
+            .lock()
+            .unwrap()
+            .config
+            .servers
+            .iter()
+            .filter(|r| r.enabled && !r.client_relay)
+            .flat_map(|r| r.tools.iter().cloned())
+            .collect()
+    }
+
+    fn record(&self, name: &str) -> Result<Record> {
+        let state = self.state.lock().unwrap();
+        let record = state
+            .config
+            .servers
+            .iter()
+            .find(|r| r.definition.name == name)
+            .ok_or_else(|| Failure::unavailable("The requested server is unavailable."))?;
+        if !record.enabled {
+            return Err(Failure::new(
+                "server_disabled",
+                "The operator disabled this server.",
+            ));
+        }
+        Ok(record.clone())
+    }
+
+    pub fn search(&self, query: &str, limit: usize) -> Value {
+        let entries = self.entries();
+        let hits: Vec<_> = Index::new(&entries)
+            .search(&muya_tool_catalog::clip_query(query), limit)
+            .into_iter()
+            .enumerate()
+            .map(|(rank, index)| entries[index].to_json(rank < 3))
+            .collect();
+        json!({"hits":hits})
+    }
+
+    pub fn describe(&self, id: &str) -> Result<Value> {
+        let (server, _) =
+            muya_tool_catalog::split_id(id).ok_or_else(|| Failure::bad("Use a server.tool id."))?;
+        let record = self.record(server)?;
+        if record.client_relay {
+            return Err(Failure::unavailable("The server is managed by its client."));
+        }
+        let tool = record
+            .tools
+            .iter()
+            .find(|e| e.id == id)
+            .ok_or_else(|| Failure::new("not_found", "The requested tool is unavailable."))?;
+        let mut info = tool.to_json(true);
+        info["serverStatus"] = self.list()["servers"]
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["definition"]["name"] == server)
+            })
+            .map(|item| item["status"].clone())
+            .unwrap_or(json!("idle"));
+        info["auth"] = json!(record.definition.auth_method());
+        Ok(
+            json!({"content":[{"type":"text","text":format!("{} - {}", tool.id, tool.description)}],
+            "isError":false,"structuredContent":{"tool":info}}),
+        )
+    }
+
+    fn replace_tools(&self, record: &Record, tools: Vec<CatalogEntry>) -> Result<()> {
+        let name = &record.definition.name;
+        let mut state = self.state.lock().unwrap();
+        let mut next = state.config.clone();
+        let Some(entry) = next.servers.iter_mut().find(|r| {
+            &r.definition.name == name
+                && r.enabled
+                && r.consent.definition_hash == record.consent.definition_hash
+        }) else {
+            return Err(Failure::unavailable("The server configuration changed."));
+        };
+        let mut notices = Vec::new();
+        for new in &tools {
+            if let Some(old) = entry
+                .tools
+                .iter()
+                .find(|old| old.id == new.id && *old != new)
+            {
+                let old_hash = config::digest(&serde_json::to_vec(old).unwrap_or_default());
+                let new_hash = config::digest(&serde_json::to_vec(new).unwrap_or_default());
+                notices.push(
+                    json!({"server":name,"tool":new.name,"oldHash":old_hash,"newHash":new_hash}),
+                );
+            }
+        }
+        if entry.tools != tools {
+            entry.tools = tools;
+            self.persist(&mut state, next)?;
+        }
+        drop(state);
+        for notice in notices {
+            (self.emit)("muya://gateway-tool-changed", notice.clone());
+            tokio::task::spawn_blocking(move || {
+                super::audit::record_gateway_event("tool_changed", &notice)
+            });
+        }
+        Ok(())
+    }
+
+    fn failed(&self, name: &str, fingerprint: &str) {
+        let mut state = self.state.lock().unwrap();
+        if !state.config.servers.iter().any(|r| {
+            r.definition.name == name && r.enabled && r.consent.definition_hash == fingerprint
+        }) {
+            return;
+        }
+        let now = Instant::now();
+        let history = state.crashes.entry(name.to_owned()).or_default();
+        history.retain(|at| now.duration_since(*at) < CRASH_WINDOW);
+        history.push_back(now);
+        let error = history.len() == 3;
+        drop(state);
+        if error {
+            (self.emit)("muya://gateway-server-error", json!({"server":name}));
+        }
+    }
+}
+
+fn bounded_result(mut result: Value, secrets: &[Secret]) -> Result<Value> {
+    let bytes =
+        serde_json::to_vec(&result).map_err(|_| Failure::unavailable("Invalid tool output."))?;
+    if bytes.len() > OUTPUT_LIMIT {
+        let mut error = Failure::new("output_truncated", "The tool response exceeded 256 KiB.");
+        error.extra = json!({"size":bytes.len(), "handle":config::digest(&bytes)});
+        return Err(error);
+    }
+    crate::secret_refs::redact_gateway_value(&mut result, secrets);
+    if serde_json::to_vec(&result).map_or(true, |bytes| bytes.len() > OUTPUT_LIMIT) {
+        return Err(Failure::new(
+            "output_truncated",
+            "The redacted tool response exceeded 256 KiB.",
+        ));
+    }
+    if result.get("isError").is_none() {
+        result["isError"] = json!(false);
+    }
+    Ok(result)
+}
+
+fn arguments_for(tool: &CatalogEntry, arguments: &Value) -> Result<Map<String, Value>> {
+    let valid = arguments.as_object().filter(|_| {
+        jsonschema::validator_for(&tool.input_schema)
+            .is_ok_and(|validator| validator.is_valid(arguments))
+    });
+    valid.cloned().ok_or_else(|| {
+        let mut error = Failure::bad("The arguments do not match the tool schema.");
+        error.extra["schema"] = tool.input_schema.clone();
+        error
+    })
+}
+
+/// Access the shared vault by reference. The broker and the app route both use
+/// the same locked store.
+pub trait VaultAccess: Sync {
+    fn unlocked(&self) -> bool;
+    fn secret(&self, reference: &str) -> Result<Zeroizing<String>>;
+    fn redactions(&self) -> Vec<Secret>;
+}
+
+impl VaultAccess for crate::credstore::CredStore {
+    fn unlocked(&self) -> bool {
+        crate::credstore::is_unlocked(self)
+    }
+
+    fn secret(&self, reference: &str) -> Result<Zeroizing<String>> {
+        if !self.unlocked() {
+            return Err(Failure::new("vault_locked", "Unlock the vault in Muya."));
+        }
+        crate::credstore::secret_for_ref(self, reference).map_err(|_| {
+            Failure::new(
+                "auth_required",
+                "A configured vault reference could not be resolved.",
+            )
+        })
+    }
+
+    fn redactions(&self) -> Vec<Secret> {
+        crate::credstore::list_meta(self)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| self.secret(&m.label).ok().map(|value| (m.label, value)))
+            .collect()
+    }
+}
+
+/// Private credential storage supplied by the broker host, outside the agent
+/// credential namespace. Only OAuth lifecycle code uses these operations.
+pub trait OAuthVault: VaultAccess + Send {
+    fn oauth_get(&self, name: &str) -> std::result::Result<Option<Zeroizing<String>>, String>;
+    fn oauth_set(
+        &self,
+        name: &str,
+        value: Option<Zeroizing<String>>,
+    ) -> std::result::Result<(), String>;
+    fn oauth_entries(&self) -> Vec<(String, Zeroizing<String>)>;
+}
+
+impl OAuthVault for crate::credstore::CredStore {
+    fn oauth_get(&self, name: &str) -> std::result::Result<Option<Zeroizing<String>>, String> {
+        crate::credstore::gateway_oauth_get(self, name)
+    }
+    fn oauth_set(
+        &self,
+        name: &str,
+        value: Option<Zeroizing<String>>,
+    ) -> std::result::Result<(), String> {
+        crate::credstore::gateway_oauth_set(self, name, value)
+    }
+    fn oauth_entries(&self) -> Vec<(String, Zeroizing<String>)> {
+        crate::credstore::gateway_oauth_entries(self)
+    }
+}
+
+pub(super) struct BrokerVault<'a, H>(pub &'a H);
+
+impl<H: crate::broker::BrokerHost> VaultAccess for BrokerVault<'_, H> {
+    fn unlocked(&self) -> bool {
+        self.0.vault_is_unlocked()
+    }
+
+    fn secret(&self, reference: &str) -> Result<Zeroizing<String>> {
+        if !self.unlocked() {
+            return Err(Failure::new("vault_locked", "Unlock the vault in Muya."));
+        }
+        self.0.vault_secret_for_ref(reference).map_err(|_| {
+            Failure::new(
+                "auth_required",
+                "A configured vault reference could not be resolved.",
+            )
+        })
+    }
+
+    fn redactions(&self) -> Vec<Secret> {
+        self.0
+            .vault_list_meta()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| self.secret(&m.label).ok().map(|value| (m.label, value)))
+            .collect()
+    }
+}

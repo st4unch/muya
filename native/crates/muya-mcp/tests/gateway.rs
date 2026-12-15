@@ -147,8 +147,13 @@ fn script() -> Stub {
 
 /// Run `bin` with `HOME`/cwd under `dir`, feed it the requests (ids 1..), and return the response lines.
 fn session(bin: &Path, dir: &Path, sock: &Path, requests: &[Value]) -> Vec<String> {
+    session_with_format(bin, dir, sock, requests, "toon")
+}
+
+fn session_with_format(bin: &Path, dir: &Path, sock: &Path, requests: &[Value], format: &str) -> Vec<String> {
     let mut child = Command::new(bin)
         .env_clear()
+        .env("MUYA_MCP_TEXT_FORMAT", format)
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", dir.join("home"))
         .env("MUYA_SSH_BROKER_SOCK", sock)
@@ -225,6 +230,9 @@ fn full_list_is_the_golden_prefix_plus_three() {
     assert_eq!(names[45..], ["search_tools", "describe_tool", "run_tool"]);
     let snap = std::fs::read_to_string(repo_file("native/crates/muya-core/tests/snapshots/tools-list.json")).unwrap();
     assert_eq!(snap.strip_suffix('\n').unwrap(), line, "the regenerated snapshot is the line");
+    let broker = Broker::start(&dir, Stub::Silent);
+    let compat = session_with_format(Path::new(SIDECAR), &dir, &broker.sock, &[rpc(2, "tools/list", json!({}))], "json");
+    assert_eq!(compat, [line.clone()], "text format must not affect tool discovery");
     for t in parsed(&line)["result"]["tools"].as_array().unwrap() {
         assert!(t.get("annotations").is_none(), "{}", t["name"]);
     }
@@ -328,10 +336,60 @@ fn search_hits_are_catalog_entries() {
         assert_eq!(h.get("inputSchema").is_some(), n < 3, "inputSchema on hit {n}");
     }
     let text = r["content"][0]["text"].as_str().unwrap();
-    assert!(text.starts_with("1. muya.") && text.lines().count() == 10);
+    assert!(text.starts_with("hits[10]{id,access,description}:"));
+    for (row, hit) in text.lines().skip(1).zip(hits) {
+        assert!(row.trim_start().starts_with(&format!("{},", hit["id"].as_str().unwrap())));
+    }
+    assert_eq!(text.lines().count(), 11);
     assert!(search(json!({"query": "zzzzqqq"}))["content"][0]["text"] == "No matching tools.");
     let short = search(json!({"query": "usage limits", "limit": 1}));
-    assert!(short["content"][0]["text"].as_str().unwrap().starts_with("1. muya.usage [read-only] - "));
+    assert!(short["content"][0]["text"].as_str().unwrap().starts_with("hits[1]{id,access,description}:\n  muya.usage,read-only,"));
+}
+
+#[test]
+fn text_format_preserves_redaction_structured_json_and_terminal_hints() {
+    let dir = work("text");
+    std::fs::write(
+        dir.join("home/.claude/muya-gateway-tools.json"),
+        r#"{"entries":[],"servers":["fixture"]}"#,
+    ).unwrap();
+    let runs = json!([
+        {"status":"success", "output":"received [redacted]"},
+        {"status":"failed", "output":"not available", "exitCode":1},
+    ]);
+    let history = json!({"id":"daily", "running":false, "runs":runs});
+    let hint = "'Reports' is a terminal tab (id 12, kind codex), not a Claude session — read_session reads its screen, send_terminal types into it";
+    let downstream = json!({
+        "content":[{"type":"text", "text":r#"{"ok":true}"#}],
+        "structuredContent":{"rows":[{"label":"name", "value":"[redacted]"}]},
+    });
+    let replies = [
+        ("schedule_history".into(), json!({"ok":true, "result":history})),
+        ("usage".into(), json!({"ok":false, "error":hint})),
+        ("gw.run".into(), downstream.clone()),
+    ];
+    let broker = Broker::start(&dir, Stub::Scripted(HashMap::from(replies)));
+    let requests = [
+        call("schedule_history", json!({"schedule_ref":"daily"})),
+        call("usage", json!({"target":"Reports"})),
+        call("run_tool", json!({"id":"fixture.list"})),
+    ];
+    let sidecar = Path::new(SIDECAR);
+    let default = session(sidecar, &dir, &broker.sock, &requests);
+    let legacy = session_with_format(sidecar, &dir, &broker.sock, &requests, "json");
+    let formatted = &parsed(&default[0])["result"];
+    let original = &parsed(&legacy[0])["result"];
+    assert_eq!(formatted["structuredContent"].to_string(), history.to_string());
+    assert_eq!(formatted["structuredContent"].to_string(), original["structuredContent"].to_string());
+    assert_eq!(formatted["content"][0]["text"], concat!(
+        "id: daily\nrunning: false\nruns[2]{status,output,exitCode}:\n",
+        "  success,\"received [redacted]\",null\n  failed,not available,1"
+    ));
+    assert_eq!(original["content"][0]["text"], serde_json::to_string_pretty(&history).unwrap());
+    assert_eq!(default[1], legacy[1]);
+    assert_eq!(parsed(&default[1])["result"]["content"][0]["text"], hint);
+    assert_eq!(default[2], legacy[2]);
+    assert_eq!(parsed(&default[2])["result"], downstream);
 }
 
 #[test]

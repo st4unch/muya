@@ -62,6 +62,68 @@ extension DebugServer {
             if g.helperVisible { out.append("helper \(clean(GatewayCardLogic.helperText))") }
             for r in g.rowFields { out.append("row\ttime=\(clean(r.time))\tsession=\(clean(r.session))\tvia=\(clean(r.via))\ttool=\(clean(r.tool))\toutcome=\(clean(r.outcome))") }
             return out.joined(separator: "\n")
+        case "gw-servers-add":
+            controller.mcpPage.gatewayManager.edit(nil)
+            return "ok"
+        case "gw-servers-fill":
+            guard let data = arg.data(using: .utf8), let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let editor = controller.mcpPage.gatewayManager.editor else { return "error: no editor" }
+            editor.debugFill(payload)
+            return "ok"
+        case "gw-servers-editor": return controller.mcpPage.gatewayManager.editor?.debugState ?? "open=false"
+        case "gw-servers-review":
+            controller.mcpPage.gatewayManager.editor?.debugReview()
+            return "ok"
+        case "gw-servers-confirm":
+            controller.mcpPage.gatewayManager.editor?.debugConfirm()
+            return "ok"
+        case "gw-servers-toggle":
+            return controller.mcpPage.gatewayManager.debugToggle(arg) ? "ok" : "error: no server"
+        case "gw-servers-notice": return controller.mcpPage.gatewayManager.debugNotice
+        case "gw-servers-rows":
+            return controller.mcpPage.gatewayManager.records.map {
+                "\(($0["definition"] as? [String: Any])?["name"] ?? "") \($0["status"] ?? "")"
+            }.joined(separator: "\n")
+        case "gw-servers-audit":
+            guard let data = arg.data(using: .utf8), let filters = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] else { return "error: invalid filters" }
+            controller.mcpPage.gatewayManager.openAudit()
+            controller.mcpPage.gatewayManager.auditSheet?.debugFilter(filters)
+            return "ok"
+        case "gw-client-hooks-open":
+            controller.mcpPage.gatewayManager.openHooks()
+            return "ok"
+        case "gw-client-hooks-close":
+            controller.mcpPage.gatewayManager.hooksSheet?.close()
+            return "ok"
+        case "gw-client-hooks-change":
+            guard let sheet = controller.mcpPage.gatewayManager.hooksSheet else { return "error: hook sheet not open" }
+            let words = arg.split(separator: " ")
+            guard words.count == 2 else { return "error: client and state required" }
+            sheet.debugChange(String(words[0]), enabled: words[1] == "on")
+            return "ok"
+        case "gw-servers-client-rows": return controller.mcpPage.gatewayManager.debugClients
+        case "gw-servers-client-refresh":
+            controller.mcpPage.gatewayManager.load(refreshHealth: true)
+            return "ok"
+        case "gw-servers-audit-close":
+            controller.mcpPage.gatewayManager.auditSheet?.close()
+            return "ok"
+        case "gw-servers-audit-state":
+            return controller.mcpPage.gatewayManager.auditSheet?.records.map {
+                "\($0["server"] ?? "") \($0["tool"] ?? "") \($0["outcome"] ?? "")"
+            }.joined(separator: "\n") ?? ""
+        case "gw-search-show": controller.mcpPage.revealModelSearch(); return "ok"
+        case "gw-search-refresh": controller.mcpPage.modelSearchCard.load(refresh: true); return "ok"
+        case "gw-search-off": controller.mcpPage.modelSearchCard.debugOff(); return "ok"
+        case "gw-search-card": return controller.mcpPage.modelSearchCard.debugState
+        case "gw-search-test": controller.mcpPage.modelSearchCard.testSelection(); return "ok"
+        case "gw-search-pick":
+            let parts = arg.split(separator: " ").map(String.init)
+            guard parts.count == 3,
+                  controller.mcpPage.modelSearchCard.debugPick(cli: parts[0], model: parts[1], mode: parts[2]) else {
+                return "error: gw-search-pick <cli> <model> <weak|always>"
+            }
+            return "ok"
         case "gw-mode":
             // gw-mode <full|compact>: the same path a click on the switch takes
             guard GatewayCardLogic.modes.contains(arg) else { return "error: gw-mode full|compact" }

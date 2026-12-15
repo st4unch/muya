@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # AC12 notifications end to end, three paths, each on a throwaway dev stack (own TMPDIR, own HOME, own sockets):
 #   A  app running   -> the APP posts through UNUserNotificationCenter (muyad stays silent); a click selects the session
 #   B  app quit      -> muyad launches the helper app (MuyaNotifier.app) with the text

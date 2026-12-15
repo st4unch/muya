@@ -72,7 +72,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #else
         store.connect()
         #endif
-        if hiddenStart { takeOverWhenTheOldCopyIsGone() } else { NSApp.activate() }
+        #if MUYA_TEST_HOOKS
+        // native/scripts/gate.sh runs headless verify scripts beside the GUI ones: a copy started there must not take the focus
+        // from the script that holds it (compiled out of the shipping build, like every MUYA_TEST_* switch).
+        let keepFocusElsewhere = env["MUYA_TEST_NO_ACTIVATE"] == "1"
+        #else
+        let keepFocusElsewhere = false
+        #endif
+        if hiddenStart { takeOverWhenTheOldCopyIsGone() } else if !keepFocusElsewhere { NSApp.activate() }
         shortcuts.windowReady()
         panelPrefs = PanelPrefs(controller: controller)
         installSignalFlush()

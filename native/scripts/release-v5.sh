@@ -74,10 +74,14 @@ SIG=$(cat "$TARGZ.sig")
 # The archive must verify with the public key compiled into classic 4.1.22 (the same code the apps use).
 PUB=$(sed -n 's/.*"pubkey": "\([^"]*\)".*/\1/p' "$REPO/src-tauri/tauri.conf.json" | head -1)
 (cd "$NATIVE" && cargo run -q -p muya-switchover --example verify_sig -- "$TARGZ" "$TARGZ.sig" "$PUB") || die "the updater archive does not verify against the updater public key"
+# The updater shows "notes" to the user: use this version's CHANGELOG section (JSON-escaped), not a bare "Release vX".
+NOTES_JSON=$(awk -v ver="## [$VERSION]" 'index($0, ver) == 1 { inside = 1; next } inside && /^## \[/ { exit } inside { print }' "$REPO/CHANGELOG.md" \
+  | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().strip()))')
+[ "$NOTES_JSON" != '""' ] || die "no CHANGELOG section for $VERSION"
 cat > "$OUT/latest.json" <<EOF
 {
   "version": "$VERSION",
-  "notes": "Release v$VERSION",
+  "notes": $NOTES_JSON,
   "pub_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "platforms": {
     "darwin-aarch64": {

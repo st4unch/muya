@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # The Files panel's open-files list, end to end in the dev stack (run-dev.sh, throwaway HOME): with 22 files open
 #   A. nothing is drawn outside the list's frame, and the list scrolls;
 #   B. a click on the right part of a LONG file name opens it (it used to close it), a click on the × closes it;
@@ -9,7 +10,7 @@ set -uo pipefail
 cd "$(dirname "$0")"
 export PATH=/opt/homebrew/opt/zig@0.15/bin:$PATH
 eval "$(bash ../scripts/ghostty-env.sh)"
-./build.sh >/dev/null 2>&1 || { echo "FAIL build.sh"; exit 1; }
+[ -n "${MUYA_GATE_PREBUILT:-}" ] || ./build.sh >/dev/null 2>&1 || { echo "FAIL build.sh"; exit 1; }
 BINDIR=${MUYA_BIN_DIR:-../target/debug}
 [ -x "$BINDIR/muyad" ] && [ -x "$BINDIR/muya-ptyd" ] || (cd .. && cargo build -p muya-ptyd -p muyad >/dev/null 2>&1) || { echo "FAIL cargo build of the daemons"; exit 1; }
 export TMPDIR=$(mktemp -d /tmp/muya-fp.XXXXXX)

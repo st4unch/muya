@@ -95,7 +95,7 @@ fn claude_candidates() -> Vec<String> {
 /// Every distinct, existing `claude` file, absolute, in preference order: the login shell's answer,
 /// each dir on the process PATH, then the usual install dirs ($HOME from the environment, never a
 /// hard-coded user). Bare names are never returned: the path probed must be the path used.
-fn claude_candidates_from(
+pub(crate) fn claude_candidates_from(
     login: Option<String>,
     path: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
@@ -198,6 +198,28 @@ pub fn bin_via_login_shell(name: &str) -> Option<String> {
         return None;
     }
     Some(path)
+}
+
+/// Account defaults are available even when Finder or a service omits SHELL and USER.
+pub(crate) fn login_identity() -> Option<(std::ffi::OsString, std::ffi::OsString)> {
+    use std::ffi::{CStr, OsString};
+    use std::os::unix::ffi::OsStringExt;
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut raw = std::ptr::null_mut();
+    let mut buf = [0u8; 16384];
+    // getpwuid_r keeps its pointers inside buf, so copy the two fields before it drops.
+    unsafe {
+        if libc::getpwuid_r(libc::getuid(), pwd.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len(), &mut raw) != 0
+            || raw.is_null()
+        {
+            return None;
+        }
+        let pwd = pwd.assume_init();
+        Some((
+            OsString::from_vec(CStr::from_ptr(pwd.pw_shell).to_bytes().to_vec()),
+            OsString::from_vec(CStr::from_ptr(pwd.pw_name).to_bytes().to_vec()),
+        ))
+    }
 }
 
 /// Best-effort current branch for a working directory; "—" if not a git repo.

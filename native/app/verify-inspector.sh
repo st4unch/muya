@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Faz 4b check: the Inspector (Changes / Files / Activity) in the real app, against a dev stack with a
 # throwaway HOME holding a SYNTHETIC 2,000-file git repo (merge conflict in progress, a linked worktree, edits,
 # an untracked and a staged file) and a synthetic transcript. Screenshots dark + light, measures CPU/RSS of the

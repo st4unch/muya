@@ -188,6 +188,10 @@ fn main() {
     bridge.start_pollers();
     // One password store for `vault.*` and for the broker's secret tools.
     let vault = std::sync::Arc::new(muya_core::credstore::CredStore::default());
+    muyad.start_gateway(&vault);
+    if let Some(gateway) = muyad.gateway() {
+        gateway.repair_client_hooks();
+    }
     let cyberark = std::sync::Arc::new(muya_core::cyberark::CyberarkState::default());
     let idle = muyad::vault_idle::IdleClock::new();
     muyad::vault_idle::spawn(vault.clone(), idle.clone(), muyad::vault_idle::configured_idle(), std::sync::Arc::downgrade(&muyad));

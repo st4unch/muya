@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Live run of the editor in the dev build (docs/prd-native-editor.md AC1-AC10): throwaway HOME, own sockets, no CGEvents,
 # never touches an installed Muya. The app is started from THIS shell and stays its child for the whole run (muyad refuses
 # a client whose parent exited), then everything is stopped.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # End-to-end check of the file tree and the native viewers against the dev stack (run-dev.sh), plus AC15
 # (no WebKit in the process). Builds a fixture folder under the throwaway HOME, drives the real app through the
 # debug socket, asserts, measures app CPU / RSS per step and screenshots dark + light.

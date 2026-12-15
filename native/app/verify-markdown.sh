@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Reading a Markdown file, and formatting a document, against the real app with real daemons.
 #
 #   1 the rendered view sees the structure: a GFM table, task boxes, an image, front matter, fenced code

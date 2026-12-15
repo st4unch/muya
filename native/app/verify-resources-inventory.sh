@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Live check of the unified Resources inventory (docs/prd-resources-inventory.md AC23-AC29, AC39, AC32 manifest):
 # the REAL app against test-hooks daemons in a throwaway HOME (run-dev.sh), driven through the debug socket.
 # Every step builds its own stack, one at a time, and stops exactly the PIDs it started.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # The whole split-GROUP feature set of classic Muya, against the real app (throwaway stack, fake HOME, own sockets; kills only what it started).
 # Checklist = src/lib/controlSplit.ts + src/redesign/AgentList.tsx + src/App.tsx "Split Control":
 #   1 create: Split (clone joins, same name, same folder) and drag a session onto another (middle of the row)

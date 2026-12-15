@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: headless
 # Screen drift: the app's passive replica must show exactly the rows muyad's authoritative terminal has.
 #
 # The operator's complaint (2026-11-26, "yazi ve ekran kaymalari devam ediyor"): a TUI's drawn screen is SHIFTED
@@ -27,7 +28,7 @@ trap 'exit 130' INT TERM
 # The pinned zig + libghostty-vt the daemons link against (it puts zig@0.15 on PATH itself);
 # without it a plain PATH picks a newer zig and the build dies.
 eval "$(bash ../scripts/ghostty-env.sh)" || { echo "FAIL build environment (see native/scripts/ghostty-env.sh)"; exit 1; }
-(cd .. && cargo build -q -p muya-ptyd -p muyad) || { echo "FAIL could not build the daemons"; exit 1; }
+[ -n "${MUYA_GATE_PREBUILT:-}" ] || (cd .. && cargo build -q -p muya-ptyd -p muyad) || { echo "FAIL could not build the daemons"; exit 1; }
 [ -x build/MuyaNative.app/Contents/MacOS/MuyaNative ] || ./build.sh >/dev/null || { echo "FAIL could not build the app"; exit 1; }
 ./run-dev.sh start >/dev/null || exit 1
 . "$STATE"

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: headless
 # An update restarts muyad, and launchd may start it BEFORE ptyd is listening. muyad then serves with no
 # sessions and links to ptyd later; an app that listed in that window used to keep the empty list for ever —
 # the operator saw "no sessions" after updating to 5.0.9 and had to quit and reopen Muya.

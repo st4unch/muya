@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Muya 5 UI proof (docs/prd-muya-v5-replace.md) in the dev MOCK app: the Settings > Updates group with "Return to Muya Classic
 # (4.1.22)", its confirm dialog, and the app-menu item, in dark and light. Screenshots (the app renders its own windows: works with a locked screen) go to native/app/screenshots/v5-*.png.
 #   native/app/verify-v5-ui.sh        (build the dev app first: native/app/build.sh)       exit 1 on any FAIL

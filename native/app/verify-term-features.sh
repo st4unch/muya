@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: headless
 # Terminal colour schemes, find (⌘F), Paste as Path, Clear Scrollback and the footer's status fields, on a REAL daemon + app
 # in a throwaway HOME (run-dev.sh): a shell prints 300 rows, the app finds / selects / pastes / clears, the scheme survives an app
 # restart, and the status JSON a "Claude" wrote into MUYA_STATUS_FILE shows in the footer.

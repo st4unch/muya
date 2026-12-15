@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Queue / Branches / Kanban check in the real app, against a dev stack with a throwaway HOME holding a
 # SYNTHETIC 5,000-commit repo (branches in every queue state, a local bare "origin", a linked worktree, PRD
 # progress files). Checks the destructive buttons only LOG, scrolls the graph with frame timing, drags cards,

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # An update must look like Muya 4's did: the app closes and comes back as the new version. One icon, one window.
 # 5.0.6 started the new copy as an ordinary app while the old one was still on screen, so a SECOND Muya appeared
 # beside it (operator, 2026-11-26: "var olanın yanında yeni bir uygulama açılıyor, eskisi kapanıyor").
@@ -28,7 +29,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-./build.sh >/dev/null 2>&1 || { bad "the app did not build"; exit 1; }
+[ -n "${MUYA_GATE_PREBUILT:-}" ] || ./build.sh >/dev/null 2>&1 || { bad "the app did not build"; exit 1; }
 
 # A probe of what macOS itself thinks: every running copy of the dev bundle id with its activation policy.
 # .regular = Dock tile + app switcher; .accessory = running, but nowhere to be seen.

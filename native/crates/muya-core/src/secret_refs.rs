@@ -99,6 +99,39 @@ pub fn redact_value(v: &mut serde_json::Value, secrets: &[(String, Zeroizing<Str
     }
 }
 
+/// Gateway output and schemas are untrusted, including JSON object keys.
+pub(crate) fn redact_gateway_value(v: &mut serde_json::Value, secrets: &[(String, Zeroizing<String>)]) {
+    let mut forms: Vec<_> = secrets.iter().filter(|(_, v)| !v.is_empty()).flat_map(|(_, v)| variants(v)).collect();
+    forms.sort_unstable_by_key(|form| std::cmp::Reverse(form.len()));
+    fn redact(text: &mut String, forms: &[String]) {
+        for form in forms {
+            if !form.is_empty() && text.contains(form) {
+                *text = text.replace(form, "[redacted]");
+            }
+        }
+    }
+    fn walk(v: &mut serde_json::Value, forms: &[String]) {
+        match v {
+            serde_json::Value::String(s) => redact(s, forms),
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|v| walk(v, forms)),
+            serde_json::Value::Object(o) => {
+                *o = std::mem::take(o).into_iter().map(|(mut key, mut value)| {
+                    redact(&mut key, forms);
+                    walk(&mut value, forms);
+                    (key, value)
+                }).collect();
+            }
+            serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
+                if forms.contains(&v.to_string()) {
+                    *v = serde_json::Value::String("[redacted]".into());
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(v, &forms);
+}
+
 /// Raw value first, then its encodings, longest first within each family.
 fn variants(value: &str) -> Vec<String> {
     let mut v = vec![value.to_string()];

@@ -19,7 +19,9 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 mod audit;
+mod client_hook;
 mod gateway;
+mod text_output;
 
 use serde_json::{json, Value};
 
@@ -243,7 +245,7 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
             let resp = app_call(&json!({ "op": "list_servers" })).map_err(|e| (-32000, e))?;
             if resp.get("ok").and_then(Value::as_bool) == Some(true) {
                 let servers = resp.get("servers").cloned().unwrap_or_else(|| json!([]));
-                let text = serde_json::to_string_pretty(&servers).unwrap_or_else(|_| "[]".into());
+                let text = text_output::data(&servers);
                 Ok(tool_ok(text, Some(json!({ "servers": servers }))))
             } else {
                 Ok(tool_error(
@@ -484,6 +486,34 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
                     .get("sessions")
                     .and_then(Value::as_array)
                     .unwrap_or(&empty);
+                let structured = json!({ "sessions": list });
+                if !text_output::legacy() {
+                    let mut current = None;
+                    let rows: Vec<_> = list.iter().enumerate().map(|(i, session)| {
+                        if session["isCurrent"] == true {
+                            current = Some(i + 1);
+                        }
+                        let mut row = json!({
+                            "name": session["name"],
+                            "status": session["status"],
+                            "id": session["id"],
+                            "cwd": session["cwd"],
+                        });
+                        if session["waitingFor"].is_string() {
+                            row["waitingFor"] = session["waitingFor"].clone();
+                        }
+                        row
+                    }).collect();
+                    let mut summary = json!({ "sessions": rows });
+                    if let Some(row) = current {
+                        summary["yourRow"] = json!(row);
+                    }
+                    if rows.iter().any(|s| s["waitingFor"].is_string()) {
+                        summary["replyWith"] = json!("send_to_session deliver:\"muya\"");
+                    }
+                    let text = text_output::data(&summary);
+                    return Ok(tool_ok(text, Some(structured)));
+                }
                 let mut text = format!("{} running session(s):\n", list.len());
                 for s in list {
                     let name = s.get("name").and_then(Value::as_str).unwrap_or("(unnamed)");
@@ -500,7 +530,7 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
                         if me { " (this is you)" } else { "" }
                     ));
                 }
-                Ok(tool_ok(text, Some(json!({ "sessions": list }))))
+                Ok(tool_ok(text, Some(structured)))
             } else {
                 Ok(tool_error(
                     resp.get("error")
@@ -530,8 +560,13 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
                     .and_then(|s| s.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                let text = if text_output::legacy() {
+                    format!("Recent conversation in '{sname}':\n\n{content}")
+                } else {
+                    format!("{sname}\n{content}")
+                };
                 Ok(tool_ok(
-                    format!("Recent conversation in '{sname}':\n\n{content}"),
+                    text,
                     Some(json!({
                         "session": resp.get("session").cloned().unwrap_or(Value::Null),
                         "content": content,
@@ -660,6 +695,20 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
             let target = args.get("target").and_then(Value::as_str).map(str::to_string);
             let resp = app_call(&json!({ "op": "usage", "target": target })).map_err(|e| (-32000, e))?;
             if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                let age = resp.get("ageSeconds").and_then(Value::as_u64).unwrap_or(0);
+                if !text_output::legacy() {
+                    let mut summary = json!({"ageSeconds": age});
+                    for key in ["fiveHour", "sevenDay", "spendLimit"] {
+                        let window = &resp["windows"][key];
+                        if let Some(percent) = window["usedPercentage"].as_f64() {
+                            summary[key] = json!({"pctUsed": percent});
+                            if let Some(reset) = window["resetsAt"].as_u64() {
+                                summary[key]["resetUnix"] = json!(reset);
+                            }
+                        }
+                    }
+                    return Ok(tool_ok(summary.to_string(), Some(resp)));
+                }
                 let line = |k: &str, label: &str| -> Option<String> {
                     let w = resp.get("windows")?.get(k)?;
                     let pct = w.get("usedPercentage")?.as_f64()?;
@@ -673,7 +722,6 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
                 if parts.is_empty() {
                     parts.push("no active limit windows".to_string());
                 }
-                let age = resp.get("ageSeconds").and_then(Value::as_u64).unwrap_or(0);
                 Ok(tool_ok(format!("{} (as of {age}s ago)", parts.join("; ")), Some(resp)))
             } else {
                 Ok(tool_error(
@@ -1205,7 +1253,7 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
             let resp = app_call(&json!({ "op": "list_psmp_profiles" })).map_err(|e| (-32000, e))?;
             if resp.get("ok").and_then(Value::as_bool) == Some(true) {
                 let profiles = resp.get("profiles").cloned().unwrap_or_else(|| json!([]));
-                let text = serde_json::to_string_pretty(&profiles).unwrap_or_else(|_| "[]".into());
+                let text = text_output::data(&profiles);
                 Ok(tool_ok(text, Some(json!({ "profiles": profiles }))))
             } else {
                 Ok(tool_error(
@@ -1220,7 +1268,7 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
             let resp = app_call(&json!({ "op": "list_secrets" })).map_err(|e| (-32000, e))?;
             if resp.get("ok").and_then(Value::as_bool) == Some(true) {
                 let secrets = resp.get("secrets").cloned().unwrap_or_else(|| json!([]));
-                let text = serde_json::to_string_pretty(&secrets).unwrap_or_else(|_| "[]".into());
+                let text = text_output::data(&secrets);
                 Ok(tool_ok(text, Some(json!({ "secrets": secrets }))))
             } else {
                 Ok(tool_error(
@@ -1339,7 +1387,7 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
             let resp = app_call(&json!({ "op": "list_operations" })).map_err(|e| (-32000, e))?;
             if resp.get("ok").and_then(Value::as_bool) == Some(true) {
                 let ops = resp.get("operations").cloned().unwrap_or_else(|| json!([]));
-                let text = serde_json::to_string_pretty(&ops).unwrap_or_else(|_| "[]".into());
+                let text = text_output::data(&ops);
                 Ok(tool_ok(text, Some(json!({ "operations": ops }))))
             } else {
                 Ok(tool_error(
@@ -1455,7 +1503,7 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
             let resp = app_call(&req).map_err(|e| (-32000, e))?;
             if resp.get("ok").and_then(Value::as_bool) == Some(true) {
                 let result = resp.get("result").cloned().unwrap_or(Value::Null);
-                let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+                let text = text_output::data(&result);
                 let structured = if result.is_object() {
                     Some(result)
                 } else {
@@ -1619,6 +1667,18 @@ fn main() {
     refuse_real_home();
     if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
         println!("{SERVER_NAME} {}", server_version());
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--hook") {
+        if let Some(client) = std::env::args().nth(2) {
+            client_hook::run(&client);
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--client-server") {
+        if let Some(name) = std::env::args().nth(2) {
+            gateway::client_stdio(&name);
+        }
         return;
     }
     let stdin = std::io::stdin();

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # P12 end-to-end: the Vault Source panel and the auto-allow toast in the real app, dev stack in a throwaway HOME,
 # SYNTHETIC data, fake `claude`. Always stops the stack it started. Needs a logged-in GUI session.
 set -uo pipefail

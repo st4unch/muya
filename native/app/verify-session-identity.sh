@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: headless
 # PRD update-keeps-sessions P3.6 (AC28-AC34) on the stacks of verify-update-keeps-sessions.sh; `crash` includes the AC34
 # control (MUYA_TEST_DISABLE_UUID=1). SCENARIOS="update crash migrate gc early" picks scenarios; exit 1 on any FAIL.
 set -uo pipefail

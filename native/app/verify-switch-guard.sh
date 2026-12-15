@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Guard against the session-switch regression that came back twice (the agent cards rebuilt on every selection change, AC8 switch p50 10 -> 55 ms):
 #   1 a selection change rebuilds the agent cards 0 times (debug counter AgentsPanel.rebuilds, 3 rounds over 25 sessions)
 #   2 the switch time (select -> first finished frame, the AC7/AC8 probe) of those switches has p50 < 15 ms and p95 < 40 ms

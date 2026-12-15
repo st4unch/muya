@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: headless
 # A tab's name follows a `/rename` inside its Claude session (classic parity): two tabs each run a fake `claude` typed at
 # the prompt (no launch record, no mode line), whose transcripts under the throwaway HOME gain `custom-title` records.
 # Tab A follows; tab B, renamed in Muya, keeps its name; an `ai-title` is never adopted. Own throwaway stack; the real

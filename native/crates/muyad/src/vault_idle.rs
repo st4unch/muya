@@ -45,6 +45,7 @@ pub fn check(vault: &CredStore, clock: &IdleClock, limit: Duration, muyad: &Weak
         return false;
     }
     if let Some(m) = muyad.upgrade() {
+        if let Some(gateway) = m.gateway() { gateway.vault_locked(); }
         let _ = m.emit_event("muya://vault-locked", &serde_json::Value::Null);
     }
     true

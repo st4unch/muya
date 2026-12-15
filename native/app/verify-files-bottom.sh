@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # The FILES section sits at the BOTTOM of the left column, like classic (collapsed: the header alone, flush with the bottom
 # edge; open: it grows upward over the column). Files screen with open files + Control screen, collapsed and open, dark and
 # light. Screenshots land in screenshots/files-bottom-*. Needs a logged-in GUI session; dev stack in a throwaway HOME.

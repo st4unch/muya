@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # AC9: kill -9 the app with 25 sessions -> the relaunched app lists all 25 within 500 ms of process start,
 # every session's screen text hashes the same as before the kill, and no shell PID is lost.
 # Own throwaway stack (private TMPDIR, fake HOME, own sockets); kills only PIDs it started. Needs a GUI session.

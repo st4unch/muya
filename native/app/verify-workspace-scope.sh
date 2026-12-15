@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: headless
 # Workspace scope (docs/prd-workspace-scope-native.md) on a REAL daemon + app in a throwaway HOME (run-dev.sh): sessions in two
 # folders, a subfolder of the first and a worktree folder of the first. Choosing a folder must leave only its scope in the agents
 # list and the palette, "All workspaces" must bring everything back, the ⌥⌘1 / ⌥⌘0 path must do what the rows do, the tick must
@@ -14,7 +15,7 @@ trap 'exit 130' INT TERM
 # run-dev.sh runs whatever is in build/, so a fix made after the last build would not be the thing tested
 # (release trap 8: the operator was once shown a stale dev build and reported the bug as unfixed).
 eval "$(bash ../scripts/ghostty-env.sh)" || { echo "FAIL build environment (see native/scripts/ghostty-env.sh)"; exit 1; }
-./build.sh >/dev/null 2>&1 || { echo "FAIL could not build the app"; exit 1; }
+[ -n "${MUYA_GATE_PREBUILT:-}" ] || ./build.sh >/dev/null 2>&1 || { echo "FAIL could not build the app"; exit 1; }
 ./run-dev.sh start >/dev/null || { echo "FAIL could not start the dev stack"; exit 1; }
 . "$STATE"
 dbg() { printf '%s\n' "$1" | nc -U -w 8 "$DEV/app-debug.sock" || true; }

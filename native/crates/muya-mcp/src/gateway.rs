@@ -1,11 +1,17 @@
 //! The gateway layer of the sidecar (PRD docs/prd-mcp-gateway.md): the three meta-tools `search_tools`,
-//! `describe_tool` and `run_tool`, and the tool-mode filter of `tools/list`. Nothing here opens a socket except
-//! through `handle_tools_call`, which `run_tool` calls for the target exactly as a direct call would.
+//! `describe_tool` and `run_tool`, and the tool-mode filter of `tools/list`. Keyword search and description
+//! work in process. Opt-in model search consults the broker after ranking locally.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use muya_tool_catalog::{clip_query, digest, entries, split_id, suggestions, CatalogEntry, Index, SERVER};
+use muya_tool_catalog::{clip_query, digest, entries, split_id, suggestions, model_candidates, weak_hits, CatalogEntry, Index, SearchMode, SearchModel, SEARCH_TIMEOUT, SERVER};
 use serde_json::{json, Map, Value};
 
 use super::{handle_tools_call, reject_unknown_args, tool_ok};
@@ -75,12 +81,44 @@ fn compact_mode() -> bool {
     if std::env::var("MUYA_SCHEDULE").is_ok_and(|v| v == "1") {
         return false;
     }
-    let Ok(home) = std::env::var("HOME") else { return false };
+    prefs().is_some_and(|v| v.get("mcpToolMode").and_then(Value::as_str) == Some("compact"))
+}
+
+fn prefs() -> Option<Value> {
+    let home = std::env::var_os("HOME")?;
     let path = std::path::Path::new(&home).join(".claude/muya-app.json");
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .is_some_and(|v| v.get("mcpToolMode").and_then(Value::as_str) == Some("compact"))
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+thread_local! {
+    // A stdio request and its audit record are built in order on the same thread.
+    static SEARCH_AUDIT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// When the broker is missing there is no model path. Once connected, an incomplete
+/// reply is a silent fallback and the total wait is bounded even for a partial line.
+fn broker_rerank(mut stream: UnixStream, query: &str) -> Option<Value> {
+    let deadline = Instant::now() + SEARCH_TIMEOUT + Duration::from_millis(100);
+    stream.set_write_timeout(Some(Duration::from_millis(30))).ok()?;
+    let mut request = json!({"op": "gw.rerank", "query": query}).to_string();
+    request.push('\n');
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut reply = Vec::new();
+    let mut buf = [0u8; 1024];
+    while reply.len() < 4096 {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1)))).ok()?;
+        let n = stream.read(&mut buf).ok()?;
+        if n == 0 {
+            return None;
+        }
+        if let Some(end) = buf[..n].iter().position(|&b| b == b'\n') {
+            reply.extend_from_slice(&buf[..end]);
+            return serde_json::from_slice(&reply).ok();
+        }
+        reply.extend_from_slice(&buf[..n]);
+    }
+    None
 }
 
 /// What `tools/list` answers: the full list, or the seven tools of `compact` mode. Only the listing is
@@ -107,6 +145,73 @@ fn catalog() -> &'static [CatalogEntry] {
 fn index() -> &'static Index {
     static INDEX: OnceLock<Index> = OnceLock::new();
     INDEX.get_or_init(|| Index::new(catalog()))
+}
+
+struct Snapshot {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    size: u64,
+    inode: u64,
+    servers: Vec<String>,
+    entries: Vec<CatalogEntry>,
+    index: Index,
+}
+
+fn with_catalog<R>(f: impl FnOnce(&[CatalogEntry], &Index, &[String]) -> R) -> R {
+    thread_local! {
+        static VIEW: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
+    }
+    let open = || {
+        let path = PathBuf::from(std::env::var_os("HOME")?).join(".claude/muya-gateway-tools.json");
+        let meta = std::fs::metadata(&path).ok()?;
+        let modified = meta.modified().ok()?;
+        (meta.len() <= 5 * 1024 * 1024).then_some((path, modified, meta.len(), meta.ino()))
+    };
+    let Some((path, modified, size, inode)) = open() else { return f(catalog(), index(), &[]); };
+    VIEW.with(|view| {
+        let mut view = view.borrow_mut();
+        if !view.as_ref().is_some_and(|v| v.path == path && v.modified == modified && v.size == size && v.inode == inode) {
+            let read = || {
+                let mut bytes = Vec::new();
+                std::fs::File::open(&path).ok()?.take(5 * 1024 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+                if bytes.len() > 5 * 1024 * 1024 { return None; }
+                let mut raw: Value = serde_json::from_slice(&bytes).ok()?;
+                let remote: Vec<CatalogEntry> = serde_json::from_value(raw["entries"].take()).ok()?;
+                let servers: Vec<String> = serde_json::from_value(raw["servers"].take()).ok()?;
+                let entries: Vec<_> = catalog().iter().cloned().chain(remote).collect();
+                let index = Index::new(&entries);
+                Some(Snapshot { path, modified, size, inode, servers, entries, index })
+            };
+            *view = read();
+        }
+        match view.as_ref() {
+            Some(v) => f(&v.entries, &v.index, &v.servers),
+            None => f(catalog(), index(), &[]),
+        }
+    })
+}
+
+fn downstream_id(id: &str) -> bool {
+    let Some((server, tool)) = split_id(id) else { return false; };
+    !server.is_empty() && !tool.is_empty() && server != SERVER && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && with_catalog(|_, _, servers| servers.iter().any(|name| server == name))
+}
+
+fn downstream_call(request: Value, timeout: Duration) -> Option<Value> {
+    let reply = broker_json(request, timeout)?;
+    reply.get("content")?.as_array()?;
+    Some(reply)
+}
+
+pub(crate) fn broker_json(request: Value, timeout: Duration) -> Option<Value> {
+    let mut stream = UnixStream::connect(super::app_socket_path()).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(Duration::from_millis(200))).ok()?;
+    writeln!(stream, "{request}").ok()?;
+    let mut line = Vec::new();
+    BufReader::new(stream).take(512 * 1024).read_until(b'\n', &mut line).ok()?;
+    serde_json::from_slice(&line).ok()
 }
 
 /// A meta-tool error: `isError: true`, `structuredContent.error = {kind, message, hint, ...extra}`.
@@ -157,29 +262,80 @@ fn search_tools(args: &Value) -> Value {
             }
         },
     };
-    let entries = catalog();
-    let hits: Vec<&CatalogEntry> = index().search(&clip_query(query), limit).into_iter().map(|i| &entries[i]).collect();
-    if hits.is_empty() {
-        return tool_ok("No matching tools.".into(), Some(json!({ "hits": [] })));
+    with_catalog(|entries, index, _| rank_tools(entries, index, query, limit))
+}
+
+fn rank_tools(entries: &[CatalogEntry], index: &Index, query: &str, limit: usize) -> Value {
+    let query = clip_query(query);
+    let setting = prefs().and_then(|p| SearchModel::from_value(p.get("mcpSearchModel")?.clone()));
+    let ranked = index.ranked(&query, if setting.is_some() { 20 } else { limit });
+    let mut hits: Vec<&CatalogEntry> = ranked.iter().take(limit).map(|hit| &entries[hit.index]).collect();
+    let mut mode = setting.as_ref().map(|_| "keyword");
+    SEARCH_AUDIT.set(None);
+    if let Some(setting) = setting.filter(|s| s.mode == SearchMode::Always || weak_hits(&ranked)) {
+        if let Ok(stream) = UnixStream::connect(super::app_socket_path()) {
+            let reply = broker_rerank(stream, &query);
+            let candidates = model_candidates(entries, &ranked);
+            let mut seen = HashSet::new();
+            let model_hits: Vec<_> = reply.iter()
+                .flat_map(|r| r["ids"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str)
+                .filter(|id| seen.insert(*id))
+                .filter_map(|id| candidates.iter().find(|entry| entry.id == id).copied())
+                .take(limit)
+                .collect();
+            // A broker with no active setting or an older broker keeps the plain keyword result.
+            if reply.is_none() || reply.as_ref().is_some_and(|r| r["searchMode"].is_string()) {
+                if model_hits.is_empty() {
+                    mode = Some("keyword_fallback");
+                } else {
+                    hits = model_hits;
+                    mode = Some("model");
+                }
+                SEARCH_AUDIT.set(reply.as_ref().and_then(|r| r["auditReceipt"].as_str()).map(str::to_owned));
+            }
+        }
     }
-    let text: Vec<String> = hits
-        .iter()
-        .enumerate()
-        .map(|(n, e)| {
-            let flags = if e.read_only {
-                " [read-only]"
-            } else if e.destructive == Some(true) {
-                " [destructive]"
-            } else {
-                ""
-            };
-            let cut = e.description.chars().count() > 120;
-            let desc: String = e.description.chars().take(120).collect();
-            format!("{}. {}{flags} - {desc}{}", n + 1, e.id, if cut { "..." } else { "" })
-        })
-        .collect();
+    let finish = |text, hits: Vec<Value>| {
+        let mut structured = json!({"hits": hits});
+        if let Some(mode) = mode {
+            structured["searchMode"] = json!(mode);
+        }
+        tool_ok(text, Some(structured))
+    };
+    if hits.is_empty() {
+        return finish("No matching tools.".into(), vec![]);
+    }
+    let legacy = super::text_output::legacy();
+    let mut lines = Vec::new();
+    let mut rows = Vec::new();
+    for (n, entry) in hits.iter().enumerate() {
+        let access = if entry.read_only {
+            Some("read-only")
+        } else if entry.destructive == Some(true) {
+            Some("destructive")
+        } else {
+            None
+        };
+        let limit = if legacy { 120 } else { 100 };
+        let mut desc: String = entry.description.chars().take(limit).collect();
+        if desc.len() < entry.description.len() {
+            desc.push_str("...");
+        }
+        if legacy {
+            let flag = access.map(|flag| format!(" [{flag}]")).unwrap_or_default();
+            lines.push(format!("{}. {}{flag} - {desc}", n + 1, entry.id));
+        } else {
+            rows.push(json!({"id": entry.id, "access": access, "description": desc}));
+        }
+    }
+    let text = if legacy {
+        lines.join("\n")
+    } else {
+        super::text_output::list("hits", &rows).expect("search text rows contain only scalars")
+    };
     let hits_json: Vec<Value> = hits.iter().enumerate().map(|(n, e)| e.to_json(n < 3)).collect();
-    tool_ok(text.join("\n"), Some(json!({ "hits": hits_json })))
+    finish(text, hits_json)
 }
 
 /// Caller-supplied text echoed into a message is cut, so a huge id cannot make a huge reply.
@@ -224,14 +380,36 @@ fn id_arg(tool: &str, args: &Value) -> Result<String, Value> {
     }
 }
 
+fn description_json(description: &str) -> String {
+    json!({"description": description}).to_string()
+}
+
 fn describe_tool(args: &Value) -> Value {
     let id = match id_arg("describe_tool", args) {
         Ok(id) => id,
         Err(e) => return e,
     };
+    if downstream_id(&id) {
+        if let Some(mut reply) = downstream_call(json!({"op":"gw.describe","id":id}), Duration::from_secs(2)) {
+            if !super::text_output::legacy() && reply["isError"] == false {
+                let tool = &reply["structuredContent"]["tool"];
+                if let Some(description) = tool["description"].as_str() {
+                    let text = description_json(description);
+                    if let Some(block) = reply["content"].get_mut(0).filter(|b| b["type"] == "text") {
+                        block["text"] = text.into();
+                    }
+                }
+            }
+            return reply;
+        }
+    }
     match resolve(&id) {
         Ok(e) => {
-            let text = format!("{} - {}", e.id, e.description);
+            let text = if super::text_output::legacy() {
+                format!("{} - {}", e.id, e.description)
+            } else {
+                description_json(&e.description)
+            };
             tool_ok(text, Some(json!({ "tool": e.to_json(true) })))
         }
         Err(e) => e,
@@ -245,6 +423,12 @@ fn run_tool(args: &Value) -> Result<Value, (i64, String)> {
         Ok(id) => id,
         Err(e) => return Ok(e),
     };
+    if downstream_id(&id) {
+        let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        if let Some(reply) = downstream_call(json!({"op":"gw.run","id":id,"arguments":arguments}), Duration::from_secs(72)) {
+            return Ok(reply);
+        }
+    }
     let entry = match resolve(&id) {
         Ok(e) => e,
         Err(e) => return Ok(e),
@@ -268,6 +452,45 @@ pub fn call_meta(name: &str, args: &Value) -> Option<Result<Value, (i64, String)
         "describe_tool" => Some(Ok(describe_tool(args))),
         "run_tool" => Some(run_tool(args)),
         _ => None,
+    }
+}
+
+/// A client-owned MCP entry uses this stdio endpoint when its credentials must
+/// stay in Muya's vault. The real server receives credentials only inside muyad.
+pub fn client_stdio(server: &str) {
+    use std::io::{BufRead, Write};
+    if server.is_empty() || server.len() > 48
+        || !server.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return;
+    }
+    let mut output = std::io::stdout().lock();
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let Ok(request) = serde_json::from_str::<Value>(&line) else { continue; };
+        let Some(id) = request.get("id") else { continue; };
+        let reply = match request["method"].as_str() {
+            Some("initialize") => Some(json!({
+                "protocolVersion":super::negotiate_protocol(request["params"]["protocolVersion"].as_str()),
+                "capabilities":{"tools":{}},
+                "serverInfo":{"name":server,"version":"1"}
+            })),
+            Some("ping") => Some(json!({})),
+            Some("tools/list") => broker_json(json!({"op":"gw.client_tools","id":server}), Duration::from_secs(12)),
+            Some("tools/call") => {
+                let Some(tool) = request["params"]["name"].as_str() else { continue; };
+                let arguments = request["params"].get("arguments").cloned().unwrap_or_else(|| json!({}));
+                downstream_call(json!({"op":"gw.client_run","id":format!("{server}.{tool}"),"arguments":arguments}), Duration::from_secs(72))
+            }
+            _ => None,
+        };
+        let response = match reply {
+            Some(value) if request["method"] != "tools/list" || value["isError"] != true =>
+                json!({"jsonrpc":"2.0","id":id,"result":value}),
+            _ => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"Muya's client relay is unavailable."}}),
+        };
+        if writeln!(output, "{response}").and_then(|()| output.flush()).is_err() {
+            return;
+        }
     }
 }
 
@@ -379,7 +602,7 @@ pub fn audit_record(name: &str, args: &Value, result: &Result<Value, (i64, Strin
             }
         }
     };
-    Some(json!({
+    let mut record = json!({
         "op": "gw.record",
         "id": id,
         "via": name,
@@ -389,8 +612,36 @@ pub fn audit_record(name: &str, args: &Value, result: &Result<Value, (i64, Strin
         "argsSummary": summary,
         "unknownArgCount": unknown + extra,
         "schemaMismatch": mismatch,
-    }))
+    });
+    if name == "search_tools" {
+        if let Some(search) = SEARCH_AUDIT.take() {
+            record["auditReceipt"] = json!(search);
+        }
+    }
+    if matches!(name, "describe_tool" | "run_tool") {
+        if let Some(id) = args["id"].as_str().filter(|id| downstream_id(id)) {
+            record["id"] = json!(id);
+            if name == "run_tool" {
+                if let Some(bytes) = reply.and_then(|result| serde_json::to_vec(result).ok()).map(|bytes| bytes.len()) {
+                    record["resultBytes"] = json!(bytes);
+                }
+                if let Some(preview) = reply.and_then(|result| result["content"].as_array())
+                    .and_then(|content| content.iter().find_map(|part| part["text"].as_str()))
+                {
+                    record["resultPreview"] = json!(preview.chars().take(240).collect::<String>());
+                }
+            }
+            record["outcome"] = json!(match (reply, reply.and_then(error_kind)) {
+                (_, Some(kind)) => kind,
+                (Some(result), None) if result["isError"] == true => "tool_error".into(),
+                (Some(_), None) => "ok".into(),
+                _ => "protocol_error".into(),
+            });
+        }
+    }
+    Some(record)
 }
+
 
 /// Write the reply line, then — and only then — build the record and offer it to the queue. The order is the
 /// point: audit must not stand between a tool's answer and the client (AC-36).

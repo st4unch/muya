@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Default permission mode against the real app (throwaway stack, fake HOME, own sockets; kills only what it started):
 #   1 a fresh profile (no stored mode): every start path types --permission-mode auto
 #   (the split fork needs a running real Claude for the app to detect it; it is covered by unit tests)
@@ -11,7 +12,7 @@
 # Exit = number of failures.
 set -uo pipefail
 cd "$(dirname "$0")"
-./build.sh >/dev/null 2>&1 || { echo "FAIL build"; exit 1; }
+[ -n "${MUYA_GATE_PREBUILT:-}" ] || ./build.sh >/dev/null 2>&1 || { echo "FAIL build"; exit 1; }
 WORK=$(mktemp -d /tmp/muya-pm.XXXXXX)
 export TMPDIR=$WORK
 STATE=$WORK/muya-native-dev.state

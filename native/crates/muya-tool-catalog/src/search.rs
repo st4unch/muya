@@ -136,6 +136,27 @@ struct Doc {
     len: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Hit {
+    pub index: usize,
+    pub score: f64,
+}
+
+pub fn weak_hits(hits: &[Hit]) -> bool {
+    hits.len() < 3 || hits[0].score < 4.0
+}
+
+const MODEL_CANDIDATES: usize = 20;
+
+/// Give the model a wider pool when keywords find fewer than five matches.
+pub fn model_candidates<'a>(entries: &'a [CatalogEntry], hits: &[Hit]) -> Vec<&'a CatalogEntry> {
+    if hits.len() < 5 {
+        entries.iter().take(300).collect()
+    } else {
+        hits.iter().take(MODEL_CANDIDATES).map(|hit| &entries[hit.index]).collect()
+    }
+}
+
 /// A BM25 index over a list of entries; built from any `&[CatalogEntry]` (the sidecar builds it lazily).
 pub struct Index {
     docs: Vec<Doc>,
@@ -174,6 +195,11 @@ impl Index {
 
     /// Entry positions, best first, at most `limit`; only entries that match a query term are returned.
     pub fn search(&self, query: &str, limit: usize) -> Vec<usize> {
+        self.ranked(query, limit).into_iter().map(|hit| hit.index).collect()
+    }
+
+    /// The same ranking with BM25 scores, for the model-search confidence rule.
+    pub fn ranked(&self, query: &str, limit: usize) -> Vec<Hit> {
         let terms = query_terms(query);
         if terms.is_empty() || self.docs.is_empty() {
             return Vec::new();
@@ -193,7 +219,7 @@ impl Index {
             }
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        scored.into_iter().take(limit).map(|(_, i)| i).collect()
+        scored.into_iter().take(limit).map(|(score, index)| Hit { index, score }).collect()
     }
 }
 

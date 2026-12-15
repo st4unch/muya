@@ -111,6 +111,11 @@ impl MuyadBrokerHost {
                     let host = self.clone();
                     let started = broker::enable_broker_listener(&self.0.broker, host).await;
                     let ok = started.is_ok();
+                    if ok {
+                        if let (Some(gateway), Some(vault)) = (self.gateway(), self.gateway_oauth_vault()) {
+                            gateway.attach_oauth(tokio::runtime::Handle::current(), vault);
+                        }
+                    }
                     let _ = tx.send(started);
                     if ok {
                         std::future::pending::<()>().await;
@@ -125,6 +130,10 @@ impl MuyadBrokerHost {
 impl BrokerHost for MuyadBrokerHost {
     fn broker(&self) -> &BrokerState {
         &self.0.broker
+    }
+
+    fn gateway(&self) -> Option<&Arc<muya_core::gateway::downstream::Gateway>> {
+        self.0.muyad.gateway()
     }
 
     fn agent_ssh(&self) -> &AgentSshStore {
@@ -170,6 +179,10 @@ impl BrokerHost for MuyadBrokerHost {
 
     fn release_delivery(&self, key: &str) {
         self.0.delivery_keys.release(key);
+    }
+
+    fn gateway_oauth_vault(&self) -> Option<Arc<dyn muya_core::gateway::downstream::OAuthVault>> {
+        Some(self.0.vault.clone())
     }
 
     fn vault_is_unlocked(&self) -> bool {

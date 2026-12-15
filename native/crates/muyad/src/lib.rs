@@ -203,6 +203,7 @@ pub struct Muyad {
     ptyd_incompat: Mutex<Option<Incompat>>,
     /// Where the resume plan is kept across the restart ("restart now", AC19).
     state_dir: Mutex<Option<std::path::PathBuf>>,
+    gateway: std::sync::OnceLock<Arc<muya_core::gateway::downstream::Gateway>>,
     /// Finds the Claude session id of each live session; defaults to `claude agents --json`.
     claude_ids: std::sync::OnceLock<ClaudeIds>,
     /// Runs after an accepted `Upgrade` once its reply is written (the binary exits so launchd
@@ -302,6 +303,7 @@ impl Muyad {
             folder_access: Default::default(),
             ptyd_incompat: Mutex::new(None),
             state_dir: Mutex::new(None),
+            gateway: std::sync::OnceLock::new(),
             claude_ids: std::sync::OnceLock::new(),
             on_upgrade: std::sync::OnceLock::new(),
             upgrading: std::sync::atomic::AtomicBool::new(false),
@@ -1906,6 +1908,22 @@ impl Muyad {
     /// The private state directory, only once `set_state_dir` accepted it.
     pub fn state_dir(&self) -> Option<std::path::PathBuf> {
         self.state_dir.lock().unwrap().clone()
+    }
+
+    pub fn gateway(&self) -> Option<&Arc<muya_core::gateway::downstream::Gateway>> {
+        self.gateway.get()
+    }
+
+    pub fn start_gateway(self: &Arc<Self>, vault: &Arc<muya_core::credstore::CredStore>) {
+        let (Some(dir), Some(home)) = (self.state_dir(), std::env::var_os("HOME")) else { return };
+        let weak = Arc::downgrade(self);
+        let emit = Arc::new(move |event: &str, payload: serde_json::Value| {
+            if let Some(app) = weak.upgrade() { let _ = app.emit_event(event, &payload); }
+        });
+        match muya_core::gateway::downstream::Gateway::open_with_events(&dir, std::path::Path::new(&home), emit) {
+            Ok(gateway) => { gateway.attach_vault(vault); let _ = self.gateway.set(gateway); }
+            Err(_) => eprintln!("muyad: downstream gateway configuration could not be opened"),
+        }
     }
 
     pub fn set_state_dir(&self, dir: &std::path::Path) {

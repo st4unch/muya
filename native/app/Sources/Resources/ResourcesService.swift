@@ -118,6 +118,23 @@ final class ResourcesService {
     func setGatewayMode(_ mode: String, _ done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) { rpc.call("prefs.set", ["mcpToolMode": mode], done: done) }
     func gatewayAudit(limit: Int, _ done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) { rpc.call("gateway.audit_tail", ["limit": limit], done: done) }
 
+    func gateway(_ method: String, _ arguments: [String: Any], _ done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) {
+        rpc.call("gateway." + method, arguments, done: done)
+    }
+
+    func searchModels(refresh: Bool, _ done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) {
+        rpc.call("gateway.search_models", ["refresh": refresh], done: done)
+    }
+    func searchStatus(_ done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) {
+        rpc.call("gateway.search_status", [:], done: done)
+    }
+    func saveSearchModel(_ model: [String: String]?, _ done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) {
+        rpc.call("prefs.set", ["mcpSearchModel": (model as Any?) ?? NSNull()], done: done)
+    }
+    func testSearchModel(_ done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) {
+        rpc.call("gateway.search_test", [:], done: done)
+    }
+
     func statusline(ptyId: String, _ done: @escaping @MainActor ([String: Any]?) -> Void) {
         rpc.call("statusline.get", ["ptyId": ptyId]) { r in if case let .success(v) = r { done(v as? [String: Any]) } else { done(nil) } }
     }

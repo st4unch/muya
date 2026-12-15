@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # SSH & Passwords page: builds tools/ssh-shots.swift against the page's own sources and the in-memory fake
 # daemon (synthetic data), runs its assertions on the real views and writes dark + light screenshots to
 # screenshots/ssh-* and screenshots/vault-*. No daemon, no app process, no real secrets.

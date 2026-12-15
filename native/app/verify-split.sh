@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Split Control against the real app (throwaway stack, fake HOME, own sockets; kills only what it started):
 #   1 Split (the command ⌘⇧D / the header button run) opens a clone pane; ⌘⇧D itself through a real NSEvent
 #   2 drag-to-split (a session dropped on another), up to 8 panes, the 9th is refused, layout cols x rows

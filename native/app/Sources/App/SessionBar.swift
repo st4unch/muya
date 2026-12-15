@@ -41,7 +41,8 @@ final class SessionBar: FillView {
             // Set once per state change, not on every layout (alpha / font writes on every session switch cost frames; AC8 regression of 2479991).
             name.font = collapsed ? ThemeFont.sans(13, .semibold) : ThemeFont.sans(17, .semibold)
             let a: CGFloat = collapsed ? 0 : 1
-            kindIcon.alphaValue = a; kindLabel.alphaValue = a; sub.alphaValue = a; moreButton.alphaValue = a
+            kindIcon.alphaValue = a; kindLabel.alphaValue = a; sub.alphaValue = a
+            updateMoreVisibility()
             sig = ""; heightC.constant = isHidden ? 0 : currentHeight; needsLayout = true
             applyIconButtons()
         }
@@ -55,6 +56,10 @@ final class SessionBar: FillView {
         for b in [commandButton, splitButton, gridButton, stopButton] { b.iconOnly = on }
         stopButton.icon = on ? .stop : nil
     }
+    /// The "…" button exists only in the expanded single-session header. Hidden (not just transparent): a transparent view still takes
+    /// clicks, and collapsed layout never places it, so it sat at its initial frame (0,0,32,32) right over the chevron and a plain left
+    /// click on the chevron opened the session menu (5.0.18).
+    private func updateMoreVisibility() { moreButton.isHidden = collapsed || !broadcastButton.isHidden }
     private var currentHeight: CGFloat { collapsed ? Self.collapsedHeight : Self.height }
 
     init() {
@@ -84,7 +89,7 @@ final class SessionBar: FillView {
         name.text = "Grid"; sub.text = "\(panels) panel\(panels == 1 ? "" : "s") · ⌥⌘G exits"; kindLabel.text = ""; kindIcon.isHidden = true
         commandButton.isHidden = true; splitButton.isHidden = true
         pill?.removeFromSuperview(); pill = nil; bypass.isHidden = true
-        gridButton.title = "Exit grid"; stopButton.isHidden = true; broadcastButton.isHidden = false; moreButton.isHidden = true
+        gridButton.title = "Exit grid"; stopButton.isHidden = true; broadcastButton.isHidden = false; updateMoreVisibility()
         needsLayout = true
     }
 
@@ -94,7 +99,7 @@ final class SessionBar: FillView {
     func configure(_ s: SessionModel?, home: String) {
         let n = "\(s?.id ?? 0)|\(s?.name ?? "")|\(s?.cwd ?? "")|\(s?.state.text ?? "")|\(s?.elapsed ?? "")|\(s?.screen?.mode ?? "")|\(s?.agentKind ?? "")|\(s?.openedBy ?? "")|\(s?.exited != nil)"
         guard n != sig else { return }; sig = n
-        gridButton.title = "Split to grid"; broadcastButton.isHidden = true; moreButton.isHidden = false
+        gridButton.title = "Split to grid"; broadcastButton.isHidden = true; updateMoreVisibility()
         commandButton.isHidden = false; splitButton.isHidden = false
         guard let s else { name.text = ""; sub.text = ""; kindLabel.text = ""; pill?.removeFromSuperview(); pill = nil; return }
         name.text = s.name

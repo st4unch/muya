@@ -6,6 +6,28 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.0.19] - 2026-12-15
+
+### Added
+
+- **Muya can be the one place your agents get their MCP servers from.** A new MCP page in Settings lets you add an MCP
+  server once and give it to Claude Code, Codex and opencode through Muya:
+  - **Local servers** (a command Muya starts) run in a sandbox. **Remote servers** (an https address) connect with
+    pinned DNS and no redirects; the ones that need a sign-in use OAuth, and the tokens stay in Muya's vault.
+  - **Turn a server off** without deleting it.
+  - **Audit.** Every tool call that goes through Muya is logged with the agent, the server, the tool and the result,
+    with secrets hidden, and the page filters that log.
+  - **Move servers into Muya** that an agent already had in its own config, and move them back if you change your mind.
+  - **Optional model-assisted tool search** (off by default) helps an agent find the right tool among many.
+- **Shorter MCP tool replies.** Muya's MCP tools now answer agents in a compact text form (tables for lists), about a third
+  fewer tokens across the common calls. The structured JSON part of each reply is unchanged. Set
+  `MUYA_MCP_TEXT_FORMAT=json` to get the old text back.
+
+### Fixed
+
+- **Clicking the arrow of a collapsed session header no longer opens the session menu.** An invisible More button sat on top
+  of the arrow; it is now hidden while the header is collapsed or in grid mode.
+
 ## [5.0.18] - 2026-12-14
 
 ### Added

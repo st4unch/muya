@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Faz 4e end-to-end check: live agent sessions, transcript drawer, clean-up (Trash), Scheduled Prompt,
 # auto-allow, resume on launch, Open at login + licences, schedules-changed events and the palette's
 # "files on this Mac" group — the real app against a dev stack in a throwaway HOME with SYNTHETIC data

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Stale background services: the app (bundle B) is attached to a muyad / muya-ptyd that run from ANOTHER copy (bundle A, the old
 # one, started without --broker). Same protocol, so the handshake sees nothing. Fake HOME, own sockets, a tiny "launchd" loop per
 # daemon that restarts whatever `target` names (kills only what it started):

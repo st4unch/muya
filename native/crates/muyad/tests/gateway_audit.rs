@@ -155,18 +155,22 @@ fn record_writes_one_line_even_when_the_ssh_config_is_unparsable() {
     assert!(ans.contains("\"ok\":true"), "{ans}");
     assert_eq!(audit_lines(&env).len(), 1);
 
+    let hook = json!({"op":"gw.hook_record","client":"claude","server":"fixture","tool":"inspect"});
+    assert_eq!(raw(&env, &hook.to_string()), r#"{"ok":true,"recorded":false}"#);
+
     // Reserved and unknown gw ops, with the config broken: the unknown-op line, byte-equal but for the op to what
     // `nope` gets from the same broker once the config parses.
-    let broken: Vec<String> = ["gw.search", "gw.describe", "gw.config", "gw.nope"].iter().map(|op| raw(&env, &json!({"op": op}).to_string())).collect();
+    let broken: Vec<String> = ["gw.import", "gw.config", "gw.nope"].iter().map(|op| raw(&env, &json!({"op": op}).to_string())).collect();
     std::fs::write(env.home.join(".claude/muya-ssh-config.json"), r#"{"servers":[]}"#).unwrap();
     let plain = raw(&env, r#"{"op":"nope"}"#);
     assert_eq!(plain, r#"{"ok":false,"error":"unknown op 'nope'"}"#);
-    for (op, with_broken_config) in ["gw.search", "gw.describe", "gw.config", "gw.nope"].iter().zip(&broken) {
+    for (op, with_broken_config) in ["gw.import", "gw.config", "gw.nope"].iter().zip(&broken) {
         let expect = plain.replace("'nope'", &format!("'{op}'"));
         assert_eq!(with_broken_config, &expect, "{op} (config unparsable)");
         assert_eq!(raw(&env, &json!({"op": op}).to_string()), expect, "{op} (config parsable)");
     }
-    assert_eq!(audit_lines(&env).len(), 1, "a reserved op writes no record");
+    assert_eq!(raw(&env, &hook.to_string()), r#"{"ok":true,"recorded":false}"#);
+    assert_eq!(audit_lines(&env).len(), 1, "an unknown op or unapproved hook writes no record");
 }
 
 #[test]

@@ -115,6 +115,9 @@ pub fn valid_secret_kind(kind: &str) -> bool {
 struct StoreData {
     version: u32,
     credentials: Vec<Credential>,
+    // Gateway OAuth secrets are audience-bound. The SSH and agent credential APIs never list or resolve these.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    gateway_oauth: std::collections::HashMap<String, Zeroizing<String>>,
 }
 
 /// Public KDF header persisted alongside the ciphertext (non-secret).
@@ -252,6 +255,7 @@ fn init_at(path: &Path, master: &[u8]) -> Result<(), String> {
     let data = StoreData {
         version: STORE_VERSION,
         credentials: vec![],
+        ..Default::default()
     };
     seal_to_path(path, &key, &kdf, &data)
 }
@@ -906,6 +910,44 @@ pub fn secret_for_ref(store: &CredStore, reference: &str) -> Result<Zeroizing<St
         .find(|c| c.label == reference || c.id == reference)
         .ok_or_else(|| format!("no stored secret named '{reference}' (check the name in muya-agent-ops.json matches a Password Store entry)"))?;
     Ok(cred.secret.clone())
+}
+
+pub(crate) fn gateway_oauth_get(store: &CredStore, name: &str) -> Result<Option<Zeroizing<String>>, String> {
+    let guard = store.0.lock().map_err(|_| "state poisoned")?;
+    let vault = guard.as_ref().ok_or(LOCKED_MSG)?;
+    Ok(vault.data.gateway_oauth.get(name).cloned())
+}
+
+pub(crate) fn gateway_oauth_entries(store: &CredStore) -> Vec<(String, Zeroizing<String>)> {
+    store.0.lock().ok().and_then(|guard| {
+        guard.as_ref().map(|vault| vault.data.gateway_oauth.iter()
+            .map(|(name, value)| (name.clone(), value.clone())).collect())
+    }).unwrap_or_default()
+}
+
+pub(crate) fn gateway_oauth_set(
+    store: &CredStore,
+    name: &str,
+    value: Option<Zeroizing<String>>,
+) -> Result<(), String> {
+    let path = default_store_path()?;
+    let mut guard = store.0.lock().map_err(|_| "state poisoned")?;
+    let vault = guard.as_mut().ok_or(LOCKED_MSG)?;
+    let previous = match value {
+        Some(value) => vault.data.gateway_oauth.insert(name.to_owned(), value),
+        None => match vault.data.gateway_oauth.remove(name) {
+            Some(previous) => Some(previous),
+            None => return Ok(()),
+        },
+    };
+    if let Err(error) = seal_to_path(&path, &vault.key, &vault.kdf, &vault.data) {
+        match previous {
+            Some(value) => { vault.data.gateway_oauth.insert(name.to_owned(), value); }
+            None => { vault.data.gateway_oauth.remove(name); }
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Update an EXISTING secret's value, matched by NAME (label) or id — the write

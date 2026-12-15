@@ -97,6 +97,7 @@ fn retarget_server_credentials(old: &str, new: &str) {
 pub trait BrokerHost: Send + Sync + 'static {
     /// Listener + permit pool shared by every request this host serves.
     fn broker(&self) -> &BrokerState;
+    fn gateway(&self) -> Option<&Arc<crate::gateway::downstream::Gateway>> { None }
     /// Persistent agent SSH sessions.
     fn agent_ssh(&self) -> &crate::agent_ssh::AgentSshStore;
 
@@ -114,6 +115,8 @@ pub trait BrokerHost: Send + Sync + 'static {
     fn release_delivery(&self, _key: &str) {}
 
     // ---- password vault ---------------------------------------------------
+    fn gateway_oauth_vault(&self) -> Option<Arc<dyn crate::gateway::downstream::OAuthVault>> { None }
+
     fn vault_is_unlocked(&self) -> bool;
     fn vault_list_meta(&self) -> Result<Vec<SecretMeta>, String>;
     fn vault_add_credential(
@@ -1581,7 +1584,7 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
     // The gateway's ops (`gw.*`) are answered before the config load: an audit record must not depend on the SSH
     // config, and a reserved op gets the same answer whatever state it is in (PRD D26).
     if req.op.starts_with("gw.") {
-        return match crate::gateway::handle(&req.op, line, &req.caller).await {
+        return match crate::gateway::handle(host, &req.op, line, &req.caller, pid).await {
             Some(resp) => resp,
             None => err_resp(format!("unknown op '{}'", req.op)),
         };

@@ -1,0 +1,650 @@
+//! Gateway OAuth authorization and deadline-driven token maintenance.
+
+use std::{
+    net::TcpListener,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::runtime::Handle;
+use zeroize::Zeroizing;
+
+use super::OAuthVault;
+use super::{
+    config::{digest, Auth, Transport},
+    oauth_protocol as wire, CancellationToken, Failure, Gateway, Record, Result, Secret, State,
+};
+
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+const DAY: i64 = 86_400;
+const WEEK: i64 = 7 * DAY;
+
+#[derive(Clone)]
+struct Task {
+    id: u64,
+    cancel: CancellationToken,
+}
+
+#[derive(Default)]
+pub(super) struct Status {
+    expiry: Option<i64>,
+    expired: bool,
+    connected: bool,
+    warning: Option<&'static str>,
+    login_notice: bool,
+    renewing: bool,
+    login: Option<Task>,
+    timer: Option<Task>,
+}
+
+impl Status {
+    pub(super) fn expires_at(&self) -> Option<String> {
+        chrono::DateTime::from_timestamp(self.expiry?, 0).map(|t| t.to_rfc3339())
+    }
+
+    pub(super) fn needs_login(&self) -> bool {
+        !self.connected || self.expired
+    }
+}
+
+impl Drop for Status {
+    fn drop(&mut self) {
+        if let Some(task) = &self.login {
+            task.cancel.cancel();
+        }
+        if let Some(task) = &self.timer {
+            task.cancel.cancel();
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    definition: String,
+    consent_at: String,
+    resource: String,
+    issuer: String,
+    token_url: String,
+    registration: wire::Registration,
+    access: Zeroizing<String>,
+    refresh: Option<Zeroizing<String>>,
+    expires_at: Option<i64>,
+    refresh_at: Option<i64>,
+    #[serde(default)]
+    expired: bool,
+}
+
+impl Saved {
+    fn apply(&mut self, tokens: wire::TokenResponse, now: i64) {
+        let ttl = tokens
+            .expires_in
+            .map(|ttl| ttl.min(366 * DAY as u64) as i64);
+        self.expires_at = ttl.map(|ttl| now + ttl);
+        self.access = tokens.access_token;
+        if let Some(new) = tokens.refresh_token {
+            self.refresh = Some(new);
+        }
+        self.refresh_at = ttl.filter(|_| self.refresh.is_some()).map(|ttl| {
+            let advance = if ttl > 300 { 300 } else { (ttl / 5).max(1) };
+            now + ttl - advance
+        });
+        self.expired = false;
+    }
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn expiry_stage(expires: i64, now: i64) -> Option<&'static str> {
+    match expires.saturating_sub(now) {
+        i64::MIN..=0 => Some("expired"),
+        1..=DAY => Some("one_day"),
+        86_401..=WEEK => Some("seven_days"),
+        _ => None,
+    }
+}
+
+fn next_warning(expires: i64, now: i64) -> i64 {
+    [expires - WEEK, expires - DAY, expires]
+        .into_iter()
+        .find(|at| *at > now)
+        .unwrap_or(now)
+}
+
+fn expired() -> Failure {
+    Failure::new(
+        "auth_expired",
+        "The OAuth authorization expired. Sign in from Muya.",
+    )
+}
+
+fn unable() -> Failure {
+    Failure::new("auth_required", "Connect this OAuth server from Muya.")
+}
+
+fn config_matches(active: &Record, saved: &Saved) -> bool {
+    saved.definition == active.consent.definition_hash && saved.consent_at == active.consent.at
+}
+
+fn read(vault: &dyn OAuthVault, record: &Record) -> Result<Option<Saved>> {
+    let contents = vault
+        .oauth_get(&record.definition.name)
+        .map_err(|_| Failure::new("vault_locked", "Unlock the vault in Muya."))?;
+    let saved = contents.and_then(|raw| serde_json::from_str::<Saved>(&raw).ok());
+    Ok(saved.filter(|saved| config_matches(record, saved)))
+}
+
+fn write(vault: &dyn OAuthVault, record: &Record, saved: &Saved) -> Result<()> {
+    let body = Zeroizing::new(
+        serde_json::to_string(saved)
+            .map_err(|_| Failure::unavailable("Could not prepare the OAuth vault entry."))?,
+    );
+    vault
+        .oauth_set(&record.definition.name, Some(body))
+        .map_err(|_| Failure::unavailable("Could not seal the OAuth vault entry."))
+}
+
+pub(super) fn is_oauth(record: &Record) -> bool {
+    matches!(
+        record.definition.transport,
+        Transport::Remote {
+            auth: Auth::OAuth { .. },
+            ..
+        }
+    )
+}
+
+fn consented(state: &State, record: &Record) -> bool {
+    state.config.servers.iter().any(|entry| {
+        entry.enabled
+            && entry.definition.name == record.definition.name
+            && entry.consent.definition_hash == record.consent.definition_hash
+            && entry.consent.at == record.consent.at
+    })
+}
+
+fn new_task(state: &mut State) -> Task {
+    state.next_oauth = state.next_oauth.wrapping_add(1);
+    Task {
+        id: state.next_oauth,
+        cancel: CancellationToken::new(),
+    }
+}
+
+impl Gateway {
+    pub fn attach_oauth(&self, handle: Handle, vault: Arc<dyn OAuthVault>) {
+        let _ = self.oauth_vault.set(vault);
+        let _ = self.executor.set(handle);
+    }
+
+    fn oauth_vault(&self) -> Result<Arc<dyn OAuthVault>> {
+        self.oauth_vault
+            .get()
+            .filter(|vault| vault.unlocked())
+            .cloned()
+            .ok_or_else(|| Failure::new("vault_locked", "Unlock the vault in Muya."))
+    }
+
+    pub(super) fn oauth_redactions(&self) -> Vec<Secret> {
+        let Ok(vault) = self.oauth_vault() else {
+            return vec![];
+        };
+        let mut values = Vec::new();
+        for (_, entry) in vault.oauth_entries() {
+            if let Ok(saved) = serde_json::from_str::<Saved>(&entry) {
+                values.push(("oauth-access".into(), saved.access));
+                if let Some(refresh) = saved.refresh {
+                    values.push(("oauth-refresh".into(), refresh));
+                }
+                if let Some(secret) = saved.registration.client_secret {
+                    values.push(("oauth-client".into(), secret));
+                }
+            }
+        }
+        values
+    }
+
+    pub(super) fn oauth_secrets(&self, record: &Record) -> Result<Vec<Secret>> {
+        if !is_oauth(record) {
+            return Ok(vec![]);
+        }
+        let vault = self.oauth_vault()?;
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .oauth
+            .get(&record.definition.name)
+            .is_some_and(|v| v.expired)
+        {
+            return Err(expired());
+        }
+        let Some(saved) = read(vault.as_ref(), record)? else {
+            let name = &record.definition.name;
+            let notify = {
+                let mut state = self.state.lock().unwrap();
+                if consented(&state, record) {
+                    let slot = state.oauth.entry(name.clone()).or_default();
+                    !std::mem::replace(&mut slot.login_notice, true)
+                } else {
+                    false
+                }
+            };
+            if notify {
+                (self.emit)("muya://gateway-login-needed", json!({"server":name}));
+            }
+            return Err(unable());
+        };
+        if saved.expired || saved.expires_at.is_some_and(|at| at <= now()) {
+            return Err(expired());
+        }
+        let mut secrets = vec![("oauth-access".into(), saved.access)];
+        if let Some(refresh) = saved.refresh {
+            secrets.push(("oauth-refresh".into(), refresh));
+        }
+        Ok(secrets)
+    }
+
+    pub(super) fn delete_oauth(&self, name: &str) {
+        if let Ok(vault) = self.oauth_vault() {
+            let _ = vault.oauth_set(name, None);
+        }
+    }
+
+    pub fn vault_unlocked(self: &Arc<Self>) {
+        let Ok(vault) = self.oauth_vault() else {
+            return;
+        };
+        let records = {
+            // The persisted definitions contain the binding needed to retry cleanup even
+            // when an entry was removed or edited while the vault was locked.
+            let state = self.state.lock().unwrap();
+            for (name, value) in vault.oauth_entries() {
+                let saved = serde_json::from_str::<Saved>(&value).ok();
+                if !state.config.servers.iter().any(|record| {
+                    is_oauth(record)
+                        && record.definition.name == name
+                        && saved
+                            .as_ref()
+                            .is_some_and(|saved| config_matches(record, saved))
+                }) {
+                    let _ = vault.oauth_set(&name, None);
+                }
+            }
+            state
+                .config
+                .servers
+                .iter()
+                .filter(|entry| entry.enabled && is_oauth(entry))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        for record in records {
+            self.oauth_schedule(record, false);
+        }
+    }
+
+    pub async fn oauth_start(self: &Arc<Self>, name: &str) -> Result<Value> {
+        let record = self.record(name)?;
+        let Transport::Remote {
+            url,
+            auth: Auth::OAuth { options },
+        } = &record.definition.transport
+        else {
+            return Err(Failure::bad(
+                "OAuth applies to remote servers configured to use it.",
+            ));
+        };
+        let vault = self.oauth_vault()?;
+        let executor = self
+            .executor
+            .get()
+            .ok_or_else(|| Failure::unavailable("The gateway runtime is unavailable."))?;
+        let hash = digest(name.as_bytes());
+        let default_port = 40_000 + u16::from_str_radix(&hash[..4], 16).unwrap_or(0) % 18_000;
+        let port = options.callback_port.unwrap_or(default_port);
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(slot) = state.oauth.get_mut(name) {
+                if let Some(previous) = slot.login.take() {
+                    previous.cancel.cancel();
+                }
+            }
+        }
+        let listener = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+                    return listener;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            Failure::unavailable("The OAuth callback port is busy. Set a different loopback port.")
+        })?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| Failure::unavailable("Could not start the OAuth callback."))?;
+        let redirect = format!("http://127.0.0.1:{port}/callback");
+        let discovery = wire::discover(url).await?;
+        let registration = wire::register(&discovery, options, vault.as_ref(), &redirect).await?;
+        let verifier = wire::random();
+        let csrf = wire::random();
+        let authorization =
+            wire::authorization_url(&discovery, &registration, &redirect, &verifier, &csrf);
+        let task = {
+            let mut state = self.state.lock().unwrap();
+            if !consented(&state, &record) || self.oauth_vault().is_err() {
+                return Err(Failure::unavailable(
+                    "The OAuth server changed or the vault locked.",
+                ));
+            }
+            let task = new_task(&mut state);
+            let slot = state.oauth.entry(name.into()).or_default();
+            if let Some(previous) = slot.login.replace(task.clone()) {
+                previous.cancel.cancel();
+            }
+            task
+        };
+        let gateway = Arc::downgrade(self);
+        executor.spawn(async move {
+            let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+                return;
+            };
+            let Some(gateway) = gateway.upgrade() else {
+                return;
+            };
+            let login = gateway.complete_login(
+                &record,
+                &task,
+                listener,
+                discovery,
+                registration,
+                redirect,
+                verifier,
+                csrf,
+            );
+            let failure = tokio::select! {
+                biased;
+                _ = task.cancel.cancelled() => false,
+                result = tokio::time::timeout(CALLBACK_TIMEOUT, login) => !matches!(result, Ok(Ok(()))),
+            };
+            if failure {
+                (gateway.emit)("muya://gateway-login-needed", json!({"server":record.definition.name}));
+            }
+            let mut state = gateway.state.lock().unwrap();
+            if let Some(slot) = state.oauth.get_mut(&record.definition.name) {
+                if slot
+                    .login
+                    .as_ref()
+                    .is_some_and(|active| active.id == task.id)
+                {
+                    slot.login = None;
+                }
+            }
+        });
+        Ok(json!({"authorizationUrl": authorization.as_str()}))
+    }
+
+    async fn complete_login(
+        self: &Arc<Self>,
+        record: &Record,
+        task: &Task,
+        listener: tokio::net::TcpListener,
+        discovery: wire::Discovery,
+        registration: wire::Registration,
+        redirect: String,
+        verifier: Zeroizing<String>,
+        csrf: Zeroizing<String>,
+    ) -> Result<()> {
+        let (mut stream, callback) =
+            wire::callback(listener, &csrf, &discovery.issuer, discovery.require_issuer).await?;
+        let wire::Callback::Code(code) = callback else {
+            wire::reply(&mut stream, false).await;
+            return Err(unable());
+        };
+        let response = wire::token(
+            &discovery.token,
+            discovery.resource.as_str(),
+            &discovery.issuer,
+            &registration,
+            wire::Grant::Code {
+                code: &code,
+                verifier: &verifier,
+                redirect: &redirect,
+            },
+        )
+        .await;
+        let result = response.and_then(|tokens| {
+            let mut saved = Saved {
+                definition: record.consent.definition_hash.clone(),
+                consent_at: record.consent.at.clone(),
+                resource: discovery.resource.to_string(),
+                issuer: discovery.issuer,
+                token_url: discovery.token.to_string(),
+                registration,
+                access: Zeroizing::new(String::new()),
+                refresh: None,
+                expires_at: None,
+                refresh_at: None,
+                expired: false,
+            };
+            saved.apply(tokens, now());
+            let mut state = self.state.lock().unwrap();
+            let name = &record.definition.name;
+            if !consented(&state, record) || task.cancel.is_cancelled() {
+                return Err(Failure::unavailable(
+                    "The OAuth server changed during login.",
+                ));
+            }
+            write(self.oauth_vault()?.as_ref(), record, &saved)?;
+            Self::drain(&mut state, name);
+            let status = state.oauth.entry(name.clone()).or_default();
+            if let Some(timer) = status.timer.take() {
+                timer.cancel.cancel();
+            }
+            status.expiry = saved.expires_at;
+            status.connected = true;
+            status.expired = false;
+            status.warning = None;
+            status.login_notice = false;
+            status.renewing = false;
+            Ok(())
+        });
+        wire::reply(&mut stream, result.is_ok()).await;
+        result?;
+        self.oauth_schedule(record.clone(), false);
+        (self.emit)(
+            "muya://gateway-authenticated",
+            json!({"server":record.definition.name}),
+        );
+        if let Ok(vault) = self.oauth_vault() {
+            let _ = self.discover(&record.definition.name, vault.as_ref()).await;
+        }
+        Ok(())
+    }
+
+    pub(super) fn oauth_schedule(self: &Arc<Self>, record: Record, force: bool) {
+        let Some(executor) = self.executor.get() else {
+            return;
+        };
+        let Ok(vault) = self.oauth_vault() else {
+            return;
+        };
+        let name = &record.definition.name;
+        let (task, expiry, refresh) = {
+            let mut state = self.state.lock().unwrap();
+            if !consented(&state, &record)
+                || state.oauth.get(name).is_some_and(|slot| slot.renewing)
+            {
+                return;
+            }
+            let Ok(Some(saved)) = read(vault.as_ref(), &record) else {
+                return;
+            };
+            let expiry = saved.expires_at;
+            let refresh = saved.refresh_at;
+            let task = new_task(&mut state);
+            let slot = state.oauth.entry(name.clone()).or_default();
+            if let Some(previous) = slot.timer.take() {
+                previous.cancel.cancel();
+            }
+            slot.expiry = expiry;
+            slot.expired = saved.expired;
+            slot.connected = true;
+            if saved.expired || (expiry.is_none() && !force) {
+                return;
+            }
+            slot.renewing = force;
+            slot.timer = Some(task.clone());
+            (task, expiry, refresh)
+        };
+        let weak = Arc::downgrade(self);
+        executor.spawn(async move {
+            let wake = Self::oauth_deadlines(&weak, &record, &task, expiry, refresh, force);
+            tokio::select! {
+                biased;
+                _ = task.cancel.cancelled() => {}
+                _ = wake => {}
+            }
+        });
+    }
+
+    async fn oauth_deadlines(
+        gateway: &Weak<Self>,
+        record: &Record,
+        task: &Task,
+        expiry: Option<i64>,
+        refresh: Option<i64>,
+        force: bool,
+    ) {
+        loop {
+            let time = now();
+            if force || refresh.is_some_and(|at| at <= time) || expiry.is_some_and(|at| at <= time)
+            {
+                if let Some(gateway) = gateway.upgrade() {
+                    gateway.oauth_renew(record, task).await;
+                }
+                return;
+            }
+            let Some(expiry) = expiry else {
+                return;
+            };
+            let name = &record.definition.name;
+            let stage = expiry_stage(expiry, time);
+            if let Some(gateway) = gateway.upgrade() {
+                let notify = {
+                    let mut state = gateway.state.lock().unwrap();
+                    state.oauth.get_mut(name).is_some_and(|status| {
+                        if task.cancel.is_cancelled() || status.warning == stage {
+                            return false;
+                        }
+                        status.warning = stage;
+                        stage.is_some()
+                    })
+                };
+                if notify {
+                    (gateway.emit)(
+                        "muya://gateway-auth-expiry",
+                        json!({"server":name,"level":stage,"expiresAt":expiry}),
+                    );
+                }
+            }
+            let next = next_warning(expiry, time).min(refresh.unwrap_or(expiry));
+            tokio::time::sleep(Duration::from_secs((next - time).max(1) as u64)).await;
+        }
+    }
+
+    async fn oauth_renew(self: &Arc<Self>, record: &Record, task: &Task) {
+        let Ok(vault) = self.oauth_vault() else {
+            return;
+        };
+        let Ok(Some(mut saved)) = read(vault.as_ref(), record) else {
+            return;
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            let Some(status) = state.oauth.get_mut(&record.definition.name) else {
+                return;
+            };
+            if task.cancel.is_cancelled() || status.timer.as_ref().is_none_or(|t| t.id != task.id) {
+                return;
+            }
+            status.renewing = true;
+        }
+        let response = match (
+            saved.refresh.as_ref(),
+            super::remote::endpoint(&saved.token_url),
+        ) {
+            (Some(token), Ok(url)) => tokio::time::timeout(
+                EXCHANGE_TIMEOUT,
+                wire::token(
+                    &url,
+                    &saved.resource,
+                    &saved.issuer,
+                    &saved.registration,
+                    wire::Grant::Refresh(token),
+                ),
+            )
+            .await
+            .ok()
+            .and_then(std::result::Result::ok),
+            _ => None,
+        };
+        let has_tokens = response.is_some();
+        if let Some(tokens) = response {
+            saved.apply(tokens, now());
+        } else {
+            saved.expired = true;
+        }
+        let name = &record.definition.name;
+        let success = {
+            let mut state = self.state.lock().unwrap();
+            if !consented(&state, record)
+                || task.cancel.is_cancelled()
+                || !state
+                    .oauth
+                    .get(name)
+                    .and_then(|s| s.timer.as_ref())
+                    .is_some_and(|t| t.id == task.id)
+            {
+                return;
+            }
+            let success = write(vault.as_ref(), record, &saved).is_ok() && has_tokens;
+            Self::drain(&mut state, name);
+            let status = state.oauth.entry(name.clone()).or_default();
+            status.expiry = saved.expires_at;
+            status.expired = !success;
+            status.connected = true;
+            status.renewing = false;
+            success
+        };
+        if success {
+            self.oauth_schedule(record.clone(), false);
+        } else {
+            (self.emit)("muya://gateway-auth-expired", json!({"server":name}));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{expiry_stage, next_warning, DAY, WEEK};
+
+    #[test]
+    fn expiry_boundaries_use_the_injected_clock() {
+        let expiry = 2_000_000;
+        assert_eq!(expiry_stage(expiry, expiry - WEEK - 1), None);
+        assert_eq!(expiry_stage(expiry, expiry - WEEK), Some("seven_days"));
+        assert_eq!(expiry_stage(expiry, expiry - DAY), Some("one_day"));
+        assert_eq!(expiry_stage(expiry, expiry), Some("expired"));
+        assert_eq!(next_warning(expiry, expiry - 2 * WEEK), expiry - WEEK);
+        assert_eq!(next_warning(expiry, expiry - WEEK), expiry - DAY);
+        assert_eq!(next_warning(expiry, expiry - DAY), expiry);
+    }
+}

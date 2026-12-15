@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # AC10 against the real app view (throwaway stack, fake HOME, own sockets; kills only what it started):
 #  A. 200-character Turkish run (ğ ş ç ı ö ü Ğ Ş Ç İ Ö Ü, İ/I typed with Caps Lock) as real CGEvent key events
 #     posted to the app's pid -> window -> keyDown -> input context -> insertText:. `cat` writes what the pty

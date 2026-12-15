@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Does any text land ON TOP of other text, or get cut off? The accessibility audit proves every control has a
 # NAME; it never looks at WHERE that name lands. This walks every page of the running app at several window
 # sizes, in dark and light, and asks the app itself to measure its labels (debug hook `text-audit`, Sources/

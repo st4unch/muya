@@ -160,11 +160,17 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private let tabs = ThemedSegmented(options: ResourceTab.allCases.map(\.title))
     private let kinds = ThemedSegmented(options: ["Skills", "MCPs"])
     private let listStack = NSStackView()
-    /// The MCP Gateway card and `listStack` are the two arranged subviews of `listColumn`, so the card scrolls with the rows
-    /// and sits above the first of them. It is never a child of the rebuilt rows: `render()` only shows or hides it, and
-    /// its own updates never call `render()`, so the render-skip below is not affected (PRD D18).
+    /// Gateway cards scroll with the list and live outside the rebuilt rows (PRD D18).
     private let listColumn = NSStackView()
     private(set) lazy var gatewayCard = GatewayCardView(service: service)
+    private(set) lazy var modelSearchCard = ModelSearchCard(service: service)
+    private(set) lazy var gatewayManager = GatewayManager(service: service)
+    #if MUYA_TEST_HOOKS
+    func revealModelSearch() {
+        window?.layoutIfNeeded()
+        listColumn.scrollToVisible(modelSearchCard.frame)
+    }
+    #endif
     var listColumnView: NSView { listColumn }
     var listRowsView: NSView { listStack }
     private let listScroll = NSScrollView()
@@ -181,7 +187,14 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         super.init(title: scope == .mcp ? "MCP" : "Claude Resources")
         buildUI()
         // The model loads at its own construction; a page draws from what it holds and again on every change (D4).
-        model.observe(change: { [weak self] in self?.modelChanged() }, connect: { [weak self] in if self?.scope == .mcp { self?.gatewayCard.load() } })
+        model.observe(change: { [weak self] in self?.modelChanged() }, connect: { [weak self] in
+            guard let self, self.scope == .mcp else { return }
+            self.gatewayCard.load()
+            if self.shown {
+                self.modelSearchCard.load()
+                self.gatewayManager.load()
+            }
+        })
         NotificationCenter.default.addObserver(self, selector: #selector(windowFocused), name: NSWindow.didBecomeKeyNotification, object: nil)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -194,6 +207,16 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         refresh.onClick = { [weak self] in self?.model.reload(); self?.refreshInventory() }; refresh.setAccessibilityLabel("Refresh resources")
         create.onClick = { [weak self] in self?.showCreate() }; create.setAccessibilityLabel("Create with agent")
         for v in [search, refresh, create] as [NSView] { accessory.addArrangedSubview(v) }
+        if scope == .mcp {
+            let servers = ThemedButton("Servers", style: .ghost)
+            servers.onClick = { [weak self] in
+                self?.selectedKey = nil
+                self?.setComparing(false)
+                self?.renderDetail()
+                self?.gatewayManager.load(refreshHealth: true)
+            }
+            accessory.addArrangedSubview(servers)
+        }
         tabs.onChange = { [weak self] i in guard let self else { return }; self.select(tab: self.visibleTabs[safe: i] ?? .skills) }
         kinds.onChange = { [weak self] i in self?.marketKind = i; self?.selectedKey = nil; self?.scheduleMarket(immediately: true); self?.render() }
         tabs.setAccessibilityLabel("Resource type"); kinds.setAccessibilityLabel("Marketplace section")
@@ -217,6 +240,11 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         listColumn.orientation = .vertical; listColumn.alignment = .leading; listColumn.spacing = 0
         listColumn.translatesAutoresizingMaskIntoConstraints = false; gatewayCard.translatesAutoresizingMaskIntoConstraints = false
         listColumn.addArrangedSubview(gatewayCard); listColumn.addArrangedSubview(listStack)
+        if scope == .mcp {
+            listColumn.insertArrangedSubview(modelSearchCard, at: 1)
+            modelSearchCard.translatesAutoresizingMaskIntoConstraints = false
+            modelSearchCard.widthAnchor.constraint(equalTo: listColumn.widthAnchor).isActive = true
+        }
         gatewayCard.widthAnchor.constraint(equalTo: listColumn.widthAnchor).isActive = true; listStack.widthAnchor.constraint(equalTo: listColumn.widthAnchor).isActive = true
         flipped.addSubview(listColumn)
         NSLayoutConstraint.activate([listColumn.leadingAnchor.constraint(equalTo: flipped.leadingAnchor), listColumn.trailingAnchor.constraint(equalTo: flipped.trailingAnchor), listColumn.topAnchor.constraint(equalTo: flipped.topAnchor), listColumn.bottomAnchor.constraint(equalTo: flipped.bottomAnchor)])
@@ -236,7 +264,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         render()
     }
 
-    override func didShow() { shown = true; model.reload(); model.loadInventory(); if scope == .mcp { gatewayCard.load() } }
+    override func didShow() { shown = true; model.reload(); model.loadInventory(); if scope == .mcp { gatewayCard.load(); modelSearchCard.load(); gatewayManager.load() } }
     override func didHide() { shown = false }
 
     // MARK: Data
@@ -254,12 +282,16 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
 
     /// The Refresh button: a manual scan; the change event (or this reply's number) brings the new rows.
     func refreshInventory() {
-        if scope == .mcp { gatewayCard.load() }
+        if scope == .mcp { gatewayCard.load(); modelSearchCard.load(); gatewayManager.load() }
         model.refreshInventory()
     }
 
     /// Window focus while the page is up asks for one revalidation (the daemon defers it by its floor).
-    @objc func windowFocused() { if shown { model.loadInventory() } }
+    @objc func windowFocused() {
+        guard shown else { return }
+        model.loadInventory()
+        if scope == .mcp { modelSearchCard.load(); gatewayManager.load() }
+    }
 
     func fetchRaw(_ name: String) { model.fetchRaw(name) }
 
@@ -555,7 +587,9 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         shownDetail = key
         detail.subviews.forEach { $0.removeFromSuperview() }
         let v: NSView
-        if tab == .marketplace {
+        if scope == .mcp && tab == .mcps && selectedKey == nil && !comparing {
+            v = gatewayManager
+        } else if tab == .marketplace {
             if let key = selectedKey, marketKind == 0, let s = marketSkills.first(where: { $0.name == key }) { v = skillDetail(s) }
             else if let key = selectedKey, marketKind == 1, let m = marketMcps.first(where: { $0.name == key }) { v = mcpDetail(m) }
             else { v = emptyDetail() }

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # No stray divider on any screen: in the mock-mode app (run-mock.sh), for every rail page, the grid and the control view, in dark and light
 # at both sizes, no split view may have a hidden pane AND a divider (`dump-views thin`), and no visible 1-2 px wide view may be taller than
 # 100 px. A divider left behind by a hidden pane is the thin vertical line down the middle of every screen.

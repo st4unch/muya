@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# muya-verify: gui
 # Drives the real New Agent, Settings, Sessions and Schedules views in an isolated desktop app.
 # By default a CLI fixture records the exact argv and supplies deterministic app-server and exec JSON.
 # --real uses an installed Codex CLI with no account data, and verifies the daemon detects its terminal.
