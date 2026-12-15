@@ -223,8 +223,8 @@ impl Gateway {
         let name = definition.name.clone();
         let auth = definition.auth_method();
         let added = async {
-            check_agent_host(&definition).await?;
-            self.agent_put(definition, session)
+            let network = check_agent_host(&definition).await?;
+            self.agent_put_in(definition, session, network)
         }
         .await;
         if let Err(error) = added {
@@ -239,7 +239,12 @@ impl Gateway {
         Ok(self.agent_view(&name).unwrap_or_else(|| json!({"name": name})))
     }
 
+    #[cfg(test)]
     pub(super) fn agent_put(&self, definition: Definition, session: &str) -> Result<()> {
+        self.agent_put_in(definition, session, None)
+    }
+
+    pub(super) fn agent_put_in(&self, definition: Definition, session: &str, network: Option<&'static str>) -> Result<()> {
         let fingerprint = definition.fingerprint()?;
         if ["muya", "muya-mcp", "muya-ssh-mcp"].iter().any(|r| definition.name.eq_ignore_ascii_case(r)) {
             return Err(Failure::bad("This name is reserved."));
@@ -273,7 +278,7 @@ impl Gateway {
             enabled: false,
             client_relay: false,
             tools: vec![],
-            added_by: Some(AddedBy { session: session.to_string(), at, approved_at: None }),
+            added_by: Some(AddedBy { session: session.to_string(), at, approved_at: None, network: network.map(str::to_string) }),
         });
         self.persist(&mut state, next)
     }
@@ -456,9 +461,7 @@ impl Gateway {
             }
             if changed_definition {
                 let fingerprint = definition.fingerprint()?;
-                if fields.iter().any(|f| f == "url") {
-                    check_agent_host(&definition).await?;
-                }
+                let network = if fields.iter().any(|f| f == "url") { Some(check_agent_host(&definition).await?) } else { None };
                 self.precheck(&definition)?;
                 let mut state = self.state.lock().unwrap();
                 let mut next = state.config.clone();
@@ -472,6 +475,9 @@ impl Gateway {
                 record.enabled = false;
                 if let Some(by) = record.added_by.as_mut() {
                     by.approved_at = None;
+                    if let Some(network) = network {
+                        by.network = network.map(str::to_string);
+                    }
                 }
                 self.persist(&mut state, next)?;
                 Self::stop(&mut state, name);
@@ -603,7 +609,8 @@ pub(super) fn plan_update(old: &Record, patch: &Value, secret_exists: &dyn Fn(&s
 /// metadata, link-local, multicast, unspecified, reserved): an address literal or a name with any denied answer, or
 /// no answer, is refused (the connection check would stop the request later; this refuses the definition itself).
 /// `addresses` answers what a name resolves to. The operator's approval is the control for internal hosts.
-pub(super) fn host_verdict(url: &str, addresses: &dyn Fn(&str, u16) -> Vec<std::net::IpAddr>) -> Result<()> {
+/// Answers where the host is (`remote::network_here`) when it is allowed.
+pub(super) fn host_verdict(url: &str, addresses: &dyn Fn(&str, u16) -> Vec<std::net::IpAddr>) -> Result<&'static str> {
     let refuse = || Failure::bad("An agent cannot add a server on a cloud metadata, link-local or reserved address, or one that does not resolve.");
     let parsed = remote::remote_endpoint(url)?;
     let host = parsed.host_str().ok_or_else(refuse)?.trim_matches(['[', ']']).to_string();
@@ -615,11 +622,12 @@ pub(super) fn host_verdict(url: &str, addresses: &dyn Fn(&str, u16) -> Vec<std::
     if found.is_empty() || found.iter().any(|ip| remote::denied(*ip)) {
         return Err(refuse());
     }
-    Ok(())
+    Ok(remote::network_here(&found))
 }
 
-async fn check_agent_host(definition: &Definition) -> Result<()> {
-    let Transport::Remote { url, .. } = &definition.transport else { return Ok(()) };
+/// The host check of an add or edit; for a remote server, where the host is (None for a local program).
+async fn check_agent_host(definition: &Definition) -> Result<Option<&'static str>> {
+    let Transport::Remote { url, .. } = &definition.transport else { return Ok(None) };
     let host_port = remote::remote_endpoint(url)?;
     let host = host_port.host_str().unwrap_or("").trim_matches(['[', ']']).to_string();
     let port = host_port.port_or_known_default().unwrap_or(443);
@@ -628,12 +636,12 @@ async fn check_agent_host(definition: &Definition) -> Result<()> {
     } else {
         resolve(&host, port).await
     };
-    host_verdict(url, &|_, _| resolved.clone())
+    host_verdict(url, &|_, _| resolved.clone()).map(Some)
 }
 
 /// What the operator is asked to approve, for the Settings row: where it connects (host only, never the query
 /// string) or what it runs, and which vault secret NAMES it wants and how each is sent. Never a value.
-pub(super) fn wants(definition: &Definition) -> Value {
+pub(super) fn wants(definition: &Definition, network: Option<&str>) -> Value {
     let mut secrets: Vec<Value> = vec![];
     let mut add = |name: &str, how: String| secrets.push(json!({"name": name, "sendAs": how}));
     let target = match &definition.transport {
@@ -651,7 +659,7 @@ pub(super) fn wants(definition: &Definition) -> Value {
             let host = remote::remote_endpoint(url).ok().and_then(|u| {
                 u.host_str().map(|h| match u.port() { Some(p) => format!("{h}:{p}"), None => h.to_string() })
             });
-            json!({"host": host.unwrap_or_default()})
+            json!({"host": host.unwrap_or_default(), "network": network})
         }
         Transport::Stdio { command, args } => json!({"program": command, "args": args}),
     };

@@ -156,7 +156,7 @@ public enum SplitLogic {
     public static func isSafeSessionId(_ id: String) -> Bool {
         !id.isEmpty && id.unicodeScalars.allSatisfy { ("A" ... "Z").contains($0) || ("a" ... "z").contains($0) || ("0" ... "9").contains($0) || $0 == "." || $0 == "_" || $0 == "-" }
     }
-    public static func cloneSpec(name: String, agent: String?, sessionId: String?, sessionCwd: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default", claude: String = "claude") -> SplitClone {
+    public static func cloneSpec(name: String, agent: String?, sessionId: String?, sessionCwd: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default", claude: String = "claude", opencodeStandalone: Bool = false) -> SplitClone {
         guard let agent else { return SplitClone(name: name, command: nil, forked: false) }
         if agent == "codex" {
             let bin = NewAgentCommand.codexBase(path: codexPath, mode: codexMode)
@@ -168,7 +168,7 @@ public enum SplitLogic {
             let fork = "\(claude) --resume \(OpenAgentSession.quote(id)) --fork-session \(NewAgentCommand.flag(for: mode))"
             return SplitClone(name: "\(name) (fork)", command: sessionCwd.map { "cd \(OpenAgentSession.quote($0)) && \(fork)" } ?? fork, forked: true, launch: .claude(mode: mode))
         }
-        return SplitClone(name: name, command: agent == "opencode" ? opencodeBase : claudeBase(mode: mode, claude: claude), forked: false, launch: agent == "opencode" ? nil : .claude(mode: mode))
+        return SplitClone(name: name, command: agent == "opencode" ? (opencodeStandalone ? "opencode --standalone --auto" : opencodeBase) : claudeBase(mode: mode, claude: claude), forked: false, launch: agent == "opencode" ? nil : .claude(mode: mode))
     }
 
     /// Pane widths as fractions that sum to 1: the divider between pane i and i+1 moved by `delta` (fraction of the width), each pane >= `minFraction`.

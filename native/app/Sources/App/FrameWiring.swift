@@ -23,6 +23,13 @@ extension MainController {
             MainActor.assumeIsolated { self.resourcesService.termHistory { r in if case let .success(l) = r { done(l) } else { done([]) } } }
         }
         agentsPanel.home = store.home
+        if !store.mockMode {
+            MainActor.assumeIsolated {
+                pendingBar.insets = NSEdgeInsets()
+                pendingBar.onOpenMCP = { [weak self] in self?.showPage(self?.mcpPage) }
+                pendingBar.configure(service: resourcesService)
+            }
+        }
         composer.onModeMenu = { [weak self] anchor in self?.modeMenu(anchor) }
         sessionBar.collapsed = store.prefs.bool("muya.sessionHeaderCollapsed")
         sessionBar.onToggleCollapse = { [weak self] on in self?.store.prefs.set("muya.sessionHeaderCollapsed", on) }
@@ -182,6 +189,7 @@ extension MainController {
         // service…") belongs to the terminal. While a page or the Files screen covers that area it is
         // just text lying under other text, waiting for a gap to show through, so it steps aside.
         banner.isHidden = page != nil || filesMode
+        MainActor.assumeIsolated { pendingBar.suppressed = page != nil || filesMode }   // the bar belongs to the Control page
         filesHome.isHidden = !ScreenRoute(page: page == nil ? nil : "page", filesMode: filesMode).filesEmptyStateVisible(fileOpen: !viewer.isHidden)
         filesHome.count = viewer.isHidden ? 0 : 1
         f.rail.active = page == nil ? (filesMode ? .files : .control) : page === sessionsPage ? .sessions : page === schedulesPage ? .schedules : page === sshPage ? .ssh

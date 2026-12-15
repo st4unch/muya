@@ -29,7 +29,7 @@ enum ResourcesPageFactory {
                     guard let c, case let .success(value) = result, let bin = (value as? [String: Any])?["opencode"] as? String else { return }
                     c.showPage(nil)
                     let mode = c.store.prefs.string("opencodePermissionMode")
-                    let base = NewAgentCommand.opencodeBase(path: bin, mode: mode)
+                    let base = NewAgentCommand.opencodeBase(path: bin, mode: mode, standalone: ((value as? [String: Any])?["opencodeStandalone"] as? Bool) == true)
                     c.store.openShell(cwd: c.store.home, name: name, typing: "\(base) --prompt \(NewAgentCommand.singleQuote(prompt))", agent: "opencode", launch: .opencode(mode: mode))
                 }
             }

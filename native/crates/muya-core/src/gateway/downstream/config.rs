@@ -360,6 +360,10 @@ pub struct AddedBy {
     /// connects, resolves no credential and offers no tools until the operator approves it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_at: Option<String>,
+    /// Where the remote host was when the agent added or last edited it: "this Mac", "internal network" or
+    /// "internet". Stored then so building a row never resolves a name; shown to the operator beside Approve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
 }
 
 impl Record {

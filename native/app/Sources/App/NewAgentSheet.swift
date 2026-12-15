@@ -34,6 +34,8 @@ final class NewAgentSheet: NSObject {
     /// the daemon's sessions have a minimal PATH, so a bare `claude` would not be found there.
     private var bins: (claude: String?, opencode: String?)?
     private var codexPath: String?
+    /// muyad probed the installed opencode and it lists `--standalone` (`agents.bins`): the command then carries it.
+    private var opencodeStandalone = false
     private var checkedCodex = false
     private let branch = Kit.field("feature/my-task", label: "Branch")
     private let branchHelper = ThemedText.helper("Creates an isolated git worktree")
@@ -128,7 +130,7 @@ final class NewAgentSheet: NSObject {
         updateChannels()
         kindChanged()
         store.call("agents.bins") { [weak self] r in
-            if case let .success(v) = r, let d = v as? [String: Any] { self?.bins = (d["claude"] as? String, d["opencode"] as? String) }
+            if case let .success(v) = r, let d = v as? [String: Any] { self?.bins = (d["claude"] as? String, d["opencode"] as? String); self?.opencodeStandalone = (d["opencodeStandalone"] as? Bool) == true }
         }
         store.call("agents.codex_bin") { [weak self] result in
             guard let self else { return }
@@ -201,7 +203,7 @@ final class NewAgentSheet: NSObject {
     /// The command Launch would type (empty for Terminal) — shown by the test hook.
     var command: String {
         let m = kind == 3 ? NewAgentCommand.codexModes[codexMode.selected] : kind == 1 ? NewAgentCommand.opencodeModes[ocMode.selected] : pickedMode
-        return NewAgentCommand.build(kind: kind, mode: m.value, agentsManager: (kind == 3 ? codexManager : manager).state == .on, branch: branch.stringValue, prompt: prompt.string, files: files, channels: channels.state == .on && channelsOk == true, claudePath: bins?.claude, opencodePath: bins?.opencode, codexPath: codexPath, codexWorktree: codexWorktree.state == .on)
+        return NewAgentCommand.build(kind: kind, mode: m.value, agentsManager: (kind == 3 ? codexManager : manager).state == .on, branch: branch.stringValue, prompt: prompt.string, files: files, channels: channels.state == .on && channelsOk == true, claudePath: bins?.claude, opencodePath: bins?.opencode, codexPath: codexPath, codexWorktree: codexWorktree.state == .on, opencodeStandalone: opencodeStandalone)
     }
 
     /// The facts of `command`, from the same selections (a manager line carries no mode flag).

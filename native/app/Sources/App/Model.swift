@@ -232,12 +232,15 @@ final class Store: @unchecked Sendable {
 
     /// The `claude` muyad found AND probed (`agents.bins`: the first one that answers `agents --json`, not the first on PATH).
     private(set) var claudeBin: String?
+    /// The installed opencode lists `--standalone` (`agents.bins` `opencodeStandalone`); read by split clones of an opencode tab.
+    private(set) var opencodeStandalone = false
     /// What a typed Claude command starts with: that CLI's quoted path, else the bare name until muyad has answered.
     var claudeProgram: String { NewAgentCommand.claudeProgram(claudeBin) }
     /// Asks muyad once per connection; `done` runs after the answer (or failure: the bare name then stays).
     func loadClaudeBin(_ done: (() -> Void)? = nil) {
         if claudeBin != nil { done?(); return }
         call("agents.bins") { [weak self] r in
+            if case let .success(v) = r, let d = v as? [String: Any] { self?.opencodeStandalone = (d["opencodeStandalone"] as? Bool) == true }
             if case let .success(v) = r, let d = v as? [String: Any], let p = d["claude"] as? String, p.hasPrefix("/") { self?.claudeBin = p }
             done?()
         }

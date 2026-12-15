@@ -62,7 +62,7 @@ extension MainController {
         let agent = src.agentKind
         let begin = { [weak self] (sid: String?, scwd: String?, codexPath: String?) in
             guard let self, self.store.sessions.contains(where: { $0 === src }) else { return }
-            let spec = SplitLogic.cloneSpec(name: src.name, agent: agent, sessionId: sid, sessionCwd: scwd.flatMap { $0 == cwd ? nil : $0 }, mode: self.store.permissionMode, codexPath: codexPath, codexMode: self.store.prefs.string("codexPermissionMode"), claude: self.store.claudeProgram)
+            let spec = SplitLogic.cloneSpec(name: src.name, agent: agent, sessionId: sid, sessionCwd: scwd.flatMap { $0 == cwd ? nil : $0 }, mode: self.store.permissionMode, codexPath: codexPath, codexMode: self.store.prefs.string("codexPermissionMode"), claude: self.store.claudeProgram, opencodeStandalone: self.store.opencodeStandalone)
             self.splitModel.pendingAnchor = SplitModel.key(src)
             self.splitModel.pendingKnownIds = Set(self.store.sessions.map(\.id))
             if let c = spec.command { self.store.openShell(cwd: cwd, name: spec.name, typing: c, agent: agent == "codex" ? agent : nil, launch: spec.launch) } else { self.store.spawn(cwd: cwd, name: spec.name) }

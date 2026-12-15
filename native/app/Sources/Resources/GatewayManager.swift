@@ -273,7 +273,8 @@ final class GatewayManager: NSView {
     static func wantsText(_ wants: [String: Any]) -> String {
         var lines: [String] = []
         if let host = wants["host"] as? String {
-            lines.append("Connects to \(host)")
+            let network = (wants["network"] as? String).map { " (\($0))" } ?? ""
+            lines.append("Connects to \(host)\(network)")
         } else if let program = wants["program"] as? String {
             let args = (wants["args"] as? [String] ?? []).joined(separator: " ")
             lines.append("Runs \(program)\(args.isEmpty ? "" : " " + args)")

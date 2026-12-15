@@ -171,6 +171,50 @@ pub fn opencode_usable() -> Option<String> {
     })
 }
 
+/// Does this `opencode --help` text list the `--standalone` flag (opencode 2.x: "Run with a private server instead of the
+/// background service")? Whole-word match on the flag, so a longer name such as `--standalone-foo` does not count.
+pub fn help_lists_standalone(help: &str) -> bool {
+    help.split(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == '[' || c == ']').any(|w| w == "--standalone")
+}
+
+/// Arguments of the session-list call; `--standalone` (a private in-process server) when the binary supports it.
+fn session_list_args(standalone: bool) -> Vec<&'static str> {
+    let mut a = vec!["session", "list"];
+    if standalone {
+        a.push("--standalone");
+    }
+    a.extend(["--format", "json"]);
+    a
+}
+
+fn standalone_uncached(bin: &str) -> bool {
+    // Help goes to stdout on some builds and stderr on others; a non-zero exit still prints it.
+    output_capped(Command::new(bin).arg("--help"), CLI_TIMEOUT)
+        .map(|o| help_lists_standalone(&String::from_utf8_lossy(&o.stdout)) || help_lists_standalone(&String::from_utf8_lossy(&o.stderr)))
+        .unwrap_or(false)
+}
+
+/// Can the usable opencode run its TUI with a private server (`--standalone`)? opencode 2.x otherwise hands the agent to a shared
+/// background service that is not a descendant of the Muya tab, so Muya cannot tell which tab a tool call comes from. Asked of
+/// the binary itself (its `--help`), not guessed from a version. Cached; never waits long (false until the first answer, and for
+/// a binary without the flag, i.e. opencode 1.x).
+pub fn opencode_standalone() -> bool {
+    static CAP: OnceLock<Refresher<Option<(String, bool)>>> = OnceLock::new();
+    let Some(bin) = opencode_usable() else { return false };
+    let got = CAP.get_or_init(|| Refresher::new(None)).get(CALLER_WAIT, |prev| {
+        let Some(bin) = opencode_usable() else { return (None, Duration::from_secs(15)) };
+        match &prev {
+            // The answer belongs to one binary; a different one is probed again.
+            Some((b, _)) if *b == bin => (prev, Duration::from_secs(300)),
+            _ => {
+                let ok = standalone_uncached(&bin);
+                (Some((bin, ok)), Duration::from_secs(300))
+            }
+        }
+    });
+    matches!(got, Some((b, true)) if b == bin)
+}
+
 fn opencode_usable_uncached() -> Option<String> {
     let bin = opencode_bin();
     if bin == FALLBACK_BIN || !supports_session_list(&bin) {
@@ -262,7 +306,9 @@ fn resolve_with(path_var: Option<std::ffi::OsString>) -> Resolved {
 /// is built on? An empty list (`[]`, exit 0) counts as yes: having no sessions yet
 /// is not the same as being unable to report them.
 fn supports_session_list(bin: &str) -> bool {
-    let Ok(out) = output_capped(Command::new(bin).args(["session", "list", "--format", "json"]), CLI_TIMEOUT) else {
+    // Asked of this very binary (not `opencode_standalone()`, which itself needs a usable binary): with the flag the list does not
+    // depend on opencode 2.x's shared background service, which can be stuck on its port.
+    let Ok(out) = output_capped(Command::new(bin).args(session_list_args(standalone_uncached(bin))), CLI_TIMEOUT) else {
         return false;
     };
     out.status.success() && is_session_list_answer(&out.stdout)
@@ -415,7 +461,7 @@ enum Listed {
 
 /// One real `opencode session list` run.
 fn list_sessions_uncached() -> Listed {
-    let out = output_capped(Command::new(opencode_bin()).args(["session", "list", "--format", "json"]), CLI_TIMEOUT);
+    let out = output_capped(Command::new(opencode_bin()).args(session_list_args(opencode_standalone())), CLI_TIMEOUT);
     match out {
         Ok(o) if o.status.success() => Listed::Sessions(parse_sessions(&o.stdout)),
         Ok(o) => {
@@ -505,7 +551,7 @@ pub fn is_tui_argv(argv: &[&str]) -> bool {
     while let Some(a) = it.next() {
         if a.starts_with('-') {
             // Options that take a value; a value is never a subcommand.
-            if ["-m", "--model", "-s", "--session", "--agent", "--prompt", "--port", "--hostname", "--log-level", "--cors", "--mdns-domain"].contains(a) {
+            if ["-m", "--model", "-s", "--session", "--agent", "--prompt", "--server", "--port", "--hostname", "--log-level", "--cors", "--mdns-domain"].contains(a) {
                 it.next();
             }
             continue;
@@ -924,6 +970,36 @@ mod screen_tests {
             assert!(!is_tui_argv(&[sub]), "{sub}");
         }
         assert!(!is_tui_argv(&["--print-logs", "run", "hi"]));
+    }
+
+    #[test]
+    fn standalone_and_server_flags_keep_the_tui_recognised() {
+        assert!(is_tui_argv(&["--standalone"]));
+        assert!(is_tui_argv(&["--session", "ses_1", "--standalone", "--auto"]));
+        assert!(is_tui_argv(&["--standalone", "/some/project"]));
+        // `--server <url>` takes a value: it is never mistaken for a subcommand ("serve"/"run" as the value) or a project.
+        assert!(is_tui_argv(&["--server", "http://127.0.0.1:4096"]));
+        assert!(!is_tui_argv(&["--server", "http://x", "run", "hi"]));
+        assert!(!is_tui_argv(&["--standalone", "serve"]));
+        assert_eq!(argv_session_id(&["--session", "ses_a", "--standalone"]).as_deref(), Some("ses_a"));
+        assert_eq!(argv_session_id(&["--standalone", "-s", "ses_b", "--auto"]).as_deref(), Some("ses_b"));
+        assert_eq!(argv_session_id(&["--standalone"]), None);
+    }
+
+    #[test]
+    fn session_list_uses_a_private_server_only_where_supported() {
+        assert_eq!(session_list_args(false), ["session", "list", "--format", "json"], "opencode 1.x: exactly today's call");
+        assert_eq!(session_list_args(true), ["session", "list", "--standalone", "--format", "json"]);
+    }
+
+    #[test]
+    fn help_text_decides_standalone_support() {
+        let v2 = "Options:\n  --standalone            Run with a private server instead of the background service\n  --print-logs   Print logs (server logs require --standalone)\n";
+        assert!(help_lists_standalone(v2));
+        assert!(help_lists_standalone("  -h, --help\n  --standalone, -x  foo"));
+        assert!(!help_lists_standalone("Options:\n  --session  id\n  --auto\n"), "opencode 1.x: no such flag");
+        assert!(!help_lists_standalone("  --standalone-mode  x\n"), "a longer flag name is not the flag");
+        assert!(!help_lists_standalone(""));
     }
 
     #[test]

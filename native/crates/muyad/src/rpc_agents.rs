@@ -126,6 +126,8 @@ pub fn call(
             "claude": agents::claude_usable(),
             "opencode": muya_core::opencode::opencode_usable(),
             "codex": muya_core::codex::usable(),
+            // Whether that opencode lists `--standalone` (capability probe): the app then starts its TUI with it.
+            "opencodeStandalone": muya_core::opencode::opencode_standalone(),
         }))),
         "agents.stop" => from(&|v| {
             let p: StopParams =

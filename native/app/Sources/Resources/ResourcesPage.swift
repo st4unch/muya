@@ -165,6 +165,8 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private(set) lazy var gatewayCard = GatewayCardView(service: service)
     private(set) lazy var modelSearchCard = ModelSearchCard(service: service)
     private(set) lazy var gatewayManager = GatewayManager(service: service)
+    /// Servers an agent added that wait for approval, at the top of the MCP page (zero height when none).
+    let pendingApprovals = PendingApprovalsView()
     #if MUYA_TEST_HOOKS
     func revealModelSearch() {
         window?.layoutIfNeeded()
@@ -241,7 +243,12 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         listColumn.translatesAutoresizingMaskIntoConstraints = false; gatewayCard.translatesAutoresizingMaskIntoConstraints = false
         listColumn.addArrangedSubview(gatewayCard); listColumn.addArrangedSubview(listStack)
         if scope == .mcp {
-            listColumn.insertArrangedSubview(modelSearchCard, at: 1)
+            pendingApprovals.translatesAutoresizingMaskIntoConstraints = false
+            listColumn.insertArrangedSubview(pendingApprovals, at: 0)
+            pendingApprovals.widthAnchor.constraint(equalTo: listColumn.widthAnchor).isActive = true
+            pendingApprovals.insets = NSEdgeInsets(top: 8, left: 12, bottom: 0, right: 12)
+            pendingApprovals.configure(service: service)
+            listColumn.insertArrangedSubview(modelSearchCard, at: 2)
             modelSearchCard.translatesAutoresizingMaskIntoConstraints = false
             modelSearchCard.widthAnchor.constraint(equalTo: listColumn.widthAnchor).isActive = true
         }
@@ -264,7 +271,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         render()
     }
 
-    override func didShow() { shown = true; model.reload(); model.loadInventory(); if scope == .mcp { gatewayCard.load(); modelSearchCard.load(); gatewayManager.load() } }
+    override func didShow() { shown = true; model.reload(); model.loadInventory(); if scope == .mcp { pendingApprovals.load(); gatewayCard.load(); modelSearchCard.load(); gatewayManager.load() } }
     override func didHide() { shown = false }
 
     // MARK: Data

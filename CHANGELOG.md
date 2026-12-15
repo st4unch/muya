@@ -6,6 +6,33 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.0.21] - 2026-12-15
+
+### Fixed
+
+- **MCP servers on your company network work through Muya.** A remote MCP server whose address is on an internal
+  network (for example 10.x or 192.168.x, or a company name that resolves there) got no tools: the gateway refused
+  every address that was not on the public internet. Internal and local addresses are now allowed, for servers you
+  add and for servers an agent adds. Cloud metadata, link-local and other reserved addresses stay blocked, and the
+  address is checked again on every connection.
+- **The real reason when a server is refused.** A client that runs an MCP server through Muya (after "Move to Muya")
+  showed only "Muya's client relay is unavailable". It now shows why, for example that the address is blocked by the
+  gateway's network policy.
+- **opencode 2.x tabs can use your stored keys again.** opencode 2.x hands its work to a shared background service,
+  so Muya could not tell that the request came from its own tab and refused `http_request` and `run_with_secrets`
+  ("needs a verified Muya session"). Muya now starts opencode with its own private server inside the tab
+  (`--standalone`) when the installed opencode supports it, and its opencode session list uses the same, so it keeps
+  working when the background service is stuck. Older opencode gets the same command as before. Tabs that were already
+  open keep the old behaviour: open them again.
+
+### Changed
+
+- **Approve an agent's MCP server without opening the MCP page.** When an agent adds or changes a server, a card
+  appears at the bottom of the Control page and at the top of the MCP page, with Approve and Reject. It shows where
+  the server connects and whether that address is on the internet, your internal network or this Mac itself (in red:
+  an agent could be listening there), which stored key it wants, and which agent asked. Approve or Reject on either
+  page and the card goes away on both. The notice now points to these cards.
+
 ## [5.0.20] - 2026-12-15
 
 ### Added

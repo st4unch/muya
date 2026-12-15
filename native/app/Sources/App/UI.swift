@@ -328,6 +328,8 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     var frameView: FrameView!
     var rootSplit: NSSplitView!
     let frameStats = FrameStats()
+    /// MCP servers an agent added that wait for the operator: a notification bar at the bottom of the Control page's terminal area.
+    lazy var pendingBar: PendingApprovalsView = MainActor.assumeIsolated { let v = PendingApprovalsView(); v.compact = true; return v }
     let agentsPanel = AgentsPanel(), sessionBar = SessionBar(), composer = Composer(), statusStrip = StatusStrip()   // WP2
     var sidebar: SidebarView!
     var onInspectorChoice: ((Bool) -> Void)?   // the operator opened / closed the inspector (not an automatic hide): saved by PanelPrefs
@@ -589,8 +591,9 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
             store.call("agents.bins") { [weak self] result in
                 guard let self, case let .success(value) = result, let bin = (value as? [String: Any])?["opencode"] as? String else { return }
                 let mode = self.store.prefs.string("opencodePermissionMode")
+                let standalone = ((value as? [String: Any])?["opencodeStandalone"] as? Bool) == true
                 for e in opencodePlan {
-                    self.store.openShell(cwd: e.cwd, name: "↻ \(e.name)", typing: NewAgentCommand.opencodeBase(path: bin, mode: mode, resume: e.sessionId), agent: "opencode", launch: .opencode(mode: mode, resume: e.sessionId))
+                    self.store.openShell(cwd: e.cwd, name: "↻ \(e.name)", typing: NewAgentCommand.opencodeBase(path: bin, mode: mode, resume: e.sessionId, standalone: standalone), agent: "opencode", launch: .opencode(mode: mode, resume: e.sessionId))
                     self.resumedAtLaunch.append(e.name)
                 }
             }
@@ -645,6 +648,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func showPage(_ page: PageView?) {
         if palette.isOpen { palette.dismiss() }
         if page != nil { filesMode = false }   // a page and the Files screen are never up together (the rail's Files item is a mode of the terminal area, not a page)
+        if page == nil { MainActor.assumeIsolated { pendingBar.load() } }   // back on Control: an agent may have asked while another page was up
         guard page !== currentPage else { refreshFrame(); return }   // same page (nil -> nil: Files -> Control): the frame still has to follow filesMode
         currentPage?.isHidden = true
         currentPage?.didHide()
@@ -865,6 +869,13 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         banner.translatesAutoresizingMaskIntoConstraints = false
         main.addSubview(tileView)
         main.addSubview(sessionBar); main.addSubview(composer); main.addSubview(statusStrip)
+        // Over the terminal's bottom rows, above the composer and the status strip; it never resizes the grid.
+        pendingBar.translatesAutoresizingMaskIntoConstraints = false
+        main.addSubview(pendingBar)
+        NSLayoutConstraint.activate([
+            pendingBar.leadingAnchor.constraint(equalTo: main.leadingAnchor, constant: 16), pendingBar.trailingAnchor.constraint(equalTo: main.trailingAnchor, constant: -16),
+            pendingBar.bottomAnchor.constraint(equalTo: statusStrip.topAnchor, constant: -10),
+        ])
         NSLayoutConstraint.activate([
             sessionBar.topAnchor.constraint(equalTo: main.topAnchor), sessionBar.leadingAnchor.constraint(equalTo: main.leadingAnchor), sessionBar.trailingAnchor.constraint(equalTo: main.trailingAnchor),
             composer.bottomAnchor.constraint(equalTo: main.bottomAnchor), composer.leadingAnchor.constraint(equalTo: main.leadingAnchor), composer.trailingAnchor.constraint(equalTo: main.trailingAnchor),

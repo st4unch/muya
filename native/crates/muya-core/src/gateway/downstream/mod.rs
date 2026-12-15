@@ -407,7 +407,7 @@ impl Gateway {
                 "consent":record.consent, "toolCount":record.tools.len(), "lastCall":state.last_call.get(name),
                 "unsandboxed":record.definition.unsandboxed(),"auth":record.definition.auth_method(),
                 "addedBy":record.added_by, "pending":record.pending(),
-                "wants": if record.pending() { agent::wants(&record.definition) } else { Value::Null },
+                "wants": if record.pending() { agent::wants(&record.definition, record.added_by.as_ref().and_then(|a| a.network.as_deref())) } else { Value::Null },
                 "tokenExpiry": oauth.and_then(oauth::Status::expires_at)})
         }).collect();
         json!({"servers":servers})

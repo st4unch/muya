@@ -67,13 +67,17 @@ enum NewAgentCommand {
         }
     }
     /// opencode 2.x ignores OPENCODE_PERMISSION (it is gone from the binary); the same policy as inline config (OPENCODE_CONFIG_CONTENT) is what it reads, and 1.x reads both.
-    /// `[env OPENCODE_PERMISSION='…' OPENCODE_CONFIG_CONTENT='…'] opencode [--session <id>] [mode flag]`.
-    static func opencodeBase(path: String? = nil, mode: String = "bypass", resume id: String? = nil) -> String {
+    /// `[env OPENCODE_PERMISSION='…' OPENCODE_CONFIG_CONTENT='…'] opencode [--session <id>] [--standalone] [mode flag]`.
+    /// `standalone` is true only when muyad probed the installed opencode and found `--standalone` in its help (`agents.bins`
+    /// `opencodeStandalone`): opencode 2.x otherwise runs the agent, and its MCP servers, in a shared background service outside the
+    /// tab, and Muya (which tells a caller's tab by process ancestry) then cannot verify the session. opencode 1.x gets today's command.
+    static func opencodeBase(path: String? = nil, mode: String = "bypass", resume id: String? = nil, standalone: Bool = false) -> String {
         let bin = path.flatMap { $0.hasPrefix("/") ? singleQuote($0) : nil } ?? "opencode"
         var parts: [String] = []
         if let env = opencodePermissionEnv(for: mode) { parts += ["env", "OPENCODE_PERMISSION=\(singleQuote(env))", "OPENCODE_CONFIG_CONTENT=\(singleQuote("{\"permission\":\(env)}"))"] }
         parts.append(bin)
         if let id { parts += ["--session", singleQuote(id)] }
+        if standalone { parts.append("--standalone") }
         let flag = opencodeMode(for: mode).flag
         if !flag.isEmpty { parts.append(flag) }
         return parts.joined(separator: " ")
@@ -88,7 +92,7 @@ enum NewAgentCommand {
     /// "" for Terminal (no command). kind: 0 Claude Code, 1 opencode, 2 Terminal, 3 Codex.
     static let channelFlag = "--dangerously-load-development-channels server:muya-mcp" // src/lib/statusline.ts CHANNEL_FLAG
 
-    static func build(kind: Int, mode: String, agentsManager: Bool, branch: String, prompt: String, files: [String], channels: Bool = false, claudePath: String? = nil, opencodePath: String? = nil, codexPath: String? = nil, codexWorktree: Bool = false) -> String {
+    static func build(kind: Int, mode: String, agentsManager: Bool, branch: String, prompt: String, files: [String], channels: Bool = false, claudePath: String? = nil, opencodePath: String? = nil, codexPath: String? = nil, codexWorktree: Bool = false, opencodeStandalone: Bool = false) -> String {
         let claudeCmd = claudePath.map(singleQuote) ?? "claude"
         if kind == 2 { return "" }
         if kind == 0 && agentsManager { return "\(claudeCmd) agents" }
@@ -99,7 +103,7 @@ enum NewAgentCommand {
             return arg.isEmpty ? base : "\(base) -- \(singleQuote(arg))"
         }
         let flag = Self.flag(for: mode)
-        var base = kind == 1 ? opencodeBase(path: opencodePath, mode: mode) : (channels ? "\(claudeCmd) \(channelFlag) \(flag)" : "\(claudeCmd) \(flag)")
+        var base = kind == 1 ? opencodeBase(path: opencodePath, mode: mode, standalone: opencodeStandalone) : (channels ? "\(claudeCmd) \(channelFlag) \(flag)" : "\(claudeCmd) \(flag)")
         let b = branch.trimmingCharacters(in: .whitespaces)
         if kind == 0, !b.isEmpty { base += " --worktree \(singleQuote(b))" }
         if arg.isEmpty { return base }
