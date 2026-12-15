@@ -29,3 +29,12 @@ branch: fix/gateway-operator-private-egress
     both pages) read and compared with the MCP rows: same card style and buttons, Theme tokens only.
   - Not covered by a live check: approving a card whose definition the agent changed in the meantime is covered by the
     Rust consent-hash tests, not by the GUI script.
+- 2026-12-15 — Change (operator request, Turkish: "control sayfasında sağda çıkmasın altta update bildirimi gibi çıksın"):
+  on the Control page the approvals no longer sit in the agents column. `AgentsPanel` is back to exactly its earlier
+  code (no `pendingShift`, `wantedHeight` unchanged). `PendingApprovalsView` has a `compact` mode used by
+  `MainController.pendingBar`: a ToastCard-style box (`ThemedBox(.popover)`) over the bottom of the terminal area, above
+  the composer and status strip, one compact row per server (3 at most, then "+N more — open MCP page"), Reject / Approve
+  on the right, "this Mac" in the danger color. It never resizes the PTY grid, is hidden when nothing is pending, and is
+  suppressed while another page or the Files screen is up (`refreshFrame`). Same reloads and same approve-the-shown-hash
+  rule. The MCP page keeps its cards. Verify script gained: bar 10 pt above the footer, agents list frame and wanted
+  height unchanged, bar hidden on another page and back. Result: verify 29 PASS / 0 failures, cargo 1172 passed.

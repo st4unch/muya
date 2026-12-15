@@ -56,9 +56,13 @@ def cards(page):
     return out
 
 
+def fields(page):
+    return dict(part.split("=") for part in debug("gw-pending-size " + page).split())
+
+
 def size(page):
-    fields = dict(part.split("=") for part in debug("gw-pending-size " + page).split())
-    return int(fields["height"]), fields["hidden"] == "true", int(fields["cards"])
+    f = fields(page)
+    return int(f["height"]), f["hidden"] == "true", int(f["cards"])
 
 
 def send(sock, value):
@@ -174,6 +178,7 @@ debug("appearance dark")
 check(until(lambda: size("control") == (0, True, 0)) and size("mcp")[0] == 0 and not cards("control"),
       "AC1 with no pending server the Control page's area takes no space: " + debug("gw-pending-size control"))
 
+baseline = fields("control")
 (HOME / "agent-pid").write_text(str(os.getpid()))
 try:
     # AC5: the agent adds a server while the Control page is open; the card appears without switching pages.
@@ -186,6 +191,16 @@ try:
           "AC6 a host on loopback is shown as this Mac: " + json.dumps(cards("control")))
     height, hidden, count = size("control")
     check(count == 1 and height > 40 and not hidden, f"AC1 the card takes space on the Control page: height={height}")
+    now = fields("control")
+    check(now["visible"] == "true" and 0 <= int(now["gapAboveFooter"]) <= 60,
+          "Control: the notification bar sits at the bottom of the terminal area, just above the footer: gap=" + now["gapAboveFooter"])
+    check(now["agentsList"] == baseline["agentsList"] and now["agentsWanted"] == baseline["agentsWanted"],
+          "Control: the agents list is unchanged by a pending server: " + now["agentsList"] + " wanted=" + now["agentsWanted"])
+    debug("mcp-open")
+    check(until(lambda: fields("control")["visible"] == "false") and fields("mcp")["cards"] == "1",
+          "Control: switching to another page hides the bar (the MCP page keeps its own card)")
+    debug("page control")
+    check(until(lambda: fields("control")["visible"] == "true"), "Control: back on the Control page the bar is up again")
 
     tool("mcp_add_server", {"name": "agent-lan", "url": LAN})
     tool("mcp_add_server", {"name": "agent-edit", "url": PUBLIC})
@@ -207,6 +222,8 @@ try:
         tool("mcp_add_server", {"name": "agent-own", "url": f"https://{own}:8443/mcp"})
         check(until(lambda: cards("control").get("agent-own") == "this Mac"),
               f"AC6 this Mac's own interface address {own} is this Mac, not internal network: " + json.dumps(cards("control")))
+        debug("appearance dark"); time.sleep(0.4)
+        debug("snap " + str(SHOTS / "pending-approvals-control-four.png"))   # four pending: three rows and "+1 more"
         rpc("gateway.server_reject", {"name": "agent-own"})
         until(lambda: "agent-own" not in cards("control"))
 

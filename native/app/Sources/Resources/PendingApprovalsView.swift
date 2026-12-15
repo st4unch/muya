@@ -18,6 +18,7 @@ final class PendingApprovalsView: NSView {
     private var service: ResourcesService?
     private let stack = Kit.vstack([], spacing: 8)
     private var wrapped: [NSTextField] = []
+    private var barLabels: [NSTextField] = []
     private var errors: [String: String] = [:]
     private var revision = 0
     private var signature = ""
@@ -32,6 +33,11 @@ final class PendingApprovalsView: NSView {
         }
     }
     private var pins: (top: NSLayoutConstraint, leading: NSLayoutConstraint, trailing: NSLayoutConstraint, bottom: NSLayoutConstraint)!
+    /// A notification bar (Control page, bottom of the terminal area) instead of cards: one compact row per server,
+    /// at most `barRows` of them, and a "+N more" button when there are more.
+    var compact = false
+    var onOpenMCP: (() -> Void)?
+    static let barRows = 3
     /// The cards or their height changed: the host lays itself out again.
     var onChange: (() -> Void)?
 
@@ -98,13 +104,18 @@ final class PendingApprovalsView: NSView {
             view.removeFromSuperview()
         }
         wrapped = []
+        barLabels = []
         buttons = [:]
-        for card in cards { addCard(card) }
-        isHidden = cards.isEmpty
+        if compact { addBar() } else { for card in cards { addCard(card) } }
+        refreshHidden()
         invalidateIntrinsicContentSize()
         needsLayout = true
         onChange?()
     }
+
+    /// The host hides the view while its page is not up (the Control bar belongs to the Control page only).
+    var suppressed = false { didSet { if suppressed != oldValue { refreshHidden() } } }
+    private func refreshHidden() { isHidden = cards.isEmpty || suppressed }
 
     private func text(_ s: String, size: CGFloat = 11, bold: Bool = false, color: NSColor = Theme.dynamic(.textMuted)) -> NSTextField {
         let label = Kit.label(s, size: size, bold: bold, color: color, lines: 0)
@@ -150,6 +161,65 @@ final class PendingApprovalsView: NSView {
         box.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
 
+    /// "<name> — an agent wants to add this MCP server · Connects to <host> (<network>) · wants <secrets> · added by <agent>".
+    private func barText(_ card: Card) -> NSAttributedString {
+        let muted: NSColor = Theme.dynamic(.textMuted), danger: NSColor = Theme.dynamic(.dangerText)
+        let font = ThemeFont.sans(12), bold = ThemeFont.sans(12, .semibold)
+        let out = NSMutableAttributedString()
+        func add(_ s: String, _ f: NSFont = font, _ c: NSColor = muted) { out.append(NSAttributedString(string: s, attributes: [.font: f, .foregroundColor: c])) }
+        add("\(card.name) — an agent wants to add this MCP server", bold, Theme.dynamic(.text))
+        if let host = card.wants["host"] as? String {
+            add("  ·  Connects to \(host)")
+            if let network = card.network {
+                let local = network == "this Mac"
+                add(" (\(network)\(local ? ", an agent could be listening here" : ""))", font, local ? danger : muted)
+            }
+        } else if let program = card.wants["program"] as? String {
+            add("  ·  Runs \(program)")
+        }
+        let secrets = (card.wants["secrets"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+        add("  ·  wants " + (secrets.isEmpty ? "no vault secret" : secrets.joined(separator: ", ")))
+        if !card.session.isEmpty { add("  ·  added by \(String(card.session.prefix(12)))") }
+        if let error = errors[card.name] { add("  ·  \(error)", font, danger) }
+        return out
+    }
+
+    private func addBar() {
+        let rows = cards.prefix(Self.barRows).map { card -> NSView in
+            let label = NSTextField(labelWithAttributedString: barText(card))
+            label.lineBreakMode = .byWordWrapping
+            label.maximumNumberOfLines = 0
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            barLabels.append(label)
+            let reject = ThemedButton("Reject", style: .ghost)
+            let approve = ThemedButton("Approve", style: .primary)
+            reject.setAccessibilityLabel("Reject \(card.name)")
+            approve.setAccessibilityLabel("Approve \(card.name)")
+            // The hash is the one of THIS row, captured now: what the operator saw is what gets approved.
+            approve.onClick = { [weak self] in self?.act("server_approve", card, ["name": card.name, "consentHash": card.hash], "Approved \(card.name).") }
+            reject.onClick = { [weak self] in self?.act("server_reject", card, ["name": card.name], "Rejected \(card.name).") }
+            buttons[card.name] = (approve, reject)
+            for b in [reject, approve] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
+            let row = Kit.hstack([label, reject, approve], spacing: 8)
+            row.distribution = .fill
+            return row
+        }
+        var views: [NSView] = rows
+        if cards.count > Self.barRows {
+            let more = ThemedButton("+\(cards.count - Self.barRows) more — open MCP page", style: .ghost)
+            more.onClick = { [weak self] in self?.onOpenMCP?() }
+            views.append(Kit.hstack([NSView(), more], spacing: 8))
+        }
+        let body = Kit.vstack(views, spacing: 10)
+        for v in views { v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalTo: body.widthAnchor).isActive = true }
+        let box = ThemedBox(.popover)   // the look of ToastCard
+        Kit.pin(body, in: box, insets: NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14))
+        stack.addArrangedSubview(box)
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+
     private func act(_ method: String, _ card: Card, _ arguments: [String: Any], _ done: String) {
         buttons[card.name]?.approve.isEnabled = false
         buttons[card.name]?.reject.isEnabled = false
@@ -179,6 +249,9 @@ final class PendingApprovalsView: NSView {
     private func fitLabels(width: CGFloat) {
         let max = Swift.max(40, width - insets.left - insets.right - 24)
         for label in wrapped where label.preferredMaxLayoutWidth != max { label.preferredMaxLayoutWidth = max }
+        // Bar rows: the text takes what the two buttons leave (about 170 pt with the gaps).
+        let text = Swift.max(120, width - insets.left - insets.right - 28 - 170)
+        for label in barLabels where label.preferredMaxLayoutWidth != text { label.preferredMaxLayoutWidth = text }
     }
 
     override func layout() {

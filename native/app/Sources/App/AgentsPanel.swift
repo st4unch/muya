@@ -211,11 +211,7 @@ final class AgentsPanel: FillView {
     private var lastSelectedY: CGFloat?
     /// The height of the rows as built; with the header and filter rows above them it is what the panel would like to have.
     private(set) var contentHeight: CGFloat = 0
-    var wantedHeight: CGFloat { 100 + pendingShift + contentHeight + 8 }
-    /// MCP servers an agent added that wait for the operator: above the filter, nothing when none (PendingApprovalsView).
-    let pending = PendingApprovalsView()
-    /// How far the pending cards push the filter and the list down (their height and the gap below them).
-    private(set) var pendingShift: CGFloat = 0
+    var wantedHeight: CGFloat { 100 + contentHeight + 8 }
     var onWantedChange: (() -> Void)?
     var onSynced: (() -> Void)?
 
@@ -229,8 +225,7 @@ final class AgentsPanel: FillView {
         doc.onUngroup = { [weak self] id in self?.onUngroup?(id) }
         scroll.documentView = doc; scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
-        [segmented, newButton, scroll, pending].forEach(addSubview)
-        pending.onChange = { [weak self] in self?.needsLayout = true; DispatchQueue.main.async { self?.onWantedChange?() } }
+        [segmented, newButton, scroll].forEach(addSubview)
         segmented.onChange = { [weak self] i in self?.filter = Filter(rawValue: i) ?? .all; self?.reloadNow(force: true) }
         newButton.onClick = { [weak self] in self?.onNew?() }
         setAccessibilityRole(.list); setAccessibilityLabel("Agents")
@@ -240,11 +235,8 @@ final class AgentsPanel: FillView {
     override func layout() {
         super.layout()
         newButton.frame = NSRect(x: bounds.width - 17 - 89, y: 17, width: 89, height: 30)
-        let cardsHeight = pending.height(forWidth: bounds.width - 21)
-        pending.frame = NSRect(x: 10, y: 57, width: bounds.width - 21, height: cardsHeight)
-        pendingShift = cardsHeight > 0 ? cardsHeight + 8 : 0
-        segmented.frame = NSRect(x: 16, y: 57 + pendingShift, width: bounds.width - 33, height: 34)
-        scroll.frame = NSRect(x: 0, y: 100 + pendingShift, width: bounds.width - 1, height: max(0, bounds.height - 100 - pendingShift))
+        segmented.frame = NSRect(x: 16, y: 57, width: bounds.width - 33, height: 34)
+        scroll.frame = NSRect(x: 0, y: 100, width: bounds.width - 1, height: max(0, bounds.height - 100))
         reloadNow(force: true)
     }
     override func draw(_ dirtyRect: NSRect) {

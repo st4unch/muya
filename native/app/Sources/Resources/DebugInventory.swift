@@ -16,7 +16,7 @@ extension DebugServer {
     @MainActor
     private func pendingView(_ page: String) -> PendingApprovalsView? {
         switch page {
-        case "control": return controller.agentsPanel.pending
+        case "control": return controller.pendingBar
         case "mcp": return controller.mcpPage.pendingApprovals
         default: return nil
         }
@@ -79,7 +79,11 @@ extension DebugServer {
             // gw-pending-size <control|mcp>: the height the cards take on that page (0 = no space) and whether the view is hidden
             guard let view = pendingView(arg) else { return "error: gw-pending-size control|mcp" }
             view.window?.layoutIfNeeded()
-            return "height=\(Int(view.isHidden ? 0 : view.frame.height.rounded())) hidden=\(view.isHidden) cards=\(view.cards.count)"
+            let c = controller
+            // Window coordinates are y-up: the footer's top is its maxY, the bar's bottom is its minY.
+            let bar = view.convert(view.bounds, to: nil), footer = c.frameView?.footer.convert(c.frameView!.footer.bounds, to: nil) ?? .zero
+            let list = c.agentsPanel.frame
+            return "height=\(Int(view.isHidden ? 0 : view.frame.height.rounded())) hidden=\(view.isHidden) cards=\(view.cards.count) visible=\(!view.isHiddenOrHasHiddenAncestor) gapAboveFooter=\(Int((bar.minY - footer.maxY).rounded())) barWidth=\(Int(bar.width.rounded())) agentsList=\(Int(list.minX)),\(Int(list.minY)),\(Int(list.width)),\(Int(list.height)) agentsWanted=\(Int(c.agentsPanel.wantedHeight))"
         case "gw-pending-press":
             // gw-pending-press <control|mcp> <approve|reject> <name>: presses that card's real button
             let words = arg.split(separator: " ", maxSplits: 2).map(String.init)
