@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 use super::{handle_tools_call, reject_unknown_args, tool_ok};
 
 /// The tools `compact` mode lists, in this order (D36).
-const COMPACT_TOOLS: [&str; 8] = ["search_tools", "describe_tool", "run_tool", "list_sessions", "send_to_session", "bridge_send", "usage", "set_reply_format"];
+const COMPACT_TOOLS: [&str; 9] = ["search_tools", "describe_tool", "run_tool", "list_sessions", "list_terminals", "send_to_session", "bridge_send", "usage", "set_reply_format"];
 
 const SEARCH_DESCRIPTION: &str = "Find Muya tools by what they do. Give a short plain-language query; the answer lists up to limit matching tools (default 5, at most 10) by id (muya.<tool>), with the input schema of the first three. A tool that is in your tool list is called directly by its name; use run_tool only for a tool that is not in your tool list. Catalog: ";
 const DESCRIBE_DESCRIPTION: &str = "Return the description and input schema of one Muya tool by its id (muya.<tool>), as found with search_tools. A tool that is in your tool list already shows its schema there.";
@@ -77,7 +77,7 @@ pub fn meta_tools_json() -> Vec<Value> {
     ]
 }
 
-/// The full static list: 45 classic tools, four agent MCP tools, then the gateway meta-tools and reply format control.
+/// The full static list: 45 classic tools, the Muya 5 tools (the agent MCP tools and list_terminals), then the gateway meta-tools and reply format control.
 pub fn full_tools_list() -> Value {
     let mut list = muya_tool_catalog::muya_tools_json();
     if let Some(tools) = list["tools"].as_array_mut() {
@@ -134,7 +134,7 @@ fn broker_rerank(mut stream: UnixStream, query: &str) -> Option<Value> {
     None
 }
 
-/// What `tools/list` answers: the full list, or the seven tools of `compact` mode. Only the listing is
+/// What `tools/list` answers: the full list, or the nine tools of `compact` mode. Only the listing is
 /// filtered; `tools/call` dispatches every tool in both modes.
 pub fn listed_tools() -> Value {
     let full = full_tools_list();

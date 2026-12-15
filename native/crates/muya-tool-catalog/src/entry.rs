@@ -45,7 +45,7 @@ impl CatalogEntry {
     }
 }
 
-/// The 48 entries (the 45 classic tools, then the Muya 5 ones), in catalog order.
+/// Every entry (the 45 classic tools, then the Muya 5 ones), in catalog order.
 pub fn entries() -> Vec<CatalogEntry> {
     let (classic, native) = (muya_tools_json(), native_tools_json());
     let tools = [&classic, &native].into_iter().flat_map(|l| l["tools"].as_array().into_iter().flatten());

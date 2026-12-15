@@ -530,6 +530,26 @@ fn handle_local_tool(name: &str, args: Value) -> Result<Value, (i64, String)> {
                 ))
             }
         }
+        "list_terminals" => {
+            let resp = app_call(&json!({ "op": "list_terminals" })).map_err(|e| (-32000, e))?;
+            if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                let empty = vec![];
+                let list = resp.get("terminals").and_then(Value::as_array).unwrap_or(&empty);
+                let mut text = format!("{} terminal tab(s):\n", list.len());
+                for t in list {
+                    let id = t.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let name = t.get("name").and_then(Value::as_str).unwrap_or("(unnamed)");
+                    let kind = t.get("kind").and_then(Value::as_str).unwrap_or("");
+                    let cwd = t.get("cwd").and_then(Value::as_str).unwrap_or("");
+                    let me = t.get("isCurrent").and_then(Value::as_bool) == Some(true);
+                    let waiting = t.get("waitingFor").and_then(Value::as_str).map(|w| format!(" — waiting on: {w}")).unwrap_or_default();
+                    text.push_str(&format!("- {name}{} [{kind}] id={id} cwd={cwd}{waiting}\n", if me { " (this is you)" } else { "" }));
+                }
+                Ok(tool_ok(text, Some(json!({ "terminals": list }))))
+            } else {
+                Ok(tool_error(resp.get("error").and_then(Value::as_str).unwrap_or("list_terminals failed").to_string()))
+            }
+        }
         "read_session" => {
             let target = match args.get("target").and_then(Value::as_str) {
                 Some(t) if !t.trim().is_empty() => t.to_string(),

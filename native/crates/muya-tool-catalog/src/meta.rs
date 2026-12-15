@@ -76,9 +76,10 @@ pub const MUYA_TOOL_META: [ToolMeta; 45] = [
 ];
 
 /// The Muya 5 tools after the 45, in the order of `native_tools_json`.
-pub const NATIVE_TOOL_META: [ToolMeta; 4] = [
+pub const NATIVE_TOOL_META: [ToolMeta; 5] = [
     m("mcp_add_server", false, Some(false), "mcp"),
     m("mcp_update_server", false, Some(true), "mcp"),
     m("mcp_list_servers", true, Some(false), "mcp"),
     m("mcp_remove_server", false, Some(true), "mcp"),
+    m("list_terminals", true, Some(false), "sessions"),
 ];

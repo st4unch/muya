@@ -92,7 +92,7 @@ tools_line = s.send("tools/list", {})
 tools = json.loads(tools_line)["result"]["tools"]
 golden = open(GOLDEN).read().rstrip("\n")
 prefix = golden[: golden.rindex("]}}")] if golden.endswith("]}}") else golden
-check(len(tools) == 53 and tools_line.startswith(prefix), "step 1 tools/list holds 53 tools (45 classic, 4 agent MCP, 4 gateway), the first 45 byte-identical to 5.0.14",
+check(len(tools) == 54 and tools_line.startswith(prefix), "step 1 tools/list holds 54 tools (45 classic, 4 agent MCP, 4 gateway, list_terminals), the first 45 byte-identical to 5.0.14",
       f"{len(tools)} tools, prefix match {tools_line.startswith(prefix)}")
 ver = subprocess.run([SIDECAR, "--version"], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": HOME}).stdout.strip()
 check(ver == "muya-mcp " + init["result"]["serverInfo"]["version"], "step 2 --version equals serverInfo.version", f"{ver!r} vs {init['result']['serverInfo']['version']!r}")
@@ -135,8 +135,8 @@ with open(os.path.join(HOME, ".claude", "muya-app.json"), "w") as f:
 c = Sidecar()
 c.send("initialize", {"protocolVersion": "2025-11-25"})
 names = [t["name"] for t in json.loads(c.send("tools/list", {}))["result"]["tools"]]
-check(names == ["search_tools", "describe_tool", "run_tool", "list_sessions", "send_to_session", "bridge_send", "usage", "set_reply_format"],
-      "step 9 compact mode lists exactly the 8 tools", names)
+check(names == ["search_tools", "describe_tool", "run_tool", "list_sessions", "list_terminals", "send_to_session", "bridge_send", "usage", "set_reply_format"],
+      "step 9 compact mode lists exactly the 9 tools", names)
 hidden = json.loads(c.call("ssh_list_servers", {}))
 check("error" not in hidden and hidden["result"].get("isError") is not True and "structuredContent" not in hidden["result"] and "servers" in payload(hidden["result"]),
       "step 10 a hidden tool is still callable in compact mode", hidden)

@@ -6,6 +6,16 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.0.22] - 2026-12-16
+
+### Added
+
+- **Agents can see your terminal tabs.** The new Muya tool `list_terminals` lists every terminal tab open in Muya:
+  its number, name, what runs in it (shell, Claude, Codex or opencode), its folder, whether it is waiting on a
+  prompt, and which tab the agent itself runs in. An agent can then type into the right tab with `send_terminal` or
+  read it with `read_session`. Before, a tab where opencode or Codex was started by hand could not be found:
+  `list_sessions` shows Claude sessions only.
+
 ## [5.0.21] - 2026-12-15
 
 ### Fixed

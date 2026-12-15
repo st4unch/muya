@@ -1659,6 +1659,7 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
         "send" => handle_send(host, &req),
         "open_session" => handle_open_session(host, &req).await,
         "list_sessions" => handle_list_sessions(host, &req).await,
+        "list_terminals" => handle_list_terminals(host, &req),
         "read_session" => redact_resp(host, handle_read_session(host, &req).await),
         "send_to_session" => handle_send_to_session(host, &req).await,
         "compact_session" => handle_compact_session(host, &req).await,
@@ -2629,6 +2630,35 @@ async fn handle_list_sessions<H: BrokerHost>(host: &H, req: &BrokerReq) -> Strin
         })
         .collect();
     json!({ "ok": true, "sessions": list }).to_string()
+}
+
+/// The rows of `list_terminals`: every terminal tab, with `isCurrent` set on the tab whose own process is an ancestor
+/// of the caller (`chain` = the caller's pid and its parents). The tab pid is internal and never returned.
+fn terminal_rows(tabs: &[TerminalInfo], chain: &[i32]) -> Vec<serde_json::Value> {
+    tabs.iter()
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "name": t.name,
+                "kind": t.kind,
+                "cwd": t.cwd,
+                "waitingFor": t.waiting_for,
+                "isCurrent": t.pid.filter(|p| *p > 1).is_some_and(|p| chain.contains(&p)),
+                "claudeSession": t.claude_session_id,
+            })
+        })
+        .collect()
+}
+
+/// `list_terminals`: EVERY terminal tab of this Muya (shells, Claude, Codex, opencode), so an agent can find the
+/// tab to `send_terminal` into or `read_session` (`shell:<id>`). `list_sessions` lists Claude sessions only.
+fn handle_list_terminals<H: BrokerHost>(host: &H, req: &BrokerReq) -> String {
+    let tabs = match blocking(|| host.terminal_list()) {
+        Ok(t) => t,
+        Err(e) => return err_resp(e),
+    };
+    let chain = req.caller_pid.filter(|p| *p > 1).map(|p| ancestors_via(p, parent_of)).unwrap_or_default();
+    json!({ "ok": true, "terminals": terminal_rows(&tabs, &chain) }).to_string()
 }
 
 /// `read_session`: read another session's recent conversation (read-only) so an agent can
@@ -7165,6 +7195,26 @@ mod tests {
         assert_eq!(tab_by_ancestry(&tabs, &[900, 400]), None);
         assert_eq!(tab_by_ancestry(&tabs, &[900, 123]), None);
         assert_eq!(tab_by_ancestry(&[tab(5, "opencode", None)], &[900, 1, 0]), None);
+    }
+
+    #[test]
+    fn list_terminals_rows_mark_only_the_callers_own_tab_and_hide_the_pid() {
+        let mut claude = tab(3, "claude", Some(600));
+        claude.claude_session_id = Some("sess-1".into());
+        claude.waiting_for = Some("permission prompt".into());
+        let tabs = vec![tab(1, "shell", Some(400)), tab(2, "opencode", Some(500)), claude, tab(4, "shell", None)];
+        let rows = terminal_rows(&tabs, &[900, 700, 500]);
+        assert_eq!(rows.len(), 4, "every tab is listed, whatever its kind");
+        let current: Vec<u64> = rows.iter().filter(|r| r["isCurrent"] == true).map(|r| r["id"].as_u64().unwrap()).collect();
+        assert_eq!(current, [2], "only the tab above the caller");
+        assert_eq!(rows[2]["claudeSession"], "sess-1");
+        assert_eq!(rows[2]["waitingFor"], "permission prompt");
+        assert!(rows[0]["claudeSession"].is_null() && rows[0]["waitingFor"].is_null());
+        assert!(rows.iter().all(|r| r.get("pid").is_none()), "the pid is internal");
+        // a shell tab counts too (unlike tab_by_ancestry), a pid-less tab never does, and no caller means no current row
+        assert_eq!(terminal_rows(&tabs, &[900, 400])[0]["isCurrent"], true);
+        assert!(terminal_rows(&tabs, &[900, 1, 0]).iter().all(|r| r["isCurrent"] == false));
+        assert!(terminal_rows(&tabs, &[]).iter().all(|r| r["isCurrent"] == false));
     }
 
     /// `run_with_secrets` from an opencode / Codex tab Muya launched was refused as "not running under a Claude

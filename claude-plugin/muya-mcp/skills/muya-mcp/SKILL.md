@@ -1,6 +1,6 @@
 ---
 name: muya-mcp
-description: How to use the `muya-mcp` MCP server's tools well — SSH (ssh_open/ssh_run/ssh_scp/ssh_session_*/ssh_add_server/ssh_update_server/ssh_list_psmp_profiles), cross-session messaging (list_sessions/read_session/send_to_session), opening/closing local sessions (open_session/close_session), shell tabs and raw typing (open_terminal/send_terminal/broadcast), secrets (add_secret/get_secret/update_secret/list_secrets), operator-pinned operations (list_operations/run_operation), MCP servers in Muya's gateway (mcp_add_server/mcp_update_server/mcp_list_servers/mcp_remove_server), Kanban tracking (track_plan), and scheduled headless Claude prompts (schedules_list/schedule_create/schedule_update/schedule_set_enabled/schedule_delete/schedule_run_now/schedule_history). Use whenever the muya-mcp server is connected and the task involves SSH, another running Claude session, spinning up a parallel session, a stored credential, or an operator-approved operation — or when unsure which muya-mcp tool fits.
+description: How to use the `muya-mcp` MCP server's tools well — SSH (ssh_open/ssh_run/ssh_scp/ssh_session_*/ssh_add_server/ssh_update_server/ssh_list_psmp_profiles), cross-session messaging (list_sessions/read_session/send_to_session), opening/closing local sessions (open_session/close_session), shell tabs and raw typing (list_terminals/open_terminal/send_terminal/broadcast), secrets (add_secret/get_secret/update_secret/list_secrets), operator-pinned operations (list_operations/run_operation), MCP servers in Muya's gateway (mcp_add_server/mcp_update_server/mcp_list_servers/mcp_remove_server), Kanban tracking (track_plan), and scheduled headless Claude prompts (schedules_list/schedule_create/schedule_update/schedule_set_enabled/schedule_delete/schedule_run_now/schedule_history). Use whenever the muya-mcp server is connected and the task involves SSH, another running Claude session, spinning up a parallel session, a stored credential, or an operator-approved operation — or when unsure which muya-mcp tool fits.
 ---
 
 # muya-mcp — Muya's agent tool surface
@@ -35,6 +35,7 @@ a group** — you need real names/aliases, and guessing is never allowed (see be
 | Close a session I opened with `open_session` | `close_session` |
 | Shrink a long-running worker's context without closing it | `compact_session` (idle Claude sessions only) |
 | Check the account's 5-hour / weekly usage limits (what `/usage` shows) | `usage` |
+| Find the terminal tabs that exist (shells, codex/opencode tabs started by hand, Claude tabs) and their ids | `list_terminals` |
 | Start a plain SHELL tab (build, server, log tail) | `open_terminal` |
 | Type a raw command (+ Enter) into one tab, shell or agent | `send_terminal` |
 | Send the same thing to every open tab at once | `broadcast` |
@@ -152,8 +153,13 @@ server** — read this before running anything:
   prompt — `open_session` auto-accepts it (Muya's workspaces are the operator's own
   trusted directories), so you don't need to do anything about that.
 
-## open_terminal / send_terminal / broadcast (native Muya app only)
+## list_terminals / open_terminal / send_terminal / broadcast (native Muya app only)
 
+- `list_terminals()` lists EVERY terminal tab (read-only, no arguments): `id`, `name`, `kind` (`shell` | `claude` |
+  `codex` | `opencode`), `cwd`, `waitingFor`, `isCurrent` (the tab you run in) and `claudeSession` (matches a
+  `list_sessions` id). `list_sessions` shows Claude sessions only, so a tab where `opencode` or `codex` was started
+  by hand is found here; then `send_terminal(target: <id or name>)` types into it and
+  `read_session(target: "shell:<id>")` reads its screen.
 - `open_terminal({name?, cwd?, command?})` opens a plain **shell** tab (not Claude) and optionally runs a first
   command. Returns `{id, name}`; names are unique, default `terminal-N`. Use `open_session` for a Claude session.
 - `send_terminal({target, command, enter?=true})` pastes the text into ONE tab and presses Enter. `target` is a tab

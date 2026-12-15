@@ -44,10 +44,17 @@ fn fake_claude_registry(dir: &Path, sid: &str) -> PathBuf {
     std::fs::create_dir_all(&bin).unwrap();
     let f = bin.join("claude");
     let json = format!(
-        r#"[{{"pid":{},"cwd":"/tmp","kind":"interactive","startedAt":1,"sessionId":"{sid}","name":"{sid}","status":"idle"}}]"#,
+        r#"{{"pid":{},"cwd":"/tmp","kind":"interactive","startedAt":1,"sessionId":"{sid}","name":"{sid}","status":"idle"}}"#,
         std::process::id()
     );
-    std::fs::write(&f, format!("#!/bin/sh\necho '{json}'\n")).unwrap();
+    // A test may start a second "Claude" inside a tab: it writes that process's pid to `claude-tab.pid`, and the
+    // registry then lists it too (the broker pairs a Claude with the tab whose session it runs in).
+    let extra = r#"{"pid":'"$(cat claude-tab.pid)"',"cwd":"/tmp","kind":"interactive","startedAt":2,"sessionId":"tab-claude-sess","name":"claude tab","status":"idle"}"#;
+    let script = format!(
+        "#!/bin/sh\ncd '{}'\nif [ -s claude-tab.pid ]; then echo '[{json},{extra}]'; else echo '[{json}]'; fi\n",
+        dir.display()
+    );
+    std::fs::write(&f, script).unwrap();
     std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
     bin
 }
@@ -390,4 +397,53 @@ fn a_tab_running_codex_is_a_terminal_not_a_session_and_the_session_tools_say_so(
         (Some(true), Some("codex")),
         "{r}"
     );
+}
+
+/// `list_terminals`: every tab (a shell, an opencode-kind tab, a Claude tab) with its real kind, name, cwd and id;
+/// the ids work with `send_terminal` and `read_session shell:<id>`; called from inside one tab, only that tab is
+/// `isCurrent`; called from outside every tab, none is; and the answer never carries the pid.
+#[test]
+fn list_terminals_lists_every_tab_marks_the_callers_own_and_its_ids_work() {
+    let env = start("lt");
+    let d = env.dir.display().to_string();
+    let open = |name: &str, command: &str| {
+        let r = broker(&env, json!({"op":"open_terminal","name":name,"cwd":"/tmp","command":command}));
+        assert_eq!(r["ok"], true, "{r}");
+        r["id"].as_u64().unwrap()
+    };
+    let shell = open("lt-shell", "echo SHELL-READY");
+    let oc = open("lt-oc", "ln -s /bin/sleep \"$HOME/opencode\" && \"$HOME/opencode\" 300");
+    let cl = open("lt-claude", &format!("sleep 300 & echo $! > {d}/claude-tab.pid; wait"));
+    let rows_of = |r: &Value| r["terminals"].as_array().unwrap_or_else(|| panic!("no terminals: {r}")).clone();
+    let mut rows = vec![];
+    wait_for("the three tabs to be recognised by kind", || {
+        rows = rows_of(&broker(&env, json!({"op":"list_terminals"})));
+        // typing without Enter makes the tab's screen re-parse, which is when its agent kind is noticed
+        broker(&env, json!({"op":"send_terminal","target":oc.to_string(),"command":"x","enter":false,"includeWaiting":true}));
+        let kind = |id: u64| rows.iter().find(|r| r["id"] == id).map(|r| r["kind"].clone());
+        kind(shell) == Some(json!("shell")) && kind(oc) == Some(json!("opencode")) && kind(cl) == Some(json!("claude"))
+    });
+    let row = |id: u64| rows.iter().find(|r| r["id"] == id).unwrap().clone();
+    assert_eq!((row(shell)["name"].clone(), row(shell)["cwd"].clone()), (json!("lt-shell"), json!("/tmp")));
+    assert_eq!((row(oc)["name"].clone(), row(oc)["cwd"].clone()), (json!("lt-oc"), json!("/tmp")));
+    assert_eq!((row(cl)["name"].clone(), row(cl)["claudeSession"].clone()), (json!("lt-claude"), json!("tab-claude-sess")));
+    assert!(rows.iter().all(|r| r["id"].is_u64() && r["isCurrent"] == false && r.get("pid").is_none()), "{rows:?}");
+
+    // the ids work with send_terminal and read_session shell:<id>
+    let r = broker(&env, json!({"op":"send_terminal","target":shell.to_string(),"command":"echo VIA-ID$((6*7))"}));
+    assert_eq!(r["ok"], true, "{r}");
+    let mut read = Value::Null;
+    wait_for("read_session shell:<id> to show what send_terminal typed", || {
+        read = broker(&env, json!({"op":"read_session","target":format!("shell:{shell}"),"sessionId":"term-tools-caller"}));
+        read["content"].as_str().is_some_and(|c| c.contains("VIA-ID42"))
+    });
+    assert_eq!(read["ok"], true, "{read}");
+
+    // from inside the opencode-kind tab: a child of that tab's shell asks, so only that row is current
+    let out = env.dir.join("inside.json");
+    let inside = open("lt-inside", &format!("printf '{{\"op\":\"list_terminals\"}}\\n' | nc -U -w 5 {d}/b.sock > {}", out.display()));
+    wait_for("the answer written from inside a tab", || std::fs::read_to_string(&out).is_ok_and(|s| s.contains("terminals")));
+    let rows = rows_of(&serde_json::from_str(std::fs::read_to_string(&out).unwrap().trim()).unwrap());
+    let current: Vec<u64> = rows.iter().filter(|r| r["isCurrent"] == true).map(|r| r["id"].as_u64().unwrap()).collect();
+    assert_eq!(current, [inside], "exactly the tab the caller runs in: {rows:?}");
 }

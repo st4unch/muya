@@ -1,9 +1,9 @@
 //! The Muya tools that exist only in Muya 5 (classic has no counterpart), listed after the 45 classic ones.
-//! `muya_tools.rs` and its golden stay frozen; these four are appended behind them.
+//! `muya_tools.rs` and its golden stay frozen; these are appended behind them.
 
 use serde_json::{json, Value};
 
-/// `mcp_add_server`, `mcp_update_server`, `mcp_list_servers`, `mcp_remove_server`.
+/// `mcp_add_server`, `mcp_update_server`, `mcp_list_servers`, `mcp_remove_server`, `list_terminals`.
 pub fn native_tools_json() -> Value {
     json!({
         "tools": [
@@ -58,6 +58,11 @@ pub fn native_tools_json() -> Value {
                     "required": ["name"],
                     "additionalProperties": false
                 }
+            },
+            {
+                "name": "list_terminals",
+                "description": "List EVERY terminal tab of this Muya: plain shells and tabs where claude, codex or opencode runs, including one an operator started by hand (list_sessions lists Claude sessions only). Use it to find the tab to use with send_terminal (type into it) or read_session (target \"shell:<id>\", read its screen). Each row: id (the number those tools accept), name, kind (shell, claude, codex, opencode), cwd, waitingFor (what a blocked tab waits on, else null), isCurrent (true for the tab you run in, if any) and claudeSession (the session id of a Claude tab, to match list_sessions). Read-only; no arguments.",
+                "inputSchema": { "type": "object", "additionalProperties": false }
             }
         ]
     })

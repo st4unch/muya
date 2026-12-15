@@ -18,7 +18,7 @@ mod mcp_text;
 
 const SIDECAR: &str = env!("CARGO_BIN_EXE_muya-ssh-mcp");
 /// FNV-1a of the full advertised tool list.
-const TOOLS_HASH: &str = "59aecaab";
+const TOOLS_HASH: &str = "e3d0a258";
 const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes idle";
 
 fn repo_file(rel: &str) -> PathBuf {
@@ -235,9 +235,9 @@ fn full_list_is_the_golden_prefix_plus_eight() {
     assert!(line.starts_with(prefix), "the first 45 tools are not the golden's bytes");
     assert!(line[prefix.len()..].starts_with(",{\"name\":\"mcp_add_server\""), "the Muya 5 tools come straight after the golden's 45");
     let names = tool_names(&line);
-    assert_eq!(names.len(), 53);
-    assert_eq!(names[45..49], ["mcp_add_server", "mcp_update_server", "mcp_list_servers", "mcp_remove_server"]);
-    assert_eq!(names[49..], ["search_tools", "describe_tool", "run_tool", "set_reply_format"]);
+    assert_eq!(names.len(), 54);
+    assert_eq!(names[45..50], ["mcp_add_server", "mcp_update_server", "mcp_list_servers", "mcp_remove_server", "list_terminals"]);
+    assert_eq!(names[50..], ["search_tools", "describe_tool", "run_tool", "set_reply_format"]);
     let snap = std::fs::read_to_string(repo_file("native/crates/muya-core/tests/snapshots/tools-list.json")).unwrap();
     assert_eq!(snap.strip_suffix('\n').unwrap(), line, "the regenerated snapshot is the line");
     let broker = Broker::start(&dir, Stub::Silent);
@@ -253,7 +253,7 @@ fn meta_tool_stray_key_is_ignored() {
     // Schemas first: none of the three carries additionalProperties.
     let dir = work("stray");
     let list = parsed(&tools_list_line(&dir));
-    for t in list["result"]["tools"].as_array().unwrap().iter().skip(49).take(3) {
+    for t in list["result"]["tools"].as_array().unwrap().iter().skip(50).take(3) {
         assert!(t["inputSchema"].get("additionalProperties").is_none(), "{}", t["name"]);
     }
     let direct = |name: &str, args: Value| one(Path::new(SIDECAR), script(), call(name, args));
@@ -571,7 +571,7 @@ fn compact_mode_lists_eight_and_dispatches_everything() {
     let full_dir = work("full");
     let full = parsed(&tools_list_line(&full_dir));
     let line = tools_list_line(&dir);
-    assert_eq!(tool_names(&line), ["search_tools", "describe_tool", "run_tool", "list_sessions", "send_to_session", "bridge_send", "usage", "set_reply_format"]);
+    assert_eq!(tool_names(&line), ["search_tools", "describe_tool", "run_tool", "list_sessions", "list_terminals", "send_to_session", "bridge_send", "usage", "set_reply_format"]);
     for t in parsed(&line)["result"]["tools"].as_array().unwrap() {
         let same = full["result"]["tools"].as_array().unwrap().iter().find(|f| f["name"] == t["name"]).unwrap();
         assert_eq!(t, same);
@@ -581,7 +581,7 @@ fn compact_mode_lists_eight_and_dispatches_everything() {
         if let Some(s) = off {
             write_mode(&d, s);
         }
-        assert_eq!(tool_names(&tools_list_line(&d)).len(), 53, "{off:?}");
+        assert_eq!(tool_names(&tools_list_line(&d)).len(), 54, "{off:?}");
     }
     let in_mode = |mode: Option<&str>, tool: &str, args: Value| {
         let d = work("cm");
@@ -621,15 +621,15 @@ fn tools_list_with_env(dir: &Path, extra: &[(&str, &str)]) -> String {
 #[test]
 fn a_scheduled_run_keeps_the_full_list_in_compact() {
     let full = tool_names(&tools_list_line(&work("schedfull")));
-    assert_eq!(full.len(), 53);
+    assert_eq!(full.len(), 54);
     let compact = work("schedc");
     write_mode(&compact, r#"{"mcpToolMode":"compact"}"#);
     assert_eq!(tool_names(&tools_list_with_env(&compact, &[("MUYA_SCHEDULE", "1")])), full);
-    assert_eq!(tool_names(&tools_list_with_env(&compact, &[])).len(), 8);
-    assert_eq!(tool_names(&tools_list_with_env(&compact, &[("MUYA_SCHEDULE", "0")])).len(), 8);
+    assert_eq!(tool_names(&tools_list_with_env(&compact, &[])).len(), 9);
+    assert_eq!(tool_names(&tools_list_with_env(&compact, &[("MUYA_SCHEDULE", "0")])).len(), 9);
     let fulld = work("schedf");
     write_mode(&fulld, r#"{"mcpToolMode":"full"}"#);
-    assert_eq!(tool_names(&tools_list_with_env(&fulld, &[("MUYA_SCHEDULE", "1")])).len(), 53);
+    assert_eq!(tool_names(&tools_list_with_env(&fulld, &[("MUYA_SCHEDULE", "1")])).len(), 54);
 }
 
 #[test]
@@ -669,15 +669,15 @@ fn meta_tool_descriptions_are_final() {
     let s = d("search_tools");
     let head = "Find Muya tools by what they do. Give a short plain-language query; the answer lists up to limit matching tools (default 5, at most 10) by id (muya.<tool>), with the input schema of the first three. A tool that is in your tool list is called directly by its name; use run_tool only for a tool that is not in your tool list. Catalog: ";
     let digest = s.strip_prefix(head).expect("the search_tools text, then the digest");
-    assert!(digest.len() <= 600 && digest.contains("muya") && digest.contains("49"));
-    for g in ["ssh 12", "sessions 9", "secrets 6", "operations 2", "schedules 7", "bridge 7", "misc 2", "mcp 4"] {
+    assert!(digest.len() <= 600 && digest.contains("muya") && digest.contains("50"));
+    for g in ["ssh 12", "sessions 10", "secrets 6", "operations 2", "schedules 7", "bridge 7", "misc 2", "mcp 4"] {
         assert!(digest.contains(g), "{g}");
     }
     assert_eq!(digest, d_again(), "identical across two runs");
     fn d_again() -> String {
         let dir = work("desc50b");
         let list = parsed(&tools_list_line(&dir));
-        let s = list["result"]["tools"][49]["description"].as_str().unwrap().to_string();
+        let s = list["result"]["tools"][50]["description"].as_str().unwrap().to_string();
         s.split("Catalog: ").nth(1).unwrap().to_string()
     }
 }
@@ -1016,4 +1016,38 @@ fn client_relay_tools_list_surfaces_the_brokers_refusal_and_only_its_kind_and_me
     let b = Broker::start(&dir, Stub::Scripted(HashMap::from([("gw.client_tools".to_string(), tools.clone())])));
     let ok = relay_session(&dir, &b.sock, "intra", &[rpc(1, "tools/list", json!({}))]);
     assert_eq!(ok[0]["result"], tools);
+}
+
+// ---- list_terminals: same rows in TOON and in JSON mode, never a pid ----
+
+#[test]
+fn list_terminals_answers_toon_by_default_and_json_with_the_same_fields() {
+    let rows = json!([
+        {"id": 3, "name": "build", "kind": "shell", "cwd": "/x/a", "waitingFor": null, "isCurrent": false, "claudeSession": null},
+        {"id": 4, "name": "oc", "kind": "opencode", "cwd": "/x/b", "waitingFor": null, "isCurrent": true, "claudeSession": null},
+        {"id": 5, "name": "cl", "kind": "claude", "cwd": "/x/c", "waitingFor": "permission prompt", "isCurrent": false, "claudeSession": "sess-1"},
+    ]);
+    let script = || {
+        let mut m = HashMap::new();
+        m.insert("list_terminals".to_string(), json!({"ok": true, "terminals": rows}));
+        Stub::Scripted(m)
+    };
+    let run = |format: &str| {
+        let dir = work("lt");
+        let b = Broker::start(&dir, script());
+        let out = session_with_format(Path::new(SIDECAR), &dir, &b.sock, &[call("list_terminals", json!({}))], format);
+        (parsed(&out[0])["result"].clone(), b.requests())
+    };
+    let (toon, req) = run("toon");
+    assert!(req[0].contains(r#""op":"list_terminals""#), "{req:?}");
+    assert!(toon.get("structuredContent").is_none(), "TOON replies carry text only");
+    let text = toon["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("terminals[3]{id,name,kind,cwd,waitingFor,isCurrent,claudeSession}"), "{text}");
+    for needle in ["build", "opencode", "permission prompt", "sess-1"] {
+        assert!(text.contains(needle), "{needle} in {text}");
+    }
+    let (json_mode, _) = run("json");
+    assert_eq!(json_mode["structuredContent"]["terminals"], rows, "JSON mode: every field of every row");
+    assert!(json_mode["content"][0]["text"].as_str().unwrap().contains("[opencode] id=4"));
+    assert_eq!(toon["isError"], json!(false));
 }
