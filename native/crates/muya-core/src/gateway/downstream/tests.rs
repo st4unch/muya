@@ -353,30 +353,44 @@ fn the_agent_listing_shows_an_operator_server_by_name_only() {
     assert_eq!(gateway.agent_list()["servers"], json!([{"name": "fixture", "addedByAgent": false}]));
 }
 
-/// A name the agent gives resolves to addresses the check is told about: only an all-public answer passes.
+/// A name the agent gives resolves to addresses the check is told about: public and internal answers pass, any
+/// answer in a denied range (metadata, link-local, reserved) or no answer is refused.
 #[test]
-fn a_host_that_resolves_to_a_non_public_address_is_refused_for_an_agent() {
+fn a_host_in_a_denied_range_is_refused_for_an_agent_and_an_internal_one_is_not() {
     use std::net::IpAddr;
     let ip = |s: &str| s.parse::<IpAddr>().unwrap();
     let answers = |list: Vec<IpAddr>| move |_: &str, _: u16| list.clone();
     let verdict = |url: &str, list: Vec<IpAddr>| super::agent::host_verdict(url, &answers(list));
-    assert!(verdict("https://mcp.example.com/mcp", vec![ip("93.184.216.34")]).is_ok());
-    assert!(verdict("https://mcp.example.com/mcp", vec![ip("2606:2800:220:1::1")]).is_ok());
     for (what, list) in [
+        ("public v4", vec![ip("93.184.216.34")]),
+        ("public v6", vec![ip("2606:2800:220:1::1")]),
         ("loopback", vec![ip("127.0.0.1")]),
         ("private 10/8", vec![ip("10.0.0.7")]),
         ("private 192.168/16", vec![ip("192.168.1.9")]),
-        ("link-local metadata", vec![ip("169.254.169.254")]),
+        ("cgnat", vec![ip("100.64.0.1")]),
         ("ipv6 loopback", vec![ip("::1")]),
         ("ipv6 unique-local", vec![ip("fd12::1")]),
+        ("ipv4-mapped private", vec![ip("::ffff:10.0.0.7")]),
+        ("public and private", vec![ip("93.184.216.34"), ip("10.0.0.7")]),
+    ] {
+        assert!(verdict("https://mcp.example.com/mcp", list).is_ok(), "{what}");
+    }
+    for (what, list) in [
+        ("link-local metadata", vec![ip("169.254.169.254")]),
+        ("alibaba metadata", vec![ip("100.100.100.200")]),
+        ("aws ipv6 metadata", vec![ip("fd00:ec2::254")]),
         ("ipv6 link-local", vec![ip("fe80::1")]),
-        ("ipv4-mapped loopback", vec![ip("::ffff:127.0.0.1")]),
-        ("one private among public (rebinding mix)", vec![ip("93.184.216.34"), ip("10.0.0.7")]),
+        ("unspecified", vec![ip("0.0.0.0")]),
+        ("ipv4-mapped metadata", vec![ip("::ffff:169.254.169.254")]),
+        ("one denied among internal (rebinding mix)", vec![ip("10.0.0.7"), ip("169.254.169.254")]),
         ("does not resolve", vec![]),
     ] {
         assert!(verdict("https://mcp.example.com/mcp", list).is_err(), "{what}");
     }
-    for url in ["https://127.0.0.1/mcp", "https://[::1]/mcp", "https://10.0.0.3/mcp", "https://169.254.169.254/mcp", "http://localhost:8080/mcp", "https://LOCALHOST/mcp", "https://app.localhost/mcp"] {
+    for url in ["https://127.0.0.1/mcp", "https://[::1]/mcp", "https://10.0.0.3/mcp", "http://localhost:8080/mcp", "https://app.localhost/mcp"] {
+        assert!(verdict(url, vec![ip("10.0.0.7")]).is_ok(), "{url}");
+    }
+    for url in ["https://169.254.169.254/mcp", "https://100.100.100.200/mcp", "https://[fd00:ec2::254]/mcp", "https://[fe80::1]/mcp"] {
         assert!(verdict(url, vec![ip("93.184.216.34")]).is_err(), "{url}");
     }
 }
@@ -485,25 +499,87 @@ async fn a_failed_update_leaves_the_old_definition_and_an_operator_server_is_not
     assert_eq!(stored(&gateway, "loc")["args"], json!(["-u"]));
 }
 
-/// DNS rebinding: the name is public when the agent adds it, then answers inside the network.
+/// DNS rebinding: the name is public when the agent adds it, then answers elsewhere before approval. An internal
+/// answer may be approved (the operator's approval is the control); a denied range never.
 #[tokio::test]
-async fn a_name_that_flips_to_a_private_address_cannot_be_approved() {
+async fn a_name_that_flips_to_a_denied_address_cannot_be_approved() {
     let temp = tempfile::tempdir().unwrap();
     let gateway = Gateway::open(temp.path(), temp.path()).unwrap();
     let remote = agent_def_with(&["tavily-key"], json!({"name": "web", "url": "https://evil.example/mcp", "secret": "tavily-key", "sendAs": "bearer"}));
     // Add: the (stubbed) answer is public.
     gateway.agent_add_server(remote, "sess-a").await.unwrap();
     let hash = raw_record(&gateway, "web").consent.definition_hash;
-    for flipped in ["127.0.0.1", "10.0.0.7", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "::ffff:10.0.0.7"] {
+    for flipped in ["169.254.169.254", "100.100.100.200", "fd00:ec2::254", "fe80::1", "0.0.0.0", "::ffff:169.254.169.254"] {
         let answer = |_: &str, _: u16| vec![flipped.parse::<std::net::IpAddr>().unwrap()];
         assert_eq!(gateway.approve("web", Some(&hash), &answer).unwrap_err().kind, "invalid_arguments", "{flipped}");
         assert!(raw_record(&gateway, "web").pending(), "{flipped}");
     }
-    // One public and one private answer is a refusal too.
-    let mixed = |_: &str, _: u16| vec!["93.184.216.34".parse().unwrap(), "10.0.0.7".parse().unwrap()];
+    // One internal and one denied answer is a refusal too.
+    let mixed = |_: &str, _: u16| vec!["10.0.0.7".parse().unwrap(), "169.254.169.254".parse().unwrap()];
     assert!(gateway.approve("web", Some(&hash), &mixed).is_err());
-    gateway.approve("web", Some(&hash), &public).unwrap();
+    let internal = |_: &str, _: u16| vec!["10.0.0.7".parse().unwrap()];
+    gateway.approve("web", Some(&hash), &internal).unwrap();
     assert!(!raw_record(&gateway, "web").pending());
+}
+
+fn remote_def(name: &str, url: &str) -> Definition {
+    serde_json::from_value(json!({"name": name, "kind": "remote", "url": url})).unwrap()
+}
+
+/// Denied ranges for a connection: cloud metadata (v4, Alibaba, AWS v6) and link-local.
+const DENIED: [&str; 4] = ["169.254.169.254", "100.100.100.200", "fd00:ec2::254", "fe80::1"];
+
+/// The operator's server on an internal name: the connect check lets it through to the network (loopback with a
+/// closed port stands in for any internal address, so no test dials a real network); a denied answer never.
+#[tokio::test]
+async fn an_operator_server_on_an_internal_address_connects_and_a_denied_one_never_does() {
+    let temp = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(temp.path(), temp.path()).unwrap();
+    let host = "operator-internal.gw.test";
+    let definition = remote_def("intra", &format!("https://{host}:9/mcp"));
+    gateway.put(definition.clone(), Some(&definition.fingerprint().unwrap())).unwrap();
+    remote::test_dns::set(host, &["127.0.0.1"]);
+    let reached = gateway.discover("intra", &Closed).await.unwrap_err();
+    assert_ne!(reached.kind, "egress_blocked", "{}", reached.message);
+    for denied in DENIED {
+        remote::test_dns::set(host, &[denied]);
+        assert_eq!(gateway.discover("intra", &Closed).await.unwrap_err().kind, "egress_blocked", "{denied}");
+        remote::test_dns::set(host, &["127.0.0.1", denied]);
+        assert_eq!(gateway.discover("intra", &Closed).await.unwrap_err().kind, "egress_blocked", "mixed {denied}");
+    }
+    // The client relay (Claude Code's own entry, `gw.client_tools`) takes the same path.
+    gateway.set_client_relay("intra", true).unwrap();
+    remote::test_dns::set(host, &["127.0.0.1"]);
+    assert_ne!(gateway.client_tools("intra", &Closed).await.unwrap_err().kind, "egress_blocked");
+    remote::test_dns::set(host, &["169.254.169.254"]);
+    let blocked = gateway.client_tools("intra", &Closed).await.unwrap_err();
+    assert_eq!((blocked.kind, blocked.message.as_str()), ("egress_blocked", "The remote address violates the gateway's network policy."));
+}
+
+/// An agent's server: an internal literal is accepted pending; once approved, an internal answer reaches the network
+/// at connect, and a later flip to a denied range is refused at every connect.
+#[tokio::test]
+async fn an_agent_server_may_be_internal_after_approval_and_a_denied_answer_is_refused_at_connect() {
+    let temp = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(temp.path(), temp.path()).unwrap();
+    gateway.agent_add_server(agent_def_with(&[], json!({"name": "lan", "url": "https://10.0.0.7/mcp"})), "sess-a").await.unwrap();
+    assert!(raw_record(&gateway, "lan").pending());
+    for url in ["https://169.254.169.254/mcp", "https://100.100.100.200/mcp", "https://[fd00:ec2::254]/mcp"] {
+        // Refused while the definition is read, before anything is stored.
+        assert_eq!(agent_def(json!({"name": "meta", "url": url})).unwrap_err().kind, "egress_blocked", "{url}");
+    }
+    let host = "agent-internal.gw.test";
+    gateway.agent_add_server(agent_def_with(&[], json!({"name": "intra", "url": format!("https://{host}:9/mcp")})), "sess-a").await.unwrap();
+    let hash = raw_record(&gateway, "intra").consent.definition_hash;
+    gateway.approve("intra", Some(&hash), &|_, _| vec!["10.0.0.7".parse().unwrap()]).unwrap();
+    assert!(raw_record(&gateway, "intra").added_by.as_ref().is_some_and(|by| by.approved_at.is_some()));
+    remote::test_dns::set(host, &["127.0.0.1"]);
+    let reached = gateway.discover("intra", &Closed).await.unwrap_err();
+    assert_ne!(reached.kind, "egress_blocked", "{}", reached.message);
+    for denied in DENIED {
+        remote::test_dns::set(host, &[denied]);
+        assert_eq!(gateway.discover("intra", &Closed).await.unwrap_err().kind, "egress_blocked", "{denied}");
+    }
 }
 
 /// A record saved before the approval change: addedBy, no approvedAt, enabled, with cached tools.

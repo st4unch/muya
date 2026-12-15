@@ -163,7 +163,7 @@ CLI
     chmod +x "$dir/bin/login-shell" "$dir/bin/opencode" "$dir/bin/claude"
     mkdir -p "$STACK_HOME/bin"
     stack_path="$dir/stale:$dir/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-    extra=(MUYA_TEST_AGENT_ALLOW_LOOPBACK=1 MUYA_TEST_GATEWAY_IDLE_MS=2200 MUYA_TEST_GATEWAY_RELAY="$SIDECAR" SHELL="$dir/bin/login-shell")
+    extra=(MUYA_TEST_GATEWAY_IDLE_MS=2200 MUYA_TEST_GATEWAY_RELAY="$SIDECAR" SHELL="$dir/bin/login-shell")
   fi
   if [ "$RC" != 1 ] && [ "$name" = main ]; then
     mkdir -p "$dir/stale" "$dir/bin" "$STACK_HOME/.codex" "$STACK_HOME/.local/share/opencode"

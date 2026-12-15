@@ -958,3 +958,62 @@ fn the_mcp_tools_show_a_refusal_and_never_send_an_argument_the_schema_lacks() {
         assert!(!out.contains("SENTINEL"), "{key}: the refusal repeats the value");
     }
 }
+
+/// `muya-ssh-mcp --client-server <name>` (the entry Claude Code runs for a client relay) against `sock`.
+fn relay_session(dir: &Path, sock: &Path, server: &str, requests: &[Value]) -> Vec<Value> {
+    let mut child = Command::new(SIDECAR)
+        .args(["--client-server", server])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir.join("home"))
+        .env("MUYA_SSH_BROKER_SOCK", sock)
+        .current_dir(dir.join("cwd"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let mut si = child.stdin.take().unwrap();
+        for r in requests {
+            writeln!(si, "{r}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().map(parsed).collect()
+}
+
+/// A broker refusal reaches Claude Code's /mcp as itself; "relay unavailable" is kept for a broker that is not
+/// there or did not answer with a refusal. The scripted reply is the shape `Failure::reply` builds
+/// (muya-core `gateway/downstream/mod.rs`), with an `extra` field that must not be passed on.
+#[test]
+fn client_relay_tools_list_surfaces_the_brokers_refusal_and_only_its_kind_and_message() {
+    let message = "The remote address violates the gateway's network policy.";
+    let refusal = json!({"content": [{"type": "text", "text": message}], "isError": true, "structuredContent": {"error": {
+        "kind": "egress_blocked", "message": message, "hint": "Check the server in Muya's MCP page.", "detail": "SENTINEL-extra"}}});
+    let dir = work("relay");
+    let b = Broker::start(&dir, Stub::Scripted(HashMap::from([("gw.client_tools".to_string(), refusal)])));
+    let out = relay_session(&dir, &b.sock, "intra", &[rpc(1, "tools/list", json!({}))]);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["error"]["message"], message, "{}", out[0]);
+    assert_eq!(out[0]["error"]["data"], json!({"kind": "egress_blocked"}));
+    assert!(!out[0].to_string().contains("SENTINEL"), "{}", out[0]);
+    assert!(b.requests().iter().any(|l| l.contains("\"op\":\"gw.client_tools\"") && l.contains("\"id\":\"intra\"")));
+
+    // A reply that is not a broker refusal, and no broker at all: the generic message, as before.
+    let dir = work("relay");
+    let bare = json!({"content": [{"type": "text", "text": "x"}], "isError": true});
+    let b = Broker::start(&dir, Stub::Scripted(HashMap::from([("gw.client_tools".to_string(), bare)])));
+    let odd = relay_session(&dir, &b.sock, "intra", &[rpc(1, "tools/list", json!({}))]);
+    assert_eq!(odd[0]["error"]["message"], "Muya's client relay is unavailable.", "{}", odd[0]);
+    let gone = relay_session(&dir, &dir.join("missing.sock"), "intra", &[rpc(1, "tools/list", json!({}))]);
+    assert_eq!(gone[0]["error"]["message"], "Muya's client relay is unavailable.", "{}", gone[0]);
+    assert!(gone[0]["error"].get("data").is_none());
+
+    // A successful list is passed through unchanged.
+    let dir = work("relay");
+    let tools = json!({"tools": [{"name": "t", "description": "d", "inputSchema": {"type": "object"}}]});
+    let b = Broker::start(&dir, Stub::Scripted(HashMap::from([("gw.client_tools".to_string(), tools.clone())])));
+    let ok = relay_session(&dir, &b.sock, "intra", &[rpc(1, "tools/list", json!({}))]);
+    assert_eq!(ok[0]["result"], tools);
+}

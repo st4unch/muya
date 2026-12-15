@@ -599,32 +599,20 @@ pub(super) fn plan_update(old: &Record, patch: &Value, secret_exists: &dyn Fn(&s
     Ok((definition, enabled, fields))
 }
 
-/// Whether tests may point an agent-added server at a loopback fixture: only in a build with the test hooks, and
-/// only when the environment asks. A release build has no such switch.
-fn loopback_for_tests() -> bool {
-    cfg!(any(test, feature = "test-hooks")) && std::env::var_os("MUYA_TEST_AGENT_ALLOW_LOOPBACK").is_some()
-}
-
-/// A remote server an agent adds must be a public internet host: an address literal or a name that resolves to a
-/// loopback, private, link-local or otherwise non-public address is refused (the connection check would stop the
-/// request later; this refuses the definition itself). `addresses` answers what a name resolves to.
+/// A remote server an agent adds may be on the internet or the internal network, never in a denied range (cloud
+/// metadata, link-local, multicast, unspecified, reserved): an address literal or a name with any denied answer, or
+/// no answer, is refused (the connection check would stop the request later; this refuses the definition itself).
+/// `addresses` answers what a name resolves to. The operator's approval is the control for internal hosts.
 pub(super) fn host_verdict(url: &str, addresses: &dyn Fn(&str, u16) -> Vec<std::net::IpAddr>) -> Result<()> {
-    let refuse = || Failure::bad("An agent can add only a server on a public internet address: this one is loopback, private, link-local or does not resolve.");
+    let refuse = || Failure::bad("An agent cannot add a server on a cloud metadata, link-local or reserved address, or one that does not resolve.");
     let parsed = remote::remote_endpoint(url)?;
     let host = parsed.host_str().ok_or_else(refuse)?.trim_matches(['[', ']']).to_string();
     let port = parsed.port_or_known_default().unwrap_or(443);
     let found: Vec<std::net::IpAddr> = match host.parse() {
         Ok(ip) => vec![ip],
-        Err(_) => {
-            let lower = host.to_ascii_lowercase();
-            if (lower == "localhost" || lower.ends_with(".localhost")) && !loopback_for_tests() {
-                return Err(refuse());
-            }
-            addresses(&host, port)
-        }
+        Err(_) => addresses(&host, port),
     };
-    let allowed = |ip: &std::net::IpAddr| !remote::private_address(*ip) || (ip.is_loopback() && loopback_for_tests());
-    if found.is_empty() || !found.iter().all(allowed) {
+    if found.is_empty() || found.iter().any(|ip| remote::denied(*ip)) {
         return Err(refuse());
     }
     Ok(())

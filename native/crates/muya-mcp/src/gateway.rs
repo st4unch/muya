@@ -482,6 +482,15 @@ pub fn call_meta(name: &str, args: &Value) -> Option<Result<Value, (i64, String)
     }
 }
 
+/// The broker's own refusal (`Failure::reply` in muya-core) as `(kind, message)`. Only those two broker-written
+/// fields are passed on, bounded; anything else in the reply stays inside Muya.
+fn broker_failure(reply: &Value) -> Option<(String, String)> {
+    let error = &reply["structuredContent"]["error"];
+    let kind = error["kind"].as_str().filter(|k| !k.is_empty())?;
+    let message = error["message"].as_str().filter(|m| !m.is_empty())?;
+    Some((kind.chars().take(64).collect(), message.chars().take(512).collect()))
+}
+
 /// A client-owned MCP entry uses this stdio endpoint when its credentials must
 /// stay in Muya's vault. The real server receives credentials only inside muyad.
 pub fn client_stdio(server: &str) {
@@ -513,7 +522,12 @@ pub fn client_stdio(server: &str) {
         let response = match reply {
             Some(value) if request["method"] != "tools/list" || value["isError"] != true =>
                 json!({"jsonrpc":"2.0","id":id,"result":value}),
-            _ => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"Muya's client relay is unavailable."}}),
+            // The broker answered with its own refusal (e.g. egress_blocked): show that, not "unavailable".
+            reply => match reply.as_ref().and_then(broker_failure) {
+                Some((kind, message)) =>
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":message,"data":{"kind":kind}}}),
+                None => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"Muya's client relay is unavailable."}}),
+            },
         };
         if writeln!(output, "{response}").and_then(|()| output.flush()).is_err() {
             return;

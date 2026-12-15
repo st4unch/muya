@@ -69,6 +69,14 @@ An agent could attach any vault secret by name to a server it controls (an `http
   The gateway's pinned DNS (`remote.rs` `client`) already refuses non-public answers at connection time for every
   remote server; the agent check refuses the definition itself, earlier. Operator-added loopback servers still work.
   Tests may reach a loopback fixture only with the `test-hooks` feature plus `MUYA_TEST_AGENT_ALLOW_LOOPBACK`.
+- **Superseded 2026-12-15 (operator decision, hot-fix `fix/gateway-operator-private-egress`):** the public-only rule
+  above blocked company-internal servers (names on 10.x) for every server, the operator's included. Now every
+  remote server, operator- or agent-added, may reach public and internal addresses (loopback, private, unique-local,
+  CGNAT); cloud metadata, link-local, multicast, unspecified and reserved ranges stay refused for all, at add, at
+  approve and at every connect (re-resolved and pinned each time, `remote::vet_addresses` / `remote::denied`).
+  For an agent-added internal host the operator's approval is the control. `MUYA_TEST_AGENT_ALLOW_LOOPBACK` is
+  gone. Accepted risk: after approval a name may re-resolve to an internal address and receive the named secret.
+  OAuth discovery keeps its no-inward-pivot check on address literals (`remote::private_address`).
 
 Re-review additions: approve re-resolves the host and refuses any non-public answer (DNS rebinding between add and
 approval); every connect re-resolves and pins to the vetted addresses (`remote::vet_addresses`, covers v4/v6, CGNAT,

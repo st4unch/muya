@@ -48,12 +48,6 @@ fn script(path: &Path, body: &str) {
 }
 
 fn start(tag: &str, sessions: &str) -> Env {
-    start_with(tag, sessions, true)
-}
-
-/// `loopback`: the test-hooks switch that lets an agent-added server point at this machine's fixture. Without
-/// it the daemon behaves as a release build does.
-fn start_with(tag: &str, sessions: &str, loopback: bool) -> Env {
     let dir = PathBuf::from(format!("/tmp/muya-am-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let home = dir.join("home");
@@ -78,7 +72,6 @@ fn start_with(tag: &str, sessions: &str, loopback: bool) -> Env {
     script(&env.home.join("bin/opencode"), "#!/bin/sh\necho '[]'\n");
     let muyad = Command::new(env!("CARGO_BIN_EXE_muyad"))
         .env_clear()
-        .envs(loopback.then_some(("MUYA_TEST_AGENT_ALLOW_LOOPBACK", "1")))
         .env("HOME", &env.home)
         .env(
             "PATH",
@@ -646,15 +639,24 @@ fn a_changed_definition_goes_back_to_pending_and_the_old_one_stops() {
 }
 
 #[test]
-fn an_agent_cannot_point_a_server_at_this_machine_or_a_private_network() {
-    let env = start_with("host", &format!("[{{\"sessionId\":\"sess-S\",\"pid\":{},\"kind\":\"interactive\",\"cwd\":\"/tmp\",\"status\":\"idle\"}}]", std::process::id()), false);
+fn an_agent_server_on_this_machine_or_a_private_network_waits_for_approval_and_metadata_is_refused() {
+    let env = start("host", &format!("[{{\"sessionId\":\"sess-S\",\"pid\":{},\"kind\":\"interactive\",\"cwd\":\"/tmp\",\"status\":\"idle\"}}]", std::process::id()));
     vault(&env);
     let (port, seen) = remote_fixture();
-    for url in [format!("http://127.0.0.1:{port}/mcp"), format!("http://localhost:{port}/mcp"), "https://10.0.0.3/mcp".into(), "https://169.254.169.254/mcp".into(), "https://[::1]/mcp".into()] {
-        let r = add(&env, json!({"name": "web", "url": url, "secret": "tavily-key", "sendAs": "query:tavilyApiKey"}));
-        assert_eq!(r["ok"], false, "{url}: {r}");
-        assert!(!gateway_file(&env).contains("web"), "{url}");
+    for (i, url) in [format!("http://127.0.0.1:{port}/mcp"), format!("http://localhost:{port}/mcp"), "https://10.0.0.3/mcp".into(), "https://[::1]/mcp".into()].into_iter().enumerate() {
+        let name = format!("lan{i}");
+        let r = add(&env, json!({"name": name, "url": url, "secret": "tavily-key", "sendAs": "query:tavilyApiKey"}));
+        assert_eq!(r["ok"], true, "{url}: {r}");
+        let stored: Value = serde_json::from_str(&gateway_file(&env)).unwrap();
+        let record = stored["servers"].as_array().unwrap().iter().find(|s| s["definition"]["name"] == name.as_str()).unwrap().clone();
+        assert!(record["enabled"] == false && record["addedBy"]["approvedAt"].is_null(), "{url}: {record}");
     }
+    for url in ["https://169.254.169.254/mcp", "https://100.100.100.200/mcp", "https://[fd00:ec2::254]/mcp", "https://[fe80::1]/mcp"] {
+        let r = add(&env, json!({"name": "meta", "url": url, "secret": "tavily-key", "sendAs": "query:tavilyApiKey"}));
+        assert_eq!(r["ok"], false, "{url}: {r}");
+        assert!(!gateway_file(&env).contains("\"meta\""), "{url}");
+    }
+    // Pending: nothing was connected, so the vault value went nowhere.
     assert!(seen.lock().unwrap().is_empty());
 }
 

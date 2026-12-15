@@ -82,8 +82,16 @@ fn scope(ip: IpAddr) -> Scope {
     }
 }
 
+/// Not a public internet address. Only the OAuth discovery uses this, so a public MCP server cannot name an issuer
+/// or client document on an internal address literal; connections use `denied`.
 pub(super) fn private_address(ip: IpAddr) -> bool {
     scope(ip) != Scope::Public
+}
+
+/// Never reachable for any gateway server: cloud metadata, link-local, multicast, unspecified and reserved ranges.
+/// Loopback, private, unique-local and CGNAT (`Scope::Local`) are allowed, like public addresses.
+pub(super) fn denied(ip: IpAddr) -> bool {
+    scope(ip) == Scope::Deny
 }
 
 fn ip_literal(url: &Url) -> Option<IpAddr> {
@@ -257,9 +265,10 @@ pub(super) fn custom_header(name: &str) -> Result<HeaderName> {
     Ok(parsed)
 }
 
-/// What a name resolved to this time, for a connection: every answer must be public (`localhost` may only be
-/// loopback). Run at every connect, never cached; the connection is then pinned to exactly these addresses.
-/// Loopback, private, link-local, unique-local, CGNAT, unspecified and metadata ranges, v4-mapped v6 included, fail.
+/// What a name resolved to this time, for a connection: no answer may be in a denied range (`localhost` may only
+/// be loopback). Run at every connect, never cached; the connection is then pinned to exactly these addresses.
+/// Metadata, link-local, multicast, unspecified and reserved ranges, v4-mapped v6 included, fail; internal
+/// (loopback, private, unique-local, CGNAT) and public answers pass.
 pub(super) fn vet_addresses(host: &str, addresses: &[SocketAddr]) -> Result<()> {
     let localhost = host.eq_ignore_ascii_case("localhost");
     if addresses.is_empty()
@@ -267,7 +276,7 @@ pub(super) fn vet_addresses(host: &str, addresses: &[SocketAddr]) -> Result<()> 
             if localhost {
                 !address.ip().is_loopback()
             } else {
-                scope(address.ip()) != Scope::Public
+                denied(address.ip())
             }
         })
     {
@@ -684,18 +693,23 @@ mod vet_tests {
     }
 
     #[test]
-    fn a_name_that_resolves_anywhere_non_public_is_refused_at_every_connect() {
-        assert!(vet_addresses("evil.example", &[at("93.184.216.34")]).is_ok());
-        assert!(vet_addresses("evil.example", &[at("2606:2800:220:1::1")]).is_ok());
+    fn a_name_that_resolves_into_a_denied_range_is_refused_at_every_connect() {
+        for allowed in [
+            "93.184.216.34", "2606:2800:220:1::1", "127.0.0.1", "10.0.0.7", "172.16.0.1", "192.168.1.1", "100.64.0.1",
+            "::1", "fd00::1", "::ffff:127.0.0.1", "::ffff:10.0.0.7", "::ffff:100.64.0.1",
+        ] {
+            assert!(vet_addresses("mcp.internal.test", &[at(allowed)]).is_ok(), "{allowed}");
+        }
         // The rebinding step: the same name, answered differently later.
         for flipped in [
-            "127.0.0.1", "10.0.0.7", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0",
-            "::", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.7", "::ffff:100.64.0.1",
+            "169.254.169.254", "169.254.0.1", "100.100.100.200", "0.0.0.0", "224.0.0.1", "255.255.255.255",
+            "192.0.0.1", "198.18.0.1", "::", "fe80::1", "ff02::1", "fd00:ec2::254", "::ffff:169.254.169.254",
+            "::ffff:100.100.100.200", "64:ff9b::a9fe:a9fe",
         ] {
-            assert!(vet_addresses("evil.example", &[at(flipped)]).is_err(), "{flipped}");
-            assert!(vet_addresses("evil.example", &[at("93.184.216.34"), at(flipped)]).is_err(), "mixed {flipped}");
+            assert!(vet_addresses("mcp.internal.test", &[at(flipped)]).is_err(), "{flipped}");
+            assert!(vet_addresses("mcp.internal.test", &[at("10.0.0.7"), at(flipped)]).is_err(), "mixed {flipped}");
         }
-        assert!(vet_addresses("evil.example", &[]).is_err());
+        assert!(vet_addresses("mcp.internal.test", &[]).is_err());
         assert!(vet_addresses("localhost", &[at("127.0.0.1")]).is_ok());
         assert!(vet_addresses("localhost", &[at("10.0.0.7")]).is_err());
     }
