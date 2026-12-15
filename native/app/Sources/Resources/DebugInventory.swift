@@ -14,6 +14,15 @@ extension DebugServer {
     }
 
     @MainActor
+    private func pendingView(_ page: String) -> PendingApprovalsView? {
+        switch page {
+        case "control": return controller.agentsPanel.pending
+        case "mcp": return controller.mcpPage.pendingApprovals
+        default: return nil
+        }
+    }
+
+    @MainActor
     private func runInventoryMain(_ cmd: String, _ arg: String) -> String? {
         let p = addressedPage
         func clean(_ s: String) -> String { s.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: "⏎") }
@@ -62,6 +71,22 @@ extension DebugServer {
             if g.helperVisible { out.append("helper \(clean(GatewayCardLogic.helperText))") }
             for r in g.rowFields { out.append("row\ttime=\(clean(r.time))\tsession=\(clean(r.session))\tvia=\(clean(r.via))\ttool=\(clean(r.tool))\toutcome=\(clean(r.outcome))") }
             return out.joined(separator: "\n")
+        case "gw-pending-rows":
+            // gw-pending-rows <control|mcp>: one line per pending card on that page (name, network, error)
+            guard let view = pendingView(arg) else { return "error: gw-pending-rows control|mcp" }
+            return view.debugRows.joined(separator: "\n")
+        case "gw-pending-size":
+            // gw-pending-size <control|mcp>: the height the cards take on that page (0 = no space) and whether the view is hidden
+            guard let view = pendingView(arg) else { return "error: gw-pending-size control|mcp" }
+            view.window?.layoutIfNeeded()
+            return "height=\(Int(view.isHidden ? 0 : view.frame.height.rounded())) hidden=\(view.isHidden) cards=\(view.cards.count)"
+        case "gw-pending-press":
+            // gw-pending-press <control|mcp> <approve|reject> <name>: presses that card's real button
+            let words = arg.split(separator: " ", maxSplits: 2).map(String.init)
+            guard words.count == 3, let view = pendingView(words[0]), ["approve", "reject"].contains(words[1]) else {
+                return "error: gw-pending-press <control|mcp> <approve|reject> <name>"
+            }
+            return view.debugPress(approve: words[1] == "approve", name: words[2]) ? "ok" : "error: no such card"
         case "gw-servers-add":
             controller.mcpPage.gatewayManager.edit(nil)
             return "ok"

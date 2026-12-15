@@ -23,6 +23,7 @@ extension MainController {
             MainActor.assumeIsolated { self.resourcesService.termHistory { r in if case let .success(l) = r { done(l) } else { done([]) } } }
         }
         agentsPanel.home = store.home
+        if !store.mockMode { MainActor.assumeIsolated { agentsPanel.pending.configure(service: resourcesService) } }
         composer.onModeMenu = { [weak self] anchor in self?.modeMenu(anchor) }
         sessionBar.collapsed = store.prefs.bool("muya.sessionHeaderCollapsed")
         sessionBar.onToggleCollapse = { [weak self] on in self?.store.prefs.set("muya.sessionHeaderCollapsed", on) }

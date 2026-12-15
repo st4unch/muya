@@ -645,6 +645,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func showPage(_ page: PageView?) {
         if palette.isOpen { palette.dismiss() }
         if page != nil { filesMode = false }   // a page and the Files screen are never up together (the rail's Files item is a mode of the terminal area, not a page)
+        if page == nil { MainActor.assumeIsolated { agentsPanel.pending.load() } }   // back on Control: an agent may have asked while another page was up
         guard page !== currentPage else { refreshFrame(); return }   // same page (nil -> nil: Files -> Control): the frame still has to follow filesMode
         currentPage?.isHidden = true
         currentPage?.didHide()
