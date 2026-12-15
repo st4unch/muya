@@ -373,7 +373,19 @@ fn prepare(gateway: &Gateway, source: &ClientSource) -> Result<Prepared> {
                 "OAuth and legacy SSE servers stay with their client.",
             ));
         }
-        let bearer = if let Some(var) = entry["bearer_token_env_var"].as_str() {
+        let (url, query) = super::remote::split_query_credential(url)?;
+        let url = url.as_str();
+        if query.is_some()
+            && (entry["bearer_token_env_var"].is_string()
+                || entry["headers"].as_object().is_some_and(|h| !h.is_empty()))
+        {
+            return Err(Failure::bad(
+                "This client server has custom authentication.",
+            ));
+        }
+        let bearer = if query.is_some() {
+            None
+        } else if let Some(var) = entry["bearer_token_env_var"].as_str() {
             Some(credential(&format!("${{{var}}}"))?)
         } else if let Some(headers) = entry["headers"].as_object() {
             if headers.len() != 1 {
@@ -393,6 +405,15 @@ fn prepare(gateway: &Gateway, source: &ClientSource) -> Result<Prepared> {
         } else {
             None
         };
+        if let Some((param, value)) = query {
+            let value = credential(&value)?;
+            let vault_ref = reference(source, "query");
+            secret_values.push((vault_ref.clone(), value));
+            Transport::Remote {
+                url: url.into(),
+                auth: Auth::Query { param, vault_ref },
+            }
+        } else {
         let Some(bearer) = bearer else {
             return Err(Failure::bad(
                 "A remote server without an explicit bearer credential stays with its client.",
@@ -403,6 +424,7 @@ fn prepare(gateway: &Gateway, source: &ClientSource) -> Result<Prepared> {
         Transport::Remote {
             url: url.into(),
             auth: Auth::Bearer { vault_ref },
+        }
         }
     } else {
         let (command, args) = if source.client == Client::Opencode {
@@ -638,6 +660,7 @@ fn restore_entry(
     definition: &Definition,
     enabled: bool,
     relay: Option<&Path>,
+    full_url: Option<&str>,
 ) -> Result<String> {
     let wrapped = relay.map(|path| Transport::Stdio {
         command: path.to_string_lossy().into_owned(),
@@ -675,8 +698,10 @@ fn restore_entry(
                 );
             }
             Transport::Remote { url, .. } => {
-                entry["url"] = toml_edit::value(url.as_str());
-                entry["bearer_token_env_var"] = toml_edit::value("MUYA_MCP_BEARER_TOKEN");
+                entry["url"] = toml_edit::value(full_url.unwrap_or(url.as_str()));
+                if full_url.is_none() {
+                    entry["bearer_token_env_var"] = toml_edit::value("MUYA_MCP_BEARER_TOKEN");
+                }
             }
         }
         entry["enabled"] = toml_edit::value(enabled);
@@ -697,6 +722,12 @@ fn restore_entry(
             json!({"type":"local","command":std::iter::once(command).chain(args).collect::<Vec<_>>(),
                 "enabled":enabled,"environment":environment(|n| format!("{{env:{n}}}"))})
         }
+        (Transport::Remote { .. }, Client::Claude) if full_url.is_some() => {
+            json!({"type":"http","url":full_url})
+        }
+        (Transport::Remote { .. }, Client::Opencode) if full_url.is_some() => {
+            json!({"type":"remote","url":full_url,"enabled":enabled})
+        }
         (Transport::Remote { url, .. }, Client::Claude) => {
             json!({"type":"http","url":url,"headers":{"Authorization":"Bearer ${MUYA_MCP_BEARER_TOKEN}"}})
         }
@@ -708,7 +739,7 @@ fn restore_entry(
     client_json::edit(text, &source.path()?, Some(&entry)).map_err(Failure::bad)
 }
 
-pub(super) fn move_back(gateway: &Gateway, name: &str) -> Result<()> {
+pub(super) fn move_back(gateway: &Gateway, name: &str, vault: &CredStore) -> Result<()> {
     let _migration = MIGRATION.lock().unwrap();
     let record = gateway
         .state
@@ -745,7 +776,23 @@ pub(super) fn move_back(gateway: &Gateway, name: &str) -> Result<()> {
         .as_ref()
         .map(|contents| contents.as_str())
         .unwrap_or(fallback);
-    let relay = if record.definition.has_credentials() {
+    // A query-parameter credential goes straight back into the client's URL
+    // (the client has no way to read the vault), so no relay is involved.
+    let restored = match &record.definition.transport {
+        Transport::Remote {
+            url,
+            auth: Auth::Query { param, vault_ref },
+        } => {
+            let value = vault.secret(vault_ref)?;
+            let url = super::remote::remote_endpoint(url)?;
+            let full = super::remote::with_query_credential(&url, param, value.as_str());
+            Some(Zeroizing::new(String::from(full)))
+        }
+        _ => None,
+    };
+    let relay = if restored.is_some() {
+        None
+    } else if record.definition.has_credentials() {
         Some(relay_binary()?)
     } else {
         None
@@ -760,13 +807,14 @@ pub(super) fn move_back(gateway: &Gateway, name: &str) -> Result<()> {
             "A server with this name already exists in the client config.",
         ));
     }
-    let output = restore_entry(
+    let output = Zeroizing::new(restore_entry(
         text,
         source,
         &record.definition,
         record.enabled,
         relay.as_deref(),
-    )?;
+        restored.as_ref().map(|url| url.as_str()),
+    )?);
     let before = prior
         .as_ref()
         .map(|contents| contents.as_str())
@@ -782,6 +830,23 @@ pub(super) fn move_back(gateway: &Gateway, name: &str) -> Result<()> {
         if let Err(error) = gateway.remove(name) {
             let _ = write_edit(&path, &output, before);
             return Err(error);
+        }
+        // The credential now lives in the client's URL again; drop the vault copy
+        // so a rotated key can be moved in later. A key another server still
+        // uses stays.
+        let still_used: BTreeSet<String> = gateway
+            .state
+            .lock()
+            .unwrap()
+            .config
+            .servers
+            .iter()
+            .flat_map(|row| row.definition.vault_refs().into_iter().map(str::to_owned))
+            .collect();
+        for reference in record.definition.vault_refs() {
+            if !still_used.contains(reference) {
+                let _ = credstore::remove_by_label(vault, reference);
+            }
         }
     }
     Ok(())
@@ -820,5 +885,202 @@ mod listing_tests {
             panic!("field probe consumed values")
         };
         assert_eq!(error.to_string(), "checked listing fields");
+    }
+}
+
+#[cfg(test)]
+mod query_credential_tests {
+    use super::*;
+
+    const SENTINEL: &str = "sentinel-query-key-7f3a91";
+
+    fn setup(entry: Value) -> (tempfile::TempDir, std::sync::Arc<Gateway>, ClientSource) {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".claude.json"),
+            json!({"mcpServers": {"tavily": entry}}).to_string(),
+        )
+        .unwrap();
+        let gateway = Gateway::open(state.path(), home.path()).unwrap();
+        std::mem::forget(state);
+        let source = ClientSource { client: Client::Claude, name: "tavily".into(), project: None };
+        (home, gateway, source)
+    }
+
+    #[test]
+    fn a_url_credential_moves_to_the_vault_and_never_reaches_config_preview_or_errors() {
+        let url = format!("https://mcp.tavily.com/mcp/?tavilyApiKey={SENTINEL}&other=1");
+        let (_home, gateway, source) = setup(json!({"type": "http", "url": url}));
+        let prepared = prepare(&gateway, &source).unwrap();
+        let Transport::Remote { url, auth } = &prepared.definition.transport else { panic!() };
+        assert_eq!(url, "https://mcp.tavily.com/mcp/?other=1");
+        assert!(matches!(auth, Auth::Query { param, .. } if param == "tavilyApiKey"));
+        assert_eq!(prepared.definition.auth_method(), "query");
+        assert_eq!(prepared.secret_values.len(), 1);
+        assert_eq!(prepared.secret_values[0].1.as_str(), SENTINEL);
+        let config = serde_json::to_string(&prepared.definition).unwrap();
+        let preview = Gateway::preview(&prepared.definition).unwrap().to_string();
+        let shown = preview_via_gateway(&gateway, &source);
+        for text in [config, preview, shown, prepared.approval.clone()] {
+            assert!(!text.contains(SENTINEL), "{text}");
+        }
+        // Saving writes the gateway config file; the key must not be in it.
+        let fingerprint = prepared.definition.fingerprint().unwrap();
+        gateway.put(prepared.definition, Some(&fingerprint)).unwrap();
+        let saved = std::fs::read_to_string(gateway.dir.join("gateway-servers.json")).unwrap();
+        assert!(!saved.contains(SENTINEL));
+        assert!(saved.contains("\"method\":\"query\"") || saved.contains("\"method\": \"query\""));
+    }
+
+    fn preview_via_gateway(gateway: &Gateway, source: &ClientSource) -> String {
+        preview(gateway, source).unwrap().to_string()
+    }
+
+    #[test]
+    fn mixed_or_ambiguous_credentials_stay_with_the_client_without_echoing_the_key() {
+        for entry in [
+            json!({"type":"http","url":format!("https://m.example.com/mcp?key={SENTINEL}"),
+                   "headers":{"Authorization":"Bearer other"}}),
+            json!({"type":"http","url":format!("https://m.example.com/mcp?key={SENTINEL}&token={SENTINEL}")}),
+            json!({"type":"http","url":format!("https://m.example.com/mcp?key={SENTINEL}"),"oauth":{}}),
+        ] {
+            let (_home, gateway, source) = setup(entry);
+            let error = prepare(&gateway, &source).err().expect("must be refused");
+            assert!(!format!("{error:?}").contains(SENTINEL));
+        }
+    }
+
+    #[test]
+    fn a_url_without_any_credential_is_still_refused() {
+        let (_home, gateway, source) = setup(json!({"type":"http","url":"https://m.example.com/mcp?a=1"}));
+        let error = prepare(&gateway, &source).err().unwrap();
+        assert!(error.message.contains("without an explicit"));
+    }
+
+    #[test]
+    fn restore_writes_the_original_url_for_the_client() {
+        let (_home, gateway, source) = setup(json!({"type": "http", "url": "https://x.example.com/"}));
+        let prepared = prepare(&gateway, &source).err();
+        assert!(prepared.is_some());
+        let definition: Definition = serde_json::from_value(json!({
+            "name": "tavily", "kind": "remote", "url": "https://mcp.tavily.com/mcp/?other=1",
+            "auth": {"method": "query", "param": "tavilyApiKey", "vaultRef": "r"}
+        })).unwrap();
+        let full = format!("https://mcp.tavily.com/mcp/?other=1&tavilyApiKey={SENTINEL}");
+        let text = restore_entry("{}", &source, &definition, true, None, Some(&full)).unwrap();
+        let entry = &serde_json::from_str::<Value>(&text).unwrap()["mcpServers"]["tavily"];
+        assert_eq!(entry["url"], full);
+        assert!(entry.get("headers").is_none());
+    }
+
+    const ODD_KEY: &str = "a b+/=&~*";
+
+    fn odd_url() -> String {
+        let base = super::super::remote::remote_endpoint("https://mcp.tavily.com/mcp/").unwrap();
+        super::super::remote::with_query_credential(&base, "tavilyApiKey", ODD_KEY).to_string()
+    }
+
+    fn forms(key: &str) -> Vec<String> {
+        let form = super::super::remote::with_query_credential(
+            &super::super::remote::remote_endpoint("https://x.invalid/").unwrap(),
+            "k",
+            key,
+        );
+        let form = form.query().unwrap()[2..].to_owned();
+        let pct: String = key
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        vec![key.to_owned(), form, pct]
+    }
+
+    fn client_config(home: &Path) -> String {
+        std::fs::read_to_string(home.join(".claude.json")).unwrap()
+    }
+
+    fn vault_ref_of(gateway: &Gateway, name: &str) -> String {
+        let state = gateway.state.lock().unwrap();
+        let row = state.config.servers.iter().find(|r| r.definition.name == name).unwrap();
+        row.definition.vault_refs()[0].to_owned()
+    }
+
+    #[test]
+    fn odd_keys_never_appear_raw_form_or_percent_encoded() {
+        let (home, gateway, source) = setup(json!({"type": "http", "url": odd_url()}));
+        let prepared = prepare(&gateway, &source).unwrap();
+        assert_eq!(prepared.secret_values[0].1.as_str(), ODD_KEY);
+        let config = serde_json::to_string(&prepared.definition).unwrap();
+        let preview = Gateway::preview(&prepared.definition).unwrap().to_string();
+        let shown = preview_via_gateway(&gateway, &source);
+        let fingerprint = prepared.definition.fingerprint().unwrap();
+        gateway.put(prepared.definition, Some(&fingerprint)).unwrap();
+        let saved = std::fs::read_to_string(gateway.dir.join("gateway-servers.json")).unwrap();
+        assert!(client_config(home.path()).contains("tavilyApiKey"));
+        for text in [config, preview, shown, prepared.approval, saved] {
+            for form in forms(ODD_KEY) {
+                assert!(!text.contains(&form), "{form} in {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn move_back_removes_the_vault_copy_so_a_rotated_key_can_move_in_again() {
+        let (home, gateway, source) = setup(json!({"type": "http", "url": odd_url()}));
+        let store = tempfile::tempdir().unwrap();
+        let vault = credstore::test_store(store.path());
+        let first = prepare(&gateway, &source).unwrap();
+        move_in(&gateway, &source, Some(&first.approval), &vault).unwrap();
+        let reference = vault_ref_of(&gateway, "tavily");
+        assert_eq!(vault.secret(&reference).unwrap().as_str(), ODD_KEY);
+        assert!(!client_config(home.path()).contains("tavilyApiKey"));
+
+        move_back(&gateway, "tavily", &vault).unwrap();
+        assert!(vault.secret(&reference).is_err(), "vault entry must be gone");
+        assert!(client_config(home.path()).contains("tavilyApiKey"));
+
+        // The key is rotated in the client, then moved in again.
+        let rotated = client_config(home.path()).replace("a+b", "z+y");
+        std::fs::write(home.path().join(".claude.json"), rotated).unwrap();
+        let second = prepare(&gateway, &source).unwrap();
+        move_in(&gateway, &source, Some(&second.approval), &vault).unwrap();
+        assert!(vault.secret(&reference).unwrap().as_str().starts_with("z y"));
+    }
+
+    #[test]
+    fn a_vault_ref_shared_by_two_servers_is_kept_until_the_last_one_leaves() {
+        let (_home, gateway, source) = setup(json!({"type": "http", "url": odd_url()}));
+        let store = tempfile::tempdir().unwrap();
+        let vault = credstore::test_store(store.path());
+        let prepared = prepare(&gateway, &source).unwrap();
+        move_in(&gateway, &source, Some(&prepared.approval), &vault).unwrap();
+        let reference = vault_ref_of(&gateway, "tavily");
+        let mut twin = gateway
+            .state
+            .lock()
+            .unwrap()
+            .config
+            .servers
+            .iter()
+            .find(|r| r.definition.name == "tavily")
+            .unwrap()
+            .definition
+            .clone();
+        twin.name = "other".into();
+        twin.imported_from =
+            Some(ClientSource { client: Client::Claude, name: "other".into(), project: None });
+        let fingerprint = twin.fingerprint().unwrap();
+        gateway.put(twin, Some(&fingerprint)).unwrap();
+
+        move_back(&gateway, "tavily", &vault).unwrap();
+        assert!(vault.secret(&reference).is_ok(), "still used by the other server");
+        move_back(&gateway, "other", &vault).unwrap();
+        assert!(vault.secret(&reference).is_err(), "last user left");
     }
 }

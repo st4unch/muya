@@ -2,6 +2,7 @@
 """Compare decoded MCP text using two standalone sidecars and tiktoken o200k_base."""
 import argparse
 import json
+from runpy import run_path
 from pathlib import Path
 import socketserver
 import subprocess
@@ -101,8 +102,22 @@ def call(binary, home, sock, mode, name, args):
     return result
 
 
+def fields_present(expected, decoded):
+    if isinstance(expected, dict):
+        return isinstance(decoded, dict) and all(
+            key in decoded and fields_present(value, decoded[key]) for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        return isinstance(decoded, list) and len(expected) == len(decoded) and all(
+            fields_present(a, b) for a, b in zip(expected, decoded)
+        )
+    return expected == decoded
+
+
 def main():
     import tiktoken
+
+    decode = run_path(str(Path(__file__).resolve().parents[1] / "app/mcp_tool_text.py"))["payload"]
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
@@ -132,30 +147,16 @@ def main():
             try:
                 print("| Tool | Before | Compact JSON | After | Text change |")
                 print("|---|---:|---:|---:|---:|")
-                for name, args, _, _, flat in cases:
+                for name, args, _, _, _ in cases:
                     before = call(baseline, home, sock, "", name, args)
+                    compat = call(baseline, home, sock, "json", name, args)
                     after = call(candidate, home, sock, "", name, args)
-                    assert before == call(candidate, home, sock, "json", name, args), name
-                    assert json.dumps(before.get("structuredContent")) == json.dumps(after.get("structuredContent")), name
-                    old, new = (count(r["content"][0]["text"]) for r in (before, after))
-                    if name in ("list_sessions", "run_tool"):
-                        rows = before["structuredContent"]["sessions"]
-                        flat = {
-                            "sessions": [{key: row.get(key) for key in ("name", "status", "id", "cwd", "waitingFor")} for row in rows],
-                            "yourRow": 1,
-                            "replyWith": 'send_to_session deliver:"muya"',
-                        }
-                    if name == "search_tools":
-                        flat = {"hits": [
-                            dict(id=hit["id"], access="read-only" if hit.get("readOnly") else
-                                 "destructive" if hit.get("destructive") else None,
-                                 description=hit["description"][:100] + ("..." if len(hit["description"]) > 100 else ""))
-                            for hit in before["structuredContent"]["hits"]
-                        ]}
-                    if isinstance(flat, list) and flat:
-                        columns = dict.fromkeys(key for row in flat for key in row)
-                        flat = [{key: row.get(key) for key in columns} for row in flat]
-                    compact = count(json.dumps(flat, ensure_ascii=False, separators=(",", ":"))) if flat is not None else "–"
+                    assert compat == call(candidate, home, sock, "json", name, args), name
+                    source = before.get("structuredContent")
+                    if source is not None:
+                        assert fields_present(source, decode(after)), name
+                    old, new = [sum(count(block["text"]) for block in reply["content"]) for reply in (before, after)]
+                    compact = count(json.dumps(source, ensure_ascii=False, separators=(",", ":"))) if source is not None else "–"
                     print(f"| `{name}` | {old} | {compact} | {new} | {(new / old - 1):+.1%} |")
             finally:
                 server.shutdown()

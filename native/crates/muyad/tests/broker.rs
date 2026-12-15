@@ -3,6 +3,9 @@
 //! directory of its own; a sidecar that cannot be built is a panic).
 //! Same check from the shell against any broker socket: `native/tests/ac4-tools-list.sh <socket>`.
 
+#[path = "../../../tests/mcp_tool_text.rs"]
+mod mcp_text;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -149,11 +152,9 @@ fn sidecar_talks_to_the_broker_in_muyad() {
     let snapshot = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../muya-core/tests/snapshots/tools-list.json")).unwrap();
     assert_eq!(r[1], snapshot.trim_end_matches('\n'), "tools/list differs from the snapshot");
     let v: serde_json::Value = serde_json::from_str(&r[2]).unwrap();
-    let text = v["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{}", r[2]));
-    let inner: serde_json::Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("not json: {text}"));
-    assert!(v["result"]["isError"].as_bool() != Some(true), "{}", r[2]);
-    let servers = inner.get("servers").unwrap_or(&inner);
-    assert!(servers.as_array().is_some_and(|a| a.is_empty()), "expected the empty list: {text}");
+    assert_eq!(v["result"]["isError"], false, "{}", r[2]);
+    assert!(v["result"].get("structuredContent").is_none(), "{}", r[2]);
+    assert_eq!(v["result"]["content"][0]["text"], "servers: []");
 
     for req in [r#"{"op":"list_secrets"}"#, r#"{"op":"get_secret","name":"x"}"#] {
         let resp = broker_op(&sock, req);
@@ -212,10 +213,10 @@ fn schedule_model_and_effort_round_trip_and_the_sidecar_reports_its_version() {
     let c: serde_json::Value = serde_json::from_str(&r[1]).unwrap();
     assert_ne!(c["result"]["isError"], true, "{}", r[1]);
     let list: serde_json::Value = serde_json::from_str(&r[2]).unwrap();
-    let job = &list["result"]["structuredContent"]["jobs"][0];
+    assert!(list["result"].get("structuredContent").is_none(), "{list}");
+    let parsed = mcp_text::decode_replies(std::slice::from_ref(&list["result"]));
+    let job = &parsed[0]["jobs"][0];
     assert_eq!((job["model"].as_str(), job["effort"].as_str()), (Some("sonnet"), Some("low")));
-    let text = list["result"]["content"][0]["text"].as_str().unwrap();
-    assert_eq!(text, list["result"]["structuredContent"].to_string());
 }
 
 #[test]

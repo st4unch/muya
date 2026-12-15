@@ -35,7 +35,7 @@ enum GatewayCardLogic {
     static let modeUnavailableText = "Tool mode unavailable"
     static let appliesText = "Applies to sessions started after the change."
     static let emptyText = "No calls recorded yet. In Full mode agents call tools directly, and those calls are not recorded."
-    static let helperText = "Compact lists 7 tools; the rest run through run_tool. Permission rules and hooks that name a single muya-mcp tool will not match those calls, and an allow rule for run_tool allows every tool."
+    static let helperText = "Compact lists 8 tools; the rest run through run_tool. Permission rules and hooks that name a single muya-mcp tool will not match those calls, and an allow rule for run_tool allows every tool."
 
     /// Any stored value other than exactly `compact` is Full, which is what the sidecar does with it.
     static func mode(fromPrefs v: Any) -> String? {

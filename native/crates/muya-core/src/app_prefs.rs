@@ -7,7 +7,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use muya_tool_catalog::SearchModel;
+use std::sync::Mutex;
+
+pub use muya_tool_catalog::{ReplyFormat, SearchModel};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -28,6 +30,13 @@ pub struct AppPrefs {
     pub mcp_tool_mode: String,
     #[serde(default, deserialize_with = "lenient_search_model", skip_serializing_if = "Option::is_none")]
     pub mcp_search_model: Option<SearchModel>,
+    #[serde(default, deserialize_with = "lenient_reply_format")]
+    pub mcp_reply_format: ReplyFormat,
+}
+
+fn lenient_reply_format<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ReplyFormat, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_str().and_then(ReplyFormat::parse).unwrap_or_default())
 }
 
 fn lenient_search_model<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SearchModel>, D::Error> {
@@ -56,6 +65,7 @@ impl Default for AppPrefs {
             claude_status_in_footer: true,
             mcp_tool_mode: full(),
             mcp_search_model: None,
+            mcp_reply_format: ReplyFormat::default(),
         }
     }
 }
@@ -128,11 +138,16 @@ fn backup_unparsable(path: &Path) {
     }
 }
 
-pub fn app_prefs_set(prefs: AppPrefs) -> Result<(), String> {
+pub fn app_prefs_update(update: impl FnOnce(&mut AppPrefs) -> Result<(), String>) -> Result<(), String> {
+    static WRITE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = WRITE_LOCK.lock().map_err(|_| "App preferences are unavailable.")?;
     let path = prefs_path().ok_or("No home folder.")?;
+    let mut prefs = read_at(&path);
+    let previous_footer = prefs.claude_status_in_footer;
+    update(&mut prefs)?;
     // The footer switch edits ~/.claude/settings.json first: when that fails nothing is
     // saved, so trying again really tries again.
-    if read_at(&path).claude_status_in_footer != prefs.claude_status_in_footer {
+    if previous_footer != prefs.claude_status_in_footer {
         crate::statusline::apply(prefs.claude_status_in_footer)?;
     }
     backup_unparsable(&path);

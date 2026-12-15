@@ -1,5 +1,6 @@
 //! Consent, catalog and runtime for gateway-managed MCP servers.
 
+mod agent;
 mod clients;
 mod config;
 mod oauth;
@@ -23,6 +24,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+pub use agent::{agent_definition, system_addresses};
 pub use clients::{Client, ClientSource};
 pub use config::Definition;
 use config::{Consent, Record, Store};
@@ -157,7 +159,7 @@ impl Gateway {
         let tools: Vec<_> = store
             .servers
             .iter()
-            .filter(|r| r.enabled && !r.client_relay)
+            .filter(|r| r.enabled && !r.pending() && !r.client_relay)
             .flat_map(|r| r.tools.iter())
             .collect();
         Some(json!({"servers":servers, "entries":tools}))
@@ -201,14 +203,9 @@ impl Gateway {
         )
     }
 
-    pub fn put(&self, definition: Definition, consent: Option<&str>) -> Result<()> {
-        let fingerprint = definition.fingerprint()?;
-        if consent != Some(&fingerprint) {
-            return Err(Failure::new(
-                "consent_required",
-                "Approve the current server definition before saving.",
-            ));
-        }
+    /// What both the operator's save and an agent's add check before a definition is stored: the vault is
+    /// open, and the definition holds no vault value (references only).
+    fn precheck(&self, definition: &Definition) -> Result<()> {
         if let Some(store) = self.vault.get().and_then(std::sync::Weak::upgrade) {
             let status = crate::credstore::credstore_status(&store)
                 .map_err(|_| Failure::unavailable("Could not check the vault status."))?;
@@ -219,7 +216,7 @@ impl Gateway {
                 ));
             }
         }
-        let value = serde_json::to_value(&definition)
+        let value = serde_json::to_value(definition)
             .map_err(|_| Failure::bad("Invalid server definition."))?;
         let mut checked = value.clone();
         crate::secret_refs::redact_gateway_value(&mut checked, &self.vault_redactions());
@@ -228,6 +225,18 @@ impl Gateway {
                 "Use vault references for secrets in server definitions.",
             ));
         }
+        Ok(())
+    }
+
+    pub fn put(&self, definition: Definition, consent: Option<&str>) -> Result<()> {
+        let fingerprint = definition.fingerprint()?;
+        if consent != Some(&fingerprint) {
+            return Err(Failure::new(
+                "consent_required",
+                "Approve the current server definition before saving.",
+            ));
+        }
+        self.precheck(&definition)?;
         let name = definition.name.clone();
         let mut state = self.state.lock().unwrap();
         let mut next = state.config.clone();
@@ -254,6 +263,7 @@ impl Gateway {
             enabled,
             client_relay: false,
             tools: vec![],
+            added_by: None,
         };
         match next.servers.iter().position(|r| r.definition.name == name) {
             Some(i) => next.servers[i] = record,
@@ -283,6 +293,12 @@ impl Gateway {
             .iter_mut()
             .find(|r| r.definition.name == name)
             .ok_or_else(|| Failure::new("not_found", "Server not found."))?;
+        if enabled && record.pending() {
+            return Err(Failure::new(
+                "pending_approval",
+                "Approve or reject this server first: an agent added it.",
+            ));
+        }
         record.enabled = enabled;
         let result = self.persist(&mut state, next);
         if !enabled
@@ -311,16 +327,20 @@ impl Gateway {
 
     pub fn remove(&self, name: &str) -> Result<()> {
         let mut state = self.state.lock().unwrap();
+        self.remove_in(&mut state, name)
+    }
+
+    fn remove_in(&self, state: &mut State, name: &str) -> Result<()> {
         let mut next = state.config.clone();
         next.servers.retain(|r| r.definition.name != name);
-        let result = self.persist(&mut state, next);
+        let result = self.persist(state, next);
         if !state
             .config
             .servers
             .iter()
             .any(|r| r.definition.name == name)
         {
-            Self::stop(&mut state, name);
+            Self::stop(state, name);
             state.crashes.remove(name);
             state.last_call.remove(name);
             state.oauth.remove(name);
@@ -377,7 +397,8 @@ impl Gateway {
         let servers: Vec<_> = state.config.servers.iter().filter(|r| !r.client_relay).map(|record| {
             let name = &record.definition.name;
             let oauth = state.oauth.get(name);
-            let status = if !record.enabled { "disabled" }
+            let status = if record.pending() { "pending_approval" }
+                else if !record.enabled { "disabled" }
                 else if oauth::is_oauth(record) && oauth.is_none_or(oauth::Status::needs_login) { "needs_login" }
                 else if state.crashes.get(name).is_some_and(|c| c.len() >= 3) { "error" }
                 else if state.running.contains_key(name) { "running" }
@@ -385,6 +406,8 @@ impl Gateway {
             json!({"definition":record.definition, "enabled":record.enabled, "status":status,
                 "consent":record.consent, "toolCount":record.tools.len(), "lastCall":state.last_call.get(name),
                 "unsandboxed":record.definition.unsandboxed(),"auth":record.definition.auth_method(),
+                "addedBy":record.added_by, "pending":record.pending(),
+                "wants": if record.pending() { agent::wants(&record.definition) } else { Value::Null },
                 "tokenExpiry": oauth.and_then(oauth::Status::expires_at)})
         }).collect();
         json!({"servers":servers})
@@ -484,8 +507,12 @@ impl Gateway {
         clients::move_in(self, source, consent, vault)
     }
 
-    pub fn client_restore(&self, name: &str) -> Result<()> {
-        clients::move_back(self, name)
+    pub fn client_restore(
+        &self,
+        name: &str,
+        vault: &crate::credstore::CredStore,
+    ) -> Result<()> {
+        clients::move_back(self, name, vault)
     }
 
     pub fn entries(&self) -> Vec<CatalogEntry> {
@@ -495,7 +522,7 @@ impl Gateway {
             .config
             .servers
             .iter()
-            .filter(|r| r.enabled && !r.client_relay)
+            .filter(|r| r.enabled && !r.pending() && !r.client_relay)
             .flat_map(|r| r.tools.iter().cloned())
             .collect()
     }
@@ -508,6 +535,13 @@ impl Gateway {
             .iter()
             .find(|r| r.definition.name == name)
             .ok_or_else(|| Failure::unavailable("The requested server is unavailable."))?;
+        // Belt and braces: a pending record is also disabled, but nothing may start for it by any path.
+        if record.pending() {
+            return Err(Failure::new(
+                "pending_approval",
+                "This server is pending operator approval in Muya > Settings > MCP.",
+            ));
+        }
         if !record.enabled {
             return Err(Failure::new(
                 "server_disabled",

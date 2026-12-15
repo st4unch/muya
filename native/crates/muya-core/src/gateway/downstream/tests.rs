@@ -90,3 +90,443 @@ fn result_limits_and_redacts_keys_and_values() {
     assert!(error.extra["size"].as_u64().unwrap() > 256 * 1024);
     assert_eq!(error.extra["handle"].as_str().unwrap().len(), 64);
 }
+
+// ---- servers an agent adds (docs/prd-agent-add-mcp.md) ----
+
+fn has(names: &'static [&'static str]) -> impl Fn(&str) -> Result<bool> {
+    move |name| Ok(names.contains(&name))
+}
+
+/// A resolver that answers every name with one public address.
+fn public(_: &str, _: u16) -> Vec<std::net::IpAddr> {
+    vec!["93.184.216.34".parse().unwrap()]
+}
+
+fn agent_def_with(names: &'static [&'static str], args: Value) -> Definition {
+    super::agent_definition(&args, &has(names)).unwrap()
+}
+
+fn agent_def(args: Value) -> Result<Definition> {
+    agent_definition(&args, &has(&["tavily-key", "gh-token"]))
+}
+
+fn audit_lines(home: &Path) -> Vec<Value> {
+    let dir = home.join(".claude/muya-audit");
+    let mut out = vec![];
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        out.extend(fs::read_to_string(entry.path()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()));
+    }
+    out
+}
+
+#[test]
+fn agent_definition_covers_every_credential_kind_and_stores_only_the_name() {
+    use super::config::{Auth, Transport};
+    let remote = |extra: Value| {
+        let mut args = json!({"name": "web", "url": "https://mcp.example.com/mcp"});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        agent_def(args)
+    };
+    let bearer = remote(json!({"secret": "gh-token", "sendAs": "bearer"})).unwrap();
+    assert!(matches!(&bearer.transport, Transport::Remote { auth: Auth::Bearer { vault_ref }, .. } if vault_ref == "gh-token"));
+    let header = remote(json!({"secret": "gh-token", "sendAs": "header:X-Api-Key"})).unwrap();
+    assert!(matches!(&header.transport, Transport::Remote { auth: Auth::Headers { headers }, .. }
+        if headers.len() == 1 && headers[0].name == "X-Api-Key" && headers[0].vault_ref == "gh-token"));
+    let query = remote(json!({"secret": "tavily-key", "sendAs": "query:tavilyApiKey"})).unwrap();
+    assert!(matches!(&query.transport, Transport::Remote { auth: Auth::Query { param, vault_ref }, .. }
+        if param == "tavilyApiKey" && vault_ref == "tavily-key"));
+    assert!(matches!(remote(json!({})).unwrap().transport, Transport::Remote { auth: Auth::None, .. }));
+    let local = agent_def(json!({"name": "loc", "program": "/bin/cat", "args": ["-u"], "env": {"TOKEN": "gh-token"}})).unwrap();
+    assert!(local.sandbox.enabled && local.sandbox.paths.is_empty());
+    assert_eq!(local.env_refs.len(), 1);
+    assert_eq!((local.env_refs[0].name.as_str(), local.env_refs[0].vault_ref.as_str()), ("TOKEN", "gh-token"));
+    for def in [&bearer, &header, &query, &local] {
+        def.fingerprint().unwrap();
+        assert!(!def.unsandboxed());
+    }
+}
+
+#[test]
+fn agent_definition_refuses_what_the_operator_ui_refuses_and_what_an_agent_may_not_do() {
+    let bad = |args: Value| agent_def(args).unwrap_err();
+    // A name no secret has: a clear error that names no secret and no value.
+    let unknown = bad(json!({"name": "web", "url": "https://mcp.example.com/mcp", "secret": "SENTINEL-not-a-secret", "sendAs": "bearer"}));
+    assert_eq!(unknown.kind, "invalid_arguments");
+    assert!(unknown.message.contains("list_secrets") && unknown.message.contains("operator"), "{}", unknown.message);
+    assert!(!unknown.message.contains("SENTINEL"), "the reply must not echo what the agent sent as a secret");
+    let env_unknown = bad(json!({"name": "loc", "program": "/bin/cat", "env": {"TOKEN": "SENTINEL-not-a-secret"}}));
+    assert!(!env_unknown.message.contains("SENTINEL"));
+    // Same name rules as the UI.
+    for name in ["muya", "bad.name", "-lead"] {
+        assert!(agent_def(json!({"name": name, "program": "/bin/cat"})).is_err(), "{name}");
+    }
+    assert!(agent_def(json!({"name": "", "program": "/bin/cat"})).is_err());
+    // Shape: exactly one of url / command; the credential pair goes together; no value-carrying key.
+    assert!(bad(json!({"name": "a"})).message.contains("either"));
+    assert!(bad(json!({"name": "a", "url": "https://x.example/mcp", "program": "/bin/cat"})).message.contains("either"));
+    assert!(bad(json!({"name": "a", "url": "https://x.example/mcp", "secret": "gh-token"})).message.contains("go together"));
+    assert!(bad(json!({"name": "a", "url": "https://x.example/mcp", "sendAs": "bearer"})).message.contains("go together"));
+    assert!(bad(json!({"name": "a", "program": "/bin/cat", "secret": "gh-token", "sendAs": "bearer"})).message.contains("env"));
+    assert!(bad(json!({"name": "a", "url": "https://x.example/mcp", "env": {"A": "gh-token"}})).message.contains("local"));
+    for key in ["sandbox", "value", "headers", "token", "paths", "unsandboxed"] {
+        assert!(bad(json!({"name": "a", "program": "/bin/cat", key: "x"})).message.contains("not an argument"), "{key}");
+    }
+    // A credential in the URL is refused, whatever it holds, and the reply carries no part of the URL.
+    let leaked = bad(json!({"name": "a", "url": "https://x.example/mcp?tavilyApiKey=SENTINEL-in-url"}));
+    assert!(!leaked.message.contains("SENTINEL"));
+    // sendAs: only the three forms, only supported query parameters, a header the gateway allows.
+    for how in ["basic", "header:", "header:Authorization", "query:nope", "query:", "Bearer"] {
+        assert!(agent_def(json!({"name": "a", "url": "https://x.example/mcp", "secret": "gh-token", "sendAs": how})).is_err(), "{how}");
+    }
+    assert!(agent_def(json!({"name": "a", "url": "http://x.example/mcp"})).is_err(), "plain http to a public host");
+}
+
+#[test]
+fn an_agent_add_is_marked_audited_and_never_replaces_or_widens() {
+    let temp = tempfile::tempdir().unwrap();
+    let events = Arc::new(Mutex::new(vec![]));
+    let sink = events.clone();
+    let gateway = Gateway::open_with_events(temp.path(), temp.path(), Arc::new(move |name, payload| sink.lock().unwrap().push((name.to_string(), payload)))).unwrap();
+    // The operator's own server first.
+    let mine = definition();
+    gateway.put(mine.clone(), Some(&mine.fingerprint().unwrap())).unwrap();
+    let agent = agent_def(json!({"name": "web", "url": "https://mcp.example.com/mcp", "secret": "tavily-key", "sendAs": "query:tavilyApiKey"})).unwrap();
+    gateway.agent_put(agent.clone(), "sess-agent-1").unwrap();
+    let listed = gateway.list();
+    let record = listed["servers"].as_array().unwrap().iter().find(|s| s["definition"]["name"] == "web").unwrap();
+    assert_eq!(record["addedBy"]["session"], "sess-agent-1");
+    assert_eq!((record["enabled"].clone(), record["pending"].clone(), record["status"].clone()), (json!(false), json!(true), json!("pending_approval")));
+    assert_eq!(record["auth"], "query");
+    assert!(listed["servers"].as_array().unwrap().iter().find(|s| s["definition"]["name"] == "fixture").unwrap()["addedBy"].is_null());
+    // Never replaced: the same name from an agent, and the operator's name too.
+    for name in ["web", "fixture"] {
+        let mut again = agent.clone();
+        again.name = name.into();
+        assert_eq!(gateway.agent_put(again, "sess-agent-2").unwrap_err().kind, "name_taken", "{name}");
+    }
+    // Survives a restart with its mark; the config holds the vault name and no value.
+    let reopened = Gateway::open(temp.path(), temp.path()).unwrap();
+    assert_eq!(reopened.agent_list()["servers"].as_array().unwrap().len(), 2);
+    let stored = fs::read_to_string(temp.path().join("gateway-servers.json")).unwrap();
+    assert!(stored.contains("tavily-key") && stored.contains("sess-agent-1"));
+    // What an agent may see: its own server in full, the operator's by state only.
+    let seen = gateway.agent_list();
+    let by_name = |n: &str| seen["servers"].as_array().unwrap().iter().find(|s| s["name"] == n).unwrap().clone();
+    assert_eq!(by_name("web")["addedByAgent"], true);
+    assert_eq!(by_name("web")["url"], "https://mcp.example.com/mcp");
+    let operator = by_name("fixture");
+    assert_eq!(operator["addedByAgent"], false);
+    for key in ["url", "program", "args", "env", "envRefs", "vaultRef", "definition"] {
+        assert!(operator.get(key).is_none(), "{key} of an operator server must not reach an agent");
+    }
+    assert!(!seen.to_string().contains("fixture-vault-reference") && !seen.to_string().contains("tavily-key"));
+    // Removal: only what an agent added; the operator's survives; every outcome is audited.
+    let refused = gateway.agent_remove_server("fixture", "sess-agent-1").unwrap_err();
+    assert_eq!(refused.kind, "not_agent_added");
+    assert_eq!(gateway.agent_remove_server("missing", "sess-agent-1").unwrap_err().kind, "not_found");
+    gateway.agent_remove_server("web", "sess-agent-1").unwrap();
+    let names: Vec<_> = gateway.list()["servers"].as_array().unwrap().iter().map(|s| s["definition"]["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names, ["fixture"]);
+    let audit = audit_lines(temp.path());
+    let mut outcomes: Vec<_> = audit.iter().map(|l| (l["tool"].as_str().unwrap(), l["server"].as_str().unwrap(), l["outcome"].as_str().unwrap())).collect();
+    outcomes.sort();
+    assert_eq!(outcomes, [("mcp_remove_server", "fixture", "not_agent_added"), ("mcp_remove_server", "missing", "not_found"), ("mcp_remove_server", "web", "ok")]);
+    assert!(audit.iter().all(|l| l["session"] == "sess-agent-1" && l["sessionVerified"] == true && l["via"] == "agent_server"));
+    assert_eq!(events.lock().unwrap().iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["muya://gateway-agent-removed"]);
+}
+
+#[test]
+fn the_operator_taking_a_server_over_ends_the_agents_right_to_remove_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(temp.path(), temp.path()).unwrap();
+    let agent = agent_def(json!({"name": "loc", "program": "/bin/cat"})).unwrap();
+    gateway.agent_put(agent.clone(), "sess-a").unwrap();
+    // The UI saving the same definition changes nothing; an edit makes the operator the owner.
+    gateway.put(agent.clone(), Some(&agent.fingerprint().unwrap())).unwrap();
+    assert_eq!(gateway.agent_list()["servers"][0]["addedByAgent"], true);
+    let mut edited = agent;
+    edited.transport = super::config::Transport::Stdio { command: "/bin/cat".into(), args: vec!["-u".into()] };
+    gateway.put(edited.clone(), Some(&edited.fingerprint().unwrap())).unwrap();
+    assert_eq!(gateway.agent_list()["servers"][0]["addedByAgent"], false);
+    assert_eq!(gateway.agent_remove_server("loc", "sess-a").unwrap_err().kind, "not_agent_added");
+}
+
+#[test]
+fn agents_may_add_at_most_sixteen_servers() {
+    let temp = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(temp.path(), temp.path()).unwrap();
+    for i in 0..16 {
+        gateway.agent_put(agent_def(json!({"name": format!("s{i}"), "program": "/bin/cat"})).unwrap(), "sess").unwrap();
+    }
+    let over = gateway.agent_put(agent_def(json!({"name": "s16", "program": "/bin/cat"})).unwrap(), "sess").unwrap_err();
+    assert!(over.message.contains("limit"), "{}", over.message);
+    // The operator is not held to the agents' limit.
+    let mine = definition();
+    gateway.put(mine.clone(), Some(&mine.fingerprint().unwrap())).unwrap();
+}
+
+#[tokio::test]
+async fn an_agent_add_is_pending_and_starts_nothing() {
+    /// A vault that fails the test the moment anything asks it for a value.
+    struct Tripwire;
+    impl VaultAccess for Tripwire {
+        fn unlocked(&self) -> bool {
+            panic!("the vault was consulted for a pending server")
+        }
+        fn secret(&self, _: &str) -> Result<Zeroizing<String>> {
+            panic!("a credential was resolved for a pending server")
+        }
+        fn redactions(&self) -> Vec<Secret> {
+            panic!("the vault was consulted for a pending server")
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let events = Arc::new(Mutex::new(vec![]));
+    let sink = events.clone();
+    let gateway = Gateway::open_with_events(temp.path(), temp.path(), Arc::new(move |name, payload| sink.lock().unwrap().push((name.to_string(), payload)))).unwrap();
+    // A program that does not exist: were it started, the add would fail. It is not started.
+    let ghost = agent_def(json!({"name": "ghost", "program": "/nonexistent/muya-fixture-server", "env": {"A": "gh-token"}})).unwrap();
+    let view = gateway.agent_add_server(ghost, "sess-a").await.unwrap();
+    assert_eq!((view["pendingApproval"].clone(), view["enabled"].clone(), view["status"].clone()), (json!(true), json!(false), json!("pending_approval")), "{view}");
+    let record = raw_record(&gateway, "ghost");
+    assert!(record.pending() && !record.enabled && record.tools.is_empty());
+    assert_eq!(gateway.record("ghost").err().unwrap().kind, "pending_approval");
+    assert_eq!(gateway.discover("ghost", &Tripwire).await.unwrap_err().kind, "pending_approval");
+    assert!(gateway.entries().is_empty(), "no tool of a pending server is offered");
+    {
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].0.as_str(), events[0].1["approvalNeeded"].clone()), ("muya://gateway-agent-added", json!(true)));
+    }
+    let audit = audit_lines(temp.path());
+    assert_eq!(audit.len(), 1);
+    assert_eq!((audit[0]["tool"].as_str(), audit[0]["outcome"].as_str()), (Some("mcp_add_server"), Some("ok")));
+    // The operator's side: a stale hash approves nothing, the right one turns it on, reject deletes.
+    assert_eq!(gateway.approve("ghost", Some("stale"), &public).unwrap_err().kind, "consent_required");
+    assert_eq!(gateway.approve("ghost", None, &public).unwrap_err().kind, "consent_required");
+    assert_eq!(gateway.enable("ghost", true).unwrap_err().kind, "pending_approval");
+    assert!(raw_record(&gateway, "ghost").pending());
+    gateway.approve("ghost", Some(&record.consent.definition_hash), &public).unwrap();
+    let approved = raw_record(&gateway, "ghost");
+    assert!(!approved.pending() && approved.enabled && approved.added_by.is_some());
+    assert_eq!(gateway.approve("ghost", Some(&record.consent.definition_hash), &public).unwrap_err().kind, "not_pending");
+    assert_eq!(gateway.reject("ghost").unwrap_err().kind, "not_pending", "an approved server is removed, not rejected");
+    gateway.agent_add_server(agent_def(json!({"name": "second", "program": "/bin/cat"})).unwrap(), "sess-a").await.unwrap();
+    gateway.reject("second").unwrap();
+    assert!(gateway.state.lock().unwrap().config.servers.iter().all(|r| r.definition.name != "second"));
+}
+
+#[tokio::test]
+async fn an_agent_cannot_enable_or_edit_its_way_past_approval_and_names_ignore_case() {
+    let temp = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(temp.path(), temp.path()).unwrap();
+    let exists = has(&["tavily-key", "gh-token"]);
+    let remote = agent_def_with(&["tavily-key"], json!({"name": "Web", "url": "https://mcp.example.com/mcp", "secret": "tavily-key", "sendAs": "bearer"}));
+    gateway.agent_add_server(remote, "sess-a").await.unwrap();
+    let e = gateway.agent_update_server("Web", &json!({"name": "Web", "enabled": true}), "sess-a", &Closed, &exists).await.unwrap_err();
+    assert_eq!(e.kind, "pending_approval");
+    assert!(e.message.contains("Settings > MCP"), "{}", e.message);
+    // The same name in another case is another way to say the same tool id.
+    for name in ["web", "WEB"] {
+        let again = agent_def_with(&["tavily-key"], json!({"name": name, "url": "https://other.example.com/mcp"}));
+        assert_eq!(gateway.agent_add_server(again, "sess-b").await.unwrap_err().kind, "name_taken", "{name}");
+    }
+    // Approved, then edited: back to pending, off, tools gone, consent new.
+    let hash = raw_record(&gateway, "Web").consent.definition_hash;
+    gateway.approve("Web", Some(&hash), &public).unwrap();
+    gateway.agent_update_server("Web", &json!({"name": "Web", "secret": "gh-token"}), "sess-a", &Closed, &exists).await.unwrap();
+    let edited = raw_record(&gateway, "Web");
+    assert!(edited.pending() && !edited.enabled && edited.tools.is_empty());
+    assert_ne!(edited.consent.definition_hash, hash);
+    assert_eq!(gateway.approve("Web", Some(&hash), &public).unwrap_err().kind, "consent_required", "the row before the edit cannot approve it");
+    // Switching it off is always allowed.
+    gateway.agent_update_server("Web", &json!({"name": "Web", "enabled": false}), "sess-a", &Closed, &exists).await.unwrap();
+}
+
+/// What an agent may see: an operator's server by name only.
+#[test]
+fn the_agent_listing_shows_an_operator_server_by_name_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(temp.path(), temp.path()).unwrap();
+    let mine = definition();
+    gateway.put(mine.clone(), Some(&mine.fingerprint().unwrap())).unwrap();
+    assert_eq!(gateway.agent_list()["servers"], json!([{"name": "fixture", "addedByAgent": false}]));
+}
+
+/// A name the agent gives resolves to addresses the check is told about: only an all-public answer passes.
+#[test]
+fn a_host_that_resolves_to_a_non_public_address_is_refused_for_an_agent() {
+    use std::net::IpAddr;
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let answers = |list: Vec<IpAddr>| move |_: &str, _: u16| list.clone();
+    let verdict = |url: &str, list: Vec<IpAddr>| super::agent::host_verdict(url, &answers(list));
+    assert!(verdict("https://mcp.example.com/mcp", vec![ip("93.184.216.34")]).is_ok());
+    assert!(verdict("https://mcp.example.com/mcp", vec![ip("2606:2800:220:1::1")]).is_ok());
+    for (what, list) in [
+        ("loopback", vec![ip("127.0.0.1")]),
+        ("private 10/8", vec![ip("10.0.0.7")]),
+        ("private 192.168/16", vec![ip("192.168.1.9")]),
+        ("link-local metadata", vec![ip("169.254.169.254")]),
+        ("ipv6 loopback", vec![ip("::1")]),
+        ("ipv6 unique-local", vec![ip("fd12::1")]),
+        ("ipv6 link-local", vec![ip("fe80::1")]),
+        ("ipv4-mapped loopback", vec![ip("::ffff:127.0.0.1")]),
+        ("one private among public (rebinding mix)", vec![ip("93.184.216.34"), ip("10.0.0.7")]),
+        ("does not resolve", vec![]),
+    ] {
+        assert!(verdict("https://mcp.example.com/mcp", list).is_err(), "{what}");
+    }
+    for url in ["https://127.0.0.1/mcp", "https://[::1]/mcp", "https://10.0.0.3/mcp", "https://169.254.169.254/mcp", "http://localhost:8080/mcp", "https://LOCALHOST/mcp", "https://app.localhost/mcp"] {
+        assert!(verdict(url, vec![ip("93.184.216.34")]).is_err(), "{url}");
+    }
+}
+
+// ---- editing a server an agent added ----
+
+struct Closed;
+impl VaultAccess for Closed {
+    fn unlocked(&self) -> bool {
+        true
+    }
+    fn secret(&self, _: &str) -> Result<Zeroizing<String>> {
+        Err(Failure::new("auth_required", "no"))
+    }
+    fn redactions(&self) -> Vec<Secret> {
+        vec![]
+    }
+}
+
+fn raw_record(gateway: &Gateway, name: &str) -> Record {
+    gateway.state.lock().unwrap().config.servers.iter().find(|r| r.definition.name == name).unwrap().clone()
+}
+
+fn stored(gateway: &Gateway, name: &str) -> Value {
+    serde_json::to_value(raw_record(gateway, name).definition).unwrap()
+}
+
+#[tokio::test]
+async fn an_update_names_the_changed_fields_and_treats_a_new_definition_as_a_new_server() {
+    let temp = tempfile::tempdir().unwrap();
+    let events = Arc::new(Mutex::new(vec![]));
+    let sink = events.clone();
+    let gateway = Gateway::open_with_events(temp.path(), temp.path(), Arc::new(move |n, p| sink.lock().unwrap().push((n.to_string(), p)))).unwrap();
+    let exists = has(&["tavily-key", "gh-token"]);
+    let remote = agent_def(json!({"name": "web", "url": "https://mcp.example.com/mcp", "secret": "tavily-key", "sendAs": "query:tavilyApiKey"})).unwrap();
+    gateway.agent_put(remote, "sess-a").unwrap();
+    let before = raw_record(&gateway, "web");
+    // enabled only: trust state (consent, tools) is kept, nothing is rediscovered.
+    gateway.agent_update_server("web", &json!({"name": "web", "enabled": false}), "sess-a", &Closed, &exists).await.unwrap();
+    let after = raw_record(&gateway, "web");
+    assert!(!after.enabled);
+    assert_eq!(after.consent.definition_hash, before.consent.definition_hash);
+    // Switching the secret and how it is sent is a credential change, a different definition.
+    let plan = |rec: &Record, patch: Value| super::agent::plan_update(rec, &patch, &exists);
+    let (def, _, fields) = plan(&after, json!({"name": "web", "secret": "gh-token", "sendAs": "header:X-Key"})).unwrap();
+    assert_eq!(fields, ["credential"]);
+    assert_ne!(def.fingerprint().unwrap(), before.consent.definition_hash);
+    let (_, _, fields) = plan(&after, json!({"name": "web", "url": "https://other.example.com/mcp", "enabled": true})).unwrap();
+    assert_eq!(fields, ["url", "enabled"]);
+    let (def, _, fields) = plan(&after, json!({"name": "web", "sendAs": "none"})).unwrap();
+    assert_eq!(fields, ["credential"]);
+    assert!(matches!(def.transport, super::config::Transport::Remote { auth: super::config::Auth::None, .. }));
+    // The secret alone keeps how it is sent.
+    let (def, _, _) = plan(&after, json!({"name": "web", "secret": "gh-token"})).unwrap();
+    assert!(matches!(def.transport, super::config::Transport::Remote { auth: super::config::Auth::Query { ref vault_ref, .. }, .. } if vault_ref == "gh-token"));
+    assert!(plan(&after, json!({"name": "web"})).unwrap().2.is_empty(), "nothing given, nothing changed");
+    // A local server: args and env replace.
+    let local = agent_def(json!({"name": "loc", "program": "/bin/cat", "args": ["-u"], "env": {"A": "gh-token"}})).unwrap();
+    gateway.agent_put(local, "sess-a").unwrap();
+    let loc = raw_record(&gateway, "loc");
+    let (_, _, fields) = plan(&loc, json!({"name": "loc", "args": [], "env": {}})).unwrap();
+    assert_eq!(fields, ["args", "env"]);
+    // Refused shapes.
+    for (rec, patch, text) in [
+        (&after, json!({"name": "web", "program": "/bin/cat"}), "local"),
+        (&loc, json!({"name": "loc", "url": "https://x.example/mcp"}), "remote"),
+        (&loc, json!({"name": "loc", "secret": "gh-token", "sendAs": "bearer"}), "env"),
+        (&after, json!({"name": "web", "newName": "x"}), "cannot be renamed"),
+        (&after, json!({"name": "web", "secret": "SENTINEL-nope"}), "list_secrets"),
+        (&after, json!({"name": "web", "enabled": "yes"}), "true or false"),
+        (&after, json!({"name": "web", "sendAs": "none", "secret": "gh-token"}), "no `secret`"),
+    ] {
+        let e = plan(rec, patch.clone()).unwrap_err();
+        assert!(e.message.contains(text) && !e.message.contains("SENTINEL"), "{patch}: {}", e.message);
+    }
+    assert!(events.lock().unwrap().iter().all(|(n, _)| n == "muya://gateway-agent-updated"));
+}
+
+#[tokio::test]
+async fn a_failed_update_leaves_the_old_definition_and_an_operator_server_is_not_editable() {
+    let temp = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(temp.path(), temp.path()).unwrap();
+    let exists = has(&["gh-token"]);
+    let mine = definition();
+    gateway.put(mine.clone(), Some(&mine.fingerprint().unwrap())).unwrap();
+    let agent = agent_def(json!({"name": "loc", "program": "/bin/cat", "args": ["-u"]})).unwrap();
+    gateway.agent_put(agent, "sess-a").unwrap();
+    let file = || fs::read_to_string(temp.path().join("gateway-servers.json")).unwrap();
+    let snapshot = file();
+    // The operator's server: refused, byte for byte unchanged.
+    let e = gateway.agent_update_server("fixture", &json!({"name": "fixture", "enabled": false}), "sess-a", &Closed, &exists).await.unwrap_err();
+    assert_eq!(e.kind, "not_agent_added");
+    assert!(e.message.contains("Settings"), "{}", e.message);
+    assert_eq!(gateway.agent_update_server("nope", &json!({"name": "nope"}), "sess-a", &Closed, &exists).await.unwrap_err().kind, "not_found");
+    // Invalid values: refused before anything is written.
+    for patch in [json!({"name": "loc", "program": "relative/path"}), json!({"name": "loc", "env": {"HOME": "gh-token"}}), json!({"name": "loc", "env": {"A": "SENTINEL-nope"}})] {
+        gateway.agent_update_server("loc", &patch, "sess-a", &Closed, &exists).await.unwrap_err();
+        assert_eq!(file(), snapshot, "{patch}");
+    }
+    // A valid definition that cannot start is stored pending: nothing starts before the operator approves.
+    gateway.agent_update_server("loc", &json!({"name": "loc", "program": "/nonexistent/muya-fixture-server"}), "sess-a", &Closed, &exists).await.unwrap();
+    assert!(raw_record(&gateway, "loc").pending());
+    let audit = audit_lines(temp.path());
+    assert!(audit.iter().all(|l| l["tool"] == "mcp_update_server" && l["session"] == "sess-a"));
+    assert!(audit.iter().any(|l| l["server"] == "loc" && l["changed"] == json!(["program"]) && l["outcome"] == "ok"));
+    assert_eq!(stored(&gateway, "loc")["args"], json!(["-u"]));
+}
+
+/// DNS rebinding: the name is public when the agent adds it, then answers inside the network.
+#[tokio::test]
+async fn a_name_that_flips_to_a_private_address_cannot_be_approved() {
+    let temp = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(temp.path(), temp.path()).unwrap();
+    let remote = agent_def_with(&["tavily-key"], json!({"name": "web", "url": "https://evil.example/mcp", "secret": "tavily-key", "sendAs": "bearer"}));
+    // Add: the (stubbed) answer is public.
+    gateway.agent_add_server(remote, "sess-a").await.unwrap();
+    let hash = raw_record(&gateway, "web").consent.definition_hash;
+    for flipped in ["127.0.0.1", "10.0.0.7", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "::ffff:10.0.0.7"] {
+        let answer = |_: &str, _: u16| vec![flipped.parse::<std::net::IpAddr>().unwrap()];
+        assert_eq!(gateway.approve("web", Some(&hash), &answer).unwrap_err().kind, "invalid_arguments", "{flipped}");
+        assert!(raw_record(&gateway, "web").pending(), "{flipped}");
+    }
+    // One public and one private answer is a refusal too.
+    let mixed = |_: &str, _: u16| vec!["93.184.216.34".parse().unwrap(), "10.0.0.7".parse().unwrap()];
+    assert!(gateway.approve("web", Some(&hash), &mixed).is_err());
+    gateway.approve("web", Some(&hash), &public).unwrap();
+    assert!(!raw_record(&gateway, "web").pending());
+}
+
+/// A record saved before the approval change: addedBy, no approvedAt, enabled, with cached tools.
+#[test]
+fn a_legacy_agent_record_is_pending_with_no_tools_after_load() {
+    let temp = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(temp.path(), temp.path()).unwrap();
+    gateway.agent_put(agent_def(json!({"name": "old", "program": "/bin/cat"})).unwrap(), "sess-a").unwrap();
+    let file = temp.path().join("gateway-servers.json");
+    let mut stored: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let tool = serde_json::to_value(CatalogEntry {
+        id: "old.t".into(), server: "old".into(), name: "t".into(), description: "d".into(),
+        input_schema: json!({"type": "object"}), read_only: false, destructive: None, group: "old".into(),
+    }).unwrap();
+    stored["servers"][0]["enabled"] = json!(true);
+    stored["servers"][0]["tools"] = json!([tool]);
+    fs::write(&file, stored.to_string()).unwrap();
+    // The legacy shape as it would be read without the load step: offered to every session.
+    let raw: super::config::Store = serde_json::from_str(&stored.to_string()).unwrap();
+    assert_eq!(Gateway::projection(&raw).unwrap()["entries"], json!([]), "the projection filters pending itself");
+    let reopened = Gateway::open(temp.path(), temp.path()).unwrap();
+    assert!(reopened.entries().is_empty());
+    let record = raw_record(&reopened, "old");
+    assert!(record.pending() && !record.enabled && record.tools.is_empty());
+    assert_eq!(reopened.record("old").err().unwrap().kind, "pending_approval");
+}

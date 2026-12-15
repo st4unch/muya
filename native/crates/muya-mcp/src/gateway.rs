@@ -11,13 +11,13 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use muya_tool_catalog::{clip_query, digest, entries, split_id, suggestions, model_candidates, weak_hits, CatalogEntry, Index, SearchMode, SearchModel, SEARCH_TIMEOUT, SERVER};
+use muya_tool_catalog::{clip_query, digest, entries, split_id, suggestions, model_candidates, weak_hits, CatalogEntry, Index, ReplyFormat, SearchMode, SearchModel, SEARCH_TIMEOUT, SERVER};
 use serde_json::{json, Map, Value};
 
 use super::{handle_tools_call, reject_unknown_args, tool_ok};
 
 /// The tools `compact` mode lists, in this order (D36).
-const COMPACT_TOOLS: [&str; 7] = ["search_tools", "describe_tool", "run_tool", "list_sessions", "send_to_session", "bridge_send", "usage"];
+const COMPACT_TOOLS: [&str; 8] = ["search_tools", "describe_tool", "run_tool", "list_sessions", "send_to_session", "bridge_send", "usage", "set_reply_format"];
 
 const SEARCH_DESCRIPTION: &str = "Find Muya tools by what they do. Give a short plain-language query; the answer lists up to limit matching tools (default 5, at most 10) by id (muya.<tool>), with the input schema of the first three. A tool that is in your tool list is called directly by its name; use run_tool only for a tool that is not in your tool list. Catalog: ";
 const DESCRIBE_DESCRIPTION: &str = "Return the description and input schema of one Muya tool by its id (muya.<tool>), as found with search_tools. A tool that is in your tool list already shows its schema there.";
@@ -62,13 +62,26 @@ pub fn meta_tools_json() -> Vec<Value> {
                 "required": ["id"]
             }
         }),
+        json!({
+            "name": "set_reply_format",
+            "description": "Set the shared Muya MCP tool reply format. TOON uses compact text. JSON restores legacy text and structured content. Applies on the next tool call. The process environment may override the setting.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "format": { "type": "string", "enum": ["toon", "json"] }
+                },
+                "required": ["format"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
-/// The full static list: the 45 catalog tools, then the three meta-tools. The version hash covers this list.
+/// The full static list: 45 classic tools, four agent MCP tools, then the gateway meta-tools and reply format control.
 pub fn full_tools_list() -> Value {
     let mut list = muya_tool_catalog::muya_tools_json();
     if let Some(tools) = list["tools"].as_array_mut() {
+        tools.extend(muya_tool_catalog::native_tools_json()["tools"].as_array().cloned().unwrap_or_default());
         tools.extend(meta_tools_json());
     }
     list
@@ -84,7 +97,7 @@ fn compact_mode() -> bool {
     prefs().is_some_and(|v| v.get("mcpToolMode").and_then(Value::as_str) == Some("compact"))
 }
 
-fn prefs() -> Option<Value> {
+pub(super) fn prefs() -> Option<Value> {
     let home = std::env::var_os("HOME")?;
     let path = std::path::Path::new(&home).join(".claude/muya-app.json");
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
@@ -421,7 +434,7 @@ fn describe_tool(args: &Value) -> Value {
 fn run_tool(args: &Value) -> Result<Value, (i64, String)> {
     let id = match id_arg("run_tool", args) {
         Ok(id) => id,
-        Err(e) => return Ok(e),
+        Err(e) => return Ok(super::render_tool_result("run_tool", e)),
     };
     if downstream_id(&id) {
         let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -431,26 +444,40 @@ fn run_tool(args: &Value) -> Result<Value, (i64, String)> {
     }
     let entry = match resolve(&id) {
         Ok(e) => e,
-        Err(e) => return Ok(e),
+        Err(e) => return Ok(super::render_tool_result("run_tool", e)),
     };
     // A value that is not an object is handed over as it is, which is what a direct call does with it.
     let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
     if let Err(message) = reject_unknown_args(&entry.name, &arguments) {
-        return Ok(invalid_arguments(
+        return Ok(super::render_tool_result("run_tool", invalid_arguments(
             message,
             "Remove the argument, or check the schema in error.schema.",
             vec![("schema", entry.input_schema.clone())],
-        ));
+        )));
     }
     handle_tools_call(&json!({ "name": entry.name, "arguments": arguments }))
 }
 
-/// The arm of `handle_tools_call` for the three meta-tools; `None` for any other name.
+fn set_reply_format(args: &Value) -> Value {
+    let Some(saved) = args["format"].as_str().and_then(ReplyFormat::parse) else {
+        return invalid_arguments("set_reply_format requires format \"toon\" or \"json\".".into(), "Provide a supported format.", vec![]);
+    };
+    let reply = broker_json(json!({"op":"gw.set_reply_format","format":saved}), Duration::from_secs(2));
+    if !reply.as_ref().is_some_and(|reply| reply["ok"] == true) {
+        return super::tool_error("Could not save the MCP reply format.");
+    }
+    let effective = super::text_output::with_env_override(saved);
+    let payload = json!({"format":effective, "savedFormat":saved, "overridden":effective != saved});
+    tool_ok(payload.to_string(), Some(payload))
+}
+
+/// The arm of `handle_tools_call` for gateway actions; `None` for any other name.
 pub fn call_meta(name: &str, args: &Value) -> Option<Result<Value, (i64, String)>> {
     match name {
-        "search_tools" => Some(Ok(search_tools(args))),
-        "describe_tool" => Some(Ok(describe_tool(args))),
+        "search_tools" => Some(Ok(super::render_tool_result(name, search_tools(args)))),
+        "describe_tool" => Some(Ok(super::render_tool_result(name, describe_tool(args)))),
         "run_tool" => Some(run_tool(args)),
+        "set_reply_format" => Some(Ok(super::render_tool_result(name, set_reply_format(args)))),
         _ => None,
     }
 }
@@ -531,10 +558,17 @@ fn summarize(given: Option<&Map<String, Value>>, declared: &[&str]) -> Value {
 }
 
 /// The `error.kind` of a meta-tool error result, if it is one.
-fn error_kind(result: &Value) -> Option<String> {
-    (result["isError"] == true)
-        .then(|| result["structuredContent"]["error"]["kind"].as_str().map(str::to_string))
-        .flatten()
+fn error_kind(result: &Value, muya_authored: bool) -> Option<String> {
+    if result["isError"] != true {
+        return None;
+    }
+    if let Some(kind) = result["structuredContent"]["error"]["kind"].as_str() {
+        return Some(kind.into());
+    }
+    // The second block of a schema-less Muya error carries the original typed details.
+    let text = muya_authored.then(|| result["content"][1]["text"].as_str()).flatten()?;
+    let details: Value = serde_json::from_str(text).ok()?;
+    details["error"]["kind"].as_str().map(str::to_owned)
 }
 
 /// The record for one `tools/call` of a meta-tool, built after the reply has gone out. `None` for any other tool:
@@ -544,6 +578,7 @@ pub fn audit_record(name: &str, args: &Value, result: &Result<Value, (i64, Strin
         "search_tools" => &["query", "limit"],
         "describe_tool" => &["id"],
         "run_tool" => &["id", "arguments"],
+        "set_reply_format" => &["format"],
         _ => return None,
     };
     let top = args.as_object();
@@ -553,16 +588,28 @@ pub fn audit_record(name: &str, args: &Value, result: &Result<Value, (i64, Strin
     let mut unknown = 0usize;
     let mut mismatch: Vec<String> = Vec::new();
     let reply = result.as_ref().ok();
-    let kind = reply.and_then(error_kind);
+    let downstream = args["id"].as_str().filter(|id| downstream_id(id));
+    let kind = reply.and_then(|result| error_kind(result, name != "run_tool" || downstream.is_none()));
     let outcome: String = match name {
+        "set_reply_format" => {
+            id = "muya.set_reply_format".into();
+            summary = summarize(top, top_declared);
+            match (result, kind.as_deref()) {
+                (Err(_), _) => "protocol_error".into(),
+                (_, Some("invalid_arguments")) => "invalid_arguments".into(),
+                (Ok(_), _) if extra > 0 => "invalid_arguments".into(),
+                (Ok(r), _) if r["isError"] == true => "tool_error".into(),
+                _ => "ok".into(),
+            }
+        }
         "search_tools" => {
             summary = summarize(top, top_declared);
             if kind.is_some() { "invalid_arguments".into() } else { "ok".into() }
         }
         "describe_tool" => {
             summary = summarize(top, top_declared);
-            match kind {
-                Some(k) => k,
+            match kind.as_deref() {
+                Some(k) => k.into(),
                 None => {
                     id = top.and_then(|m| m.get("id")).and_then(Value::as_str).and_then(|i| resolve(i).ok()).map(|e| e.id.clone()).unwrap_or_default();
                     "ok".into()
@@ -576,7 +623,7 @@ pub fn audit_record(name: &str, args: &Value, result: &Result<Value, (i64, Strin
             match entry {
                 None => {
                     unknown = given_obj.map_or(0, Map::len);
-                    kind.unwrap_or_else(|| "invalid_arguments".into())
+                    kind.as_deref().unwrap_or("invalid_arguments").into()
                 }
                 Some(e) => {
                     id = e.id.clone();
@@ -619,7 +666,7 @@ pub fn audit_record(name: &str, args: &Value, result: &Result<Value, (i64, Strin
         }
     }
     if matches!(name, "describe_tool" | "run_tool") {
-        if let Some(id) = args["id"].as_str().filter(|id| downstream_id(id)) {
+        if let Some(id) = downstream {
             record["id"] = json!(id);
             if name == "run_tool" {
                 if let Some(bytes) = reply.and_then(|result| serde_json::to_vec(result).ok()).map(|bytes| bytes.len()) {
@@ -631,11 +678,11 @@ pub fn audit_record(name: &str, args: &Value, result: &Result<Value, (i64, Strin
                     record["resultPreview"] = json!(preview.chars().take(240).collect::<String>());
                 }
             }
-            record["outcome"] = json!(match (reply, reply.and_then(error_kind)) {
+            record["outcome"] = json!(match (reply, kind.as_deref()) {
                 (_, Some(kind)) => kind,
-                (Some(result), None) if result["isError"] == true => "tool_error".into(),
-                (Some(_), None) => "ok".into(),
-                _ => "protocol_error".into(),
+                (Some(result), None) if result["isError"] == true => "tool_error",
+                (Some(_), None) => "ok",
+                _ => "protocol_error",
             });
         }
     }

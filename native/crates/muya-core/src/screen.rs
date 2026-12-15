@@ -199,6 +199,12 @@ fn parse_activity(lines: &[String]) -> Option<ScreenActivity> {
     None
 }
 
+/// The footer line under a prompt. Claude Code up to 2.1.2xx wrote "Esc to cancel"; 2.1.347
+/// writes "esc to cancel" (lower case, after "tab to amend · ctrl+x r to report ...").
+fn is_cancel_footer(line: &str) -> bool {
+    line.to_lowercase().contains("esc to cancel")
+}
+
 fn classify(label: &str) -> Option<PermissionKind> {
     static NO: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^No\b"));
     static YES: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^Yes\b"));
@@ -243,7 +249,7 @@ fn parse_permission(lines: &[String]) -> Option<ScreenPermission> {
             if js_trim(l).is_empty() {
                 break;
             }
-            if l.contains("Esc to cancel") {
+            if is_cancel_footer(l) {
                 saw_esc = true;
                 break;
             }
@@ -274,7 +280,7 @@ fn parse_permission(lines: &[String]) -> Option<ScreenPermission> {
                 .iter()
                 .skip(i)
                 .take(3)
-                .any(|l| l.contains("Esc to cancel"));
+                .any(|l| is_cancel_footer(l));
             if !next {
                 continue;
             }

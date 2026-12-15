@@ -11,7 +11,7 @@ pub struct ToolMeta {
 }
 
 /// The groups in digest order, with the one phrase the digest shows for each.
-pub const GROUPS: [(&str, &str); 7] = [
+pub const GROUPS: [(&str, &str); 8] = [
     ("ssh", "servers, remote commands, file copy"),
     ("sessions", "agent sessions and terminal tabs"),
     ("secrets", "stored secrets, authenticated requests"),
@@ -19,6 +19,7 @@ pub const GROUPS: [(&str, &str); 7] = [
     ("schedules", "scheduled prompts"),
     ("bridge", "remote Claude bridge"),
     ("misc", "usage limits, plan board"),
+    ("mcp", "servers in Muya's MCP gateway"),
 ];
 
 const fn m(name: &'static str, read_only: bool, destructive: Option<bool>, group: &'static str) -> ToolMeta {
@@ -72,4 +73,12 @@ pub const MUYA_TOOL_META: [ToolMeta; 45] = [
     m("schedule_delete", false, Some(true), "schedules"),
     m("schedule_run_now", false, Some(false), "schedules"),
     m("schedule_history", true, Some(false), "schedules"),
+];
+
+/// The Muya 5 tools after the 45, in the order of `native_tools_json`.
+pub const NATIVE_TOOL_META: [ToolMeta; 4] = [
+    m("mcp_add_server", false, Some(false), "mcp"),
+    m("mcp_update_server", false, Some(true), "mcp"),
+    m("mcp_list_servers", true, Some(false), "mcp"),
+    m("mcp_remove_server", false, Some(true), "mcp"),
 ];

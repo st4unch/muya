@@ -6,6 +6,42 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.0.20] - 2026-12-15
+
+### Added
+
+- **Your agents can connect an MCP server for you.** Ask Claude Code, Codex or opencode to "connect Tavily" and it can
+  now add the server to Muya's MCP gateway itself, edit it later, list what is there and remove what it added.
+  - **Keys stay in your Password Store.** The agent never types or sees a key: it names a secret you already stored
+    and says how to send it (as a bearer token, a header or a URL parameter such as `tavilyApiKey`). If the secret is
+    not there yet, the agent asks you to add it.
+  - **Same safety as when you add a server.** A local server runs in the sandbox, and an agent cannot turn it off or
+    widen it. Remote addresses follow the same rules as in Settings.
+  - **You approve first.** A server an agent adds does nothing until you approve it in Settings > MCP: nothing connects
+    or starts, no key is sent and none of its tools is offered. The row shows where it connects or what it runs, which
+    stored key it wants and how it is sent, and "Added by agent"; Approve or Reject with one click. If an agent changes
+    the address, command or key later, the server waits for your approval again. An agent cannot point a server at an
+    address on your own machine or network.
+  - **You stay in charge.** Muya shows a notice for every server an agent adds, changes or removes, and writes it to the
+    audit with the agent's session. An agent can only change or remove servers an agent added, sees yours by name
+    only, and cannot turn a waiting server on. Editing a server yourself makes it yours.
+
+- **Choose TOON or JSON in Settings › MCP.** JSON restores the previous tool replies, including structured data.
+  The setting takes effect on the next call. Agents can change it with `set_reply_format`.
+  `MUYA_MCP_TEXT_FORMAT` overrides the setting for an individual MCP server process.
+
+### Fixed
+
+- **Compact Muya tool replies now reach the model.** Schema-less tools send the full result as text, so Claude Code,
+  Codex and OpenCode can read the smaller tables. Session lists include the terminal kind, who is calling, and any
+  permission prompt a session is waiting on. Schedule tables include the timing and run details.
+- **Auto-approve works again with Claude Code 2.1.347.** Claude Code now writes its permission prompt footer in lower case
+  ("esc to cancel"), and Muya stopped recognising the prompt: auto-approve never fired and sessions never showed as
+  waiting. Both the old and the new prompt are recognised.
+- **"Move to Muya" works for servers whose key is in the address** (for example Tavily's `?tavilyApiKey=`). The key moves
+  into your Password Store, the saved address no longer contains it, and it is added back only on the outgoing request.
+  "Move Back" restores the original address and removes the stored copy, so moving it in again with a new key works.
+
 ## [5.0.19] - 2026-12-15
 
 ### Added

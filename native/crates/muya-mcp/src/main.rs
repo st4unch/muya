@@ -185,22 +185,35 @@ fn slugify(title: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// The full static list (45 tools + the three meta-tools); `tools/list` may show less (tool mode).
+/// The full static list (49 tools + the three meta-tools); `tools/list` may show less (tool mode).
 fn tools_list() -> Value {
     gateway::full_tools_list()
+}
+
+fn tool_definition(name: &str) -> Option<&'static Value> {
+    static TOOLS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    TOOLS.get_or_init(tools_list)["tools"]
+        .as_array()?
+        .iter()
+        .find(|tool| tool["name"] == name)
+}
+
+fn render_tool_result(name: &str, result: Value) -> Value {
+    text_output::render_result(
+        name,
+        result,
+        tool_definition(name).is_some_and(|tool| tool.get("outputSchema").is_some()),
+        text_output::legacy(),
+    )
 }
 
 /// `Err` names the first argument the tool's schema does not declare (only where the schema says
 /// `additionalProperties:false`, which every tool's does).
 fn reject_unknown_args(tool: &str, args: &Value) -> Result<(), String> {
-    let list = tools_list();
-    let Some(schema) = list["tools"]
-        .as_array()
-        .and_then(|t| t.iter().find(|t| t["name"] == tool))
-        .map(|t| &t["inputSchema"])
-    else {
+    let Some(definition) = tool_definition(tool) else {
         return Ok(());
     };
+    let schema = &definition["inputSchema"];
     if schema["additionalProperties"] != json!(false) {
         return Ok(());
     }
@@ -240,6 +253,10 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
         return result;
     }
 
+    handle_local_tool(name, args).map(|result| render_tool_result(name, result))
+}
+
+fn handle_local_tool(name: &str, args: Value) -> Result<Value, (i64, String)> {
     match name {
         "ssh_list_servers" => {
             let resp = app_call(&json!({ "op": "list_servers" })).map_err(|e| (-32000, e))?;
@@ -487,33 +504,6 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
                     .and_then(Value::as_array)
                     .unwrap_or(&empty);
                 let structured = json!({ "sessions": list });
-                if !text_output::legacy() {
-                    let mut current = None;
-                    let rows: Vec<_> = list.iter().enumerate().map(|(i, session)| {
-                        if session["isCurrent"] == true {
-                            current = Some(i + 1);
-                        }
-                        let mut row = json!({
-                            "name": session["name"],
-                            "status": session["status"],
-                            "id": session["id"],
-                            "cwd": session["cwd"],
-                        });
-                        if session["waitingFor"].is_string() {
-                            row["waitingFor"] = session["waitingFor"].clone();
-                        }
-                        row
-                    }).collect();
-                    let mut summary = json!({ "sessions": rows });
-                    if let Some(row) = current {
-                        summary["yourRow"] = json!(row);
-                    }
-                    if rows.iter().any(|s| s["waitingFor"].is_string()) {
-                        summary["replyWith"] = json!("send_to_session deliver:\"muya\"");
-                    }
-                    let text = text_output::data(&summary);
-                    return Ok(tool_ok(text, Some(structured)));
-                }
                 let mut text = format!("{} running session(s):\n", list.len());
                 for s in list {
                     let name = s.get("name").and_then(Value::as_str).unwrap_or("(unnamed)");
@@ -696,19 +686,6 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
             let resp = app_call(&json!({ "op": "usage", "target": target })).map_err(|e| (-32000, e))?;
             if resp.get("ok").and_then(Value::as_bool) == Some(true) {
                 let age = resp.get("ageSeconds").and_then(Value::as_u64).unwrap_or(0);
-                if !text_output::legacy() {
-                    let mut summary = json!({"ageSeconds": age});
-                    for key in ["fiveHour", "sevenDay", "spendLimit"] {
-                        let window = &resp["windows"][key];
-                        if let Some(percent) = window["usedPercentage"].as_f64() {
-                            summary[key] = json!({"pctUsed": percent});
-                            if let Some(reset) = window["resetsAt"].as_u64() {
-                                summary[key]["resetUnix"] = json!(reset);
-                            }
-                        }
-                    }
-                    return Ok(tool_ok(summary.to_string(), Some(resp)));
-                }
                 let line = |k: &str, label: &str| -> Option<String> {
                     let w = resp.get("windows")?.get(k)?;
                     let pct = w.get("usedPercentage")?.as_f64()?;
@@ -1383,6 +1360,43 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
                 ))
             }
         }
+        "mcp_add_server" | "mcp_update_server" | "mcp_remove_server" | "mcp_list_servers" => {
+            // The broker binds the caller and answers `{ok, ...}`; nothing here ever holds a secret value.
+            let op = match name {
+                "mcp_add_server" => "gw.mcp_add",
+                "mcp_remove_server" => "gw.mcp_remove",
+                "mcp_update_server" => "gw.mcp_update",
+                _ => "gw.mcp_list",
+            };
+            let resp = app_call(&json!({ "op": op, "arguments": args })).map_err(|e| (-32000, e))?;
+            if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Ok(tool_error(resp.get("error").and_then(Value::as_str).unwrap_or("the gateway refused the call").to_string()));
+            }
+            match name {
+                "mcp_list_servers" => {
+                    let servers = resp.get("servers").cloned().unwrap_or_else(|| json!([]));
+                    Ok(tool_ok(text_output::data(&servers), Some(json!({ "servers": servers }))))
+                }
+                "mcp_remove_server" => {
+                    let removed = resp.get("removed").and_then(Value::as_str).unwrap_or("");
+                    Ok(tool_ok(format!("Removed gateway server '{removed}'."), Some(json!({ "removed": removed }))))
+                }
+                _ => {
+                    let server = resp.get("server").cloned().unwrap_or_else(|| json!({}));
+                    let id = server.get("name").and_then(Value::as_str).unwrap_or("");
+                    let verb = if name == "mcp_update_server" { "Updated" } else { "Added" };
+                    let text = if server.get("pendingApproval").and_then(Value::as_bool) == Some(true) {
+                        format!("{verb} gateway server '{id}'. It is pending operator approval in Muya > Settings > MCP: nothing is connected or started, no credential is sent and none of its tools is available until the operator approves it. Ask the operator to approve it, then check mcp_list_servers.")
+                    } else {
+                        format!("Updated gateway server '{id}'.")
+                    };
+                    Ok(tool_ok(
+                        text,
+                        Some(json!({ "server": server })),
+                    ))
+                }
+            }
+        }
         "list_operations" => {
             let resp = app_call(&json!({ "op": "list_operations" })).map_err(|e| (-32000, e))?;
             if resp.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -1543,7 +1557,10 @@ fn handle_method(method: &str, params: &Value) -> Result<Value, (i64, String)> {
         }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(gateway::listed_tools()),
-        "tools/call" => handle_tools_call(params),
+        "tools/call" => {
+            text_output::begin_call();
+            handle_tools_call(params)
+        }
         other => Err((-32601, format!("method not found: {other}"))),
     }
 }

@@ -49,6 +49,8 @@ field() { dbg "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
 alive() { kill -0 "$APP" 2>/dev/null && echo yes || echo no; }
 
 start_stack() {
+  # A second start (step 5) must stop the first pair: cleanup only knows the last PIDs, so they used to outlive the script.
+  kill_wait "$MUYAD"; kill_wait "$PTYD"; MUYAD= PTYD=
   rm -f "$WORK/ptyd.sock" "$WORK/muyad.sock" "$WORK/app-debug.sock" "$WORK/app.pid"
   env HOME="$FAKE" "$BIN/muya-ptyd" --socket "$WORK/ptyd.sock" >>"$WORK/ptyd.log" 2>&1 &
   PTYD=$!

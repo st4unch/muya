@@ -482,7 +482,7 @@ impl Rpc {
                 Ok(json!({"servers": gateway.list()["servers"], "discoveryWarning": warning}))
             }
             "gateway.client_restore" => {
-                gateway.client_restore(name()?).map_err(error)?;
+                gateway.client_restore(name()?, &self.vault).map_err(error)?;
                 Ok(gateway.list())
             }
             "gateway.oauth_start" => run_async(async { gateway.oauth_start(name()?).await.map_err(error) }),
@@ -496,6 +496,18 @@ impl Rpc {
             }
             "gateway.server_enabled" => {
                 gateway.enable(name()?, v["enabled"].as_bool().ok_or("Enabled must be a boolean")?).map_err(error)?;
+                Ok(gateway.list())
+            }
+            // An agent-added server waits for the operator: approving turns it on and finds its tools (the
+            // credential is resolved only now); rejecting deletes it.
+            "gateway.server_approve" => {
+                let name = name()?;
+                gateway.approve(name, v["consentHash"].as_str(), &muya_core::gateway::downstream::system_addresses).map_err(error)?;
+                let warning = run_async(async { gateway.discover(name, self.vault.as_ref()).await.map_err(error) }).err();
+                Ok(json!({"servers":gateway.list()["servers"], "discoveryWarning":warning}))
+            }
+            "gateway.server_reject" => {
+                gateway.reject(name()?).map_err(error)?;
                 Ok(gateway.list())
             }
             "gateway.server_remove" => {
@@ -538,7 +550,8 @@ impl Rpc {
             "gateway.client_entries" | "gateway.client_health" | "gateway.client_toggle" | "gateway.client_hooks" |
             "gateway.client_hook_preview" | "gateway.client_hook_configure" | "gateway.client_preview" |
             "gateway.client_move" | "gateway.client_restore" | "gateway.server_preview" | "gateway.server_save"
-            | "gateway.server_enabled" | "gateway.server_remove" | "gateway.server_discover")
+            | "gateway.server_enabled" | "gateway.server_remove" | "gateway.server_discover"
+            | "gateway.server_approve" | "gateway.server_reject")
         {
             if caller != crate::rpc_bridge::Caller::Operator {
                 return Err(format!("BadRequest: {method} is app-only"));
@@ -627,14 +640,21 @@ impl Rpc {
                 if v.get("mcpToolMode").is_some_and(|m| !matches!(m.as_str(), Some("full" | "compact"))) {
                     return Err("BadRequest: mcpToolMode must be \"full\" or \"compact\"".to_string());
                 }
-                if ["keepRunningInBackground", "claudeStatusInFooter", "mcpToolMode", "mcpSearchModel"].iter().any(|k| v.get(k).is_some()) {
-                    let mut cur = to_value(&app_prefs::app_prefs_get())?;
-                    for k in ["keepRunningInBackground", "claudeStatusInFooter", "mcpToolMode", "mcpSearchModel"] {
-                        if let Some(x) = v.get(k) {
-                            cur[k] = x.clone();
+                if v.get("mcpReplyFormat").is_some_and(|m| m.as_str().and_then(app_prefs::ReplyFormat::parse).is_none()) {
+                    return Err("BadRequest: mcpReplyFormat must be \"toon\" or \"json\"".to_string());
+                }
+                const APP_KEYS: [&str; 5] = ["keepRunningInBackground", "claudeStatusInFooter", "mcpToolMode", "mcpSearchModel", "mcpReplyFormat"];
+                if APP_KEYS.iter().any(|k| v.get(k).is_some()) {
+                    app_prefs::app_prefs_update(|prefs| {
+                        let mut cur = to_value(&*prefs)?;
+                        for k in APP_KEYS {
+                            if let Some(x) = v.get(k) {
+                                cur[k] = x.clone();
+                            }
                         }
-                    }
-                    app_prefs::app_prefs_set(serde_json::from_value(cur).map_err(|e| format!("bad parameters: {e}"))?)?;
+                        *prefs = serde_json::from_value(cur).map_err(|e| format!("bad parameters: {e}"))?;
+                        Ok(())
+                    })?;
                 }
                 if let Some(days) = v.get("claudeCleanupDays").and_then(Value::as_u64) {
                     claude_settings::claude_cleanup_days_set(u32::try_from(days).map_err(|_| "cleanup days out of range".to_string())?)?;

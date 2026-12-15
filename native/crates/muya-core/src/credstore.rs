@@ -291,7 +291,18 @@ fn rekey_at(path: &Path, old_master: &[u8], new_master: &[u8]) -> Result<(), Str
     seal_to_path(path, &key, &kdf, &unlocked.data)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Lets a test seal to its own vault without touching `HOME` (shared by every test thread).
+    pub(crate) static TEST_STORE_PATH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn default_store_path() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(path) = TEST_STORE_PATH.with(|p| p.borrow().clone()) {
+        return Ok(path);
+    }
     let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
     Ok(Path::new(&home).join(".claude/muya-ssh-vault.enc"))
 }
@@ -888,6 +899,29 @@ pub fn credstore_cred_remove(id: String, state: &CredStore) -> Result<(), String
         return Err("credential not found".into());
     }
     seal_to_path(&path, &u.key, &u.kdf, &u.data)
+}
+
+/// An unlocked store sealed to `dir`, used by this thread's default-path operations.
+#[cfg(test)]
+pub(crate) fn test_store(dir: &Path) -> CredStore {
+    let path = dir.join("vault.enc");
+    init_at(&path, b"pw").unwrap();
+    let unlocked = unlock_at(&path, b"pw").unwrap();
+    TEST_STORE_PATH.with(|p| *p.borrow_mut() = Some(path));
+    CredStore(Mutex::new(Some(unlocked)))
+}
+
+/// Delete the credential whose label (the agent-facing name) is `label`.
+/// Ok when there is none; locked is an error.
+pub fn remove_by_label(state: &CredStore, label: &str) -> Result<(), String> {
+    let id = list_meta(state)?
+        .into_iter()
+        .find(|m| m.label == label)
+        .map(|m| m.id);
+    match id {
+        Some(id) => credstore_cred_remove(id, state),
+        None => Ok(()),
+    }
 }
 
 /// Resolve a secret by human-facing REFERENCE — its NAME (label) or its id — for

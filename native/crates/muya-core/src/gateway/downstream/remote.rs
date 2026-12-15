@@ -112,6 +112,94 @@ pub(super) fn endpoint(raw: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// Query parameter names that carry a credential in hosted MCP URLs
+/// (matched case-insensitively). A URL holding one of these is never stored:
+/// the value goes to the vault and `Auth::Query` adds it back per request.
+pub(super) const QUERY_CREDENTIALS: [&str; 7] = [
+    "tavilyApiKey",
+    "apiKey",
+    "api_key",
+    "key",
+    "token",
+    "access_token",
+    "accessKey",
+];
+
+pub(super) fn credential_param(name: &str) -> bool {
+    QUERY_CREDENTIALS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// Endpoint of a remote MCP server. Unlike `endpoint`, other query
+/// parameters are allowed; a credential parameter is refused.
+pub(super) fn remote_endpoint(raw: &str) -> Result<Url> {
+    let mut bare = Url::parse(raw).map_err(|_| Failure::bad("Enter a valid remote endpoint URL."))?;
+    if bare.query_pairs().any(|(name, _)| credential_param(&name)) {
+        return Err(Failure::bad(
+            "Keep credentials out of the URL: use a query-parameter credential in the vault.",
+        ));
+    }
+    bare.set_query(None);
+    endpoint(bare.as_str())?;
+    Url::parse(raw).map_err(|_| blocked())
+}
+
+/// Split a credential query parameter out of a client URL. Returns the URL
+/// without it and the parameter name and value. More than one credential
+/// parameter is not supported.
+pub(super) fn split_query_credential(
+    raw: &str,
+) -> Result<(String, Option<(String, Zeroizing<String>)>)> {
+    let mut url =
+        Url::parse(raw).map_err(|_| Failure::bad("Enter a valid remote endpoint URL."))?;
+    let pairs: Vec<(String, Zeroizing<String>)> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), Zeroizing::new(v.into_owned())))
+        .collect();
+    let mut found = pairs.iter().filter(|(k, _)| credential_param(k));
+    let Some((name, value)) = found.next() else {
+        return Ok((raw.into(), None));
+    };
+    if found.next().is_some() {
+        return Err(Failure::bad(
+            "This client server has more than one credential in its URL.",
+        ));
+    }
+    let (name, value) = (name.clone(), value.clone());
+    let rest: Vec<_> = pairs.iter().filter(|(k, _)| !credential_param(k)).collect();
+    if rest.is_empty() {
+        url.set_query(None);
+    } else {
+        url.query_pairs_mut()
+            .clear()
+            .extend_pairs(rest.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+    Ok((url.into(), Some((name, value))))
+}
+
+/// Percent-encode everything except RFC 3986 unreserved characters.
+fn percent_encode_strict(value: &str, upper: bool) -> Zeroizing<String> {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else if upper {
+            out.push_str(&format!("%{byte:02X}"));
+        } else {
+            out.push_str(&format!("%{byte:02x}"));
+        }
+    }
+    Zeroizing::new(out)
+}
+
+/// The URL with the credential parameter added back.
+pub(super) fn with_query_credential(url: &Url, name: &str, value: &str) -> Url {
+    let mut full = url.clone();
+    full.query_pairs_mut().append_pair(name, value);
+    full
+}
+
 pub(super) fn same_origin_metadata(resource: &Url, supplied: &str) -> Result<Url> {
     let url = endpoint(supplied)?;
     if url.origin() != resource.origin() {
@@ -169,6 +257,25 @@ pub(super) fn custom_header(name: &str) -> Result<HeaderName> {
     Ok(parsed)
 }
 
+/// What a name resolved to this time, for a connection: every answer must be public (`localhost` may only be
+/// loopback). Run at every connect, never cached; the connection is then pinned to exactly these addresses.
+/// Loopback, private, link-local, unique-local, CGNAT, unspecified and metadata ranges, v4-mapped v6 included, fail.
+pub(super) fn vet_addresses(host: &str, addresses: &[SocketAddr]) -> Result<()> {
+    let localhost = host.eq_ignore_ascii_case("localhost");
+    if addresses.is_empty()
+        || addresses.iter().any(|address| {
+            if localhost {
+                !address.ip().is_loopback()
+            } else {
+                scope(address.ip()) != Scope::Public
+            }
+        })
+    {
+        return Err(blocked());
+    }
+    Ok(())
+}
+
 pub(super) async fn client(url: &Url, headers: HeaderMap) -> Result<Client> {
     let host = url.host_str().ok_or_else(blocked)?;
     let port = url.port_or_known_default().ok_or_else(blocked)?;
@@ -186,18 +293,7 @@ pub(super) async fn client(url: &Url, headers: HeaderMap) -> Result<Client> {
             .await
             .map_err(|_| Failure::unavailable("The remote address did not resolve."))?
             .collect();
-        let localhost = host.eq_ignore_ascii_case("localhost");
-        if addresses.is_empty()
-            || addresses.iter().any(|address| {
-                if localhost {
-                    !address.ip().is_loopback()
-                } else {
-                    scope(address.ip()) != Scope::Public
-                }
-            })
-        {
-            return Err(blocked());
-        }
+        vet_addresses(host, &addresses)?;
         // Fix the checked addresses for the lifetime of this connection.
         builder = builder.resolve_to_addrs(host, &addresses);
     }
@@ -239,6 +335,25 @@ fn credentials(
         Auth::Bearer { vault_ref } => {
             let value = Zeroizing::new(format!("Bearer {}", resolve(vault_ref)?.as_str()));
             headers.insert(AUTHORIZATION, sensitive(&value)?);
+        }
+        Auth::Query { vault_ref, .. } => {
+            // Added to the URL by `connect`; resolved here so it is redacted.
+            let value = resolve(vault_ref)?;
+            let encoded = Zeroizing::new(
+                gateway_http::Url::parse_with_params("https://x.invalid/", [("k", value.as_str())])
+                    .ok()
+                    .and_then(|u| u.query().map(|q| q[2..].to_owned()))
+                    .unwrap_or_default(),
+            );
+            secrets.push(("query".into(), encoded));
+            // Servers and proxies echo URLs with strict percent-encoding too.
+            let strict = percent_encode_strict(value.as_str(), true);
+            let lower = percent_encode_strict(value.as_str(), false);
+            for (kind, form) in [("query-pct", strict), ("query-pct-lower", lower)] {
+                if form.as_str() != value.as_str() {
+                    secrets.push((kind.into(), form));
+                }
+            }
         }
         Auth::Headers { headers: fields } => {
             for field in fields {
@@ -346,7 +461,7 @@ pub(super) fn request_failure(
     let super::config::Transport::Remote { url, .. } = &record.definition.transport else {
         return Failure::unavailable(default);
     };
-    let url = match endpoint(url) {
+    let url = match remote_endpoint(url) {
         Ok(url) => url,
         Err(failure) => return failure,
     };
@@ -380,7 +495,7 @@ pub(super) fn credentials_current(
     };
     match auth {
         Auth::None | Auth::OAuth { .. } => true,
-        Auth::Bearer { vault_ref } => unchanged(vault_ref),
+        Auth::Bearer { vault_ref } | Auth::Query { vault_ref, .. } => unchanged(vault_ref),
         Auth::Basic {
             username_ref,
             password_ref,
@@ -397,11 +512,17 @@ pub(super) async fn connect(
     cancel: CancellationToken,
     oauth_secrets: Vec<Secret>,
 ) -> Result<(RunningService<RoleClient, ListChanges>, Arc<Vec<Secret>>)> {
-    let url = endpoint(raw)?;
+    let url = remote_endpoint(raw)?;
     let (headers, secrets) = credentials(auth, access, oauth_secrets)?;
     let client = client(&url, headers).await?;
+    let target = match auth {
+        Auth::Query { param, vault_ref } => Zeroizing::new(
+            with_query_credential(&url, param, access.secret(vault_ref)?.as_str()).into(),
+        ),
+        _ => Zeroizing::new(String::from(url.as_str())),
+    };
     let mut config = StreamableHttpClientTransportConfig::default();
-    config.uri = Arc::from(url.as_str());
+    config.uri = Arc::from(target.as_str());
     config.max_sse_event_size = FRAME_LIMIT;
     config.max_json_response_size = FRAME_LIMIT;
     config.max_error_response_size = 0;
@@ -427,3 +548,125 @@ pub(super) async fn connect(
         )
     })
 }
+
+#[cfg(test)]
+mod query_credential_tests {
+    use super::*;
+
+    const SENTINEL: &str = "sentinel-query-key-7f3a91";
+
+    #[test]
+    fn credential_parameter_is_split_out_by_name_case_insensitively() {
+        for name in ["tavilyApiKey", "TAVILYAPIKEY", "apikey", "api_key", "KEY", "Token", "access_token", "accessKey"] {
+            let raw = format!("https://mcp.example.com/mcp/?{name}={SENTINEL}");
+            let (clean, found) = split_query_credential(&raw).unwrap();
+            assert_eq!(clean, "https://mcp.example.com/mcp/", "{name}");
+            let (param, value) = found.unwrap();
+            assert_eq!((param.as_str(), value.as_str()), (name, SENTINEL));
+        }
+    }
+
+    #[test]
+    fn other_parameters_are_kept_and_the_round_trip_restores_the_url() {
+        let raw = format!("https://mcp.example.com/mcp?a=1&tavilyApiKey={SENTINEL}&b=two%20words");
+        let (clean, found) = split_query_credential(&raw).unwrap();
+        assert!(!clean.contains(SENTINEL));
+        let url = remote_endpoint(&clean).unwrap();
+        assert_eq!(url.query_pairs().count(), 2);
+        let (param, value) = found.unwrap();
+        let full = with_query_credential(&url, &param, &value);
+        let pairs: Vec<_> = full.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        assert!(pairs.contains(&("a".into(), "1".into())));
+        assert!(pairs.contains(&("b".into(), "two words".into())));
+        assert!(pairs.contains(&("tavilyApiKey".into(), SENTINEL.into())));
+    }
+
+    #[test]
+    fn urls_without_a_credential_are_untouched_and_two_credentials_are_refused() {
+        let (clean, found) = split_query_credential("https://mcp.example.com/mcp?a=1").unwrap();
+        assert_eq!(clean, "https://mcp.example.com/mcp?a=1");
+        assert!(found.is_none());
+        let error = split_query_credential(&format!(
+            "https://mcp.example.com/mcp?key={SENTINEL}&token={SENTINEL}"
+        ))
+        .unwrap_err();
+        assert!(!format!("{error:?}").contains(SENTINEL));
+    }
+
+    #[test]
+    fn a_stored_url_may_not_carry_a_credential_but_may_carry_other_parameters() {
+        assert!(remote_endpoint("https://mcp.example.com/mcp?a=1").is_ok());
+        let error = remote_endpoint(&format!("https://mcp.example.com/mcp?apiKey={SENTINEL}")).unwrap_err();
+        assert!(!format!("{error:?}").contains(SENTINEL));
+        // Metadata and issuer endpoints keep the strict no-query rule.
+        assert!(endpoint("https://mcp.example.com/mcp?a=1").is_err());
+        // Network policy is unchanged.
+        assert!(remote_endpoint("http://example.com/mcp?a=1").is_err());
+        assert!(remote_endpoint("https://169.254.169.254/mcp?a=1").is_err());
+    }
+
+    struct Vault;
+    impl VaultAccess for Vault {
+        fn unlocked(&self) -> bool { true }
+        fn secret(&self, _: &str) -> Result<Zeroizing<String>> { Ok(Zeroizing::new(SENTINEL.into())) }
+        fn redactions(&self) -> Vec<Secret> { vec![] }
+    }
+
+    #[test]
+    fn query_auth_adds_no_header_and_registers_the_value_for_redaction() {
+        let auth = Auth::Query { param: "tavilyApiKey".into(), vault_ref: "ref".into() };
+        let (headers, secrets) = credentials(&auth, &Vault, vec![]).unwrap();
+        assert!(headers.is_empty());
+        assert!(secrets.iter().any(|(_, v)| v.as_str() == SENTINEL));
+    }
+
+    struct OddVault;
+    impl VaultAccess for OddVault {
+        fn unlocked(&self) -> bool { true }
+        fn secret(&self, _: &str) -> Result<Zeroizing<String>> { Ok(Zeroizing::new("a b+/=&~*".into())) }
+        fn redactions(&self) -> Vec<Secret> { vec![] }
+    }
+
+    #[test]
+    fn an_odd_key_is_redacted_raw_form_encoded_and_percent_encoded() {
+        let auth = Auth::Query { param: "k".into(), vault_ref: "ref".into() };
+        let (_, secrets) = credentials(&auth, &OddVault, vec![]).unwrap();
+        let echoed = "raw a b+/=&~* form a+b%2B%2F%3D%26%7E* pct a%20b%2B%2F%3D%26~%2A low a%20b%2b%2f%3d%26~%2a";
+        let result = super::super::bounded_result(
+            serde_json::json!({"content":[{"type":"text","text":echoed}]}),
+            &secrets,
+        )
+        .unwrap()
+        .to_string();
+        for leaked in ["a b+/=&~*", "a+b%2B%2F%3D%26%7E*", "a%20b%2B%2F%3D%26~%2A", "a%20b%2b%2f%3d%26~%2a"] {
+            assert!(!result.contains(leaked), "{leaked} leaked: {result}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod vet_tests {
+    use super::*;
+
+    fn at(ip: &str) -> SocketAddr {
+        SocketAddr::new(ip.parse().unwrap(), 443)
+    }
+
+    #[test]
+    fn a_name_that_resolves_anywhere_non_public_is_refused_at_every_connect() {
+        assert!(vet_addresses("evil.example", &[at("93.184.216.34")]).is_ok());
+        assert!(vet_addresses("evil.example", &[at("2606:2800:220:1::1")]).is_ok());
+        // The rebinding step: the same name, answered differently later.
+        for flipped in [
+            "127.0.0.1", "10.0.0.7", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0",
+            "::", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.7", "::ffff:100.64.0.1",
+        ] {
+            assert!(vet_addresses("evil.example", &[at(flipped)]).is_err(), "{flipped}");
+            assert!(vet_addresses("evil.example", &[at("93.184.216.34"), at(flipped)]).is_err(), "mixed {flipped}");
+        }
+        assert!(vet_addresses("evil.example", &[]).is_err());
+        assert!(vet_addresses("localhost", &[at("127.0.0.1")]).is_ok());
+        assert!(vet_addresses("localhost", &[at("10.0.0.7")]).is_err());
+    }
+}
+

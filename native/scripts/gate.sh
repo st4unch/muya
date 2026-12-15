@@ -46,6 +46,24 @@ export CARGO_BUILD_JOBS=${GATE_CARGO_JOBS:-4}
 
 # ---- one verify script (also the xargs entry point: gate.sh __one <name> [rerun]) --------------------------------------------
 marker() { sed -n 's/^# muya-verify: *\([a-z]*\).*/\1/p' "$APP/$1.sh" | head -1; }
+# Leaks: a daemon or app copy the gate built (so its path lies under $GATE_LOG or $APP/build) that outlives the script that
+# started it. Only those paths are ever matched, so the operator's Muya and anything else on the machine are never touched.
+# gate_procs [needle]: "pid<TAB>command" of the gate's own binaries still running; with a needle, only those whose command
+# line contains it (a script's sockets and state dirs live under its private TMPDIR).
+gate_procs() {
+  ps -axww -o pid=,command= | awk -v a="$GATE_LOG/bin-" -v b="$APP/build/" -v n="${1:-}" '
+    { pid = $1; sub(/^ *[0-9]+ /, ""); exe = $1 }
+    (index(exe, a) == 1 || index(exe, b) == 1) && (n == "" || index($0, n) > 0) { print pid "\t" $0 }'
+}
+# reap_leaks <label> [needle]: stop what is left, record it in leaks.txt (TERM, then KILL after 3 s).
+reap_leaks() {
+  local label=$1 left pids
+  left=$(gate_procs "${2:-}"); [ -n "$left" ] || return 0
+  pids=$(printf '%s\n' "$left" | cut -f1)
+  printf '%s\n' "$left" | sed "s|^|$label\t|" >> "$GATE_LOG/leaks.txt"
+  kill $pids 2>/dev/null; sleep 3; kill -9 $pids 2>/dev/null
+  return 0
+}
 run_one() {
   local n=$1 tag=${2:-} log rc T bin args=()
   log=$GATE_LOG/$n${tag:+.$tag}.log
@@ -61,6 +79,7 @@ run_one() {
       $SIG{ALRM} = sub { kill "TERM", $p; sleep 8; kill "KILL", $p; };
       alarm $t; waitpid($p, 0); exit(($? >> 8) || ($? & 127 ? 124 : 0));' "$GATE_TIMEOUT" bash "$APP/$n.sh" ${args[@]+"${args[@]}"} ) </dev/null >"$log" 2>&1
   rc=$?
+  reap_leaks "$n${tag:+.$tag}" "$T"
   rm -rf "$T"
   echo "$rc" > "$GATE_LOG/$n${tag:+.$tag}.rc"
   echo "$n${tag:+.$tag} rc=$rc" >> "$GATE_LOG/progress.txt"
@@ -177,6 +196,10 @@ if [ -f "$GATE_LOG/cargo-workspace.rc" ]; then
   fi
 fi
 
+# ---- leaks: anything of ours still running now was left by a script whose sockets are outside its TMPDIR -----------------
+reap_leaks unattributed
+LEAKS=$( [ -s "$GATE_LOG/leaks.txt" ] && cut -f1 "$GATE_LOG/leaks.txt" | sort | uniq -c | awk '{printf "%s%s(%d)", s, $2, $1; s=" "}' )
+
 # ---- totals -----------------------------------------------------------------------------------------------------------------
 NPASS=$(( ${#ALL[@]} - ${#FINAL_FAIL[@]} ))
 say ""
@@ -185,5 +208,8 @@ say "==== gate totals ($(stamp)) ===="
 [ -n "$SWIFT_LINE" ] && say "swift:  $SWIFT_LINE"
 say "verify: $NPASS/${#ALL[@]} pass; fail: ${FINAL_FAIL[*]:-none}"
 say "recovered on rerun (flaky first run): ${RECOVERED[*]:-none}"
+# A leak is stopped here and reported, not counted as a failure: the check itself passed, only its clean-up did not. Fix the
+# script named here (its processes and command lines are in leaks.txt).
+say "leaked processes (stopped by the gate): ${LEAKS:-none}${LEAKS:+ - see $GATE_LOG/leaks.txt}"
 BAD=$(( CARGO_FAIL + SWIFT_FAIL + ${#FINAL_FAIL[@]} ))
 if [ "$BAD" = 0 ]; then say "GATE PASS"; exit 0; else say "GATE FAIL"; exit 1; fi

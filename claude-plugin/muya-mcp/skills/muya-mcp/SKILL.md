@@ -1,6 +1,6 @@
 ---
 name: muya-mcp
-description: How to use the `muya-mcp` MCP server's tools well — SSH (ssh_open/ssh_run/ssh_scp/ssh_session_*/ssh_add_server/ssh_update_server/ssh_list_psmp_profiles), cross-session messaging (list_sessions/read_session/send_to_session), opening/closing local sessions (open_session/close_session), shell tabs and raw typing (open_terminal/send_terminal/broadcast), secrets (add_secret/get_secret/update_secret/list_secrets), operator-pinned operations (list_operations/run_operation), Kanban tracking (track_plan), and scheduled headless Claude prompts (schedules_list/schedule_create/schedule_update/schedule_set_enabled/schedule_delete/schedule_run_now/schedule_history). Use whenever the muya-mcp server is connected and the task involves SSH, another running Claude session, spinning up a parallel session, a stored credential, or an operator-approved operation — or when unsure which muya-mcp tool fits.
+description: How to use the `muya-mcp` MCP server's tools well — SSH (ssh_open/ssh_run/ssh_scp/ssh_session_*/ssh_add_server/ssh_update_server/ssh_list_psmp_profiles), cross-session messaging (list_sessions/read_session/send_to_session), opening/closing local sessions (open_session/close_session), shell tabs and raw typing (open_terminal/send_terminal/broadcast), secrets (add_secret/get_secret/update_secret/list_secrets), operator-pinned operations (list_operations/run_operation), MCP servers in Muya's gateway (mcp_add_server/mcp_update_server/mcp_list_servers/mcp_remove_server), Kanban tracking (track_plan), and scheduled headless Claude prompts (schedules_list/schedule_create/schedule_update/schedule_set_enabled/schedule_delete/schedule_run_now/schedule_history). Use whenever the muya-mcp server is connected and the task involves SSH, another running Claude session, spinning up a parallel session, a stored credential, or an operator-approved operation — or when unsure which muya-mcp tool fits.
 ---
 
 # muya-mcp — Muya's agent tool surface
@@ -42,6 +42,7 @@ a group** — you need real names/aliases, and guessing is never allowed (see be
 | Call a REST API with a stored key (Authorization header etc.) | `http_request` — headers/body/url may hold `{{muya-secret:name}}`; Muya sends it and redacts the reply. NEVER paste the placeholder into your own curl: nothing substitutes it (401) |
 | Use a secret inside a script you wrote | `run_with_secrets` (or `muyactl secret exec --env VAR=name -- cmd` in a session shell) |
 | Run an operator-pinned command (aws/kubectl/git...) that uses a secret I never see | `list_operations` → `run_operation` |
+| Put an MCP server in Muya's gateway (remote https or local command) so every agent can use it | `mcp_add_server` — a credential is a vault secret NAME + `sendAs` (`bearer`, `header:<Name>`, `query:<param>`), never a value; then `mcp_update_server` / `mcp_list_servers` / `mcp_remove_server` |
 | Put a plan/PRD on the operator's Kanban board | `track_plan` |
 | Run a Claude prompt on a timer (daily / weekdays / every N min), or check how a scheduled one went | `schedules_list` → `schedule_create` / `schedule_history` |
 
@@ -82,9 +83,13 @@ server** — read this before running anything:
 
 ## Session-messaging group (list_sessions / read_session / send_to_session)
 
-- `list_sessions` returns Muya's own **authoritative names** (what the operator actually
-  calls each session) plus `status` and, when a session is blocked, `waitingFor` (e.g.
-  `"permission prompt"`).
+- `list_sessions` returns Muya's **authoritative names**, with each session's `id`, `cwd`,
+  `kind`, `status`, `waitingFor` and `isCurrent`. Read the TOON table using its column header.
+  A non-null `waitingFor` explains what blocks the session, for example a permission prompt.
+- Use `set_reply_format` with `format: "toon"` or `"json"` to change the saved reply format. It applies on the next call. A process environment override takes priority.
+- Read Muya's schema-less tool results from the MCP text blocks. Results use TOON tables for
+  lists or compact JSON. In a schedules table, `jobsJsonColumns` identifies columns whose
+  cells contain compact JSON for nested schedule or run data.
 - `send_to_session`/`read_session`/`close_session` resolve `target` the same way: exact id
   → exact name → unique substring. **On an ambiguous match you get candidates back — ask
   the operator which one, never guess.**
@@ -197,6 +202,31 @@ server** — read this before running anything:
   to unlock it in the Password Store tab; it locks itself after 15 minutes idle.
 - `run_operation` arguments are policed by a fail-closed allow-list — pass flag values as
   `--flag=value`; unlisted flags/operands are rejected before the fixed program ever runs.
+
+## MCP servers in the gateway (mcp_add_server / mcp_update_server / mcp_list_servers / mcp_remove_server)
+
+Use these when the operator wants an MCP server (Tavily, a database, a local tool) available to every agent through
+Muya's gateway (`search_tools` / `run_tool`). Check `mcp_list_servers` first.
+
+- `mcp_add_server(name, url | program[, args, env, secret, sendAs])` — `url` is a remote https server; `program` (+
+  `args`) a local one, run in Muya's sandbox (you cannot loosen it). The name becomes the tool prefix: `name.tool`.
+- **You never pass a credential value.** Name an existing vault secret (`list_secrets`) in `secret` and say how to
+  send it in `sendAs`: `bearer`, `header:<Name>` or `query:<param>` (`tavilyApiKey`, `apiKey`, `api_key`, `key`,
+  `token`, `access_token`, `accessKey`). Example for Tavily: `url: "https://mcp.tavily.com/mcp/"`,
+  `secret: "tavily"`, `sendAs: "query:tavilyApiKey"`. A local server takes `env: {VAR: "<secret name>"}`. If the
+  secret is not in the vault yet, ask the operator to add it in Muya's Password Store (or `add_secret`, which asks).
+- **A new server is PENDING.** Nothing connects, starts or sends a credential, and none of its tools is offered, until
+  the operator approves it in Muya > Settings > MCP (one click; Reject deletes it). The operator is notified and sees
+  the host or program, the vault secret name and how it is sent. Tell the operator it waits, then check
+  `mcp_list_servers` (`pendingApproval`). You cannot turn a pending server on; refused for an agent: a host that is
+  loopback, private or link-local, and a name that exists in any letter case.
+- `mcp_update_server(name, …)` changes only what you give: `url` / `program` / `args` / `env` / the credential /
+  `enabled`. Changing `url` / `program` / `args` / `env` / the credential switches the server off and back to
+  pending: the operator approves it again. You may set `enabled: false`, never `true` on a pending server.
+  No rename: remove and add again.
+- `mcp_remove_server(name)` removes servers **you or another agent added**. Servers the operator added are refused for
+  update and remove, and `mcp_list_servers` shows them by name only: the operator manages those in Settings > MCP.
+- All four need a verified Muya agent session or tab (Claude, Codex, opencode); every add, edit and removal is audited.
 
 ## track_plan
 

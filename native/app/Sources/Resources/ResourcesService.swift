@@ -115,6 +115,9 @@ final class ResourcesService {
     /// The MCP Gateway card: the stored tool mode (`prefs.get`), a save (`prefs.set`, the daemon is the only writer of the
     /// file) and the newest audit records (`gateway.audit_tail`). Replies go to `GatewayCardLogic`.
     func gatewayMode(_ done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) { rpc.call("prefs.get", [:], done: done) }
+    func setMCPReplyFormat(_ format: String, _ done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) {
+        rpc.call("prefs.set", ["mcpReplyFormat": format], done: done)
+    }
     func setGatewayMode(_ mode: String, _ done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) { rpc.call("prefs.set", ["mcpToolMode": mode], done: done) }
     func gatewayAudit(limit: Int, _ done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) { rpc.call("gateway.audit_tail", ["limit": limit], done: done) }
 

@@ -420,6 +420,7 @@ extension DebugServer {
         case "ssh-reload", "ssh-connect", "ssh-unlock", "ssh-unlock-inline", "ssh-state", "ssh-form", "gallery", "gallery-close", "fonts", "composer", "rail", "dialog", "session-menu", "drop", "dump-views", "session-collapse", "session-header-hit", "mode-menu", "window-rect", "ssh-section", "ssh-secret", "resources-tab", "terminal-scheme", "toast-lift", "toast-panels", "app-activate", "status-fields", "status-footer", "footer-composer", "footer-height", "appearance-popover", "appearance-sections", "appearance-toggle", "terminal-font", "terminal-font-list", "term-find", "term-menu", "term-link", "term-link-hover", "term-link-state", "term-link-capture", "term-link-menu", "term-link-run", "term-paste-path", "term-clear-scrollback": return runTheme(cmd, arg)
         case "ws-rows", "ws-select", "ws-choose", "ws-list", "ws-palette", "ws-state": return runWorkspaceScope(cmd, arg)
         case "of-state", "of-scroll", "of-overdraw", "of-click": return runFilesPanel(cmd, arg)
+        case "gw-reply-format", "gw-reply-format-state": return runInventory(cmd, arg)
         case "rail-state", "rail-flip", "rail-key", "rail-pick", "sidebar-set", "mock-many": return runRail(cmd, arg)
         default:
             if let r = runRestore(cmd, arg) { return r }

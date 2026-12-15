@@ -100,6 +100,11 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
         case "muya://gateway-login-needed": body = "\(server) needs login."
         case "muya://gateway-tool-changed": body = "\(server) updated the definition of \(fields["tool"] as? String ?? "a tool")."
         case "muya://gateway-server-error": body = "\(server) stopped after repeated failures."
+        case "muya://gateway-agent-added": body = "An agent added the MCP server \(server). It needs your approval in Settings > MCP before it can run."
+        case "muya://gateway-agent-updated":
+            let changed = (fields["fields"] as? [String] ?? []).joined(separator: ", ")
+            body = "An agent changed the MCP server \(server)\(changed.isEmpty ? "" : " (" + changed + ")"). " + (fields["approvalNeeded"] as? Bool == true ? "It needs your approval again in Settings > MCP." : "Review it in Settings > MCP.")
+        case "muya://gateway-agent-removed": body = "An agent removed the MCP server \(server)."
         default: return
         }
         NotificationCenter.default.post(name: .gatewayNotice, object: nil, userInfo: ["body": body])

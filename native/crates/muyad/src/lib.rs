@@ -1709,7 +1709,12 @@ pub fn caller_for(peer: &muya_peer::Peer, operator_ids: &[&str]) -> rpc_bridge::
     match peer.trust {
         muya_peer::Trust::Signed if peer.identifier.as_deref().is_some_and(|id| operator_ids.contains(&id)) => rpc_bridge::Caller::Operator,
         // Unsigned dev build: nothing tells the app from another same-user process outside a Muya terminal (unchanged).
+        // Only a debug or test-hooks build: a release build is always signed, so this never matches there, and if one
+        // is ever unsigned a same-user process (an agent) must not become the operator (approve, vault reveal).
+        #[cfg(any(debug_assertions, feature = "test-hooks"))]
         muya_peer::Trust::DevSameUser => rpc_bridge::Caller::Operator,
+        #[cfg(not(any(debug_assertions, feature = "test-hooks")))]
+        muya_peer::Trust::DevSameUser => rpc_bridge::Caller::Agent,
         muya_peer::Trust::Signed | muya_peer::Trust::KernelCdhash => rpc_bridge::Caller::Agent,
     }
 }

@@ -61,6 +61,12 @@ pub enum Auth {
     Headers {
         headers: Vec<EnvRef>,
     },
+    /// A credential carried in a URL query parameter (`param`), held in the
+    /// vault and added to the outgoing request only.
+    Query {
+        param: String,
+        vault_ref: String,
+    },
     Basic {
         username_ref: String,
         password_ref: String,
@@ -135,6 +141,12 @@ impl Auth {
                 Ok(())
             }
             Self::Bearer { vault_ref } => reference(vault_ref),
+            Self::Query { param, vault_ref } => {
+                if !super::remote::credential_param(param) {
+                    return Err(Failure::bad("Choose a supported credential query parameter."));
+                }
+                reference(vault_ref)
+            }
             Self::Basic {
                 username_ref,
                 password_ref,
@@ -194,6 +206,10 @@ impl Definition {
                 ..
             } => "bearer",
             Transport::Remote {
+                auth: Auth::Query { .. },
+                ..
+            } => "query",
+            Transport::Remote {
                 auth: Auth::Basic { .. },
                 ..
             } => "basic",
@@ -207,6 +223,25 @@ impl Definition {
             } => "oauth",
             _ => "none",
         }
+    }
+
+    /// Every vault reference this definition reads.
+    pub(super) fn vault_refs(&self) -> Vec<&str> {
+        let mut refs: Vec<&str> = self.env_refs.iter().map(|r| r.vault_ref.as_str()).collect();
+        if let Transport::Remote { auth, .. } = &self.transport {
+            match auth {
+                Auth::None | Auth::OAuth { .. } => {}
+                Auth::Bearer { vault_ref } | Auth::Query { vault_ref, .. } => refs.push(vault_ref),
+                Auth::Headers { headers } => {
+                    refs.extend(headers.iter().map(|h| h.vault_ref.as_str()))
+                }
+                Auth::Basic { username_ref, password_ref } => {
+                    refs.push(username_ref);
+                    refs.push(password_ref);
+                }
+            }
+        }
+        refs
     }
 
     pub(super) fn has_credentials(&self) -> bool {
@@ -245,7 +280,7 @@ impl Definition {
                 }
             }
             Transport::Remote { url, auth } => {
-                super::remote::endpoint(url)?;
+                super::remote::remote_endpoint(url)?;
                 auth.validate()?;
                 if !self.env_refs.is_empty()
                     || !self.sandbox.paths.is_empty()
@@ -310,6 +345,27 @@ pub struct Record {
     pub client_relay: bool,
     #[serde(default)]
     pub tools: Vec<CatalogEntry>,
+    /// Set when an agent added this server through `mcp_add_server`. It lives here, not in the
+    /// definition, so the consent hash of a server does not depend on who added it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<AddedBy>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AddedBy {
+    pub session: String,
+    pub at: String,
+    /// When the operator approved the definition as it is now. `None` = pending: the server is disabled, never
+    /// connects, resolves no credential and offers no tools until the operator approves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<String>,
+}
+
+impl Record {
+    pub fn pending(&self) -> bool {
+        self.added_by.as_ref().is_some_and(|a| a.approved_at.is_none())
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -345,7 +401,13 @@ pub fn load(path: &Path) -> io::Result<Store> {
     if bytes.len() > LIMIT {
         return Err(io::Error::other("gateway configuration is too large"));
     }
-    let state: Store = serde_json::from_slice(&bytes)?;
+    let mut state: Store = serde_json::from_slice(&bytes)?;
+    // A record an agent added before approval existed (addedBy, no approvedAt) may be enabled with cached tools:
+    // it is pending like any new one, so nothing of it is offered or started until the operator approves it.
+    for record in state.servers.iter_mut().filter(|r| r.pending()) {
+        record.enabled = false;
+        record.tools.clear();
+    }
     if state.version != 1
         || state.servers.len() > MAX_SERVERS
         || state.servers.iter().any(|record| {

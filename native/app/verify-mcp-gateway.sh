@@ -80,8 +80,17 @@ elif [ "$HEADLESS" = 1 ]; then
   fi
   MUYAD=$HOOKS/muyad; PTYD=$HOOKS/muya-ptyd
 else
-  (cd "$NATIVE" && cargo build --release -p muyad -p muya-ptyd >/dev/null 2>&1) || { bad "cargo build --release -p muyad -p muya-ptyd failed"; exit 1; }
-  MUYAD=$NATIVE/target/release/muyad; PTYD=$NATIVE/target/release/muya-ptyd
+  # The ad-hoc dev app needs test-hooks for operator-only RPCs on an optimized daemon.
+  # Keep these binaries separate from the release artifacts and the unhooked RSS fixtures.
+  GUI_BUILD="$NATIVE/target/gateway-hooks"
+  GUI_LOG="$NATIVE/target/gateway-gui-build.log"
+  if ! (cd "$NATIVE" && cargo build --locked --release -p muyad --features test-hooks --bin muyad --target-dir "$GUI_BUILD") >"$GUI_LOG" 2>&1 ||
+     ! (cd "$NATIVE" && cargo build --locked --release -p muya-ptyd --bin muya-ptyd --target-dir "$GUI_BUILD") >>"$GUI_LOG" 2>&1; then
+    bad "building the optimized GUI test daemons failed"
+    tail -20 "$GUI_LOG"
+    exit 1
+  fi
+  MUYAD=$GUI_BUILD/release/muyad; PTYD=$GUI_BUILD/release/muya-ptyd
   RSS_BUILD="$NATIVE/target/gateway-measure"
   # The workspace tests run test-hooks binaries from target/debug.
   (cd "$NATIVE" && cargo build --locked -p muyad -p muya-ptyd --target-dir "$RSS_BUILD" >/dev/null 2>&1) || {
@@ -136,7 +145,12 @@ start_stack() {
     cat > "$dir/bin/claude" <<'CLI'
 #!/bin/sh
 if [ "$1" = agents ]; then
-  echo "[]"
+  # The verifier writes its own pid here while it plays an agent session (docs/prd-agent-add-mcp.md).
+  if [ -f "$HOME/agent-pid" ]; then
+    printf '[{"sessionId":"sess-agent-verify","pid":%s,"kind":"interactive","cwd":"/tmp","status":"idle"}]\n' "$(cat "$HOME/agent-pid")"
+  else
+    echo "[]"
+  fi
 elif [ "$1" = mcp ] && [ "$2" = list ]; then
   printf '%s\n' 'hook_fixture: fixture - Connected'
   if [ "$PWD" = "$HOME/project" ]; then
@@ -149,7 +163,7 @@ CLI
     chmod +x "$dir/bin/login-shell" "$dir/bin/opencode" "$dir/bin/claude"
     mkdir -p "$STACK_HOME/bin"
     stack_path="$dir/stale:$dir/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-    extra=(MUYA_TEST_GATEWAY_IDLE_MS=2200 MUYA_TEST_GATEWAY_RELAY="$SIDECAR" SHELL="$dir/bin/login-shell")
+    extra=(MUYA_TEST_AGENT_ALLOW_LOOPBACK=1 MUYA_TEST_GATEWAY_IDLE_MS=2200 MUYA_TEST_GATEWAY_RELAY="$SIDECAR" SHELL="$dir/bin/login-shell")
   fi
   if [ "$RC" != 1 ] && [ "$name" = main ]; then
     mkdir -p "$dir/stale" "$dir/bin" "$STACK_HOME/.codex" "$STACK_HOME/.local/share/opencode"

@@ -13,9 +13,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+#[path = "../../../tests/mcp_tool_text.rs"]
+mod mcp_text;
+
 const SIDECAR: &str = env!("CARGO_BIN_EXE_muya-ssh-mcp");
-/// FNV-1a of the Phase 2 list (45 tools + three meta-tools); the Phase 1 value was 865da32e (progress file).
-const PHASE_2_HASH: &str = "5b8be47f";
+/// FNV-1a of the full advertised tool list.
+const TOOLS_HASH: &str = "59aecaab";
 const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes idle";
 
 fn repo_file(rel: &str) -> PathBuf {
@@ -199,8 +202,14 @@ fn parsed(line: &str) -> Value {
     serde_json::from_str(line).unwrap()
 }
 
+fn payload(reply: &Value) -> Value {
+    assert!(reply.get("structuredContent").is_none(), "unexpected structured result");
+    let data_block = usize::from(reply["isError"] == true);
+    serde_json::from_str(reply["content"][data_block]["text"].as_str().unwrap()).unwrap()
+}
+
 fn sc(line: &str) -> Value {
-    parsed(line)["result"]["structuredContent"].clone()
+    payload(&parsed(line)["result"])
 }
 
 fn tools_list_line(dir: &Path) -> String {
@@ -217,17 +226,18 @@ fn write_mode(dir: &Path, content: &str) {
 }
 
 #[test]
-fn full_list_is_the_golden_prefix_plus_three() {
+fn full_list_is_the_golden_prefix_plus_eight() {
     let dir = work("list");
     let line = tools_list_line(&dir);
     let golden = std::fs::read_to_string(repo_file("native/crates/muya-tool-catalog/tests/golden/tools-list-45.json")).unwrap();
     let golden = golden.strip_suffix('\n').unwrap();
     let prefix = golden.strip_suffix("]}}").expect("golden ends with the closing of its tools array");
     assert!(line.starts_with(prefix), "the first 45 tools are not the golden's bytes");
-    assert!(line[prefix.len()..].starts_with(",{\"name\":\"search_tools\""));
+    assert!(line[prefix.len()..].starts_with(",{\"name\":\"mcp_add_server\""), "the Muya 5 tools come straight after the golden's 45");
     let names = tool_names(&line);
-    assert_eq!(names.len(), 48);
-    assert_eq!(names[45..], ["search_tools", "describe_tool", "run_tool"]);
+    assert_eq!(names.len(), 53);
+    assert_eq!(names[45..49], ["mcp_add_server", "mcp_update_server", "mcp_list_servers", "mcp_remove_server"]);
+    assert_eq!(names[49..], ["search_tools", "describe_tool", "run_tool", "set_reply_format"]);
     let snap = std::fs::read_to_string(repo_file("native/crates/muya-core/tests/snapshots/tools-list.json")).unwrap();
     assert_eq!(snap.strip_suffix('\n').unwrap(), line, "the regenerated snapshot is the line");
     let broker = Broker::start(&dir, Stub::Silent);
@@ -243,7 +253,7 @@ fn meta_tool_stray_key_is_ignored() {
     // Schemas first: none of the three carries additionalProperties.
     let dir = work("stray");
     let list = parsed(&tools_list_line(&dir));
-    for t in list["result"]["tools"].as_array().unwrap().iter().skip(45) {
+    for t in list["result"]["tools"].as_array().unwrap().iter().skip(49).take(3) {
         assert!(t["inputSchema"].get("additionalProperties").is_none(), "{}", t["name"]);
     }
     let direct = |name: &str, args: Value| one(Path::new(SIDECAR), script(), call(name, args));
@@ -275,7 +285,7 @@ fn meta_tool_stray_key_is_ignored() {
 #[test]
 fn version_is_the_phase_2_hash_in_every_prefs_state() {
     let states: [Option<&str>; 5] = [None, Some("{}"), Some(r#"{"mcpToolMode":"full"}"#), Some(r#"{"mcpToolMode":"compact"}"#), Some("not json {")];
-    let want = format!("{}+tools-{PHASE_2_HASH}", app_version());
+    let want = format!("{}+tools-{TOOLS_HASH}", app_version());
     for st in states {
         let dir = work("ver");
         if let Some(s) = st {
@@ -299,17 +309,17 @@ fn search_tools_edges() {
     for q in ["", "   ", "!!!"] {
         let r = search(json!({"query": q}));
         assert_ne!(r["isError"], json!(true), "{q:?}");
-        assert_eq!(r["structuredContent"]["hits"], json!([]));
+        assert_eq!(payload(&r)["hits"], json!([]));
     }
     let r = search(json!({}));
-    assert_eq!((r["isError"].clone(), r["structuredContent"]["error"]["kind"].clone()), (json!(true), json!("invalid_arguments")));
-    let n = |a: Value| search(a)["structuredContent"]["hits"].as_array().unwrap().len();
+    assert_eq!((r["isError"].clone(), payload(&r)["error"]["kind"].clone()), (json!(true), json!("invalid_arguments")));
+    let n = |a: Value| payload(&search(a))["hits"].as_array().unwrap().len();
     assert_eq!(n(json!({"query": "ssh"})), 5);
     assert_eq!(n(json!({"query": "ssh", "limit": 3})), 3);
     assert_eq!(n(json!({"query": "ssh", "limit": 0})), 1);
     assert_eq!(n(json!({"query": "ssh", "limit": 50})), 10);
     let r = search(json!({"query": "ssh", "limit": "x"}));
-    assert_eq!(r["structuredContent"]["error"]["kind"], "invalid_arguments");
+    assert_eq!(payload(&r)["error"]["kind"], "invalid_arguments");
     let r = search(json!({"query": "ssh ".repeat(1250)}));
     assert_ne!(r["isError"], json!(true));
 }
@@ -325,7 +335,8 @@ fn search_hits_are_catalog_entries() {
         .map(|t| (t["name"].as_str().unwrap().to_string(), t["description"].as_str().unwrap().to_string()))
         .collect();
     let r = search(json!({"query": "ssh", "limit": 10}));
-    let hits = r["structuredContent"]["hits"].as_array().unwrap();
+    let data = payload(&r);
+    let hits = data["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 10);
     for (n, h) in hits.iter().enumerate() {
         let id = h["id"].as_str().unwrap();
@@ -335,19 +346,15 @@ fn search_hits_are_catalog_entries() {
         assert_eq!(h["description"].as_str().unwrap(), desc[name]);
         assert_eq!(h.get("inputSchema").is_some(), n < 3, "inputSchema on hit {n}");
     }
-    let text = r["content"][0]["text"].as_str().unwrap();
-    assert!(text.starts_with("hits[10]{id,access,description}:"));
-    for (row, hit) in text.lines().skip(1).zip(hits) {
-        assert!(row.trim_start().starts_with(&format!("{},", hit["id"].as_str().unwrap())));
-    }
-    assert_eq!(text.lines().count(), 11);
-    assert!(search(json!({"query": "zzzzqqq"}))["content"][0]["text"] == "No matching tools.");
+    assert_eq!(payload(&search(json!({"query": "zzzzqqq"})))["hits"], json!([]));
     let short = search(json!({"query": "usage limits", "limit": 1}));
-    assert!(short["content"][0]["text"].as_str().unwrap().starts_with("hits[1]{id,access,description}:\n  muya.usage,read-only,"));
+    let data = payload(&short);
+    assert_eq!(data["hits"][0]["id"], "muya.usage");
+    assert_eq!(data["hits"][0]["readOnly"], true);
 }
 
 #[test]
-fn text_format_preserves_redaction_structured_json_and_terminal_hints() {
+fn text_format_preserves_redaction_downstream_results_and_terminal_hints() {
     let dir = work("text");
     std::fs::write(
         dir.join("home/.claude/muya-gateway-tools.json"),
@@ -379,8 +386,11 @@ fn text_format_preserves_redaction_structured_json_and_terminal_hints() {
     let legacy = session_with_format(sidecar, &dir, &broker.sock, &requests, "json");
     let formatted = &parsed(&default[0])["result"];
     let original = &parsed(&legacy[0])["result"];
-    assert_eq!(formatted["structuredContent"].to_string(), history.to_string());
-    assert_eq!(formatted["structuredContent"].to_string(), original["structuredContent"].to_string());
+    assert!(formatted.get("structuredContent").is_none());
+    assert_eq!(original["structuredContent"], history);
+    let decoded = mcp_text::decode_replies(std::slice::from_ref(formatted));
+    assert_eq!(decoded[0]["runs"][0]["output"], "received [redacted]");
+    assert_eq!(decoded[0]["runs"][0]["exitCode"], Value::Null);
     assert_eq!(formatted["content"][0]["text"], concat!(
         "id: daily\nrunning: false\nruns[2]{status,output,exitCode}:\n",
         "  success,\"received [redacted]\",null\n  failed,not available,1"
@@ -399,20 +409,20 @@ fn describe_tool_cases() {
     let ssh_run = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "ssh_run").unwrap().clone();
     let d = |id: &str| parsed(&one(Path::new(SIDECAR), Stub::Silent, call("describe_tool", json!({"id": id}))).0)["result"].clone();
     let r = d("muya.ssh_run");
-    assert_eq!(r["structuredContent"]["tool"]["inputSchema"], ssh_run["inputSchema"]);
-    assert_eq!(r["structuredContent"]["tool"]["id"], "muya.ssh_run");
+    assert_eq!(payload(&r)["tool"]["inputSchema"], ssh_run["inputSchema"]);
+    assert_eq!(payload(&r)["tool"]["id"], "muya.ssh_run");
     let r = d("muya.nope");
-    let e = &r["structuredContent"]["error"];
+    let e = &payload(&r)["error"];
     assert_eq!((r["isError"].clone(), e["kind"].clone()), (json!(true), json!("not_found")));
     let sug: Vec<String> = e["suggestions"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
     assert_eq!(sug.len(), 3);
     let names: Vec<String> = list["result"]["tools"].as_array().unwrap().iter().map(|t| format!("muya.{}", t["name"].as_str().unwrap())).collect();
     assert!(sug.iter().all(|s| names.contains(s)) && !sug.iter().any(|s| s.contains("_tool")));
     let r = d("ssh_run");
-    assert_eq!(r["structuredContent"]["error"]["kind"], "not_found");
-    assert!(r["structuredContent"]["error"]["suggestions"].as_array().unwrap().contains(&json!("muya.ssh_run")));
-    assert_eq!(d("github.create_issue")["structuredContent"]["error"]["kind"], "server_unavailable");
-    assert_eq!(d("muya.run_tool")["structuredContent"]["error"]["kind"], "not_found");
+    assert_eq!(payload(&r)["error"]["kind"], "not_found");
+    assert!(payload(&r)["error"]["suggestions"].as_array().unwrap().contains(&json!("muya.ssh_run")));
+    assert_eq!(payload(&d("github.create_issue"))["error"]["kind"], "server_unavailable");
+    assert_eq!(payload(&d("muya.run_tool"))["error"]["kind"], "not_found");
 }
 
 fn run_vs_direct(tool: &str, args: Value) {
@@ -555,13 +565,13 @@ fn schema_mismatch_passes_through() {
 }
 
 #[test]
-fn compact_mode_lists_seven_and_dispatches_everything() {
+fn compact_mode_lists_eight_and_dispatches_everything() {
     let dir = work("compact");
     write_mode(&dir, r#"{"mcpToolMode":"compact"}"#);
     let full_dir = work("full");
     let full = parsed(&tools_list_line(&full_dir));
     let line = tools_list_line(&dir);
-    assert_eq!(tool_names(&line), ["search_tools", "describe_tool", "run_tool", "list_sessions", "send_to_session", "bridge_send", "usage"]);
+    assert_eq!(tool_names(&line), ["search_tools", "describe_tool", "run_tool", "list_sessions", "send_to_session", "bridge_send", "usage", "set_reply_format"]);
     for t in parsed(&line)["result"]["tools"].as_array().unwrap() {
         let same = full["result"]["tools"].as_array().unwrap().iter().find(|f| f["name"] == t["name"]).unwrap();
         assert_eq!(t, same);
@@ -571,7 +581,7 @@ fn compact_mode_lists_seven_and_dispatches_everything() {
         if let Some(s) = off {
             write_mode(&d, s);
         }
-        assert_eq!(tool_names(&tools_list_line(&d)).len(), 48, "{off:?}");
+        assert_eq!(tool_names(&tools_list_line(&d)).len(), 53, "{off:?}");
     }
     let in_mode = |mode: Option<&str>, tool: &str, args: Value| {
         let d = work("cm");
@@ -611,15 +621,15 @@ fn tools_list_with_env(dir: &Path, extra: &[(&str, &str)]) -> String {
 #[test]
 fn a_scheduled_run_keeps_the_full_list_in_compact() {
     let full = tool_names(&tools_list_line(&work("schedfull")));
-    assert_eq!(full.len(), 48);
+    assert_eq!(full.len(), 53);
     let compact = work("schedc");
     write_mode(&compact, r#"{"mcpToolMode":"compact"}"#);
     assert_eq!(tool_names(&tools_list_with_env(&compact, &[("MUYA_SCHEDULE", "1")])), full);
-    assert_eq!(tool_names(&tools_list_with_env(&compact, &[])).len(), 7);
-    assert_eq!(tool_names(&tools_list_with_env(&compact, &[("MUYA_SCHEDULE", "0")])).len(), 7);
+    assert_eq!(tool_names(&tools_list_with_env(&compact, &[])).len(), 8);
+    assert_eq!(tool_names(&tools_list_with_env(&compact, &[("MUYA_SCHEDULE", "0")])).len(), 8);
     let fulld = work("schedf");
     write_mode(&fulld, r#"{"mcpToolMode":"full"}"#);
-    assert_eq!(tool_names(&tools_list_with_env(&fulld, &[("MUYA_SCHEDULE", "1")])).len(), 48);
+    assert_eq!(tool_names(&tools_list_with_env(&fulld, &[("MUYA_SCHEDULE", "1")])).len(), 53);
 }
 
 #[test]
@@ -659,15 +669,15 @@ fn meta_tool_descriptions_are_final() {
     let s = d("search_tools");
     let head = "Find Muya tools by what they do. Give a short plain-language query; the answer lists up to limit matching tools (default 5, at most 10) by id (muya.<tool>), with the input schema of the first three. A tool that is in your tool list is called directly by its name; use run_tool only for a tool that is not in your tool list. Catalog: ";
     let digest = s.strip_prefix(head).expect("the search_tools text, then the digest");
-    assert!(digest.len() <= 600 && digest.contains("muya") && digest.contains("45"));
-    for g in ["ssh 12", "sessions 9", "secrets 6", "operations 2", "schedules 7", "bridge 7", "misc 2"] {
+    assert!(digest.len() <= 600 && digest.contains("muya") && digest.contains("49"));
+    for g in ["ssh 12", "sessions 9", "secrets 6", "operations 2", "schedules 7", "bridge 7", "misc 2", "mcp 4"] {
         assert!(digest.contains(g), "{g}");
     }
     assert_eq!(digest, d_again(), "identical across two runs");
     fn d_again() -> String {
         let dir = work("desc50b");
         let list = parsed(&tools_list_line(&dir));
-        let s = list["result"]["tools"][45]["description"].as_str().unwrap().to_string();
+        let s = list["result"]["tools"][49]["description"].as_str().unwrap().to_string();
         s.split("Catalog: ").nth(1).unwrap().to_string()
     }
 }
@@ -701,7 +711,10 @@ fn zz_argument_same_as_the_oracle() {
     for t in list["result"]["tools"].as_array().unwrap().iter().take(45) {
         let name = t["name"].as_str().unwrap();
         let req = call(name, json!({"zz": 1}));
-        let (n, n_req) = one(Path::new(SIDECAR), script(), req.clone());
+        let dir = work("zzcompat");
+        let broker = Broker::start(&dir, script());
+        let n = session_with_format(Path::new(SIDECAR), &dir, &broker.sock, &[req.clone()], "json").remove(0);
+        let n_req = broker.requests();
         let (o, o_req) = one(&oracle, script(), req);
         assert_eq!(result_of(&n), result_of(&o), "{name}");
         assert_eq!(n_req, o_req, "{name}");
@@ -891,4 +904,57 @@ fn direct_calls_write_no_record_and_the_three_meta_tools_one_each() {
     assert_eq!(got.len(), 3);
     assert_eq!(got2.iter().map(|r| r["via"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["search_tools", "describe_tool", "run_tool"]);
     s.eof_and_exit_time();
+}
+
+// ---- the Muya 5 tools: mcp_add_server / mcp_list_servers / mcp_remove_server ----
+
+fn mcp_stub() -> Stub {
+    let mut m = HashMap::new();
+    m.insert("gw.mcp_add".to_string(), json!({"ok": true, "server": {"name": "web", "kind": "remote", "tools": ["web.search"]}}));
+    m.insert("gw.mcp_list".to_string(), json!({"ok": true, "servers": [{"name": "web", "kind": "remote", "addedByAgent": true}]}));
+    m.insert("gw.mcp_update".to_string(), json!({"ok": true, "server": {"name": "web", "kind": "remote", "tools": ["web.search"]}}));
+    m.insert("gw.mcp_remove".to_string(), json!({"ok": true, "removed": "web"}));
+    Stub::Scripted(m)
+}
+
+#[test]
+fn the_mcp_tools_forward_names_only_and_run_the_same_directly_and_through_run_tool() {
+    let args = json!({"name": "web", "url": "https://mcp.example.com/mcp", "secret": "tavily-key", "sendAs": "query:tavilyApiKey"});
+    let (direct, d_req) = one(Path::new(SIDECAR), mcp_stub(), call("mcp_add_server", args.clone()));
+    let (via, v_req) = one(Path::new(SIDECAR), mcp_stub(), call("run_tool", json!({"id": "muya.mcp_add_server", "arguments": args.clone()})));
+    assert_eq!(result_of(&direct), result_of(&via));
+    assert_eq!(d_req, v_req);
+    let sent: Value = serde_json::from_str(&d_req[0]).unwrap();
+    assert_eq!(sent["op"], "gw.mcp_add");
+    assert_eq!(sent["arguments"], args, "the arguments reach the broker as given: a secret is only a name");
+    let r = parsed(&direct);
+    assert_eq!(r["result"]["isError"], false);
+    assert_eq!(payload(&r["result"])["server"]["tools"], json!(["web.search"]));
+    let (upd, u_req) = one(Path::new(SIDECAR), mcp_stub(), call("mcp_update_server", json!({"name": "web", "secret": "other-key", "enabled": true})));
+    assert_eq!(parsed(&u_req[0])["op"], "gw.mcp_update");
+    assert_eq!(parsed(&u_req[0])["arguments"], json!({"name": "web", "secret": "other-key", "enabled": true}));
+    assert_eq!(parsed(&upd)["result"]["isError"], false);
+    for (tool, op, key) in [("mcp_list_servers", "gw.mcp_list", "servers"), ("mcp_remove_server", "gw.mcp_remove", "removed")] {
+        let a = if tool == "mcp_remove_server" { json!({"name": "web"}) } else { json!({}) };
+        let (out, req) = one(Path::new(SIDECAR), mcp_stub(), call(tool, a));
+        assert_eq!(parsed(&req[0])["op"], op);
+        assert!(payload(&parsed(&out)["result"]).get(key).is_some(), "{tool}: {out}");
+    }
+}
+
+#[test]
+fn the_mcp_tools_show_a_refusal_and_never_send_an_argument_the_schema_lacks() {
+    let mut m = HashMap::new();
+    m.insert("gw.mcp_add".to_string(), json!({"ok": false, "error": "mcp_add_server needs a verified Muya session: this caller is not running inside a Muya agent tab (Claude, Codex or opencode)"}));
+    let (out, _) = one(Path::new(SIDECAR), Stub::Scripted(m), call("mcp_add_server", json!({"name": "web", "url": "https://x.example/mcp"})));
+    let r = parsed(&out);
+    assert_eq!(r["result"]["isError"], true);
+    assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("verified Muya session"));
+    // A key that could carry a value is refused before the broker is contacted.
+    for key in ["value", "token", "headers", "sandbox", "zz"] {
+        let (out, req) = one(Path::new(SIDECAR), mcp_stub(), call("mcp_add_server", json!({"name": "web", "command": "/bin/cat", key: "SENTINEL-value"})));
+        assert_eq!(parsed(&out)["result"]["isError"], true, "{key}");
+        assert!(req.is_empty(), "{key}: the broker was contacted: {req:?}");
+        assert!(!out.contains("SENTINEL"), "{key}: the refusal repeats the value");
+    }
 }

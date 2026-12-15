@@ -1,8 +1,10 @@
 """Live stdio downstream checks. All files and sockets come from the verifier's throwaway stack."""
 import concurrent.futures
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+from runpy import run_path
 import shutil
 import socket
 import struct
@@ -16,6 +18,7 @@ STATE = HOME.parent
 TOOL = "fixture.inspect_fixture"
 VAULT_MARKER = "fixture-vault-value-891"
 fails = 0
+payload = run_path(str(Path(__file__).with_name("mcp_tool_text.py")))["payload"]
 
 
 def check(good, label):
@@ -55,16 +58,33 @@ def rpc(method, params=None, reject=False):
                     return json.loads(response["result"])
 
 
+@contextmanager
+def tool_session(reply_override=None):
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(HOME), "MUYA_SSH_BROKER_SOCK": BROKER}
+    if reply_override is not None:
+        env["MUYA_MCP_TEXT_FORMAT"] = reply_override
+    with subprocess.Popen([SIDECAR], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as p:
+        request_id = 0
+
+        def call(name, args):
+            nonlocal request_id
+            request_id += 1
+            request = {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                       "params": {"name": name, "arguments": args}}
+            p.stdin.write(json.dumps(request) + "\n")
+            p.stdin.flush()
+            return json.loads(p.stdout.readline())["result"]
+
+        try:
+            yield call
+        finally:
+            time.sleep(.06)  # Let the asynchronous audit queue send before stdio EOF.
+            p.stdin.close()
+
+
 def tool(name, args):
-    data = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}
-    with subprocess.Popen([SIDECAR], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                          env={"PATH": "/usr/bin:/bin", "HOME": str(HOME), "MUYA_SSH_BROKER_SOCK": BROKER}) as p:
-        p.stdin.write(json.dumps(data) + "\n")
-        p.stdin.flush()
-        result = json.loads(p.stdout.readline())["result"]
-        time.sleep(.06)  # Let the asynchronous audit queue send before stdio EOF.
-        p.stdin.close()
-        return result
+    with tool_session() as call:
+        return call(name, args)
 
 
 def run(id=TOOL, **args):
@@ -72,7 +92,11 @@ def run(id=TOOL, **args):
 
 
 def error(reply):
-    return reply.get("structuredContent", {}).get("error", {}).get("kind")
+    if not reply.get("isError"):
+        return None
+    if "structuredContent" not in reply and len(reply["content"]) < 2:
+        return None
+    return payload(reply).get("error", {}).get("kind")
 
 
 def children():
@@ -97,12 +121,56 @@ def put(definition):
     return rpc("gateway.server_save", {"definition": definition, "consentHash": preview["definitionHash"]})
 
 
+def reply_is_json(result):
+    return "structuredContent" in result
+
+
+with tool_session() as call:
+    check(not reply_is_json(call("list_sessions", {})), "Default reply is text-only in a new sidecar")
+    check(rpc("prefs.set", {"mcpReplyFormat": "json"})["mcpReplyFormat"] == "json"
+          and reply_is_json(call("list_sessions", {})),
+          "Settings RPC selects JSON on the next call of the same sidecar")
+    invalid = call("set_reply_format", {"format": "yaml"})
+    check(invalid["isError"] and reply_is_json(call("list_sessions", {})),
+          "Invalid agent format leaves the saved setting unchanged")
+    changed = call("set_reply_format", {"format": "toon"})
+    check(payload(changed) == {"format": "toon", "savedFormat": "toon", "overridden": False}
+          and not reply_is_json(call("list_sessions", {}))
+          and rpc("prefs.get")["mcpReplyFormat"] == "toon",
+          "Agent tool selects TOON on the next call and updates Settings")
+    check(rpc("prefs.set", {"mcpReplyFormat": "xml"}, reject=True)
+          and rpc("prefs.get")["mcpReplyFormat"] == "toon",
+          "Settings RPC rejects an unsupported format")
+
+with tool_session("json") as call:
+    check(reply_is_json(call("list_sessions", {})), "JSON env override wins over saved TOON")
+with tool_session("toon") as call:
+    changed = call("set_reply_format", {"format": "json"})
+    check(payload(changed) == {"format": "toon", "savedFormat": "json", "overridden": True}
+          and not reply_is_json(call("list_sessions", {})),
+          "TOON env override wins over saved JSON and the setter reports the effective format")
+rpc("prefs.set", {"mcpReplyFormat": "toon"})
+
+
+def format_audit_found():
+    rows = [json.loads(line) for path in (HOME / ".claude/muya-audit").glob("*.jsonl")
+            for line in path.read_text().splitlines()]
+    matches = [row for row in rows if row["tool"] == "set_reply_format"]
+    return len(matches) == 3 and all(
+        row["server"] == "muya" and row["via"] == "set_reply_format"
+        and row["argsSummary"] == {"format": {"type": "string", "len": 4}}
+        for row in matches
+    ) and sorted(row["outcome"] for row in matches) == ["invalid_arguments", "ok", "ok"]
+
+
+check(until(format_audit_found), "Agent format changes are audited with argument shape and outcome")
+
 rpc("vault.init", {"master": "fixture-local-password"})
 rpc("vault.add", {"label": "fixture-reference", "secretKind": "password", "secret": VAULT_MARKER})
 listed = tool("list_secrets", {})
-metadata = listed.get("structuredContent", {}).get("secrets", [])
+metadata = payload(listed).get("secrets", [])
 text = listed["content"][0]["text"]
-check(any(row["name"] == "fixture-reference" for row in metadata) and text.startswith("[1]{")
+check(any(row["name"] == "fixture-reference" for row in metadata) and text.startswith("secrets[1]{") and "structuredContent" not in listed
       and "fixture-reference" in text and VAULT_MARKER not in json.dumps(listed),
       "TOON list_secrets shows vault metadata without the stored value")
 (HOME / ".ssh").mkdir(exist_ok=True)
@@ -122,13 +190,13 @@ check(not saved["discoveryWarning"] and saved["servers"][0]["toolCount"] == 1,
       "AC3.1 consented server saves and discovers its tool")
 
 look = tool("search_tools", {"query": "inspect fixture runtime"})
-check(any(h["id"] == TOOL for h in look["structuredContent"]["hits"]) and until(lambda: not children()),
+check(any(h["id"] == TOOL for h in payload(look)["hits"]) and until(lambda: not children()),
       "AC3.2 keyword search finds the cached tool with zero running children")
 described = tool("describe_tool", {"id": TOOL})
-details = described.get("structuredContent", {}).get("tool", {})
+details = payload(described).get("tool", {})
 check(details.get("id") == TOOL and isinstance(details.get("inputSchema"), dict)
-      and json.loads(described["content"][0]["text"]) == {"description": details.get("description")},
-      "MCP description text is compact JSON and the downstream schema stays structured")
+      and "structuredContent" not in described,
+      "Describe includes the downstream input schema in compact JSON text")
 with concurrent.futures.ThreadPoolExecutor(5) as pool:
     replies = list(pool.map(lambda _: run(delayMs=250), range(5)))
 outputs = [r.get("structuredContent", {}) for r in replies]
@@ -181,12 +249,12 @@ with socket.socket(socket.AF_UNIX) as events:
                 break
 descr = tool("describe_tool", {"id": TOOL})
 check(changed.get("structuredContent", {}).get("revision") == 2 and delivered
-      and "revision 2" in descr["structuredContent"]["tool"]["description"]
+      and "revision 2" in payload(descr)["tool"]["description"]
       and any("tool_changed" in p.read_text() for p in (HOME / ".claude/muya-audit").glob("*.jsonl"))
       and not run().get("isError"), "AC3.7 list_changed updates the catalog, audit and UI event while the tool stays usable")
 check(rpc("gateway.server_enabled", {"name": "fixture", "enabled": False})["servers"][0]["status"] == "disabled"
       and until(lambda: not children()) and error(run()) == "server_disabled"
-      and all(h["id"] != TOOL for h in tool("search_tools", {"query":"inspect fixture runtime"})["structuredContent"]["hits"]),
+      and all(h["id"] != TOOL for h in payload(tool("search_tools", {"query":"inspect fixture runtime"}))["hits"]),
       "AC3.8 kill switch stops and hides the server")
 rpc("gateway.server_enabled", {"name": "fixture", "enabled": True})
 check(not run().get("isError"), "AC3.8 switching on restores an executable tool")
@@ -240,6 +308,131 @@ check(after_idle - before_idle <= 5120,
       f"AC3.10 RSS after idle {after_idle} KiB vs {before_idle} KiB before calls")
 print(f"MEASURE downstream_config_bytes={(STATE / 'gateway-servers.json').stat().st_size} "
       f"downstream_catalogue_bytes={(HOME / '.claude/muya-gateway-tools.json').stat().st_size}", flush=True)
+def verify_agent_add(base, queries, key_one, key_two):
+    """An agent (this process, which the fake `claude agents --json` reports as a session) adds, edits and removes
+    gateway servers through Muya's own tools; every credential is a vault name."""
+    agent_file = HOME / "agent-pid"
+    for label, value in [("agent-query-key", key_one), ("agent-query-key-2", key_two)]:
+        rpc("vault.add", {"label": label, "secretKind": "password", "secret": value})
+    config = STATE / "gateway-servers.json"
+
+    def names():
+        return [s["name"] for s in payload(tool("mcp_list_servers", {}))["servers"]]
+
+    unverified = tool("mcp_add_server", {"name": "agentq", "url": base + "query", "secret": "agent-query-key", "sendAs": "query:tavilyApiKey"})
+    check(unverified.get("isError") and "verified Muya session" in unverified["content"][0]["text"] and "agentq" not in config.read_text(),
+          "AC-agent an unverified caller cannot add a server")
+    put({"name": "opsrv", "kind": "stdio", "command": FIXTURE, "args": [], "sandbox": {"enabled": True, "paths": []}})
+    agent_file.write_text(str(os.getpid()))
+    def row(name):
+        return next(s for s in rpc("gateway.servers")["servers"] if s["definition"]["name"] == name)
+
+    def approve(name):
+        # The call behind the Approve button in Settings > MCP: the row's consent hash comes with it.
+        return rpc("gateway.server_approve", {"name": name, "consentHash": row(name)["consent"]["definitionHash"]})
+
+    try:
+        mark = len(queries)
+        added = tool("mcp_add_server", {"name": "agentq", "url": base + "query", "secret": "agent-query-key", "sendAs": "query:tavilyApiKey"})
+        server = payload(added).get("server", {}) if not added.get("isError") else {}
+        check("structuredContent" not in added and server.get("pendingApproval") is True and server.get("tools") == []
+              and any("pending operator approval" in block["text"] for block in added["content"]),
+              "AC-agent an agent adds a remote server: it is pending operator approval: " + json.dumps(added)[:160])
+        blocked = run("agentq.inspect")
+        found = json.dumps(tool("search_tools", {"query": "agentq inspect"}))
+        check(len(queries) == mark and key_one not in json.dumps(blocked) and error(blocked) is not None and "agentq." not in found
+              and row("agentq")["status"] == "pending_approval" and row("agentq")["wants"]["secrets"][0]["name"] == "agent-query-key",
+              "AC-agent while pending the fixture got no request and no key, no tool is offered, the row says what it wants")
+        enable = tool("mcp_update_server", {"name": "agentq", "enabled": True})
+        check(enable.get("isError") and "pending operator approval" in enable["content"][0]["text"] and len(queries) == mark,
+              "AC-agent an agent cannot turn a pending server on")
+        try:
+            rpc("gateway.server_enabled", {"name": "agentq", "enabled": True})
+            check(False, "AC-agent the operator toggle does not bypass the approval")
+        except RuntimeError:
+            check(len(queries) == mark, "AC-agent the operator toggle does not bypass the approval")
+        approve("agentq")
+        reply = run("agentq.inspect")
+        check(reply.get("structuredContent", {}).get("remote") == "query" and key_one not in json.dumps(reply)
+              and queries[-1] == f"tavilyApiKey={key_one}", "AC-agent after approval the server answers through the gateway with the vault key")
+        refused = tool("mcp_add_server", {"name": "AgentQ", "url": base + "query"})
+        check(refused.get("isError"), "AC-agent a name that exists (in any case) is refused")
+        unknown = tool("mcp_add_server", {"name": "agentx", "url": base + "query", "secret": "no-such-secret", "sendAs": "bearer"})
+        check(unknown.get("isError") and "list_secrets" in unknown["content"][0]["text"] and "agentx" not in names(),
+              "AC-agent an unknown vault secret is refused with a hint")
+        old_hash = row("agentq")["consent"]["definitionHash"]
+        mark = len(queries)
+        updated = tool("mcp_update_server", {"name": "agentq", "secret": "agent-query-key-2"})
+        repending = run("agentq.inspect")
+        check(not updated.get("isError") and "structuredContent" not in updated
+              and payload(updated)["server"]["pendingApproval"] is True
+              and any("pending operator approval" in block["text"] for block in updated["content"])
+              and row("agentq")["consent"]["definitionHash"] != old_hash and error(repending) is not None and len(queries) == mark,
+              "AC-agent an update that re-points the server puts it back to pending and nothing is sent")
+        try:
+            rpc("gateway.server_approve", {"name": "agentq", "consentHash": old_hash})
+            check(False, "AC-agent an approval of the old definition is refused")
+        except RuntimeError:
+            check(row("agentq")["status"] == "pending_approval", "AC-agent an approval of the old definition is refused")
+        approve("agentq")
+        reply = run("agentq.inspect")
+        check(reply.get("structuredContent", {}).get("remote") == "query" and queries[-1] == f"tavilyApiKey={key_two}",
+              "AC-agent after the second approval the next call uses the new vault secret")
+        local = tool("mcp_add_server", {"name": "agentloc", "program": FIXTURE, "env": {"FIXTURE_VALUE": "fixture-reference"}})
+        check(not local.get("isError") and error(run("agentloc.inspect_fixture")) is not None and not children(),
+              "AC-agent a pending local server is never started")
+        approve("agentloc")
+        called = run("agentloc.inspect_fixture")
+        stored = row("agentloc")
+        check(called.get("structuredContent", {}).get("valuePresent") is True
+              and called["structuredContent"].get("echo") == "[redacted]"
+              and stored["definition"]["sandbox"] == {"enabled": True, "paths": []} and not stored["unsandboxed"],
+              "AC-agent an approved local server runs sandboxed with a vault env value")
+        edited = tool("mcp_update_server", {"name": "agentloc", "args": ["--edited"]})
+        check(not edited.get("isError") and error(run("agentloc.inspect_fixture")) is not None,
+              "AC-agent changing the local server's arguments switches it off until approved again")
+        approve("agentloc")
+        again = run("agentloc.inspect_fixture")
+        check(row("agentloc")["definition"]["args"] == ["--edited"] and not again.get("isError"),
+              "AC-agent after approval the local server answers with its new arguments")
+        host = tool("mcp_add_server", {"name": "agentmeta", "url": "https://169.254.169.254/mcp"})
+        check(host.get("isError") and "agentmeta" not in names(), "AC-agent a metadata or private address is refused")
+        rejected = tool("mcp_add_server", {"name": "agentno", "program": FIXTURE})
+        rpc("gateway.server_reject", {"name": "agentno"})
+        check(not rejected.get("isError") and "agentno" not in names(), "AC-agent the operator rejects a pending server and it is deleted")
+        operator = tool("mcp_update_server", {"name": "opsrv", "enabled": False})
+        removed_op = tool("mcp_remove_server", {"name": "opsrv"})
+        check(operator.get("isError") and removed_op.get("isError") and "Settings" in operator["content"][0]["text"]
+              and "opsrv" in names(), "AC-agent an operator-added server cannot be edited or removed by an agent")
+        listed = tool("mcp_list_servers", {})
+        listing = json.dumps(listed)
+        operator_row = next(s for s in payload(listed)["servers"] if s["name"] == "opsrv")
+        check("structuredContent" not in listed and "agent-query-key" not in listing
+              and "fixture-reference" not in listing and "agentq" in listing
+              and operator_row == {"name": "opsrv", "addedByAgent": False},
+              "AC-agent the listing shows no vault name and an operator server by name only")
+        for name in ("agentq", "agentloc"):
+            removed = tool("mcp_remove_server", {"name": name})
+            check(not removed.get("isError") and "structuredContent" not in removed and payload(removed) == {"removed": name},
+                  f"AC-agent an agent removes {name}")
+        check("agentq" not in names() and "agentloc" not in names()
+              and error(run("agentq.inspect")) in ("not_found", "server_unavailable"), "AC-agent the removed servers are gone")
+    finally:
+        agent_file.unlink(missing_ok=True)
+        for name in ("agentq", "agentloc", "agentno", "opsrv"):
+            rpc("gateway.server_remove", {"name": name}, reject=True)
+    audit = "".join(p.read_text() for p in (HOME / ".claude/muya-audit").glob("*.jsonl"))
+    rows = [json.loads(line) for line in audit.splitlines() if '"agent_server"' in line]
+    check({(r["tool"], r["server"], r["outcome"]) for r in rows} >= {
+        ("mcp_add_server", "agentq", "ok"), ("mcp_update_server", "agentq", "ok"), ("mcp_add_server", "agentloc", "ok"),
+        ("mcp_remove_server", "agentq", "ok"), ("mcp_remove_server", "opsrv", "not_agent_added"),
+        ("operator_approve_server", "agentq", "ok"), ("operator_reject_server", "agentno", "ok")}
+          and all(r["session"] == "sess-agent-verify" for r in rows if r["outcome"] == "ok" and r["tool"].startswith("mcp_")),
+          "AC-agent every add, update and removal is in the audit under the bound session")
+    everything = audit + config.read_text() + (STATE / "muyad.log").read_text()
+    check(key_one not in everything and key_two not in everything, "AC-agent no vault key is in the audit, configuration or log")
+
+
 def verify_remote():
     from base64 import b64encode
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -252,8 +445,11 @@ def verify_remote():
     for label, value in [("remote-token", token), ("remote-user", username), ("remote-password", password)]:
         rpc("vault.add", {"label": label, "secretKind": "password", "secret": value})
     seen = []
+    queries = []
     reject_next = {}
     sessions = {"legacy": "fixture-session", "custom": "fixture-session"}
+    query_key = "remote-fixture-query-key-452"
+    second_key = "remote-fixture-query-key-453"
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -282,7 +478,7 @@ def verify_remote():
         def do_POST(self):
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             method, ident = req["method"], req.get("id")
-            path = self.path.lstrip("/")
+            path, _, query = self.path.lstrip("/").partition("?")
             auth = self.headers.get("Authorization")
             custom = self.headers.get("X-Fixture-Key")
             version = self.headers.get("MCP-Protocol-Version")
@@ -298,8 +494,14 @@ def verify_remote():
             if path == "do-not-contact":
                 self.reply(500)
                 return
-            required = {"legacy": ("Bearer " + token, None), "custom": (None, token), "stateless": ("Basic " + combined, None)}
-            if (auth, custom) != required.get(path):
+            required = {"legacy": ("Bearer " + token, None), "custom": (None, token), "stateless": ("Basic " + combined, None),
+                        "query": (None, None)}
+            if path == "query":
+                queries.append(query)
+                if query not in (f"tavilyApiKey={query_key}", f"other=1&tavilyApiKey={query_key}", f"tavilyApiKey={second_key}"):
+                    self.reply(401, headers={"WWW-Authenticate": "Bearer"})
+                    return
+            elif (auth, custom) != required.get(path):
                 self.reply(401, headers={"WWW-Authenticate": "Bearer"})
                 return
             if method == "server/discover" and path == "stateless":
@@ -322,7 +524,7 @@ def verify_remote():
                     status, headers = reject_next.pop(path)
                     self.reply(status, headers=headers)
                     return
-                result = {"content": [{"type": "text", "text": auth or custom}],
+                result = {"content": [{"type": "text", "text": auth or custom or "query-ok"}],
                           "structuredContent": {"remote": path}}
             elif ident is None:
                 self.reply(202)
@@ -362,6 +564,30 @@ def verify_remote():
             check(rotated.get("structuredContent", {}).get("remote") == "custom"
                   and any(r[:4] == ("custom", "tools/call", None, token) for r in seen),
                   "AC4.1 rotation reconnects with the new credential")
+            # A credential carried in the URL query: Move to Muya vaults it, the stored URL has no key,
+            # the gateway adds it back per request, and Move Back restores the original URL.
+            claude = HOME / ".claude.json"
+            original_url = base + "query?other=1&tavilyApiKey=" + query_key
+            claude.write_text(json.dumps({"mcpServers": {"query": {"type": "http", "url": original_url}}}))
+            source = {"name": "query", "client": "claude"}
+            proof = rpc("gateway.client_preview", {"source": source})
+            check(query_key not in json.dumps(proof),
+                  "AC4.4 URL-credential consent carries no key")
+            rpc("gateway.client_move", {"source": source, "consentHash": proof["definitionHash"]})
+            reply = run("query.inspect")
+            check(reply.get("structuredContent", {}).get("remote") == "query"
+                  and query_key not in json.dumps(reply)
+                  and query_key not in claude.read_text() and "query" not in json.loads(claude.read_text()).get("mcpServers", {})
+                  and query_key not in (STATE / "gateway-servers.json").read_text()
+                  and any(q == f"other=1&tavilyApiKey={query_key}" or q == f"tavilyApiKey={query_key}" for q in queries),
+                  "AC4.4 a URL credential moves into the vault and the gateway sends it per request")
+            rpc("gateway.client_restore", {"name": "query"})
+            restored = json.loads(claude.read_text())["mcpServers"]["query"]
+            check(restored["url"].startswith(base + "query?") and f"tavilyApiKey={query_key}" in restored["url"]
+                  and "other=1" in restored["url"] and "headers" not in restored
+                  and "query" not in [s["definition"]["name"] for s in rpc("gateway.servers")["servers"]],
+                  "AC4.4 Move Back restores the original URL with its key")
+            verify_agent_add(base, queries, query_key, second_key)
             old_count = sum(r[:2] == ("custom", "tools/call") for r in seen)
             reject_next["custom"] = (404, {})
             check(error(run("custom.inspect")) == "server_unavailable"
@@ -386,7 +612,7 @@ def verify_remote():
             audit = "".join(p.read_text() for p in (HOME / ".claude/muya-audit").glob("*.jsonl"))
             check(any(json.loads(line).get("outcome") == "egress_blocked" for line in audit.splitlines()),
                   "AC4.3 policy refusal reaches the audit with its typed outcome")
-            check(all(secret not in logs + audit for secret in (token, "remote-fixture-token-450", username, password, combined)),
+            check(all(secret not in logs + audit for secret in (token, "remote-fixture-token-450", username, password, combined, query_key)),
                   "AC4.1 remote auth is absent from audit, configuration and log")
             for path in ("legacy", "custom", "stateless", "metadata", "origin", "redirect"):
                 rpc("gateway.server_remove", {"name": path})
@@ -582,6 +808,28 @@ def verify_oauth():
             worker.join()
 
 
+def verify_reply_format_controls(debug, shots):
+    check(until(lambda: debug("gw-reply-format-state") == "toon"), "MCP Settings shows TOON by default")
+    with tool_session() as call:
+        check(not reply_is_json(call("list_sessions", {})), "MCP Settings starts with text-only replies")
+        for appearance, format in [("light", "toon"), ("dark", "json")]:
+            check(debug("gw-reply-format " + format) == "ok"
+                  and until(lambda: debug("gw-reply-format-state") == format)
+                  and reply_is_json(call("list_sessions", {})) == (format == "json"),
+                  "MCP Settings selects " + format + " on the next call of the same sidecar")
+            debug("appearance " + appearance)
+            debug("window 1120 760")
+            shot = Path(shots, f"mcp-reply-format-{appearance}.png")
+            check(debug("snap " + str(shot)).startswith("ok ") and shot.is_file() and shot.stat().st_size > 2000,
+                  "MCP reply format screenshot " + appearance)
+        changed = call("set_reply_format", {"format": "toon"})
+        check(payload(changed)["format"] == "toon" and not reply_is_json(call("list_sessions", {})),
+              "The agent switches the same sidecar back to TOON")
+    debug("resources-open")
+    debug("mcp-open")
+    check(until(lambda: debug("gw-reply-format-state") == "toon"), "MCP Settings reloads the agent's selection")
+
+
 def verify_manager():
     if not UI:
         return
@@ -600,6 +848,7 @@ def verify_manager():
         return until(lambda: fragment in debug(command), 12)
 
     check(debug("mcp-open") == "ok", "AC6.4 MCP rail page opens")
+    verify_reply_format_controls(debug, shots)
     definition = {"name": "ui-fixture", "kind": "stdio", "command": FIXTURE, "args": []}
     check(debug("gw-servers-add") == "ok" and debug("gw-servers-fill " + json.dumps(definition)) == "ok",
           "AC6.4 config fields are filled through the Add Server sheet")
@@ -711,7 +960,7 @@ def verify_client_import():
               and calls[2].get("result", {}).get("structuredContent", {}).get("echo") == "[redacted]",
               "AC6.5 " + client + " restored command uses its vaulted credential through client stdio")
         live_tools = tool("search_tools", {"query": "inspect fixture runtime"})
-        check(all(hit["server"] != name for hit in live_tools["structuredContent"]["hits"]),
+        check(all(hit["server"] != name for hit in payload(live_tools)["hits"]),
               "AC6.5 " + client + " restored server stays out of Muya search")
     paths["claude"].write_text('{"mcpServers":{"stay-remote":{"type":"http","url":"https://example.invalid/mcp","oauth":{}}}}')
     need = rpc("gateway.client_preview", {"source": {"name": "stay-remote", "client": "claude"}}, reject=True)

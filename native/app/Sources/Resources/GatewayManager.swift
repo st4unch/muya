@@ -9,6 +9,13 @@ final class GatewayManager: NSView {
     private let audit = ThemedButton("Audit")
     private let hooks = ThemedButton("Client Audit")
     private let importButton = ThemedButton("Import")
+    private let replyFormats = ["toon", "json"]
+    private let replyFormatPicker = ThemedSegmented(options: ["TOON", "JSON"])
+    private let replyFormatError = Kit.label("", size: 12, color: Theme.dynamic(.dangerText), lines: 0)
+    private var replyFormat: String?
+    private var savingReplyFormat = false
+    private var replyFormatSave = 0
+    var replyFormatState: String { savingReplyFormat ? "saving" : replyFormat ?? "unavailable" }
     private var revision = 0
     private var switches: [String: ThemedSwitch] = [:]
     private(set) var records: [[String: Any]] = []
@@ -35,9 +42,25 @@ final class GatewayManager: NSView {
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let tools = Kit.hstack([title, spacer, importButton, hooks, audit, add], spacing: 8)
         tools.distribution = .fill
-        let content = Kit.vstack([tools, message, rows], spacing: 14)
+        let formatTitle = "MCP tool reply format"
+        replyFormatPicker.setAccessibilityLabel(formatTitle)
+        replyFormatPicker.onChange = { [weak self] i in
+            guard let self else { return }
+            self.pickReplyFormat(self.replyFormats[i])
+        }
+        let formatHelp = ThemedText.helper("TOON uses fewer tokens. JSON restores structured replies.")
+        let formatRow = ModalLayout.settingRow(title: formatTitle, helper: nil, helperField: formatHelp,
+                                              control: replyFormatPicker)
+        let formatContent = Kit.vstack([formatRow, replyFormatError], spacing: 4)
+        NSLayoutConstraint.activate([
+            formatRow.widthAnchor.constraint(equalTo: formatContent.widthAnchor),
+            formatHelp.trailingAnchor.constraint(equalTo: replyFormatPicker.leadingAnchor, constant: -16),
+        ])
+        let formatBox = ModalLayout.rowsBox([formatContent])
+        refreshReplyFormat()
+        let content = Kit.vstack([tools, formatBox, message, rows], spacing: 14)
         content.alignment = .leading
-        for view in [tools, message, rows] {
+        for view in [tools, formatBox, message, rows] {
             view.translatesAutoresizingMaskIntoConstraints = false
             view.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
         }
@@ -85,6 +108,12 @@ final class GatewayManager: NSView {
     func load(refreshHealth: Bool = false) {
         revision += 1
         let request = revision
+        let saved = replyFormatSave
+        service.gatewayMode { [weak self] reply in
+            guard let self, self.revision == request, self.replyFormatSave == saved, !self.savingReplyFormat else { return }
+            self.replyFormat = self.format(from: reply)
+            self.refreshReplyFormat()
+        }
         service.gateway("servers", [:]) { [weak self] reply in
             guard let self, self.revision == request else { return }
             self.apply(reply)
@@ -97,6 +126,42 @@ final class GatewayManager: NSView {
                 if refreshHealth || !self.healthRequested { self.refreshClientHealth() }
             }
         }
+    }
+
+    private func format(from reply: Result<Any, RpcFailure>) -> String? {
+        guard case let .success(value) = reply,
+              let prefs = value as? [String: Any],
+              let format = prefs["mcpReplyFormat"] as? String,
+              replyFormats.contains(format) else { return nil }
+        return format
+    }
+
+    func pickReplyFormat(_ requested: String) {
+        guard replyFormats.contains(requested), !savingReplyFormat, replyFormat != nil else {
+            refreshReplyFormat()
+            return
+        }
+        savingReplyFormat = true
+        replyFormatSave += 1
+        replyFormatError.stringValue = ""
+        refreshReplyFormat()
+        service.setMCPReplyFormat(requested) { [weak self] reply in
+            guard let self else { return }
+            self.savingReplyFormat = false
+            if let saved = self.format(from: reply), saved == requested {
+                self.replyFormat = saved
+            } else {
+                self.replyFormatError.stringValue = "Could not save the MCP tool reply format."
+            }
+            self.refreshReplyFormat()
+        }
+    }
+
+    private func refreshReplyFormat() {
+        replyFormatPicker.selected = replyFormat.flatMap { replyFormats.firstIndex(of: $0) } ?? 0
+        replyFormatPicker.isEnabled = !savingReplyFormat && replyFormat != nil
+        replyFormatPicker.alphaValue = replyFormatPicker.isEnabled ? 1 : 0.5
+        replyFormatError.isHidden = replyFormatError.stringValue.isEmpty
     }
 
     private func refreshClientHealth() {
@@ -147,7 +212,8 @@ final class GatewayManager: NSView {
             let summary = Kit.label("\(kind) · \(state) · \(auth.capitalized) · \(toolLabel)", size: 11, color: Theme.dynamic(.textMuted))
             let expiry = entry["tokenExpiry"] as? String
             let last = entry["lastCall"] as? String
-            let details = [expiry.map { "Expires \($0)" }, last.map { "Last call \($0)" }].compactMap { $0 }.joined(separator: "  ·  ")
+            let agent = (entry["addedBy"] as? [String: Any])?["session"] as? String
+            let details = [agent.map { "Added by agent \(String($0.prefix(12)))" }, expiry.map { "Expires \($0)" }, last.map { "Last call \($0)" }].compactMap { $0 }.joined(separator: "  ·  ")
             let toggle = ThemedSwitch(isOn: entry["enabled"] as? Bool == true)
             toggle.setAccessibilityLabel("Enable \(name)")
             toggle.onChange = { [weak self] on in self?.setEnabled(name, on) }
@@ -157,6 +223,24 @@ final class GatewayManager: NSView {
             let remove = ThemedButton("Remove", style: .ghost)
             remove.onClick = { [weak self] in self?.remove(name) }
             var actions: [NSView] = [edit, remove, toggle]
+            let wants = entry["wants"] as? [String: Any]
+            let waiting = entry["pending"] as? Bool == true
+            if waiting {
+                // An agent added this server: it does nothing until the operator approves exactly what is shown.
+                let approve = ThemedButton("Approve", style: .primary)
+                approve.onClick = { [weak self] in
+                    let hash = (entry["consent"] as? [String: Any])?["definitionHash"] as? String ?? ""
+                    self?.service.gateway("server_approve", ["name": name, "consentHash": hash]) { [weak self] reply in
+                        self?.apply(reply)
+                        self?.load()
+                    }
+                }
+                let reject = ThemedButton("Reject", style: .ghost)
+                reject.onClick = { [weak self] in
+                    self?.service.gateway("server_reject", ["name": name]) { [weak self] in self?.apply($0) }
+                }
+                actions = [reject, approve]
+            }
             if definition["importedFrom"] != nil {
                 let move = ThemedButton("Move Back", style: .ghost)
                 move.onClick = { [weak self] in self?.moveBack(name) }
@@ -173,12 +257,33 @@ final class GatewayManager: NSView {
             if entry["unsandboxed"] as? Bool == true {
                 fields.append(Kit.label("Sandbox disabled", size: 11, color: Theme.dynamic(.dangerText)))
             }
+            if waiting, let wants {
+                fields.append(Kit.label("Waiting for your approval. Nothing is connected or started until you approve.", size: 11, color: Theme.dynamic(.dangerText), lines: 0))
+                fields.append(Kit.label(Self.wantsText(wants), size: 11, color: Theme.dynamic(.textMuted), lines: 0))
+            }
             if !details.isEmpty {
                 fields.append(Kit.label(details, size: 11, color: Theme.dynamic(.textMuted), lines: 0))
             }
             appendCard(fields, primary: line)
         }
         for item in clientRows { addClient(item) }
+    }
+
+    /// "Connects to <host>" or "Runs <program> <args>", then the vault secret NAMES it wants and how each is sent.
+    static func wantsText(_ wants: [String: Any]) -> String {
+        var lines: [String] = []
+        if let host = wants["host"] as? String {
+            lines.append("Connects to \(host)")
+        } else if let program = wants["program"] as? String {
+            let args = (wants["args"] as? [String] ?? []).joined(separator: " ")
+            lines.append("Runs \(program)\(args.isEmpty ? "" : " " + args)")
+        }
+        let secrets = (wants["secrets"] as? [[String: Any]] ?? []).compactMap { item -> String? in
+            guard let name = item["name"] as? String, let how = item["sendAs"] as? String else { return nil }
+            return "\(name) (\(how))"
+        }
+        lines.append(secrets.isEmpty ? "Wants no vault secret" : "Wants vault secret: " + secrets.joined(separator: ", "))
+        return lines.joined(separator: "\n")
     }
 
     private func appendCard(_ fields: [NSView], primary: NSView? = nil) {
@@ -377,7 +482,7 @@ final class GatewayServerEditor: NSObject {
         super.init()
         auth.target = self
         auth.action = #selector(authenticationChanged)
-        auth.addItems(withTitles: ["None", "Bearer", "Custom Headers", "Basic", "OAuth"])
+        auth.addItems(withTitles: ["None", "Bearer", "Custom Headers", "Basic", "OAuth", "URL parameter"])
         set(definition ?? [:])
     }
 
@@ -438,7 +543,7 @@ final class GatewayServerEditor: NSObject {
             if auth.indexOfSelectedItem != 0 {
                 let help = auth.indexOfSelectedItem == 4
                     ? "Optional JSON for a pre-registered Password Store reference or an HTTPS client metadata document."
-                    : "Bearer uses vaultRef. Basic uses usernameRef and passwordRef. Custom Headers uses an array named headers."
+                    : "Bearer uses vaultRef. Basic uses usernameRef and passwordRef. Custom Headers uses an array named headers. URL parameter uses param and vaultRef."
                 frame.add(frame.group("Authentication options", FieldBox(mappings), helper: ThemedText.helper(help)))
             }
         } else {
@@ -480,7 +585,7 @@ final class GatewayServerEditor: NSObject {
         if remote {
             var spec = definition["auth"] as? [String: Any] ?? [:]
             let method = spec.removeValue(forKey: "method") as? String ?? "none"
-            let names = ["none", "bearer", "headers", "basic", "oauth"]
+            let names = ["none", "bearer", "headers", "basic", "oauth", "query"]
             auth.selectItem(at: names.firstIndex(of: method) ?? 0)
             if method == "oauth" {
                 var options = spec["options"] as? [String: Any] ?? [:]
@@ -517,7 +622,7 @@ final class GatewayServerEditor: NSObject {
         guard !nameText.isEmpty, !address.stringValue.isEmpty else { return nil }
         if kind.selected == 1 {
             guard var fields = parse(mappings.stringValue, as: [String: Any].self) else { return nil }
-            let methods = ["none", "bearer", "headers", "basic", "oauth"]
+            let methods = ["none", "bearer", "headers", "basic", "oauth", "query"]
             let index = auth.indexOfSelectedItem
             guard methods.indices.contains(index) else { return nil }
             let method = methods[index]

@@ -8,7 +8,7 @@ pub mod rerank;
 
 use serde_json::{json, Map, Value};
 
-const VIA: [&str; 3] = ["search_tools", "describe_tool", "run_tool"];
+const VIA: [&str; 4] = ["search_tools", "describe_tool", "run_tool", "set_reply_format"];
 const CLIENT: [&str; 3] = ["claude", "codex", "unknown"];
 const OUTCOME: [&str; 14] = ["ok", "tool_error", "protocol_error", "not_found", "invalid_arguments", "server_unavailable", "server_disabled", "auth_required", "vault_locked", "timeout", "output_truncated", "egress_blocked", "auth_expired", "oauth_client_required"];
 const JSON_TYPES: [&str; 6] = ["string", "number", "boolean", "array", "object", "null"];
@@ -105,6 +105,22 @@ pub fn sanitize(req: &Value, session: &str, ts: &str) -> Value {
 /// The broker's `gw.` branch lands here with the raw request line and the verified caller. `Some(line)` is the
 /// answer; `None` means the op is not one this module implements, and the broker answers it as an unknown op.
 pub async fn handle<H: crate::broker::BrokerHost>(host: &H, op: &str, line: &str, caller: &str, peer: Option<i32>) -> Option<String> {
+    if op == "gw.set_reply_format" {
+        use crate::app_prefs::{app_prefs_update, ReplyFormat};
+
+        let request = serde_json::from_str::<Value>(line).unwrap_or(Value::Null);
+        let Some(format) = request["format"].as_str().and_then(ReplyFormat::parse) else {
+            return Some(json!({"ok":false,"error":"format must be \"toon\" or \"json\""}).to_string());
+        };
+        let saved = tokio::task::spawn_blocking(move || app_prefs_update(|prefs| {
+            prefs.mcp_reply_format = format;
+            Ok(())
+        })).await;
+        return Some(match saved {
+            Ok(Ok(())) => json!({"ok":true, "format":format}),
+            _ => json!({"ok":false, "error":"Could not save the MCP reply format."}),
+        }.to_string());
+    }
     if op == "gw.rerank" {
         let request = serde_json::from_str(line).unwrap_or(Value::Null);
         return Some(rerank::rerank(&request, peer, host.gateway().map(|gateway| gateway.entries()).unwrap_or_default()).await.to_string());
@@ -121,6 +137,9 @@ pub async fn handle<H: crate::broker::BrokerHost>(host: &H, op: &str, line: &str
             _ => gateway.run(id, request.get("arguments").unwrap_or(&json!({})), &downstream::BrokerVault(host), op == "gw.client_run").await,
         };
         return Some(reply.unwrap_or_else(downstream::Failure::reply).to_string());
+    }
+    if matches!(op, "gw.mcp_add" | "gw.mcp_list" | "gw.mcp_remove" | "gw.mcp_update") {
+        return Some(mcp_servers(host, op, line, caller).await);
     }
     if op == "gw.hook_record" {
         let gateway = host.gateway()?.clone();
@@ -140,4 +159,67 @@ pub async fn handle<H: crate::broker::BrokerHost>(host: &H, op: &str, line: &str
     // File I/O stays off the async path: the broker's other connections are never held up by a slow disk.
     let recorded = tokio::task::spawn_blocking(move || audit::record_now(&req, &session, search)).await.unwrap_or(false);
     Some(json!({ "ok": true, "recorded": recorded }).to_string())
+}
+
+fn failed(error: downstream::Failure) -> String {
+    json!({"ok": false, "error": error.message, "kind": error.kind}).to_string()
+}
+
+/// `mcp_add_server` / `mcp_list_servers` / `mcp_remove_server`: an agent manages the servers it gave the gateway.
+/// `caller` is the session the broker tied the peer to; an unverified caller (empty) is refused before anything
+/// is read. No reply carries a credential: a secret is only ever a name checked against the vault.
+async fn mcp_servers<H: crate::broker::BrokerHost>(host: &H, op: &str, line: &str, caller: &str) -> String {
+    use downstream::{BrokerVault, Failure};
+    let tool = match op {
+        "gw.mcp_add" => "mcp_add_server",
+        "gw.mcp_remove" => "mcp_remove_server",
+        "gw.mcp_update" => "mcp_update_server",
+        _ => "mcp_list_servers",
+    };
+    if caller.is_empty() {
+        return json!({"ok": false, "error": format!("{tool} needs a verified Muya session: this caller is not running inside a Muya agent tab (Claude, Codex or opencode)")}).to_string();
+    }
+    let Some(gateway) = host.gateway().cloned() else {
+        return failed(Failure::new("server_unavailable", "The MCP gateway is not available."));
+    };
+    let request: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+    let args = request.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let exists = |name: &str| -> downstream::Result<bool> {
+            if !host.vault_is_unlocked() {
+                return Err(Failure::new("vault_locked", "The vault is locked: ask the operator to unlock it in Muya, then try again."));
+            }
+            host.vault_list_meta()
+                .map(|metas| metas.iter().any(|m| m.label == name))
+                .map_err(|_| Failure::new("server_unavailable", "Could not read the vault."))
+        };
+    match op {
+        "gw.mcp_update" => {
+            let name = args["name"].as_str().unwrap_or("").trim().to_string();
+            match gateway.agent_update_server(&name, &args, caller, &BrokerVault(host), &exists).await {
+                Ok(server) => json!({"ok": true, "server": server}).to_string(),
+                Err(error) => failed(error),
+            }
+        }
+        "gw.mcp_list" => json!({"ok": true, "servers": gateway.agent_list()["servers"]}).to_string(),
+        "gw.mcp_remove" => {
+            let name = args["name"].as_str().unwrap_or("").trim().to_string();
+            match gateway.agent_remove_server(&name, caller) {
+                Ok(()) => json!({"ok": true, "removed": name}).to_string(),
+                Err(error) => failed(error),
+            }
+        }
+        _ => {
+            let definition = match downstream::agent_definition(&args, &exists) {
+                Ok(definition) => definition,
+                Err(error) => {
+                    gateway.audit_agent(tool, args["name"].as_str().unwrap_or(""), caller, error.kind, "");
+                    return failed(error);
+                }
+            };
+            match gateway.agent_add_server(definition, caller).await {
+                Ok(server) => json!({"ok": true, "server": server}).to_string(),
+                Err(error) => failed(error),
+            }
+        }
+    }
 }

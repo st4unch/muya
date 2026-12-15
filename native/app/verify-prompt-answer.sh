@@ -30,6 +30,7 @@ dbg() { printf '%s\n' "$1" | nc -U -w 8 "$DEV/app-debug.sock"; }
 cat > "$DEV/home/fake-prompt.py" <<'PYEOF'
 import os, sys, termios, tty
 mode, start = sys.argv[1], int(sys.argv[2])   # mode: digit | arrows | none ; start: row (0-based) the marker begins on
+footer = sys.argv[3] if len(sys.argv) > 3 else "old"   # old: "Esc to cancel · Tab to amend" ; new: Claude Code 2.1.347's lower-case line
 rows = ["Yes", "Yes, and don't ask again for murat-personal-access commands in /tmp/x", "No"]
 sel = start
 def draw():
@@ -44,7 +45,10 @@ def draw():
     for i, r in enumerate(rows):
         w((" ❯ " if i == sel else "   ") + "%d. %s\r\n" % (i + 1, r))
     w(" ↑ 8 more lines\r\n")
-    w(" Esc to cancel · Tab to amend · ctrl+x ctrl+k twice to stop background agents\r\n")
+    if footer == "new":
+        w(" tab to amend · ctrl+x r to report unwanted prompt · esc to cancel\r\n")
+    else:
+        w(" Esc to cancel · Tab to amend · ctrl+x ctrl+k twice to stop background agents\r\n")
     sys.stdout.flush()
 fd = sys.stdin.fileno()
 old = termios.tcgetattr(fd)
@@ -74,7 +78,7 @@ run_case() {
   dbg "new $DEV/home" >/dev/null; sleep 1
   SID=$(dbg sessions | awk -F'\t' 'END {print $1}')
   dbg "select $SID" >/dev/null
-  dbg "type \"python3 -I $DEV/home/fake-prompt.py $2 $3\\n\"" >/dev/null
+  dbg "type \"python3 -I $DEV/home/fake-prompt.py $2 $3 ${4:-old}\\n\"" >/dev/null
   wait_for "$1: the dialog is drawn" "dbg text" "8 more lines" 10
   wait_for "$1: Muya SEES the prompt (the operator's bug: it saw nothing)" "dbg 'prompt-screen $SID'" "permission=true truncated=true" 10
   expect "$1: three options, Allow is key 1" "$(dbg "prompt-screen $SID")" "approve=1"
@@ -86,6 +90,12 @@ expect "a: marker row reported" "$(dbg "prompt-screen $SID")" "selected=0"
 dbg "answer-prompt $SID allow" >/dev/null
 wait_for "a: prompt answered by the digit" "dbg text" "ANSWERED 1" 8
 expect "a: no fallback needed" "$(dbg prompt-answer-state)" "fallbacks=0 stuck=0"
+
+echo "=== a2: Claude Code 2.1.347 footer (lower-case 'esc to cancel'): Muya must still see and answer it"
+run_case a2 digit 0 new
+dbg "answer-prompt $SID allow" >/dev/null
+wait_for "a2: prompt answered by the digit" "dbg text" "ANSWERED 1" 8
+expect "a2: no fallback needed" "$(dbg prompt-answer-state)" "fallbacks=0 stuck=0"
 
 echo "=== b: the TUI ignores digits, arrows + Enter only (marker starts on row 3)"
 run_case b arrows 2

@@ -300,6 +300,25 @@ pub(super) fn record_hook(req: &Value, session: &str) -> bool {
     ok
 }
 
+/// One record of an agent adding or removing a gateway server, written to `dir`. `session` is the caller the broker
+/// bound, `server` a validated name; nothing from the definition (no URL, command, vault name or value) is kept
+/// beyond the auth method; an update adds the NAMES of the fields it changed.
+pub fn record_agent_server(dir: &Path, tool: &str, server: &str, session: &str, outcome: &str, auth: &str, fields: &[&str]) -> bool {
+    let now = Utc::now();
+    let mut row = serde_json::json!({
+        "v": 1, "ts": now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+        "session": session, "sessionVerified": !session.is_empty(),
+        "server": server, "tool": tool, "via": "agent_server", "decision": "allow",
+        "outcome": outcome, "auth": auth,
+    });
+    if !fields.is_empty() {
+        row["changed"] = serde_json::json!(fields);
+    }
+    let ok = append_at(dir, now, &row.to_string(), CAP_BYTES, &|_, len| len);
+    note_failure(!ok);
+    ok
+}
+
 pub(super) fn record_gateway_event(event: &str, fields: &Value) {
     let now = Utc::now();
     let mut record = fields.clone();

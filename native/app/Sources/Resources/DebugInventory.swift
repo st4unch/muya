@@ -124,6 +124,10 @@ extension DebugServer {
                 return "error: gw-search-pick <cli> <model> <weak|always>"
             }
             return "ok"
+        case "gw-reply-format":
+            guard ["toon", "json"].contains(arg) else { return "error: gw-reply-format toon|json" }
+            controller.mcpPage.gatewayManager.pickReplyFormat(arg); return "ok"
+        case "gw-reply-format-state": return controller.mcpPage.gatewayManager.replyFormatState
         case "gw-mode":
             // gw-mode <full|compact>: the same path a click on the switch takes
             guard GatewayCardLogic.modes.contains(arg) else { return "error: gw-mode full|compact" }

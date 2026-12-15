@@ -106,7 +106,7 @@ fn tools_without_required_are_the_known_13() {
 #[test]
 fn entries_carry_the_catalog_shape() {
     let e = entries();
-    assert_eq!(e.len(), 45);
+    assert_eq!(e.len(), 49, "the 45 classic tools and the four Muya 5 ones");
     assert!(e.iter().all(|x| x.id == format!("muya.{}", x.name) && x.server == "muya"));
     let run = e.iter().find(|x| x.name == "ssh_run").unwrap();
     let j = run.to_json(false);
@@ -118,8 +118,8 @@ fn entries_carry_the_catalog_shape() {
 fn digest_is_short_and_names_server_count_and_groups() {
     let d = digest();
     assert!(d.len() <= 600, "{} bytes", d.len());
-    assert!(d.contains("muya") && d.contains("45"));
-    for g in ["ssh 12", "sessions 9", "secrets 6", "operations 2", "schedules 7", "bridge 7", "misc 2"] {
+    assert!(d.contains("muya") && d.contains("49"));
+    for g in ["ssh 12", "sessions 9", "secrets 6", "operations 2", "schedules 7", "bridge 7", "misc 2", "mcp 4"] {
         assert!(d.contains(g), "digest lacks {g}: {d}");
     }
     assert_eq!(d, digest());
@@ -178,4 +178,24 @@ fn validate_args_reports_only() {
     let schema = json!({"type": "object", "properties": {"n": {"type": "integer"}}});
     assert!(validate_args(&schema, &json!({"n": 2.0})).is_empty());
     assert_eq!(validate_args(&schema, &json!({"n": 2.5})), ["n"]);
+}
+
+#[test]
+fn the_muya_5_tools_follow_the_45_and_carry_their_meta() {
+    use muya_tool_catalog::{native_tools_json, NATIVE_TOOL_META};
+    let native = names_of(&native_tools_json());
+    assert_eq!(native, ["mcp_add_server", "mcp_update_server", "mcp_list_servers", "mcp_remove_server"]);
+    assert_eq!(native, NATIVE_TOOL_META.iter().map(|m| m.name).collect::<Vec<_>>());
+    let all: Vec<String> = entries().into_iter().map(|e| e.name).collect();
+    assert_eq!(&all[45..], native.as_slice(), "appended after the frozen 45, in order");
+    assert!(NATIVE_TOOL_META.iter().all(|m| m.group == "mcp"));
+    let mut seen = BTreeSet::new();
+    assert!(all.iter().all(|n| seen.insert(n.clone())), "no name twice");
+    for t in native_tools_json()["tools"].as_array().unwrap() {
+        assert_eq!(t["inputSchema"]["additionalProperties"], json!(false), "{}", t["name"]);
+    }
+    // A credential is a name: the schema has no field that could carry a value.
+    let add = &native_tools_json()["tools"][0];
+    let props: Vec<&str> = add["inputSchema"]["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+    assert!(props.iter().all(|p| !matches!(*p, "value" | "token" | "password" | "key" | "headers")), "{props:?}");
 }

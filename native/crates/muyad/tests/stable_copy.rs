@@ -6,8 +6,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// FNV-1a suffix of the Phase 2 tool list (AC-17).
-const TOOLS_HASH: &str = "5b8be47f";
+/// FNV-1a suffix of the full advertised tool list.
+const TOOLS_HASH: &str = "59aecaab";
 
 fn sidecar() -> PathBuf {
     let native = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

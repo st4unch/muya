@@ -2,8 +2,9 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::meta::{GROUPS, MUYA_TOOL_META};
+use crate::meta::{GROUPS, MUYA_TOOL_META, NATIVE_TOOL_META};
 use crate::muya_tools::muya_tools_json;
+use crate::native_tools::native_tools_json;
 
 /// The server name of every entry this crate builds.
 pub const SERVER: &str = "muya";
@@ -44,15 +45,14 @@ impl CatalogEntry {
     }
 }
 
-/// The 45 entries, in catalog order.
+/// The 48 entries (the 45 classic tools, then the Muya 5 ones), in catalog order.
 pub fn entries() -> Vec<CatalogEntry> {
-    let list = muya_tools_json();
-    let tools = list["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let (classic, native) = (muya_tools_json(), native_tools_json());
+    let tools = [&classic, &native].into_iter().flat_map(|l| l["tools"].as_array().into_iter().flatten());
     tools
-        .iter()
         .map(|t| {
             let name = t["name"].as_str().unwrap_or_default().to_string();
-            let meta = MUYA_TOOL_META.iter().find(|m| m.name == name);
+            let meta = MUYA_TOOL_META.iter().chain(NATIVE_TOOL_META.iter()).find(|m| m.name == name);
             CatalogEntry {
                 id: format!("{SERVER}.{name}"),
                 server: SERVER.to_string(),
@@ -100,7 +100,7 @@ pub fn suggestions(given: &str, entries: &[CatalogEntry]) -> Vec<String> {
 pub fn digest() -> String {
     let groups: Vec<String> = GROUPS
         .iter()
-        .map(|(g, what)| format!("{g} {} ({what})", MUYA_TOOL_META.iter().filter(|m| m.group == *g).count()))
+        .map(|(g, what)| format!("{g} {} ({what})", MUYA_TOOL_META.iter().chain(NATIVE_TOOL_META.iter()).filter(|m| m.group == *g).count()))
         .collect();
-    format!("server muya, {} tools: {}.", MUYA_TOOL_META.len(), groups.join("; "))
+    format!("server muya, {} tools: {}.", MUYA_TOOL_META.len() + NATIVE_TOOL_META.len(), groups.join("; "))
 }

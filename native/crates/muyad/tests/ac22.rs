@@ -4,6 +4,9 @@
 //!
 //! The sidecar tests build the native sidecar (`-p muya-mcp`) themselves; a build that fails is a panic.
 
+#[path = "../../../tests/mcp_tool_text.rs"]
+mod mcp_text;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -268,9 +271,8 @@ fn mcp(bin: &Path, sock: &Path, calls: &[(&str, serde_json::Value)]) -> Vec<serd
 
 fn payload(r: &serde_json::Value) -> serde_json::Value {
     assert!(r["isError"].as_bool() != Some(true), "tool error: {r}");
-    let structured = &r["structuredContent"];
-    assert!(structured.is_object(), "schedule result is missing JSON: {r}");
-    structured.clone()
+    assert!(r.get("structuredContent").is_none(), "schedule result must be text");
+    mcp_text::decode_replies(std::slice::from_ref(r)).remove(0)
 }
 
 #[test]
