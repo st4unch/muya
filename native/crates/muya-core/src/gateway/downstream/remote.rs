@@ -94,6 +94,64 @@ pub(super) fn denied(ip: IpAddr) -> bool {
     scope(ip) == Scope::Deny
 }
 
+/// The addresses of this Mac's own network interfaces (loopback included).
+fn own_addresses() -> Vec<IpAddr> {
+    let mut out = vec![];
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `list` with a linked list that freeifaddrs releases; every pointer is read only
+    // while the list is alive and each address is checked for its family before the cast.
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return out;
+        }
+        let mut at = list;
+        while !at.is_null() {
+            let addr = (*at).ifa_addr;
+            if !addr.is_null() {
+                match i32::from((*addr).sa_family) {
+                    libc::AF_INET => {
+                        let a = &*(addr as *const libc::sockaddr_in);
+                        out.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr))));
+                    }
+                    libc::AF_INET6 => {
+                        let a = &*(addr as *const libc::sockaddr_in6);
+                        out.push(IpAddr::V6(std::net::Ipv6Addr::from(a.sin6_addr.s6_addr)));
+                    }
+                    _ => {}
+                }
+            }
+            at = (*at).ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    out
+}
+
+/// Where a host is, from the addresses it resolved to, for what the operator is asked to approve: "this Mac"
+/// (loopback or an address of one of this Mac's interfaces: an agent could be listening there), "internal network"
+/// (private, unique-local, CGNAT) or "internet". The most sensitive answer wins when a name has several addresses.
+pub(super) fn network_of(addresses: &[IpAddr], own: &[IpAddr]) -> &'static str {
+    let this_mac = |ip: &IpAddr| {
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(*ip, IpAddr::V4),
+            v4 => *v4,
+        };
+        ip.is_loopback() || own.contains(&ip)
+    };
+    if addresses.iter().any(this_mac) {
+        "this Mac"
+    } else if addresses.iter().any(|ip| scope(*ip) == Scope::Local) {
+        "internal network"
+    } else {
+        "internet"
+    }
+}
+
+/// `network_of` against this Mac's real interfaces.
+pub(super) fn network_here(addresses: &[IpAddr]) -> &'static str {
+    network_of(addresses, &own_addresses())
+}
+
 fn ip_literal(url: &Url) -> Option<IpAddr> {
     url.host_str()?.trim_matches(['[', ']']).parse().ok()
 }

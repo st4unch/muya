@@ -606,3 +606,49 @@ fn a_legacy_agent_record_is_pending_with_no_tools_after_load() {
     assert!(record.pending() && !record.enabled && record.tools.is_empty());
     assert_eq!(reopened.record("old").err().unwrap().kind, "pending_approval");
 }
+
+/// The network shown beside Approve: loopback and an address of one of this Mac's own interfaces are "this Mac",
+/// private / unique-local / CGNAT are "internal network", the rest "internet"; the most sensitive address wins.
+#[test]
+fn the_network_of_a_host_is_this_mac_internal_or_internet() {
+    use std::net::IpAddr;
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let own = [ip("192.168.1.20"), ip("fe80::1")];
+    let at = |list: &[&str]| super::remote::network_of(&list.iter().map(|s| ip(s)).collect::<Vec<_>>(), &own);
+    assert_eq!(at(&["127.0.0.1"]), "this Mac");
+    assert_eq!(at(&["::1"]), "this Mac");
+    assert_eq!(at(&["::ffff:127.0.0.1"]), "this Mac");
+    assert_eq!(at(&["192.168.1.20"]), "this Mac", "this Mac's own LAN address");
+    assert_eq!(at(&["192.168.1.9"]), "internal network", "another machine on the same LAN");
+    assert_eq!(at(&["10.0.0.7"]), "internal network");
+    assert_eq!(at(&["100.64.0.1"]), "internal network");
+    assert_eq!(at(&["fd12::1"]), "internal network");
+    assert_eq!(at(&["93.184.216.34"]), "internet");
+    assert_eq!(at(&["2606:2800:220:1::1"]), "internet");
+    assert_eq!(at(&["93.184.216.34", "10.0.0.7"]), "internal network");
+    assert_eq!(at(&["93.184.216.34", "127.0.0.1"]), "this Mac");
+    // The real interfaces always include loopback.
+    assert_eq!(super::remote::network_here(&[ip("127.0.0.1")]), "this Mac");
+}
+
+/// The network is stored with the pending record when the agent adds the server and is on its row, without any
+/// resolving while the row is built.
+#[tokio::test]
+async fn a_pending_row_carries_the_network_of_its_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(temp.path(), temp.path()).unwrap();
+    let def = agent_def(json!({"name": "local", "url": "http://localhost:9/mcp"})).unwrap();
+    super::agent::host_verdict("http://127.0.0.1:9/mcp", &|_, _| vec![]).unwrap();
+    gateway.agent_put_in(def, "sess-a", Some("this Mac")).unwrap();
+    let rows = gateway.list();
+    let row = &rows["servers"][0];
+    assert_eq!(row["pending"], json!(true));
+    assert_eq!(row["wants"]["network"], json!("this Mac"));
+    assert_eq!(row["wants"]["host"], json!("localhost:9"));
+    // A local program has no network.
+    let program = agent_def(json!({"name": "prog", "program": "/bin/cat"})).unwrap();
+    gateway.agent_put(program, "sess-a").unwrap();
+    let rows = gateway.list();
+    let prog = rows["servers"].as_array().unwrap().iter().find(|r| r["definition"]["name"] == "prog").unwrap();
+    assert!(prog["wants"]["network"].is_null());
+}
