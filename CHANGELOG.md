@@ -6,6 +6,17 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.0.23] - 2026-12-17
+
+### Changed
+
+- **A tighter Schedules page.** Each schedule is now one row instead of a big card, with its on/off switch, status, when it runs, last and next run, run count and the Run now, History, Edit and Delete buttons in a line. Running schedules come first, the stat tiles are one summary line, the "Run when Muya is closed" box is a thin strip, and narrow windows hide the less important columns instead of clipping.
+
+### Fixed
+
+- **File and folder links work again in Claude tabs.** When the program in a tab uses the mouse (Claude Code's fullscreen mode does), hold ⌘ and click a path to open it. Hover with ⌘ held to see the underline.
+- **opencode tabs opened by an agent or restored after restart now use their own server**, so Muya tools that need a verified session work there too. The first opencode tab after Muya starts gets it as well, and a refused tool call now says how to fix it.
+
 ## [5.0.22] - 2026-12-16
 
 ### Added

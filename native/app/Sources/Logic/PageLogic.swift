@@ -538,3 +538,57 @@ public final class UIPrefs: @unchecked Sendable {
         do { try SecureFile.write(data, to: url); writeCount += 1 } catch { lock.lock(); dirty = true; lock.unlock() }
     }
 }
+
+// MARK: - Compact Schedules list (docs/prd-schedules-compact.md)
+
+/// Running (or waiting) schedules first, then by next run (soonest first); schedules that are off or have no next run last.
+public func sortedForList(_ jobs: [ScheduleJob]) -> [ScheduleJob] {
+    func rank(_ j: ScheduleJob) -> Int { (j.running || j.queued) ? 0 : (j.enabled && j.nextRun != nil) ? 1 : 2 }
+    return jobs.enumerated().sorted { a, b in
+        let (x, y) = (a.element, b.element)
+        if rank(x) != rank(y) { return rank(x) < rank(y) }
+        if rank(x) == 1, x.nextRun != y.nextRun { return (x.nextRun ?? 0) < (y.nextRun ?? 0) }
+        return a.offset < b.offset
+    }.map(\.element)
+}
+
+/// "1 schedule · 1 on · 3 runs · 100% success" — the one-line replacement of the four stat tiles.
+public func scheduleSummaryParts(_ jobs: [ScheduleJob]) -> [String] {
+    func n(_ k: Int, _ w: String) -> String { "\(k) \(w)\(k == 1 ? "" : "s")" }
+    let on = jobs.filter(\.enabled).count
+    let total = jobs.reduce(0) { $0 + $1.runs }, ok = jobs.reduce(0) { $0 + $1.ok }
+    var p = [n(jobs.count, "schedule"), "\(on) on", n(total, "run")]
+    if total > 0 { p.append("\(Int((Double(ok) / Double(total) * 100).rounded()))% success") }
+    return p
+}
+
+public enum ScheduleColumn: CaseIterable, Sendable { case enable, name, when, folder, last, next, runs, actions }
+
+/// Column frames of the list for a given width. Low-priority columns drop out first (folder, runs, last, then when);
+/// the switch, the name, the next run and the action buttons are always kept.
+public enum ScheduleListLayout {
+    public static let pad: CGFloat = 12, gap: CGFloat = 10
+    static let fixed: [ScheduleColumn: CGFloat] = [.enable: 32, .last: 84, .next: 96, .runs: 84, .actions: 4 * 28 + 3 * 4]
+    static let flexMin: [ScheduleColumn: CGFloat] = [.name: 190, .when: 150, .folder: 120]
+    static let flexWeight: [ScheduleColumn: CGFloat] = [.name: 4, .when: 3, .folder: 2]
+    static let dropOrder: [ScheduleColumn] = [.folder, .runs, .last, .when]
+
+    public static func frames(width: CGFloat) -> [(ScheduleColumn, CGFloat, CGFloat)] {
+        var shown = ScheduleColumn.allCases
+        func need(_ cols: [ScheduleColumn]) -> CGFloat {
+            cols.reduce(2 * pad) { $0 + (fixed[$1] ?? flexMin[$1] ?? 0) } + gap * CGFloat(cols.count - 1)
+        }
+        for d in dropOrder where need(shown) > width { shown.removeAll { $0 == d } }
+        var extra = max(0, width - need(shown))
+        let weights = shown.reduce(CGFloat(0)) { $0 + (flexWeight[$1] ?? 0) }
+        let unit = weights > 0 ? extra / weights : 0
+        extra = 0
+        var x = pad
+        var out: [(ScheduleColumn, CGFloat, CGFloat)] = []
+        for c in shown {
+            let w = fixed[c] ?? ((flexMin[c] ?? 0) + unit * (flexWeight[c] ?? 0))
+            out.append((c, x, w)); x += w + gap
+        }
+        return out
+    }
+}

@@ -177,7 +177,7 @@ async fn mcp_servers<H: crate::broker::BrokerHost>(host: &H, op: &str, line: &st
         _ => "mcp_list_servers",
     };
     if caller.is_empty() {
-        return json!({"ok": false, "error": format!("{tool} needs a verified Muya session: this caller is not running inside a Muya agent tab (Claude, Codex or opencode)")}).to_string();
+        return json!({"ok": false, "error": crate::broker::unverified_caller_error(tool)}).to_string();
     }
     let Some(gateway) = host.gateway().cloned() else {
         return failed(Failure::new("server_unavailable", "The MCP gateway is not available."));

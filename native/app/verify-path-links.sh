@@ -101,6 +101,25 @@ dbg "mouse move 8 $rq" >/dev/null; sleep 0.6
 expect "mouse tracking on: no link hover" "$(dbg term-link-state)" "none"
 dbg "mouse move 8 $rq shift" >/dev/null; sleep 0.6
 expect "mouse tracking on + Shift: the link works again" "$(dbg term-link-state)" "kind=file"
-dbg 'type "printf \"\\033[?1000l\\033[?1006l\"\n"' >/dev/null
+dbg "mouse move 8 $rq cmd" >/dev/null; sleep 0.6
+expect "mouse tracking on + Cmd: the link works" "$(dbg term-link-state)" "kind=file"
+dbg "mouse move 8 $rq" >/dev/null; sleep 0.3
+expect "mouse tracking on, Cmd released: the link is gone" "$(dbg term-link-state)" "none"
+# clicks: a program that echoes what it receives shows which clicks reached it (mouse reports start with ESC [ <)
+dbg 'type "stty -icanon -echo; cat -v\n"' >/dev/null; sleep 1
+dbg "term-link-capture on" >/dev/null; dbg "term-link-capture reset" >/dev/null
+dbg "mouse move 8 $rq" >/dev/null; sleep 0.3; dbg "mouse down 8 $rq" >/dev/null; dbg "mouse up 8 $rq" >/dev/null; sleep 0.8
+expect "mouse tracking on: a plain click opens no menu" "$(dbg term-link-capture last)" "none"
+expect "mouse tracking on: a plain click reaches the program" "$(dbg text)" "^[[<0;"
+dbg 'type "\u0003"' >/dev/null; sleep 0.5
+dbg 'type "clear; printf \"\\033[?1000h\\033[?1006hQQ %s\\n\" '"$D"'/note.txt; stty -icanon -echo; cat -v\n"' >/dev/null; sleep 1.2
+rq=$(dbg text | awk 'index($0, "QQ ") == 1 { print NR - 1; exit }')
+dbg "term-link-capture reset" >/dev/null
+dbg "mouse move 8 $rq cmd" >/dev/null; sleep 0.6; dbg "mouse down 8 $rq cmd" >/dev/null; dbg "mouse up 8 $rq cmd" >/dev/null; sleep 0.8
+expect "mouse tracking on + Cmd: a click opens the link menu" "$(dbg term-link-capture last)" "📄 note.txt|-|Open in Muya|Reveal in Finder|Copy Path"
+expect_not "mouse tracking on + Cmd: that click is not sent to the program" "$(dbg text)" "^[[<0;"
+dbg "term-link-capture off" >/dev/null
+dbg 'type "\u0003"' >/dev/null; sleep 0.3
+dbg 'type "stty sane; printf \"\\033[?1000l\\033[?1006l\"\n"' >/dev/null
 
 [ "$fail" = 0 ] && echo "verify-path-links: all passed" || { echo "verify-path-links: $fail failures"; exit 1; }

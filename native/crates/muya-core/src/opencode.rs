@@ -187,32 +187,77 @@ fn session_list_args(standalone: bool) -> Vec<&'static str> {
     a
 }
 
-fn standalone_uncached(bin: &str) -> bool {
+/// `Some(answer)` when the binary ran and printed its help, `None` when it could not be asked (not installed yet, timed out).
+fn probe_standalone(bin: &str) -> Option<bool> {
     // Help goes to stdout on some builds and stderr on others; a non-zero exit still prints it.
-    output_capped(Command::new(bin).arg("--help"), CLI_TIMEOUT)
-        .map(|o| help_lists_standalone(&String::from_utf8_lossy(&o.stdout)) || help_lists_standalone(&String::from_utf8_lossy(&o.stderr)))
-        .unwrap_or(false)
+    let o = output_capped(Command::new(bin).arg("--help"), CLI_TIMEOUT).ok()?;
+    Some(help_lists_standalone(&String::from_utf8_lossy(&o.stdout)) || help_lists_standalone(&String::from_utf8_lossy(&o.stderr)))
 }
 
-/// Can the usable opencode run its TUI with a private server (`--standalone`)? opencode 2.x otherwise hands the agent to a shared
+fn standalone_uncached(bin: &str) -> bool {
+    probe_standalone(bin).unwrap_or(false)
+}
+
+/// What identifies one installed build of the binary: a `brew upgrade` swaps the file, so the answer is asked again.
+fn binary_stamp(bin: &str) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(bin).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+type StandaloneAnswer = Option<(String, (std::time::SystemTime, u64), bool)>;
+
+/// Can the installed opencode run its TUI with a private server (`--standalone`)? opencode 2.x otherwise hands the agent to a shared
 /// background service that is not a descendant of the Muya tab, so Muya cannot tell which tab a tool call comes from. Asked of
-/// the binary itself (its `--help`), not guessed from a version. Cached; never waits long (false until the first answer, and for
-/// a binary without the flag, i.e. opencode 1.x).
+/// the binary itself (its `--help`), not guessed from a version; false for opencode 1.x (no such flag) and when no opencode is found.
+///
+/// DECISION (first use must be right): every command line that starts opencode asks this, and a wrong `false` on the first launch
+/// after Muya starts is a tab whose Muya tools silently fail. So the first call PROBES SYNCHRONOUSLY (one `opencode --help`, capped
+/// at `CLI_TIMEOUT`) instead of answering "false until the background refresh finishes"; the answer is then kept for as long as the
+/// binary file is unchanged, so later calls cost one `stat`. The app asks `agents.bins` when it connects (an async call, never on its
+/// main thread), which is what warms it before the first user action; muyad does not probe on its own at start. An unanswerable
+/// binary (hung, killed by the timeout) is not asked again for `RETRY_AFTER`, so a stuck opencode costs one wait, not one per call.
 pub fn opencode_standalone() -> bool {
-    static CAP: OnceLock<Refresher<Option<(String, bool)>>> = OnceLock::new();
-    let Some(bin) = opencode_usable() else { return false };
-    let got = CAP.get_or_init(|| Refresher::new(None)).get(CALLER_WAIT, |prev| {
-        let Some(bin) = opencode_usable() else { return (None, Duration::from_secs(15)) };
-        match &prev {
-            // The answer belongs to one binary; a different one is probed again.
-            Some((b, _)) if *b == bin => (prev, Duration::from_secs(300)),
-            _ => {
-                let ok = standalone_uncached(&bin);
-                (Some((bin, ok)), Duration::from_secs(300))
-            }
+    const RETRY_AFTER: Duration = Duration::from_secs(30);
+    static CAP: Mutex<StandaloneAnswer> = Mutex::new(None);
+    static FAILED: Mutex<Option<Instant>> = Mutex::new(None);
+    // The probe runs under the lock on purpose: a second caller during the first probe waits for it instead of starting another.
+    let mut slot = CAP.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = opencode_bin();
+    let stamp = binary_stamp(&bin);
+    if let (Some((b, st, ans)), Some(now)) = (slot.as_ref(), stamp) {
+        if *b == bin && *st == now {
+            return *ans;
         }
-    });
-    matches!(got, Some((b, true)) if b == bin)
+    }
+    let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    if failed.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
+        return false;
+    }
+    let answer = probe_standalone(&bin);
+    *failed = if answer.is_none() { Some(Instant::now()) } else { None };
+    if let (Some(a), Some(st)) = (answer, stamp) {
+        *slot = Some((bin, st, a));
+    }
+    answer.unwrap_or(false)
+}
+
+pub const STANDALONE_FLAG: &str = "--standalone";
+
+/// The one place an opencode TUI command line is assembled (the Swift side's `NewAgentCommand.opencodeBase` is its twin).
+/// `bin` and `session` arrive already shell-quoted; `mode_flag` is "" or e.g. `--auto`. `--standalone` goes only where the
+/// installed opencode lists it, so opencode 1.x gets exactly today's command.
+pub fn tui_command(bin: &str, session: Option<&str>, standalone: bool, mode_flag: &str) -> String {
+    let mut parts = vec![bin.to_owned()];
+    if let Some(id) = session {
+        parts.extend(["--session".to_owned(), id.to_owned()]);
+    }
+    if standalone {
+        parts.push(STANDALONE_FLAG.to_owned());
+    }
+    if !mode_flag.trim().is_empty() {
+        parts.push(mode_flag.trim().to_owned());
+    }
+    parts.join(" ")
 }
 
 fn opencode_usable_uncached() -> Option<String> {
@@ -327,12 +372,20 @@ fn is_session_list_answer(stdout: &[u8]) -> bool {
 /// No `--name`: opencode has no way to label a TUI session (its `--title` lives on
 /// the non-interactive `run` subcommand). The caller names the Muya tab instead.
 pub fn open_command() -> String {
-    format!("opencode {AUTO_FLAG}")
+    open_command_with(opencode_standalone())
+}
+
+pub fn open_command_with(standalone: bool) -> String {
+    tui_command("opencode", None, standalone, AUTO_FLAG)
 }
 
 /// The command that resumes an existing opencode session by id.
 pub fn resume_command(session_id: &str) -> String {
-    format!("opencode --session {session_id} {AUTO_FLAG}")
+    resume_command_with(session_id, opencode_standalone())
+}
+
+pub fn resume_command_with(session_id: &str, standalone: bool) -> String {
+    tui_command("opencode", Some(session_id), standalone, AUTO_FLAG)
 }
 
 /// One opencode session as the frontend needs it. Deliberately narrow: only the
@@ -757,11 +810,15 @@ mod tests {
     fn commands_use_opencode_flags_not_claude_ones() {
         // The auto-approve flag differs between the two CLIs; passing Claude's to
         // opencode would be rejected outright.
-        assert_eq!(open_command(), "opencode --auto");
-        assert!(!open_command().contains("dangerously"));
+        assert_eq!(open_command_with(false), "opencode --auto");
+        assert_eq!(open_command_with(true), "opencode --standalone --auto");
+        assert!(!open_command_with(true).contains("dangerously"));
+        assert_eq!(resume_command_with("ses_abc", true), "opencode --session ses_abc --standalone --auto");
+        assert_eq!(tui_command("'/o/opencode'", Some("'s'"), true, ""), "'/o/opencode' --session 's' --standalone");
+        assert_eq!(tui_command("opencode", None, false, " --agent plan"), "opencode --agent plan");
         // Resume is --session, not --resume.
         assert_eq!(
-            resume_command("ses_abc"),
+            resume_command_with("ses_abc", false),
             "opencode --session ses_abc --auto"
         );
     }
@@ -1024,6 +1081,24 @@ mod screen_tests {
         assert_eq!(attribute_session(&list, "/w", 4000, &[], 1), None, "a second unresolved TUI in the folder: no guessing");
         let two = [sess("a", "/w", 5_000_000), sess("b", "/w", 5_100_000)];
         assert_eq!(attribute_session(&two, "/w", 4000, &[], 0), None, "two new sessions: ambiguous");
+    }
+
+    #[test]
+    fn the_standalone_probe_asks_the_binary_synchronously() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("muya-sa-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mk = |name: &str, help: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\necho '{help}'\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        assert_eq!(probe_standalone(&mk("v2", "  --standalone  Run with a private server")), Some(true), "opencode 2.x lists the flag");
+        assert_eq!(probe_standalone(&mk("v1", "  --session  id")), Some(false), "opencode 1.x: no flag");
+        assert_eq!(probe_standalone(&dir.join("absent").to_string_lossy()), None, "not installed: unanswerable, so never cached as false");
+        assert!(binary_stamp(&mk("v2b", "x")).is_some() && binary_stamp("/nonexistent/opencode").is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

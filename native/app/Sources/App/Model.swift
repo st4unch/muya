@@ -234,13 +234,23 @@ final class Store: @unchecked Sendable {
     private(set) var claudeBin: String?
     /// The installed opencode lists `--standalone` (`agents.bins` `opencodeStandalone`); read by split clones of an opencode tab.
     private(set) var opencodeStandalone = false
+    /// The opencode muyad found AND probed (the one `opencodeStandalone` was asked of); typed commands use it instead of the shell's PATH.
+    private(set) var opencodeBin: String?
+    /// `agents.bins` has answered once, so `opencodeStandalone` is a fact and not the default. muyad probes the CLI on its own
+    /// (first use is synchronous there), so waiting for this answer is what makes the very first opencode command line right.
+    private(set) var agentBinsAnswered = false
+    /// Runs `done` once the installed CLIs are known (at once when they already are). The call is async, so the main thread never waits.
+    func whenAgentBinsKnown(_ done: @escaping () -> Void) {
+        if agentBinsAnswered || mockMode { done(); return }
+        loadClaudeBin(done)
+    }
     /// What a typed Claude command starts with: that CLI's quoted path, else the bare name until muyad has answered.
     var claudeProgram: String { NewAgentCommand.claudeProgram(claudeBin) }
     /// Asks muyad once per connection; `done` runs after the answer (or failure: the bare name then stays).
     func loadClaudeBin(_ done: (() -> Void)? = nil) {
         if claudeBin != nil { done?(); return }
         call("agents.bins") { [weak self] r in
-            if case let .success(v) = r, let d = v as? [String: Any] { self?.opencodeStandalone = (d["opencodeStandalone"] as? Bool) == true }
+            if case let .success(v) = r, let d = v as? [String: Any] { self?.opencodeStandalone = (d["opencodeStandalone"] as? Bool) == true; self?.agentBinsAnswered = true; self?.opencodeBin = d["opencode"] as? String }
             if case let .success(v) = r, let d = v as? [String: Any], let p = d["claude"] as? String, p.hasPrefix("/") { self?.claudeBin = p }
             done?()
         }

@@ -542,8 +542,11 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
                 ]
             } else if a.isOpencode {
                 acts.append(("Resume", .ghost, { [weak self] in
-                    guard let self, let cmd = AgentsLogic.opencodeResumeCommand(a.sessionId) else { return }
-                    self.store.openShell(cwd: cwd, name: a.name, typing: cmd); self.onClose?()
+                    guard let self else { return }
+                    self.store.whenAgentBinsKnown { [weak self] in
+                        guard let self, let cmd = AgentsLogic.opencodeResumeCommand(a.sessionId, standalone: self.store.opencodeStandalone, path: self.store.opencodeBin) else { return }
+                        self.store.openShell(cwd: cwd, name: a.name, typing: cmd); self.onClose?()
+                    }
                 }))
             } else if a.attachable {
                 acts.append(("Attach", .ghost, { [weak self] in

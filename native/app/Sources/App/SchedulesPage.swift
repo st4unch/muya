@@ -1,16 +1,51 @@
 // Schedules view: list / create / edit / delete / enable / run now / history against muyad's scheduler
 // (muyad owns the timers; `schedules.*` calls). Validation messages come from muya-core unchanged.
-// Laid out like today's page (src/components/SchedulesPage.tsx): heading, runner card, four stat tiles, schedule cards.
+// A compact table (docs/prd-schedules-compact.md): heading, one-line intro, a thin "run when closed" strip, a one-line
+// summary, then ONE row per schedule under a column header.
 
 import AppKit
 
-/// One schedule card: name + state pill + switch, schedule text, folder; runs / last run / next run band; buttons.
-final class ScheduleCardView: NSView {
+/// Column header of the list; frames come from `ScheduleListLayout`, the same as the rows.
+final class ScheduleHeaderView: NSView {
+    private var labels: [ScheduleColumn: NSTextField] = [:]
+    override var isFlipped: Bool { true }
+    init() {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        let titles: [ScheduleColumn: String] = [.name: "Name", .when: "When", .folder: "Folder / session", .last: "Last run", .next: "Next run", .runs: "Runs"]
+        for (c, t) in titles {
+            let l = NSTextField(labelWithString: "")
+            l.attributedStringValue = NSAttributedString(string: t.uppercased(), attributes: [.font: ThemeFont.sans(10, .semibold), .kern: 0.6, .foregroundColor: Theme.dynamic(.textMuted)])
+            l.setAccessibilityElement(false)
+            labels[c] = l; addSubview(l)
+        }
+        heightAnchor.constraint(equalToConstant: 28).isActive = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func layout() {
+        super.layout()
+        let f = ScheduleListLayout.frames(width: bounds.width)
+        for (c, l) in labels {
+            if let m = f.first(where: { $0.0 == c }) { l.isHidden = false; let h = l.intrinsicContentSize.height; l.frame = NSRect(x: m.1, y: (bounds.height - h) / 2, width: m.2, height: h) } else { l.isHidden = true }
+        }
+    }
+}
+
+/// One schedule: switch · name + state pill · when · folder / session · last run · next run · runs · actions.
+final class ScheduleRowView: NSView {
     let job: ScheduleJob
     var onSelect: (() -> Void)?
     var onActivate: (() -> Void)?
     var onMove: ((Int) -> Void)?
     var selected = false { didSet { needsDisplay = true } }
+    private var hover = false { didSet { needsDisplay = true } }
+    private var cells: [ScheduleColumn: NSView] = [:]
+    private let pill: ThemedPill
+    private let name: NSTextField
+    /// The four icon buttons by name (test hook: press one the way a click does).
+    private(set) var buttons: [String: ModalButton] = [:]
+    /// Columns currently shown, left to right (test hook).
+    var shownColumns: [ScheduleColumn] { ScheduleListLayout.frames(width: bounds.width).map(\.0) }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override func becomeFirstResponder() -> Bool { onSelect?(); needsDisplay = true; return true }
@@ -26,79 +61,90 @@ final class ScheduleCardView: NSView {
 
     init(job j: ScheduleJob, now: Date, page: SchedulesPage) {
         job = j
+        pill = Self.pill(for: j)
+        name = NSTextField(labelWithString: j.name)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 42).isActive = true
         setAccessibilityElement(true); setAccessibilityRole(.group); setAccessibilityLabel("Schedule \(j.name)")
         let busy = j.running || j.queued
 
-        let name = NSTextField(labelWithString: j.name)
-        name.font = ThemeFont.sans(14, .semibold); name.textColor = Theme.dynamic(j.enabled ? .text : .textMuted)
-        name.lineBreakMode = .byTruncatingTail
-        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        name.setAccessibilityLabel("Name: \(j.name)")
-        let pill = Self.pill(for: j)
         let sw = ThemedSwitch(isOn: j.enabled)
-        sw.setAccessibilityLabel("Enable \(j.name)")
+        sw.setAccessibilityLabel("Enable \(j.name)"); sw.toolTip = j.enabled ? "On — click to turn off" : "Off — click to turn on"
         sw.onChange = { [weak page] on in page?.setEnabled(j, on) }
-        let head = Kit.hstack([name, pill, sw], spacing: 8)
-        let when = NSTextField(labelWithString: j.describe)
-        when.font = ThemeFont.sans(12); when.textColor = Theme.dynamic(.textTertiary)
-        let folder = NSTextField(labelWithString: j.target.map { "Session · \($0.name)" } ?? j.folder)
-        folder.font = ThemeFont.mono(11); folder.textColor = Theme.dynamic(.textFaint)
-        folder.lineBreakMode = .byTruncatingMiddle
-        folder.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let top = Kit.vstack([head, when, folder], spacing: 6)
-        for v in [head, when, folder] { v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalTo: top.widthAnchor).isActive = true }
+        cells[.enable] = sw
 
-        // runs / last run / next run
-        func metric(_ title: String, _ value: NSAttributedString) -> NSView {
-            let l = NSTextField(labelWithString: ""); l.attributedStringValue = NSAttributedString(string: title.uppercased(), attributes: [.font: ThemeFont.sans(10, .semibold), .kern: 0.6, .foregroundColor: Theme.dynamic(.textMuted)])
-            let v = NSTextField(labelWithString: ""); v.attributedStringValue = value; v.lineBreakMode = .byTruncatingTail
-            v.setAccessibilityLabel("\(title): \(value.string)")
-            return Kit.vstack([l, v], spacing: 3)
+        name.font = ThemeFont.sans(13, .semibold); name.textColor = Theme.dynamic(j.enabled ? .text : .textMuted)
+        name.lineBreakMode = .byTruncatingTail; name.toolTip = j.name
+        name.setAccessibilityLabel("Name: \(j.name)")
+        pill.setAccessibilityLabel("State: \(j.stateLabel)")
+
+        func text(_ s: String, _ font: NSFont, _ tok: Theme.Token, tip: String? = nil, mid: Bool = false) -> NSTextField {
+            let t = NSTextField(labelWithString: s); t.font = font; t.textColor = Theme.dynamic(tok)
+            t.lineBreakMode = mid ? .byTruncatingMiddle : .byTruncatingTail; t.toolTip = tip ?? s
+            t.setAccessibilityLabel(s); return t
         }
-        func plain(_ t: String) -> NSAttributedString { NSAttributedString(string: t, attributes: [.font: ThemeFont.sans(13), .foregroundColor: Theme.dynamic(.text)]) }
-        let runs = NSMutableAttributedString(string: "\(j.runs) ", attributes: [.font: ThemeFont.sans(13), .foregroundColor: Theme.dynamic(.text)])
-        let small: (NSColor) -> [NSAttributedString.Key: Any] = { [.font: ThemeFont.sans(12), .foregroundColor: $0] }
-        runs.append(NSAttributedString(string: "(", attributes: small(Theme.dynamic(.textMuted))))
-        runs.append(NSAttributedString(string: "\(j.ok)✓", attributes: small(Theme.dynamic(.successText))))
-        runs.append(NSAttributedString(string: " ", attributes: small(Theme.dynamic(.textMuted))))
-        runs.append(NSAttributedString(string: "\(j.failed)✗", attributes: small(Theme.dynamic(j.failed > 0 ? .dangerText : .textMuted))))
-        runs.append(NSAttributedString(string: ")", attributes: small(Theme.dynamic(.textMuted))))
-        let metrics = Kit.hstack([
-            metric("Runs", runs),
-            metric("Last run", plain(j.lastStarted.map { ScheduleFormat.relTime(ms: $0, now: now) } ?? "never")),
-            metric("Next run", plain(j.nextRunText(now: now))),
-        ], spacing: 12, alignment: .top)
-        metrics.distribution = .equalSpacing
-        let band = ModalFill(.bgControl); band.top = true
-        band.translatesAutoresizingMaskIntoConstraints = false
-        Kit.pin(metrics, in: band, insets: NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14))
+        cells[.when] = text(j.describe, ThemeFont.sans(12), .textTertiary)
+        let target = j.target.map { "Session · \($0.name)" } ?? j.folder
+        cells[.folder] = text(target, ThemeFont.mono(11), .textFaint, tip: j.target.map { "Session “\($0.name)” (\($0.cwd))" } ?? j.folder, mid: true)
+        let last = j.lastStarted.map { ScheduleFormat.relTime(ms: $0, now: now) } ?? "never"
+        cells[.last] = text(last, ThemeFont.sans(12), .textTertiary)
+        let next = j.nextRunText(now: now)
+        cells[.next] = text(next, ThemeFont.sans(12), j.enabled ? .text : .textMuted)
 
-        // buttons
-        let run = ModalButton(j.running ? "Running…" : j.queued ? "Waiting…" : "Run now", icon: .play, label: "Run \(j.name) now")
-        run.isEnabled = !busy; run.onClick = { [weak page] in page?.runNow(j) }
-        let hist = ModalButton("History", icon: .history, label: "Show the run history of \(j.name)")
-        hist.onClick = { [weak page] in page?.showHistory(j) }
-        let edit = ModalButton("", icon: .pencil, iconOnly: true, label: "Edit \(j.name)")
-        edit.onClick = { [weak page] in page?.openEditor(j) }
-        let del = ModalButton("", icon: .trash, iconOnly: true, label: "Delete \(j.name)")
+        let runs = NSMutableAttributedString(string: "", attributes: [.font: ThemeFont.sans(12), .foregroundColor: Theme.dynamic(.text)])
+        let small: (NSColor) -> [NSAttributedString.Key: Any] = { [.font: ThemeFont.sans(12), .foregroundColor: $0] }
+        runs.append(NSAttributedString(string: "\(j.ok) ✓", attributes: small(Theme.dynamic(.successText))))
+        runs.append(NSAttributedString(string: "  ", attributes: small(Theme.dynamic(.textMuted))))
+        runs.append(NSAttributedString(string: "\(j.failed) ✗", attributes: small(Theme.dynamic(j.failed > 0 ? .dangerText : .textMuted))))
+        let rl = NSTextField(labelWithString: ""); rl.attributedStringValue = runs; rl.lineBreakMode = .byTruncatingTail
+        rl.toolTip = "\(j.runs) runs · \(j.ok) succeeded · \(j.failed) failed"; rl.setAccessibilityLabel("Runs: \(j.runs), \(j.ok) succeeded, \(j.failed) failed")
+        cells[.runs] = rl
+
+        let run = ModalButton("", icon: .play, height: 28, iconOnly: true, label: "Run \(j.name) now")
+        run.isEnabled = !busy; run.toolTip = j.running ? "Running…" : j.queued ? "Waiting…" : "Run now"
+        run.onClick = { [weak page] in page?.runNow(j) }
+        let hist = ModalButton("", icon: .history, height: 28, iconOnly: true, label: "Show the run history of \(j.name)")
+        hist.toolTip = "History"; hist.onClick = { [weak page] in page?.showHistory(j) }
+        let edit = ModalButton("", icon: .pencil, height: 28, iconOnly: true, label: "Edit \(j.name)")
+        edit.toolTip = "Edit"; edit.onClick = { [weak page] in page?.openEditor(j) }
+        let del = ModalButton("", icon: .trash, height: 28, iconOnly: true, label: "Delete \(j.name)")
         del.isEnabled = !j.running; del.toolTip = j.running ? "Wait for the run to finish" : "Delete"
         del.onClick = { [weak page] in page?.delete(j, confirm: page?.confirmDeletes ?? true) }
-        edit.toolTip = "Edit"
-        let spacer = NSView(); spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let actions = Kit.hstack([run, hist, spacer, edit, del], spacing: 6)
-        let actionsBox = ModalFill(.bgPanel); actionsBox.top = true
-        actionsBox.translatesAutoresizingMaskIntoConstraints = false
-        Kit.pin(actions, in: actionsBox, insets: NSEdgeInsets(top: 8, left: 14, bottom: 8, right: 10))
+        buttons = ["run": run, "history": hist, "edit": edit, "delete": del]
+        let actions = Kit.hstack([run, hist, edit, del], spacing: 4)
+        actions.translatesAutoresizingMaskIntoConstraints = true
+        cells[.actions] = actions
 
-        let topBox = NSView(); topBox.translatesAutoresizingMaskIntoConstraints = false
-        Kit.pin(top, in: topBox, insets: NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14))
-        let col = Kit.vstack([topBox, band, actionsBox], spacing: 0, alignment: .leading)
-        Kit.pin(col, in: self, insets: NSEdgeInsets(top: 1, left: 1, bottom: 1, right: 1))
-        for v in [topBox, band, actionsBox] { v.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true }
+        for v in cells.values { v.translatesAutoresizingMaskIntoConstraints = true; addSubview(v) }
+        addSubview(pill); addSubview(name)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let f = ScheduleListLayout.frames(width: bounds.width)
+        for (c, v) in cells { v.isHidden = !f.contains { $0.0 == c } }
+        for (c, x, w) in f {
+            guard let v = cells[c] else {
+                if c == .name {   // name + pill share the column; the pill keeps its size, the name truncates
+                    let ps = pill.intrinsicContentSize
+                    let pw = min(ps.width, w * 0.6)
+                    let nw = max(0, w - pw - 8)
+                    let nh = ceil(ThemeFont.sans(13, .semibold).boundingRectForFont.height)
+                    let tw = ceil((name.stringValue as NSString).size(withAttributes: [.font: name.font as Any]).width) + 4
+                    name.frame = NSRect(x: x, y: (bounds.height - nh) / 2, width: min(nw, tw), height: nh)
+                    pill.frame = NSRect(x: x + name.frame.width + 8, y: (bounds.height - ps.height) / 2, width: pw, height: ps.height)
+                }
+                continue
+            }
+            let s = v.fittingSize
+            let h = c == .actions ? 28 : (v.intrinsicContentSize.height > 0 ? v.intrinsicContentSize.height : s.height)
+            let width = c == .actions ? s.width : w
+            v.frame = NSRect(x: c == .actions ? x + w - width : x, y: (bounds.height - h) / 2, width: width, height: h)
+        }
+    }
 
     static func pill(for j: ScheduleJob) -> ThemedPill {
         let label = j.stateLabel
@@ -111,13 +157,18 @@ final class ScheduleCardView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 10, yRadius: 10)
-        Theme.dynamic(.bgPanel).setFill(); path.fill()
-        // the band and button rows paint square; clip them to the rounded card below by drawing the border last
-        let focused = window?.firstResponder === self
-        (focused ? Theme.dynamic(.accent) : selected ? Theme.dynamic(.borderSelected) : Theme.dynamic(.border)).setStroke(); path.lineWidth = focused ? 1.5 : 1; path.stroke()
+        if selected || hover { Theme.dynamic(selected ? .bgSelected : .bgControl).setFill(); bounds.fill() }
+        if window?.firstResponder === self {
+            Theme.dynamic(.accent).setStroke()
+            let p = NSBezierPath(rect: bounds.insetBy(dx: 1, dy: 1)); p.lineWidth = 1.5; p.stroke()
+        }
     }
-    override func mouseDown(with event: NSEvent) { onSelect?() }
+    override func mouseEntered(with event: NSEvent) { hover = true }
+    override func mouseExited(with event: NSEvent) { hover = false }
+    override func mouseDown(with event: NSEvent) {
+        onSelect?()
+        if event.clickCount == 2 { onActivate?() }
+    }
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
     override func accessibilityPerformPress() -> Bool { onSelect?(); return true }
 }
@@ -147,14 +198,14 @@ final class SchedulesPage: PageView {
     var confirmDeletes = true
 
     private let board = NSStackView()
-    private let runnerStatus = ThemedText.plainHelper("")
+    private let runnerStatus = NSTextField(labelWithString: "")
     private let bannerBox = ThemedBox(.card)
-    private var tilesRow = NSStackView()
-    private var tileViews: [(value: NSTextField, hint: NSTextField, box: ThemedBox)] = []
-    private let gridHost = NSStackView()
+    private let summaryLine = NSTextField(labelWithString: "")
+    private let listBox = ThemedBox(.card)
+    private let rowsHost = NSStackView()
+    private let header = ScheduleHeaderView()
     private let emptyBox = ThemedBox(.card)
-    private var cards: [ScheduleCardView] = []
-    private var columns = 3
+    private var cards: [ScheduleRowView] = []
 
     init(store: Store) {
         self.store = store
@@ -180,26 +231,29 @@ final class SchedulesPage: PageView {
         let head = Kit.hstack([icon, title, spacer, prompt, new], spacing: 8)
         head.setCustomSpacing(10, after: icon)
 
-        let intro = NSTextField(wrappingLabelWithString: "Claude prompts that run on their own — headless in a folder, or typed into a running session (right-click a session → Schedule…) — with your settings, MCP servers and skills. Closing the window keeps Muya running; a run missed while Muya was quit or the Mac was asleep is skipped.")
-        intro.font = ThemeFont.sans(13); intro.textColor = Theme.dynamic(.textMuted)
+        let introText = "Claude prompts that run on their own: headless in a folder, or typed into a running session. A run missed while Muya was quit or the Mac was asleep is skipped."
+        let intro = NSTextField(labelWithString: "Claude prompts that run on their own, in a folder or in a running session.")
+        intro.font = ThemeFont.sans(12); intro.textColor = Theme.dynamic(.textMuted)
+        intro.lineBreakMode = .byTruncatingTail; intro.toolTip = introText
+        intro.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        // "Run when Muya is closed": the native app shows who runs the timers (the service registration lives in Settings of the system).
-        let moon = GlyphView(.theme(.themeMoon), size: 16, token: .textMuted)
+        // "Run when Muya is closed": one thin strip — who runs the timers now (the service registration lives in Settings of the system).
+        let moon = GlyphView(.theme(.themeMoon), size: 14, token: .textMuted)
         let rtitle = ThemedText.title("Run when Muya is closed")
-        let rbody = ThemedText.plainHelper("A background service named Muya runs your schedules even after you quit Muya or restart the Mac. macOS asks you to allow it once. Not needed if you keep Muya open.")
-        rbody.maximumNumberOfLines = 0
-        runnerStatus.font = ThemeFont.sans(12)
-        let rcol = Kit.vstack([rtitle, rbody, runnerStatus], spacing: 4)
-        for v in [rtitle, rbody, runnerStatus] { v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalTo: rcol.widthAnchor).isActive = true }
+        let rbody = NSTextField(labelWithString: "A background service keeps schedules running after you quit Muya or restart the Mac.")
+        rbody.font = ThemeFont.sans(12); rbody.textColor = Theme.dynamic(.textFaint); rbody.lineBreakMode = .byTruncatingTail
+        rbody.toolTip = "A background service named Muya runs your schedules even after you quit Muya or restart the Mac. macOS asks you to allow it once. Not needed if you keep Muya open."
+        rbody.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        runnerStatus.font = ThemeFont.sans(12, .semibold); runnerStatus.setContentCompressionResistancePriority(.required, for: .horizontal)
+        runnerStatus.setContentHuggingPriority(.required, for: .horizontal)
         let runnerCard = ThemedBox(.card)
-        rcol.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let rrow = Kit.hstack([moon, rcol], spacing: 12, alignment: .top)
-        rrow.distribution = .fill
+        let rrow = Kit.hstack([moon, rtitle, runnerStatus, rbody], spacing: 8)
+        rrow.setCustomSpacing(14, after: runnerStatus)
         rrow.translatesAutoresizingMaskIntoConstraints = false
         runnerCard.addSubview(rrow)
         NSLayoutConstraint.activate([
-            rrow.topAnchor.constraint(equalTo: runnerCard.topAnchor, constant: 16), rrow.bottomAnchor.constraint(equalTo: runnerCard.bottomAnchor, constant: -16),
-            rrow.leadingAnchor.constraint(equalTo: runnerCard.leadingAnchor, constant: 14), rrow.trailingAnchor.constraint(equalTo: runnerCard.trailingAnchor, constant: -14),
+            rrow.topAnchor.constraint(equalTo: runnerCard.topAnchor, constant: 9), rrow.bottomAnchor.constraint(equalTo: runnerCard.bottomAnchor, constant: -9),
+            rrow.leadingAnchor.constraint(equalTo: runnerCard.leadingAnchor, constant: 12), rrow.trailingAnchor.constraint(equalTo: runnerCard.trailingAnchor, constant: -12),
         ])
         runnerCard.setAccessibilityElement(true); runnerCard.setAccessibilityRole(.group); runnerCard.setAccessibilityLabel("Run when Muya is closed")
 
@@ -213,24 +267,9 @@ final class SchedulesPage: PageView {
             banner.leadingAnchor.constraint(equalTo: bannerBox.leadingAnchor, constant: 12), banner.trailingAnchor.constraint(equalTo: bannerBox.trailingAnchor, constant: -12),
         ])
 
-        // Four stat tiles.
-        tilesRow.orientation = .horizontal; tilesRow.spacing = 12; tilesRow.distribution = .fillEqually; tilesRow.alignment = .top
-        for t in ["Schedules", "Runs", "Success rate", "Last failure"] {
-            let box = ThemedBox(.card)
-            let l = ThemedText.label(t)
-            let v = NSTextField(labelWithString: "—"); v.font = ThemeFont.sans(20, .semibold); v.textColor = Theme.dynamic(.text); v.lineBreakMode = .byTruncatingTail
-            let h = ThemedText.plainHelper(""); h.maximumNumberOfLines = 1
-            let col = Kit.vstack([l, v, h], spacing: 2); col.setCustomSpacing(6, after: l)
-            for x in [l, v, h] { x.translatesAutoresizingMaskIntoConstraints = false; x.widthAnchor.constraint(equalTo: col.widthAnchor).isActive = true }
-            col.translatesAutoresizingMaskIntoConstraints = false
-            box.addSubview(col)
-            NSLayoutConstraint.activate([
-                col.topAnchor.constraint(equalTo: box.topAnchor, constant: 16), col.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -16),
-                col.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 14), col.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -14),
-            ])
-            box.setAccessibilityElement(true); box.setAccessibilityLabel(t)
-            tileViews.append((v, h, box)); tilesRow.addArrangedSubview(box)
-        }
+        // One summary line instead of four stat tiles.
+        summaryLine.font = ThemeFont.sans(12); summaryLine.textColor = Theme.dynamic(.textMuted); summaryLine.lineBreakMode = .byTruncatingTail
+        summaryLine.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         // Empty state.
         let eicon = GlyphView(.theme(.schedulesRail), size: 22, token: .textFaint)
@@ -247,12 +286,17 @@ final class SchedulesPage: PageView {
         ])
         emptyBox.isHidden = true
 
-        gridHost.orientation = .vertical; gridHost.spacing = 12; gridHost.alignment = .leading
+        rowsHost.orientation = .vertical; rowsHost.spacing = 0; rowsHost.alignment = .leading
+        let hsep = ModalFill(.border); hsep.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        let listCol = Kit.vstack([header, hsep, rowsHost], spacing: 0, alignment: .leading)
+        for v in [header, hsep, rowsHost] { v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalTo: listCol.widthAnchor).isActive = true }
+        Kit.pin(listCol, in: listBox, insets: NSEdgeInsets(top: 1, left: 1, bottom: 1, right: 1))
 
-        board.orientation = .vertical; board.spacing = 16; board.alignment = .leading
-        let blocks: [NSView] = [head, intro, runnerCard, bannerBox, message, tilesRow, emptyBox, gridHost]
+        board.orientation = .vertical; board.spacing = 10; board.alignment = .leading
+        let blocks: [NSView] = [head, intro, runnerCard, bannerBox, message, summaryLine, emptyBox, listBox]
         for v in blocks { board.addArrangedSubview(v) }
-        board.setCustomSpacing(8, after: head)
+        board.setCustomSpacing(4, after: head)
+        board.setCustomSpacing(14, after: runnerCard)
         board.translatesAutoresizingMaskIntoConstraints = false
         let doc = ModalDocView(); doc.translatesAutoresizingMaskIntoConstraints = false
         doc.addSubview(board)
@@ -268,12 +312,6 @@ final class SchedulesPage: PageView {
         ])
         for v in blocks { v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalTo: board.widthAnchor).isActive = true }
         banner.isHidden = true; bannerBox.isHidden = true; message.isHidden = true
-    }
-
-    override func layout() {
-        super.layout()
-        let want = bounds.width >= 980 ? 3 : bounds.width >= 640 ? 2 : 1
-        if want != columns { columns = want; rebuildGrid() }
     }
 
     override func didShow() {
@@ -314,7 +352,7 @@ final class SchedulesPage: PageView {
             switch r {
             case let .success(v):
                 let d = v as? [String: Any] ?? [:]
-                self.jobs = jsonObjects(d["jobs"]).compactMap(ScheduleJob.init(json:))
+                self.jobs = sortedForList(jsonObjects(d["jobs"]).compactMap(ScheduleJob.init(json:)))
                 self.runner = (d["runner"] as? String) ?? "none"
                 self.setMessage("")
             case let .failure(e):
@@ -329,50 +367,38 @@ final class SchedulesPage: PageView {
     private func refreshViews(selecting id: String?) {
         stats = ScheduleStats(jobs)
         let now = Date()
-        let on = jobs.filter(\.enabled).count
-        let total = jobs.reduce(0) { $0 + $1.runs }, ok = jobs.reduce(0) { $0 + $1.ok }, failed = jobs.reduce(0) { $0 + $1.failed }
         let failedJob = jobs.filter { $0.lastStatus != nil && $0.lastStatus != "success" && $0.runs > 0 }.max { ($0.lastStarted ?? 0) < ($1.lastStarted ?? 0) }
-        let rate = total == 0 ? nil : Int((Double(ok) / Double(total) * 100).rounded())
-        let values: [(String, String, NSColor)] = [
-            ("\(jobs.count)", "\(on) on · \(jobs.count - on) off", Theme.dynamic(.text)),
-            ("\(total)", "\(ok) succeeded · \(failed) failed", Theme.dynamic(.text)),
-            (rate.map { "\($0)%" } ?? "—", total > 0 ? "across the kept runs" : "no runs yet", rate.map { $0 >= 90 ? Theme.dynamic(.successText) : $0 < 60 ? Theme.dynamic(.dangerText) : Theme.dynamic(.text) } ?? Theme.dynamic(.text)),
-            (failedJob?.name ?? "None", failedJob?.lastStarted.map { ScheduleFormat.relTime(ms: $0, now: now) } ?? "every run succeeded", failedJob != nil ? Theme.dynamic(.dangerText) : Theme.dynamic(.text)),
-        ]
-        let names = ["Schedules", "Runs", "Success rate", "Last failure"]
-        for (i, t) in tileViews.enumerated() {
-            t.value.stringValue = values[i].0; t.value.textColor = values[i].2; t.hint.stringValue = values[i].1
-            t.box.setAccessibilityLabel("\(names[i]): \(values[i].0)")
-        }
+        let sum = NSMutableAttributedString(string: scheduleSummaryParts(jobs).joined(separator: " · ") + " · last failure: ", attributes: [.font: ThemeFont.sans(12), .foregroundColor: Theme.dynamic(.textMuted)])
+        if let fj = failedJob {
+            sum.append(NSAttributedString(string: "\(fj.name)\(fj.lastStarted.map { ", " + ScheduleFormat.relTime(ms: $0, now: now) } ?? "")", attributes: [.font: ThemeFont.sans(12), .foregroundColor: Theme.dynamic(.dangerText)]))
+        } else { sum.append(NSAttributedString(string: "none", attributes: [.font: ThemeFont.sans(12), .foregroundColor: Theme.dynamic(.textMuted)])) }
+        summaryLine.attributedStringValue = sum
+        summaryLine.setAccessibilityLabel("Summary: \(scheduleSummaryParts(jobs).joined(separator: ", "))")
+        summaryLine.isHidden = jobs.isEmpty
         banner.stringValue = runnerBanner(runner) ?? ""
         bannerBox.isHidden = banner.stringValue.isEmpty; banner.isHidden = bannerBox.isHidden
         runnerStatus.stringValue = runnerLabel(runner)
         runnerStatus.textColor = Theme.dynamic(runner == "service" ? .successText : runner == "none" ? .warningText : .textMuted)
         if let id, jobs.contains(where: { $0.id == id }) { selectedID = id } else { selectedID = jobs.first?.id }
-        emptyBox.isHidden = !jobs.isEmpty
-        let hadFocus = wantFocus || window?.firstResponder is ScheduleCardView
+        emptyBox.isHidden = !jobs.isEmpty; listBox.isHidden = jobs.isEmpty
+        let hadFocus = wantFocus || window?.firstResponder is ScheduleRowView
         rebuildGrid()
         if hadFocus, shown, window?.attachedSheet == nil { wantFocus = false; focusSelected() }
     }
 
     private func rebuildGrid() {
-        for v in gridHost.arrangedSubviews { gridHost.removeArrangedSubview(v); v.removeFromSuperview() }
+        for v in rowsHost.arrangedSubviews { rowsHost.removeArrangedSubview(v); v.removeFromSuperview() }
         cards = []
         let now = Date()
-        for chunk in stride(from: 0, to: jobs.count, by: columns).map({ Array(jobs[$0 ..< min($0 + columns, jobs.count)]) }) {
-            let row = NSStackView(); row.orientation = .horizontal; row.spacing = 12; row.distribution = .fillEqually; row.alignment = .top
-            row.translatesAutoresizingMaskIntoConstraints = false
-            for j in chunk {
-                let c = ScheduleCardView(job: j, now: now, page: self)
-                c.selected = j.id == selectedID
-                c.onSelect = { [weak self] in self?.select(id: j.id) }
-                c.onActivate = { [weak self] in self?.openEditor(j) }
-                c.onMove = { [weak self] d in self?.moveSelection(d) }
-                cards.append(c); row.addArrangedSubview(c)
-            }
-            for _ in chunk.count ..< columns { let pad = NSView(); pad.translatesAutoresizingMaskIntoConstraints = false; row.addArrangedSubview(pad) }
-            gridHost.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: gridHost.widthAnchor).isActive = true
+        for (i, j) in jobs.enumerated() {
+            if i > 0 { let sep = ModalFill(.border); sep.translatesAutoresizingMaskIntoConstraints = false; sep.heightAnchor.constraint(equalToConstant: 1).isActive = true; rowsHost.addArrangedSubview(sep); sep.widthAnchor.constraint(equalTo: rowsHost.widthAnchor).isActive = true }
+            let c = ScheduleRowView(job: j, now: now, page: self)
+            c.selected = j.id == selectedID
+            c.onSelect = { [weak self] in self?.select(id: j.id) }
+            c.onActivate = { [weak self] in self?.openEditor(j) }
+            c.onMove = { [weak self] d in self?.moveSelection(d) }
+            cards.append(c); rowsHost.addArrangedSubview(c)
+            c.widthAnchor.constraint(equalTo: rowsHost.widthAnchor).isActive = true
         }
     }
 
@@ -391,6 +417,17 @@ final class SchedulesPage: PageView {
     private func select(id: String) {
         selectedID = id
         for c in cards { c.selected = c.job.id == id }
+    }
+
+    /// Test hook: press a row's button (run | history | edit | delete) or double-click the row (`open`).
+    func debugPress(name: String, what: String) -> String {
+        guard let j = jobs.first(where: { $0.name == name || $0.id == name }), let row = cards.first(where: { $0.job.id == j.id }) else { return "error: no such schedule" }
+        select(id: j.id)
+        if what == "open" { row.onActivate?(); return "ok" }
+        guard let b = row.buttons[what] else { return "error: unknown button" }
+        guard b.isEnabled else { return "disabled" }
+        if what == "delete" { confirmDeletes = false }   // no confirmation sheet in the script
+        b.onClick?(); return "ok"
     }
 
     var selectedJob: ScheduleJob? { jobs.first { $0.id == selectedID } }
@@ -452,7 +489,7 @@ final class SchedulesPage: PageView {
     }
 
     func debugState() -> String {
-        var lines = ["runner=\(runner)", "stats=\(stats.schedules)|\(stats.runs)|\(stats.successRate)|\(stats.lastFailure)", "banner=\(banner.stringValue)"]
+        var lines = ["runner=\(runner)", "summary=\(scheduleSummaryParts(jobs).joined(separator: " · "))", "rows=\(cards.count) rowheight=\(Int(cards.first?.frame.height ?? 0))", "stats=\(stats.schedules)|\(stats.runs)|\(stats.successRate)|\(stats.lastFailure)", "banner=\(banner.stringValue)"]
         let now = Date()
         for j in jobs { lines.append("\(j.id)\t\(j.name)\t\(j.describe)\t\(j.stateLabel)\t\(j.enabled ? "on" : "off")\t\(j.nextRunText(now: now))\truns=\(j.runs)") }
         return lines.joined(separator: "\n")
@@ -816,7 +853,7 @@ final class ScheduleHistory: NSObject, NSTableViewDataSource, NSTableViewDelegat
     let panel: EditorPanel
     private let table = KeyTable()
     private let output = NSTextView()
-    private let empty = ThemedText.plainHelper("No runs yet. Use Run now on the card to try it.")
+    private let empty = ThemedText.plainHelper("No runs yet. Use Run now on the schedule to try it.")
     private(set) var runs: [ScheduleRun] = []
     var onDone: (() -> Void)?
     private weak var parent: NSWindow?

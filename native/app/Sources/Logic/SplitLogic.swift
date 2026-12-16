@@ -152,11 +152,12 @@ public enum SplitLogic {
         public var launch: AgentLaunch? = nil
     }
     public static func claudeBase(mode: String? = nil, claude: String = "claude") -> String { "\(claude) \(NewAgentCommand.flag(for: mode))" }
-    public static let opencodeBase = "opencode --auto"
+    /// Every opencode command line comes from `NewAgentCommand.opencodeBase`; this is its Muya-default form (`--auto`).
+    public static func opencodeBase(standalone: Bool, path: String? = nil) -> String { NewAgentCommand.opencodeBase(path: path, standalone: standalone) }
     public static func isSafeSessionId(_ id: String) -> Bool {
         !id.isEmpty && id.unicodeScalars.allSatisfy { ("A" ... "Z").contains($0) || ("a" ... "z").contains($0) || ("0" ... "9").contains($0) || $0 == "." || $0 == "_" || $0 == "-" }
     }
-    public static func cloneSpec(name: String, agent: String?, sessionId: String?, sessionCwd: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default", claude: String = "claude", opencodeStandalone: Bool = false) -> SplitClone {
+    public static func cloneSpec(name: String, agent: String?, sessionId: String?, sessionCwd: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default", claude: String = "claude", opencodeStandalone: Bool = false, opencodePath: String? = nil) -> SplitClone {
         guard let agent else { return SplitClone(name: name, command: nil, forked: false) }
         if agent == "codex" {
             let bin = NewAgentCommand.codexBase(path: codexPath, mode: codexMode)
@@ -168,7 +169,7 @@ public enum SplitLogic {
             let fork = "\(claude) --resume \(OpenAgentSession.quote(id)) --fork-session \(NewAgentCommand.flag(for: mode))"
             return SplitClone(name: "\(name) (fork)", command: sessionCwd.map { "cd \(OpenAgentSession.quote($0)) && \(fork)" } ?? fork, forked: true, launch: .claude(mode: mode))
         }
-        return SplitClone(name: name, command: agent == "opencode" ? (opencodeStandalone ? "opencode --standalone --auto" : opencodeBase) : claudeBase(mode: mode, claude: claude), forked: false, launch: agent == "opencode" ? nil : .claude(mode: mode))
+        return SplitClone(name: name, command: agent == "opencode" ? opencodeBase(standalone: opencodeStandalone, path: opencodePath) : claudeBase(mode: mode, claude: claude), forked: false, launch: agent == "opencode" ? nil : .claude(mode: mode))
     }
 
     /// Pane widths as fractions that sum to 1: the divider between pane i and i+1 moved by `delta` (fraction of the width), each pane >= `minFraction`.
@@ -207,7 +208,7 @@ public struct OpenAgentSession: Equatable, Sendable {
     }
 
     /// The shell command of the new session. `openerName`: the opener's tab name, when known.
-    public func command(openerName: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default", claude: String = "claude") -> String {
+    public func command(openerName: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default", claude: String = "claude", opencodeStandalone: Bool = false, opencodePath: String? = nil) -> String {
         if agent == "codex" {
             let bin = NewAgentCommand.codexBase(path: codexPath, mode: codexMode)
             let prompt = (initialMessage ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -225,7 +226,7 @@ public struct OpenAgentSession: Equatable, Sendable {
                 base += " --disallowedTools AskUserQuestion,EnterPlanMode,ExitPlanMode --append-system-prompt \(Self.quote(prompt))"
             }
             base += " --name \(Self.quote(name))"
-        } else { base = "opencode --auto" }
+        } else { base = SplitLogic.opencodeBase(standalone: opencodeStandalone, path: opencodePath) }
         let msg = (initialMessage ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let text = headless && !msg.isEmpty ? "[Opened by \(openerName.map { "session \"\($0)\"" } ?? "another session"). If anything goes wrong, ask \(openerName.map { "session \"\($0)\"" } ?? "another session"), not the operator.] \(msg)" : msg
         if text.isEmpty { return base }

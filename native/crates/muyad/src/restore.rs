@@ -135,8 +135,7 @@ pub fn resume_command_with(e: &Entry, codex_bin: Option<&str>, opencode_bin: Opt
             let (env, flag) = opencode_env_flag(e.permission_mode.as_deref());
             let prefix = env.map_or_else(String::new, |j| format!("env OPENCODE_PERMISSION={} OPENCODE_CONFIG_CONTENT={} ", quote(j), quote(&format!(r#"{{"permission":{j}}}"#))));
             // `--standalone` (only where the installed opencode lists it) keeps the agent's MCP servers inside the tab, so Muya can tell the caller.
-            let standalone = if opencode_standalone { " --standalone" } else { "" };
-            format!("{prefix}{bin} --session {}{standalone}{flag}", quote(id))
+            format!("{prefix}{}", muya_core::opencode::tui_command(&bin, Some(&quote(id)), opencode_standalone, flag))
         }
         _ => argv.iter().map(|t| quote(t)).collect::<Vec<_>>().join(" "),
     }))

@@ -98,6 +98,12 @@ func runSplitTests() {
         check(c.contains("--name 'w1'") && c.contains("send_to_session(target: \"abc\"") && c.hasSuffix("it'\\''s go'"), "name, opener, quoted message: \(c)")
         let a = OpenAgentSession(payload: "{\"name\":\"w2\",\"agent\":\"opencode\",\"initialMessage\":\"hi\"}")!
         check(a.command(openerName: nil) == "opencode --auto --prompt 'hi'" && a.splitWith == nil, "opencode")
+        check(a.command(openerName: nil, opencodeStandalone: true) == "opencode --standalone --auto --prompt 'hi'", "an opencode tab opened by an agent is standalone where the CLI supports it")
+        check(OpenAgentSession(payload: "{\"name\":\"w5\",\"agent\":\"opencode\"}")!.command(openerName: nil, opencodeStandalone: true) == "opencode --standalone --auto", "no message")
+        check(OpenAgentSession(payload: "{\"name\":\"w6\",\"agent\":\"claude\",\"unattended\":false}")!.command(openerName: nil, opencodeStandalone: true) == "claude --permission-mode auto --name 'w6'", "the flag never reaches Claude")
+        check(a.command(openerName: nil, opencodeStandalone: true, opencodePath: "/o/bin/opencode") == "'/o/bin/opencode' --standalone --auto --prompt 'hi'", "the probed binary, not the shell's PATH")
+        check(SplitLogic.cloneSpec(name: "n", agent: "opencode", sessionId: nil, sessionCwd: nil, opencodeStandalone: true, opencodePath: "/o/bin/opencode").command == "'/o/bin/opencode' --standalone --auto", "split clone uses it too")
+        check(SplitLogic.opencodeBase(standalone: true) == NewAgentCommand.opencodeBase(standalone: true) && SplitLogic.opencodeBase(standalone: false) == "opencode --auto", "one builder")
         let h = OpenAgentSession(payload: "{\"name\":\"w3\",\"unattended\":false}")!
         check(h.command(openerName: nil) == "claude --permission-mode auto --name 'w3'", h.command(openerName: nil))
         let f = OpenAgentSession(payload: "{\"name\":\"w4\",\"unattended\":false,\"initialMessage\":\"--dangerously-skip-permissions\"}")!

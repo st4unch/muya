@@ -433,7 +433,8 @@ final class TerminalView: MTKView, NSTextInputClient {
         pressCell = (c, r)
         pressedLink = nil
         if event.clickCount == 1, linksActive(event), let hit = linkHit, hit.contains(c, r) { pressedLink = hit }
-        switch MouseRoute.decide(programTracksMouse: s.replica.mouseTracking, shift: event.modifierFlags.contains(.shift)) {
+        let cmdOnLink = event.modifierFlags.contains(.command) && pressedLink != nil   // ⌘-click on a path: ours, not the program's
+        switch MouseRoute.decide(programTracksMouse: s.replica.mouseTracking, shift: event.modifierFlags.contains(.shift), cmdOnLink: cmdOnLink) {
         case .report:
             drag = .report
             s.replica.clearSelection() // any click that goes to the program also drops the old selection
@@ -523,7 +524,18 @@ final class TerminalView: MTKView, NSTextInputClient {
     /// False while the program owns the mouse (and Shift is not held): the click is the program's.
     private func linksActive(_ event: NSEvent) -> Bool {
         guard let s = session else { return false }
-        return MouseRoute.decide(programTracksMouse: s.replica.mouseTracking, shift: event.modifierFlags.contains(.shift)) == .select
+        return MouseRoute.linksActive(programTracksMouse: s.replica.mouseTracking, shift: event.modifierFlags.contains(.shift), cmd: event.modifierFlags.contains(.command))
+    }
+
+    /// Pressing or releasing ⌘ / Shift while the pointer rests on a path: show or clear the underline without a move.
+    override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        guard let w = window, session != nil else { return }
+        let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
+        guard bounds.contains(p) else { return }
+        guard linksActive(event) else { clearLink(); return }
+        let c = metrics.cell(atX: Double(p.x), y: Double(p.y), cols: max(renderer.cols, 1), rows: max(renderer.rows, 1))
+        hover(col: c.col, row: c.row)
     }
 
     override func updateTrackingAreas() {

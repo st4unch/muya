@@ -149,18 +149,21 @@ V=$(dbg sched-view)
 expect "described like the Tauri page" "$V" "Weekdays at 08:30, 17:00"
 expect "never run yet" "$V" "Never run"
 expect "stats count it" "$V" "stats=1 (1 on · 0 off)|0|—|None"
+# Compact list (docs/prd-schedules-compact.md): one thin row per schedule and a one-line summary.
+expect "the summary line replaces the stat tiles" "$V" "summary=1 schedule · 1 on · 0 runs"
+expect "one compact row per schedule (42 pt)" "$V" "rows=1 rowheight=42"
 dbg "sched-toggle Nightly report off" >/dev/null
 wait_for "disable" "dbg sched-view" "	off	"
 dbg "sched-toggle Nightly report on" >/dev/null
 wait_for "enable" "dbg sched-view" "	on	"
-dbg "sched-run Nightly report" >/dev/null
+expect "Run now is a button in the row" "$(dbg 'sched-press run Nightly report')" "ok"
 wait_for "run now shows Running" "dbg sched-view" "Running" 5
 both mainwin pages-schedules-running
 wait_for "the run finishes (fake claude)" "dbg sched-view" "runs=1" 15
 V=$(dbg sched-view)
 expect "last run succeeded" "$V" "Success"
 expect "stats after a run" "$V" "stats=1 (1 on · 0 off)|1|100%|None"
-dbg "sched-history Nightly report" >/dev/null
+expect "History is a button in the row" "$(dbg 'sched-press history Nightly report')" "ok"
 wait_for "history lists the manual run" "dbg sched-history-view" "Success	Run now"
 both mainwin pages-schedule-history
 axaudit "schedule history sheet"
@@ -169,10 +172,14 @@ both mainwin pages-schedules
 audit schedules
 axaudit "schedules page"
 expect "arrow keys + Return open the editor from the list" "$(dbg 'press return' >/dev/null; sleep 0.5; dbg sched-editor)" "title=Edit schedule"
+dbg sched-cancel >/dev/null; sleep 0.4
+expect "the row's Edit button opens the editor" "$(dbg 'sched-press edit Nightly report' >/dev/null; sleep 0.5; dbg sched-editor)" "title=Edit schedule"
+dbg sched-cancel >/dev/null; sleep 0.4
+expect "double-clicking the row opens the editor" "$(dbg 'sched-press open Nightly report' >/dev/null; sleep 0.5; dbg sched-editor)" "title=Edit schedule"
 dbg "sched-set name Nightly summary" >/dev/null; dbg sched-save >/dev/null
 wait_for "edit saves under the same id" "dbg sched-view" "Nightly summary"
 expect "still one schedule" "$(dbg sched-view | grep -c 'runs=')" "1"
-dbg "sched-delete Nightly summary" >/dev/null
+expect "the row's Delete button works" "$(dbg 'sched-press delete Nightly summary')" "ok"
 wait_for "delete" "dbg sched-view" "stats=0 (0 on · 0 off)"
 expect "its run history is gone" "$(ls "$HOMEDIR/.claude/muya-schedule-runs" 2>/dev/null | wc -l | tr -d ' ')" "0"
 

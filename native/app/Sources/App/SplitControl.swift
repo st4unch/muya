@@ -62,7 +62,7 @@ extension MainController {
         let agent = src.agentKind
         let begin = { [weak self] (sid: String?, scwd: String?, codexPath: String?) in
             guard let self, self.store.sessions.contains(where: { $0 === src }) else { return }
-            let spec = SplitLogic.cloneSpec(name: src.name, agent: agent, sessionId: sid, sessionCwd: scwd.flatMap { $0 == cwd ? nil : $0 }, mode: self.store.permissionMode, codexPath: codexPath, codexMode: self.store.prefs.string("codexPermissionMode"), claude: self.store.claudeProgram, opencodeStandalone: self.store.opencodeStandalone)
+            let spec = SplitLogic.cloneSpec(name: src.name, agent: agent, sessionId: sid, sessionCwd: scwd.flatMap { $0 == cwd ? nil : $0 }, mode: self.store.permissionMode, codexPath: codexPath, codexMode: self.store.prefs.string("codexPermissionMode"), claude: self.store.claudeProgram, opencodeStandalone: self.store.opencodeStandalone, opencodePath: self.store.opencodeBin)
             self.splitModel.pendingAnchor = SplitModel.key(src)
             self.splitModel.pendingKnownIds = Set(self.store.sessions.map(\.id))
             if let c = spec.command { self.store.openShell(cwd: cwd, name: spec.name, typing: c, agent: agent == "codex" ? agent : nil, launch: spec.launch) } else { self.store.spawn(cwd: cwd, name: spec.name) }
@@ -76,7 +76,10 @@ extension MainController {
             }
             return
         }
-        guard agent == "claude" else { begin(nil, nil, nil); return }
+        guard agent == "claude" else {
+            if agent == "opencode" { store.whenAgentBinsKnown { begin(nil, nil, nil) } } else { begin(nil, nil, nil) }
+            return
+        }
         // Which conversation is running in this terminal? `claude agents` lists them with their folder; the one under this shell wins.
         agents.refresh { r in
             var sid: String?, scwd: String?
@@ -195,6 +198,8 @@ extension MainController {
     func openAgentSession(_ req: OpenAgentSession, anchor forced: SessionModel? = nil) {
         let dir = (req.cwd.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }) ?? store.selected?.cwd ?? store.home
         func start(anchor: SessionModel?, codexPath: String? = nil) {
+            // The first opencode line after Muya starts must already know whether the CLI supports --standalone.
+            if req.agent == "opencode", !store.agentBinsAnswered { store.whenAgentBinsKnown { start(anchor: anchor, codexPath: codexPath) }; return }
             if req.agent == "codex", codexPath == nil {
                 store.call("agents.codex_bin") { [weak self] result in
                     guard self != nil, case let .success(value) = result, let bin = value as? String else { return }
@@ -210,7 +215,7 @@ extension MainController {
             showPage(nil)
             let known = Set(store.sessions.map(\.id))
             let codexMode = store.prefs.string("codexPermissionMode")
-            store.openShell(cwd: dir, name: req.name, typing: req.command(openerName: opener, mode: store.permissionMode, codexPath: codexPath, codexMode: codexMode, claude: store.claudeProgram),
+            store.openShell(cwd: dir, name: req.name, typing: req.command(openerName: opener, mode: store.permissionMode, codexPath: codexPath, codexMode: codexMode, claude: store.claudeProgram, opencodeStandalone: store.opencodeStandalone, opencodePath: store.opencodeBin),
                             agent: req.agent == "codex" ? "codex" : nil, launch: req.launch(mode: store.permissionMode, codexMode: codexMode))
             if let s = store.sessions.last(where: { !known.contains($0.id) }) { store.markOpened(s, by: opener ?? "another session") }
             splitAdoptPending(); splitModel.pendingAnchor = nil

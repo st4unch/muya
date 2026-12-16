@@ -65,7 +65,7 @@ public enum AgentsLogic {
     /// `claude attach '<id>'` (attach takes no options: a flag after it is ignored with a warning, and cannot change a running session's mode); nil for an unsafe id.
     public static func attachCommand(_ id: String, claude: String = "claude") -> String? { isSafeId(id) ? "\(claude) attach '\(id)'" : nil }
     /// `opencode --session '<id>' --auto` (src/lib/agent.ts buildResumeCommand).
-    public static func opencodeResumeCommand(_ id: String) -> String? { isSafeId(id) ? "opencode --session '\(id)' --auto" : nil }
+    public static func opencodeResumeCommand(_ id: String, standalone: Bool = false, path: String? = nil) -> String? { isSafeId(id) ? NewAgentCommand.opencodeBase(path: path, resume: id, standalone: standalone) : nil }
 
     /// "12m" / "1h 4m" / "30s" since `startedAt` (ms); "—" without a start (muya-core agents::duration_since).
     public static func duration(startedAt: Int64?, now: Date) -> String {

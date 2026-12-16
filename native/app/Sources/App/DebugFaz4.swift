@@ -108,6 +108,9 @@ extension DebugServer {
         case "sched-history":
             guard let j = sc.select(name: arg) else { return "error: no such schedule" }
             sc.showHistory(j); return "ok"
+        case "sched-press":   // sched-press <run|history|edit|delete|open> <name>: the row's own button
+            guard w.count == 2 else { return "error: sched-press <button> <name>" }
+            return sc.debugPress(name: w[1], what: w[0])
         case "sched-history-view": return sc.historyPanel?.debugState() ?? "none"
         case "sched-history-close": sc.historyPanel?.closeTapped(); return "ok"
         case "sched-sheet-windowid": return "\(c.window.windowNumber)"

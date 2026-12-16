@@ -54,8 +54,14 @@ enum GridLayout {
 enum MouseRoute: Equatable {
     case report, select
 
-    /// While the program in the PTY tracks the mouse, clicks go to it; Shift keeps selection local.
-    static func decide(programTracksMouse: Bool, shift: Bool) -> MouseRoute { programTracksMouse && !shift ? .report : .select }
+    /// While the program in the PTY tracks the mouse, clicks go to it; Shift keeps selection local, and so does Command
+    /// on a path link (`cmdOnLink`: Command is held and the pointer is on an existing path).
+    static func decide(programTracksMouse: Bool, shift: Bool, cmdOnLink: Bool = false) -> MouseRoute {
+        programTracksMouse && !shift && !cmdOnLink ? .report : .select
+    }
+
+    /// Path links (hover underline, click menu) are live unless the program owns the mouse; Shift or Command bring them back.
+    static func linksActive(programTracksMouse: Bool, shift: Bool, cmd: Bool) -> Bool { !programTracksMouse || shift || cmd }
 }
 
 /// Turns wheel / trackpad deltas into whole lines, keeping the fraction for the next event.

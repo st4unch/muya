@@ -55,6 +55,8 @@ static void draw(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--version")) { puts("1.18.32"); return 0; }
+    // opencode 2.x lists --standalone in its help; the daemon asks the binary, so the fixture answers like 2.x.
+    if (argc > 1 && !strcmp(argv[1], "--help")) { puts("  --standalone  Run with a private server instead of the background service\n  --session  id\n  --auto"); return 0; }
     if (argc > 2 && !strcmp(argv[1], "session")) {
         FILE *f = fopen(SESS, "r");
         if (!f) { puts("[]"); return 0; }
@@ -144,7 +146,7 @@ contains "AC1.1 Settings stores the default mode" "$(dbg 'settings-set opencodeP
 contains "AC1.1 Settings reads it back" "$(dbg 'settings-get opencodePermissionMode')" "Plan"
 contains "Settings rows include the opencode row" "$(dbg settings-rows)" 'opencodePermissionMode='
 dbg 'newagent-open' >/dev/null; dbg 'newagent-set kind opencode' >/dev/null; dbg "newagent-set workspace $WS" >/dev/null
-await_debug "New agent starts from the Settings default" newagent-state "opencode' --agent plan"
+await_debug "New agent starts from the Settings default" newagent-state "opencode' --standalone --agent plan"
 if [ "${MUYA_OPENCODE_UX:-0}" = 1 ]; then
     mkdir -p build/verification-images
     dbg 'newagent-set workspace /tmp' >/dev/null
@@ -174,7 +176,7 @@ contains "Ask first also sets the inline config opencode 2.x reads" "$(dbg newag
 dbg 'newagent-set opencode-mode Accept edits' >/dev/null
 contains "Accept edits allows edits and asks for bash" "$(dbg newagent-state)" 'OPENCODE_PERMISSION='"'"'{"edit":"allow","bash":"ask"}'"'"
 dbg 'newagent-set opencode-mode Bypass permissions' >/dev/null
-contains "Bypass uses opencode's own --auto" "$(dbg newagent-state)" "opencode' --auto"
+contains "Bypass uses opencode's own --auto" "$(dbg newagent-state)" "opencode' --standalone --auto"
 dbg 'newagent-set kind claude' >/dev/null
 contains "AC1.4 a Claude command keeps its own mode flag" "$(dbg newagent-state)" '--permission-mode'
 lacks "AC1.4 and nothing of opencode" "$(dbg newagent-state)" 'OPENCODE_PERMISSION'
@@ -198,6 +200,9 @@ contains "the tab is labeled as an agent" "$(dbg codex-terminal-state)" 'kind=op
 log=$(cat "$MUYA_OPENCODE_TEST_LOG")
 contains "AC1.2 the CLI got the permission override" "$log" 'PERM={"edit":"ask","bash":"ask"} |'
 contains "the CLI got the prompt as one argument" "$log" '--prompt check the build'
+# The process's own argv (what ps reports), not what Muya intended to type. This is the first opencode launch after the stack started.
+procs() { ps -axww -o command= | grep -F "$WORK/bin/opencode" | grep -v 'grep -F' || true; }
+contains "STANDALONE new opencode tab: the real process argv has --standalone (first launch after start)" "$(procs | grep -F -- '--prompt check the build')" '--standalone'
 
 # ---- AC6 live status ----------------------------------------------------------------------------------------------------------
 await_debug "AC6 the daemon recognises the opencode terminal" codex-terminal-state 'daemonKind=opencode'
@@ -231,6 +236,11 @@ for _ in $(seq 80); do
 done
 contains "AC3.3 the one new session of the folder becomes the tab's conversation" "$(dbg codex-terminal-state)" 'daemonSessionId=ses_fixture01'
 await_debug "AC3.1 the app annotates kind, mode and conversation" restore-annotations 'opencode/ask/ses_fixture01' 60
+
+# ---- an agent opens an opencode tab through MCP open_session (the broker's payload reaches the app's open_session handler) ------
+contains "open_session for opencode is accepted" "$(dbg 'split-open {"name":"oc-mcp","agent":"opencode","initialMessage":"mcp-made","cwd":"'"$WS"'","unattended":false}')" "ok"
+for _ in $(seq 40); do [[ "$(procs)" == *'--prompt mcp-made'* ]] && break; sleep 0.3; done
+contains "STANDALONE open_session opencode tab: the real process argv has --standalone" "$(procs | grep -F -- '--prompt mcp-made')" '--standalone'
 
 # ---- AC2 worktree: Muya makes it, opencode starts inside it --------------------------------------------------------------------
 REPO="$WORK/repo"; mkdir "$REPO"
@@ -311,4 +321,18 @@ contains "AC5.1 the server is in opencode's one-array shape" "$cfg" '"npx"'
 contains "AC5.1 other keys of opencode.json survive" "$cfg" '"theme": "x"'
 contains "AC5.1 the existing server survives" "$cfg" '"keep"'
 [ ! -e "$DEV/home/.claude.json" ] && echo 'PASS AC5.1 Claude'"'"'s config was not touched' || { echo 'FAIL Claude config written'; exit 1; }
+
+# ---- a restored opencode tab: a fresh stack (cold muyad, no terminals) and an app that resumes the saved conversation ------------
+./run-dev.sh stop >/dev/null 2>&1
+MUYA_DEV_NO_APP=1 ./run-dev.sh start >/dev/null
+. "$TMPDIR/muya-native-dev.state"
+WS="$DEV/home/projects/api"; mkdir -p "$WS"
+PREFS="$DEV/home/Library/Application Support/MuyaNative"; mkdir -p "$PREFS"
+python3 -I - "$PREFS/prefs.json" "$WS" <<'PY'
+import json, sys
+json.dump({"resumeOnLaunch": True, "lastOpencodeSessions": [{"sessionId": "ses_restore01", "cwd": sys.argv[2], "name": "restored oc"}]}, open(sys.argv[1], "w"))
+PY
+./run-dev.sh app >/dev/null
+for _ in $(seq 100); do [[ "$(procs)" == *'--session ses_restore01'* ]] && break; sleep 0.3; done
+contains "STANDALONE restored opencode tab: the real process argv has --session and --standalone (cold daemon, first launch)" "$(procs | grep -F -- '--session ses_restore01')" '--standalone'
 echo 'RESULT: PASS'

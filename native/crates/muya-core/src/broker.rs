@@ -1282,6 +1282,15 @@ fn valid_env_name(n: &str) -> bool {
 const RUN_OUTPUT_CAP: usize = 256 * 1024;
 
 /// The CLI form (muyactl from a session terminal): tie the peer to a Claude session or a Codex/opencode tab through its ancestry.
+/// Why a caller that is not in any tab's process ancestry is refused, and how to fix the one case users hit: opencode 2.x runs the
+/// agent and its MCP servers inside a shared `opencode serve --service` (parent pid 1), which is no descendant of the Muya tab.
+pub fn unverified_caller_error(what: &str) -> String {
+    format!(
+        "{what} needs a verified Muya session: this caller is not running inside a Muya agent tab (Claude, Codex or opencode). \
+         If this is opencode, it is running through its shared service; reopen this tab from Muya (Muya starts opencode with --standalone)."
+    )
+}
+
 /// A request from a verified sidecar already has its caller and passes untouched.
 async fn bind_cli_caller<H: BrokerHost>(host: &H, req: &mut BrokerReq, what: &str) -> Result<(), String> {
     if !is_unverified(req) {
@@ -1293,7 +1302,7 @@ async fn bind_cli_caller<H: BrokerHost>(host: &H, req: &mut BrokerReq, what: &st
             req.caller = id;
             Ok(())
         }
-        None => Err(format!("{what} needs a verified Muya session: this caller is not running inside a Muya agent tab (Claude, Codex or opencode)")),
+        None => Err(unverified_caller_error(what)),
     }
 }
 
@@ -4772,6 +4781,13 @@ async fn serve_connection<H: BrokerHost>(stream: tokio::net::UnixStream, host: A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_caller_outside_every_tab_is_told_how_to_fix_opencode() {
+        let e = unverified_caller_error("http_request");
+        assert!(e.starts_with("http_request needs a verified Muya session"), "{e}");
+        assert!(e.contains("shared service") && e.contains("reopen this tab from Muya") && e.contains("--standalone"), "{e}");
+    }
 
     // ---- channel delivery (PRD bridge-channel-delivery) ------------------
 

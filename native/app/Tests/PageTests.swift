@@ -90,6 +90,16 @@ func runPageTests() {
         check(job(["nextRun": ms(72)]).nextRunText(now: now, calendar: cal) == "17 Nov 22:13", job(["nextRun": ms(72)]).nextRunText(now: now, calendar: cal))
         check(job(["enabled": false, "nextRun": ms(1)]).nextRunText(now: now, calendar: cal) == "off", "off")
         check(job().nextRunText(now: now, calendar: cal) == "—", "no next run")
+        let a = job(["id": "a", "name": "A", "nextRun": 3000]), b = job(["id": "b", "name": "B", "nextRun": 1000]), c = job(["id": "c", "name": "C", "enabled": false, "nextRun": 500]), r = job(["id": "r", "name": "R", "running": true, "nextRun": 9000])
+        check(sortedForList([c, a, b, r]).map(\.name) == ["R", "B", "A", "C"], "running first, then soonest next run, off last")
+        check(scheduleSummaryParts([job(["runs": 4, "ok": 3])]) == ["1 schedule", "1 on", "4 runs", "75% success"] && scheduleSummaryParts([]) == ["0 schedules", "0 on", "0 runs"], "summary line")
+        for w in [1200, 900, 700, 560, 520] as [CGFloat] {
+            let f = ScheduleListLayout.frames(width: w)
+            let cols = f.map(\.0)
+            check(cols.contains(.actions) && cols.contains(.name) && cols.contains(.enable) && cols.contains(.next), "essential columns kept at \(w)")
+            check((f.last.map { $0.1 + $0.2 } ?? 0) <= w - ScheduleListLayout.pad + 0.5, "columns fit \(w)")
+        }
+        check(ScheduleListLayout.frames(width: 1200).count == 8 && !ScheduleListLayout.frames(width: 560).map(\.0).contains(.folder), "wide shows all, narrow drops the folder")
         let st = ScheduleStats([job(["runs": 4, "ok": 3]), job(["id": "s2", "name": "Broken", "enabled": false, "runs": 1, "ok": 0, "last": ["status": "failed", "started": 9]])])
         check(st.schedules == "2 (1 on · 1 off)" && st.runs == "5" && st.successRate == "60%" && st.lastFailure == "Broken", "\(st)")
         let none = ScheduleStats([])
