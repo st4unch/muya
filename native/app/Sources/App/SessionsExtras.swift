@@ -13,6 +13,9 @@ final class TranscriptPanel: NSView {
     private(set) var shownId: String?
     private var serial = 0
     var onClose: (() -> Void)?
+    /// The search term to mark in the text (the Sessions search box); the first hit is scrolled into view instead of the end.
+    var highlightTerm: String? { didSet { if oldValue != highlightTerm { applyHighlight() } } }
+    private(set) var highlightCount = 0
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -59,6 +62,27 @@ final class TranscriptPanel: NSView {
     var contentText: String { text.string }
     var noteText: String { note.stringValue }
 
+    /// Marks every hit of `highlightTerm` (at most 500) and scrolls to the first; no term: the end of the conversation.
+    private func applyHighlight() {
+        guard let storage = text.textStorage else { return }
+        let full = NSRange(location: 0, length: storage.length)
+        storage.removeAttribute(.backgroundColor, range: full)
+        highlightCount = 0
+        guard let term = highlightTerm, term.count >= 2, storage.length > 0 else { text.scrollToEndOfDocument(nil); return }
+        let ns = storage.string as NSString
+        var from = 0, first: NSRange?
+        let mark = NSColor(srgbRed: 0.98, green: 0.75, blue: 0.14, alpha: 0.38)   // the same amber on both themes: the warning fills are too faint on dark
+        while from < ns.length, highlightCount < 500 {
+            let r = ns.range(of: term, options: [.caseInsensitive, .diacriticInsensitive], range: NSRange(location: from, length: ns.length - from))
+            if r.location == NSNotFound { break }
+            storage.addAttribute(.backgroundColor, value: mark, range: r)
+            if first == nil { first = r }
+            highlightCount += 1
+            from = r.location + max(1, r.length)
+        }
+        if let first { text.scrollRangeToVisible(first) } else { text.scrollToEndOfDocument(nil) }
+    }
+
     func show(id: String, title: String, markdown: String) {
         serial += 1
         shownId = id
@@ -66,7 +90,7 @@ final class TranscriptPanel: NSView {
         note.stringValue = "Codex"
         text.string = markdown
         isHidden = false
-        text.scrollToEndOfDocument(nil)
+        applyHighlight()
     }
 
     /// Reads the end of the transcript off the main thread and shows it.
@@ -90,7 +114,7 @@ final class TranscriptPanel: NSView {
                 case let .success(turns):
                     self.note.stringValue = turns.isEmpty ? "No messages in this session yet." : "\(turns.count) most recent message\(turns.count == 1 ? "" : "s")"
                     self.text.string = TranscriptLogic.render(turns)
-                    self.text.scrollToEndOfDocument(nil)
+                    self.applyHighlight()
                 case let .failure(err):
                     self.note.stringValue = "Could not read the transcript: \(err.localizedDescription)"
                 }

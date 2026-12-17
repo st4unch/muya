@@ -29,6 +29,18 @@ pub struct SessionHistoryEntry {
     /// The session's own name: the latest `/rename` (custom-title), else the agent
     /// name, else Claude's auto title. None when the transcript has none.
     pub name: Option<String>,
+    /// Which CLI the session belongs to: "claude" | "codex" | "opencode".
+    pub agent: String,
+    /// False when no `cwd` could be read from the transcript. `cwd` is then "" (never the
+    /// encoded project dir name), and the page shows "unknown folder".
+    pub cwd_known: bool,
+    /// The git branch the transcript last recorded (Claude's `gitBranch` field).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    /// The shell command that resumes the session; only set for codex/opencode rows
+    /// (for Claude the app builds `claude --resume <id>` itself, with the user's mode flag).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_command: Option<String>,
 }
 
 /// Name records, best first. Claude appends them as their own JSONL lines, which
@@ -123,7 +135,7 @@ fn session_name_ranked(path: &Path, len: u64, mtime: i64) -> Option<(usize, Stri
 }
 
 /// The registry's agent-session-id rule (muyad registry.rs): it is joined into a file name.
-fn safe_session_id(id: &str) -> bool {
+pub(crate) fn safe_session_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && id.as_bytes()[0].is_ascii_alphanumeric()
         && id
@@ -213,6 +225,67 @@ fn cached_cwd(path: &Path) -> Option<String> {
     Some(cwd)
 }
 
+/// How much of a transcript's head and tail is searched for `gitBranch`.
+const BRANCH_WINDOW: u64 = 64 * 1024;
+
+/// The last `"gitBranch":"…"` value in `buf` (the branch can change mid-session; the latest wins).
+fn last_branch_in(buf: &[u8]) -> Option<String> {
+    let key = b"\"gitBranch\":\"";
+    let mut best = None;
+    let mut from = 0;
+    while let Some(i) = buf[from..].windows(key.len()).position(|w| w == key) {
+        let start = from + i + key.len();
+        let mut end = start;
+        while end < buf.len() && buf[end] != b'"' {
+            end += if buf[end] == b'\\' { 2 } else { 1 };
+        }
+        if end >= buf.len() {
+            break; // cut off by the window
+        }
+        let raw = format!("\"{}\"", String::from_utf8_lossy(&buf[start..end]));
+        if let Ok(b) = serde_json::from_str::<String>(&raw) {
+            if !b.trim().is_empty() {
+                best = Some(b);
+            }
+        }
+        from = end;
+    }
+    best
+}
+
+/// The transcript's git branch: the last one in its final 64 KB, else the first one in its first 64 KB.
+fn git_branch_from_transcript(path: &Path, len: u64) -> Option<String> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut read = |from: u64| {
+        let mut buf = Vec::new();
+        f.seek(SeekFrom::Start(from)).ok()?;
+        (&mut f).take(BRANCH_WINDOW).read_to_end(&mut buf).ok()?;
+        Some(buf)
+    };
+    if len > BRANCH_WINDOW {
+        if let Some(b) = read(len - BRANCH_WINDOW).and_then(|t| last_branch_in(&t)) {
+            return Some(b);
+        }
+    }
+    read(0).and_then(|h| last_branch_in(&h))
+}
+
+/// `git_branch_from_transcript`, re-read only when the transcript's size or mtime changed.
+fn cached_git_branch(path: &Path, len: u64, mtime: i64) -> Option<String> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, i64, Option<String>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((l, m, b)) = cache.lock().ok()?.get(path).cloned() {
+        if l == len && m == mtime {
+            return b;
+        }
+    }
+    let b = git_branch_from_transcript(path, len);
+    if let Ok(mut c) = cache.lock() {
+        c.insert(path.to_path_buf(), (len, mtime, b.clone()));
+    }
+    b
+}
+
 /// Bytes under `dir` (recursive, symlinks not followed). 0 when it doesn't exist.
 fn dir_bytes(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -282,6 +355,108 @@ pub fn list_session_history() -> Result<Vec<SessionHistoryEntry>, String> {
     list_in(&Path::new(&home).join(".claude/projects"))
 }
 
+/// Past sessions of the given agents ("claude" | "codex" | "opencode"; unknown names are ignored), newest
+/// first. Codex and opencode rows come from their CLIs through the bounded, cached listings in `codex.rs` /
+/// `opencode.rs` (first caller waits about a second at most; a CLI that is not installed gives no rows, no error).
+pub fn list_session_history_for(agents: &[String]) -> Result<Vec<SessionHistoryEntry>, String> {
+    let want = |a: &str| agents.iter().any(|x| x == a);
+    let mut out = if want("claude") { list_session_history()? } else { Vec::new() };
+    if want("codex") {
+        out.extend(codex_entries(crate::codex::list_sessions()));
+    }
+    if want("opencode") {
+        out.extend(opencode_entries(crate::opencode::list_sessions()));
+    }
+    out.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+    Ok(out)
+}
+
+/// A history row for a CLI that keeps its sessions itself: no transcript file, so no path and no sizes.
+fn foreign_entry(agent: &str, id: String, title: String, cwd: String, ms: i64, branch: Option<String>, resume: String) -> SessionHistoryEntry {
+    let title = title.trim().to_string();
+    SessionHistoryEntry {
+        session_id: id,
+        cwd_known: !cwd.is_empty(),
+        cwd,
+        last_modified: ms,
+        last_message_at: None,
+        size_bytes: 0,
+        extra_bytes: 0,
+        path: String::new(),
+        name: (!title.is_empty()).then_some(title),
+        agent: agent.into(),
+        git_branch: branch,
+        resume_command: Some(resume),
+    }
+}
+
+fn codex_entries(rows: Vec<crate::broker::AgentSession>) -> Vec<SessionHistoryEntry> {
+    rows.into_iter()
+        .filter(|r| r.agent == "codex" && safe_session_id(&r.id))
+        .map(|r| {
+            let branch = Some(r.branch.clone()).filter(|b| !b.trim().is_empty() && b != "—");
+            // Codex reports the thread's creation time only (`created_at`, ms epoch).
+            let ms = r.created_at.parse().unwrap_or(0);
+            let resume = format!("codex resume {}", r.id);
+            foreign_entry("codex", r.id, r.name, r.worktree, ms, branch, resume)
+        })
+        .collect()
+}
+
+fn opencode_entries(rows: Vec<crate::opencode::OpencodeSession>) -> Vec<SessionHistoryEntry> {
+    rows.into_iter()
+        .filter(|r| safe_session_id(&r.id))
+        .map(|r| {
+            let ms = r.created_at.parse().unwrap_or(0);
+            let resume = crate::opencode::resume_command(&r.id);
+            foreign_entry("opencode", r.id, r.title, r.directory, ms, None, resume)
+        })
+        .collect()
+}
+
+/// Longest session name `rename_session` accepts (characters).
+pub const MAX_NAME_CHARS: usize = 200;
+
+/// Rename a past Claude session the way `/rename` does: append one
+/// `{"type":"custom-title","customTitle":"<name>","sessionId":"<id>"}` line to its transcript. The path must pass
+/// `checked_transcript_path`; the name is trimmed, must not be empty, longer than `MAX_NAME_CHARS`, or hold control
+/// characters. Returns the stored name.
+pub fn rename_session(path: &str, name: &str) -> Result<String, String> {
+    rename_session_checked(checked_transcript_path(Path::new(path))?, name)
+}
+
+fn rename_session_checked(canon: PathBuf, name: &str) -> Result<String, String> {
+    use std::io::Write;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("the name is empty".into());
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(format!("the name is longer than {MAX_NAME_CHARS} characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("the name has control characters".into());
+    }
+    let id = canon.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    if !safe_session_id(&id) {
+        return Err("not a session transcript".into());
+    }
+    let mut line = serde_json::json!({"type": "custom-title", "customTitle": name, "sessionId": id}).to_string();
+    line.push('\n');
+    // Never glue the record onto an unterminated last line.
+    let mut f = std::fs::OpenOptions::new().read(true).append(true).open(&canon).map_err(|e| format!("open transcript: {e}"))?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    if len > 0 {
+        let mut last = [0u8; 1];
+        f.seek(SeekFrom::Start(len - 1)).and_then(|_| f.read_exact(&mut last)).map_err(|e| e.to_string())?;
+        if last[0] != b'\n' {
+            line.insert(0, '\n');
+        }
+    }
+    f.write_all(line.as_bytes()).map_err(|e| format!("write transcript: {e}"))?;
+    Ok(name.to_string())
+}
+
 /// Every `<root>/<project>/<id>.jsonl`, newest first.
 fn list_in(projects: &Path) -> Result<Vec<SessionHistoryEntry>, String> {
     if !projects.is_dir() {
@@ -317,12 +492,11 @@ fn list_in(projects: &Path) -> Result<Vec<SessionHistoryEntry>, String> {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            let cwd = cached_cwd(&path).unwrap_or_else(|| {
-                // Fall back to the encoded directory name.
-                pdir.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
+            // No cwd in the transcript: unknown. The encoded project dir name is lossy
+            // (`-Users-x-proj` cannot be turned back into a path) and must not pose as one.
+            let found_cwd = cached_cwd(&path);
+            let cwd_known = found_cwd.is_some();
+            let cwd = found_cwd.unwrap_or_default();
             let name = session_name(&path, meta.len(), last_modified);
             out.push(SessionHistoryEntry {
                 session_id,
@@ -333,6 +507,10 @@ fn list_in(projects: &Path) -> Result<Vec<SessionHistoryEntry>, String> {
                 extra_bytes: cached_extra_bytes(&path, meta.len(), last_modified),
                 path: path.to_string_lossy().into_owned(),
                 name,
+                agent: "claude".into(),
+                cwd_known,
+                git_branch: cached_git_branch(&path, meta.len(), last_modified),
+                resume_command: None,
             });
         }
     }
@@ -1058,5 +1236,125 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cached_cwd(&p).as_deref(), Some("/w/x"));
+    }
+
+    // ── Sessions polish (PRD sessions-polish) ────────────────────────────────
+
+    fn put(projects: &Path, dir: &str, id: &str, body: &str) -> PathBuf {
+        let d = projects.join(dir);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(format!("{id}.jsonl"));
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    #[test]
+    fn the_transcripts_git_branch_is_carried_and_the_latest_one_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let u = |b: &str| format!("{{\"type\":\"user\",\"cwd\":\"/w/x\",\"gitBranch\":\"{b}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n");
+        put(dir.path(), "-w-x", "a1", &format!("{{\"type\":\"summary\"}}\n{}{}", u("main"), u("feat/x\\\"q")));
+        put(dir.path(), "-w-x", "b2", &u("main"));
+        put(dir.path(), "-w-x", "c3", "{\"type\":\"user\",\"cwd\":\"/w/x\"}\n");
+        // A long transcript: the branch only in the head, filler after it.
+        let filler = format!("{{\"type\":\"assistant\",\"x\":\"{}\"}}\n", "z".repeat(200 * 1024));
+        put(dir.path(), "-w-x", "d4", &format!("{}{filler}", u("old")));
+        let by: HashMap<_, _> = list_in(dir.path()).unwrap().into_iter().map(|e| (e.session_id.clone(), e)).collect();
+        assert_eq!(by["a1"].git_branch.as_deref(), Some("feat/x\"q"));
+        assert_eq!(by["b2"].git_branch.as_deref(), Some("main"));
+        assert_eq!(by["c3"].git_branch, None);
+        assert_eq!(by["d4"].git_branch.as_deref(), Some("old"), "falls back to the head when the tail has none");
+        assert!(by.values().all(|e| e.agent == "claude"));
+        // Not serialized when unknown, so older readers see the old shape plus optional keys only.
+        let j = serde_json::to_value(&by["c3"]).unwrap();
+        assert!(j.get("gitBranch").is_none() && j["agent"] == "claude" && j["cwdKnown"] == true);
+    }
+
+    #[test]
+    fn a_transcript_without_cwd_is_unknown_not_the_encoded_dir_name() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "-Users-someone-proj", "n1", "{\"type\":\"summary\"}\n");
+        put(dir.path(), "-w-y", "k1", "{\"type\":\"user\",\"cwd\":\"/w/y\"}\n");
+        let by: HashMap<_, _> = list_in(dir.path()).unwrap().into_iter().map(|e| (e.session_id.clone(), e)).collect();
+        assert_eq!(by["n1"].cwd, "");
+        assert!(!by["n1"].cwd_known);
+        assert_eq!(by["k1"].cwd, "/w/y");
+        assert!(by["k1"].cwd_known);
+    }
+
+    #[test]
+    fn rename_appends_exactly_one_custom_title_line_and_the_list_shows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "{\"type\":\"user\",\"cwd\":\"/w/r\"}\n{\"type\":\"ai-title\",\"aiTitle\":\"auto\"}\n";
+        let p = put(dir.path(), "-w-r", "sess-1", body);
+        let canon = checked_transcript_path_in(dir.path(), &p).unwrap();
+        let name = |dir: &Path| list_in(dir).unwrap().remove(0).name;
+        assert_eq!(name(dir.path()).as_deref(), Some("auto"), "only the auto title before the rename");
+        assert_eq!(rename_session_checked(canon.clone(), "  My \"quoted\" name \\ é  ").unwrap(), "My \"quoted\" name \\ é");
+        let after = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(after.lines().count(), 3, "exactly one line appended");
+        assert!(after.starts_with(body));
+        let v: serde_json::Value = serde_json::from_str(after.lines().last().unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({"type":"custom-title","customTitle":"My \"quoted\" name \\ é","sessionId":"sess-1"}));
+        assert!(after.lines().last().unwrap().starts_with("{\"type\":\"custom-title\",\"customTitle\":"));
+        assert_eq!(name(dir.path()).as_deref(), Some("My \"quoted\" name \\ é"));
+        // The latest rename wins.
+        rename_session_checked(canon.clone(), "second").unwrap();
+        assert_eq!(name(dir.path()).as_deref(), Some("second"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap().lines().count(), 4);
+    }
+
+    #[test]
+    fn rename_never_glues_onto_an_unterminated_line_and_rejects_bad_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = put(dir.path(), "-w-r", "sess-2", "{\"type\":\"user\"}");
+        let canon = checked_transcript_path_in(dir.path(), &p).unwrap();
+        rename_session_checked(canon.clone(), "x").unwrap();
+        let after = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(after.lines().count(), 2);
+        assert!(serde_json::from_str::<serde_json::Value>(after.lines().next().unwrap()).is_ok());
+        let before = std::fs::read(&p).unwrap();
+        for bad in ["", "   ", "a\nb", "tab\there", &"n".repeat(MAX_NAME_CHARS + 1)] {
+            assert!(rename_session_checked(canon.clone(), bad).is_err(), "{bad:?}");
+        }
+        assert!(rename_session_checked(canon.clone(), &"n".repeat(MAX_NAME_CHARS)).is_ok());
+        assert!(std::fs::read(&p).unwrap().len() > before.len());
+        // A path outside the projects folder, or not a transcript, is refused by the trust check.
+        let outside = tempfile::tempdir().unwrap();
+        let o = outside.path().join("evil.jsonl");
+        std::fs::write(&o, "{}\n").unwrap();
+        assert!(checked_transcript_path_in(dir.path(), &o).is_err());
+        let txt = dir.path().join("-w-r/notes.txt");
+        std::fs::write(&txt, "x").unwrap();
+        assert!(checked_transcript_path_in(dir.path(), &txt).is_err());
+        assert_eq!(std::fs::read(&o).unwrap(), b"{}\n");
+    }
+
+    #[test]
+    fn codex_and_opencode_rows_become_history_entries_with_their_own_resume_command() {
+        let codex = crate::broker::AgentSession {
+            id: "0199aaaa-bbbb-cccc-dddd-eeeeffff0000".into(),
+            name: "  fix the parser ".into(),
+            branch: "dev".into(),
+            worktree: "/w/c".into(),
+            created_at: "1790000000000".into(),
+            agent: "codex".into(),
+            ..Default::default()
+        };
+        let no_branch = crate::broker::AgentSession { id: "0199aaaa-bbbb-cccc-dddd-eeeeffff0001".into(), branch: "—".into(), ..codex.clone() };
+        let bad_id = crate::broker::AgentSession { id: "x; rm -rf".into(), ..codex.clone() };
+        let rows = codex_entries(vec![codex, no_branch, bad_id]);
+        assert_eq!(rows.len(), 2, "an id that is not a plain id never reaches a shell command");
+        assert_eq!(rows[0].agent, "codex");
+        assert_eq!(rows[0].name.as_deref(), Some("fix the parser"));
+        assert_eq!(rows[0].git_branch.as_deref(), Some("dev"));
+        assert_eq!(rows[1].git_branch, None);
+        assert_eq!(rows[0].last_modified, 1790000000000);
+        assert_eq!(rows[0].resume_command.as_deref(), Some("codex resume 0199aaaa-bbbb-cccc-dddd-eeeeffff0000"));
+        assert_eq!((rows[0].cwd.as_str(), rows[0].cwd_known, rows[0].path.as_str()), ("/w/c", true, ""));
+        let oc = crate::opencode::OpencodeSession { id: "ses_1".into(), title: "refactor".into(), created_at: "1790000001000".into(), directory: String::new(), created_ms: None };
+        let rows = opencode_entries(vec![oc]);
+        assert_eq!(rows[0].agent, "opencode");
+        assert!(!rows[0].cwd_known);
+        assert!(rows[0].resume_command.as_deref().unwrap().contains("--session ses_1"));
     }
 }

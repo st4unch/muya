@@ -14,11 +14,23 @@ public struct HistoryEntry: Equatable, Sendable {
     public var lastModified: Int64
     public var lastMessageAt: Int64?
     public var sizeBytes: Int64
+    /// "claude" | "codex" | "opencode" (an old daemon sends no field: Claude).
+    public var agent: String
+    /// False when the transcript has no `cwd` at all: the card says "unknown folder" and no path filter matches it.
+    public var cwdKnown: Bool
+    /// The git branch recorded in the transcript (Claude rows), nil when unknown.
+    public var gitBranch: String?
+    /// Codex / opencode rows: the CLI's own resume command (`codex resume <id>`); Claude rows build theirs in the app.
+    public var resumeCommand: String?
 
     public init?(json d: [String: Any]) {
         guard let id = d["sessionId"] as? String, let path = d["path"] as? String else { return nil }
         sessionId = id; self.path = path
         cwd = (d["cwd"] as? String) ?? ""
+        agent = ((d["agent"] as? String)?.lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? "claude"
+        cwdKnown = (d["cwdKnown"] as? Bool) ?? !cwd.isEmpty
+        gitBranch = (d["gitBranch"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        resumeCommand = (d["resumeCommand"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         name = (d["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         lastModified = (d["lastModified"] as? NSNumber)?.int64Value ?? 0
         lastMessageAt = (d["lastMessageAt"] as? NSNumber)?.int64Value
@@ -27,6 +39,12 @@ public struct HistoryEntry: Equatable, Sendable {
 
     public var displayName: String { name ?? String(sessionId.prefix(8)) }
     public var lastActivity: Int64 { lastMessageAt ?? lastModified }
+    public var isClaude: Bool { agent == "claude" }
+    /// The folder as the card shows it; "unknown folder" when the transcript never recorded one.
+    public func folderLabel(home: String) -> String {
+        guard cwdKnown, !cwd.isEmpty else { return "unknown folder" }
+        return home.isEmpty || !(cwd == home || cwd.hasPrefix(home + "/")) ? cwd : "~" + cwd.dropFirst(home.count)
+    }
 }
 
 public struct ContentMatch: Equatable, Sendable {
@@ -80,20 +98,149 @@ public struct SessionQuery: Equatable, Sendable {
     }
 }
 
+/// The filter bar of the Sessions page: which agent, how recent, one list or one section per project.
+public struct SessionFilters: Equatable, Sendable {
+    public enum Agent: String, CaseIterable, Sendable {
+        case all, claude, codex, opencode
+        public var title: String { switch self { case .all: return "All"; case .claude: return "Claude"; case .codex: return "Codex"; case .opencode: return "opencode" } }
+    }
+    public enum Recency: String, CaseIterable, Sendable {
+        case any, today, week, month
+        public var title: String { switch self { case .any: return "Any"; case .today: return "Today"; case .week: return "7 days"; case .month: return "30 days" } }
+    }
+    public var agent: Agent = .all
+    public var date: Recency = .any
+    public var groupByProject = false
+    public init() {}
+    public init(agent: String, date: String, groupByProject: Bool) {
+        self.agent = Agent(rawValue: agent) ?? .all
+        self.date = Recency(rawValue: date) ?? .any
+        self.groupByProject = groupByProject
+    }
+}
+
 public enum SessionsLogic {
+    /// Codex threads that a Muya terminal is running right now. Codex's `thread/list` returns every old thread, so only those
+    /// whose id a terminal reports (`agentKind == "codex"`, `agentSessionId`) count as live; the rest are past history.
+    public static func liveCodex(_ rows: [AgentRow], running: [(kind: String?, sessionId: String?)]) -> [AgentRow] {
+        let ids = Set(running.compactMap { $0.kind == "codex" ? $0.sessionId : nil })
+        return rows.filter { $0.isCodex && ids.contains($0.sessionId) }
+    }
+
     /// Entries passing the query. `matches` are the content hits for `query.contentTerm` (nil while the search runs).
     public static func filter(_ entries: [HistoryEntry], _ q: SessionQuery, matches: [String: ContentMatch]?) -> [HistoryEntry] {
         entries.filter { e in
             if !q.name.isEmpty, !e.displayName.localizedCaseInsensitiveContains(q.name) { return false }
-            if !q.path.isEmpty, !e.cwd.localizedCaseInsensitiveContains(q.path) { return false }
+            if !q.path.isEmpty, !(e.cwdKnown && e.cwd.localizedCaseInsensitiveContains(q.path)) { return false }   // an unknown folder matches no path
+            if !q.branch.isEmpty, e.gitBranch?.caseInsensitiveCompare(q.branch) != .orderedSame { return false }   // no branch recorded: not on this branch
             if !q.id.isEmpty, !e.sessionId.lowercased().hasPrefix(q.id.lowercased()) { return false }
             if !q.include.isEmpty, let matches, matches[e.sessionId] == nil { return false }
             if q.include.isEmpty, !q.text.isEmpty {
-                let meta = e.displayName.localizedCaseInsensitiveContains(q.text) || e.cwd.localizedCaseInsensitiveContains(q.text) || e.sessionId.lowercased().hasPrefix(q.text.lowercased())
+                let meta = e.displayName.localizedCaseInsensitiveContains(q.text) || (e.cwdKnown && e.cwd.localizedCaseInsensitiveContains(q.text)) || e.sessionId.lowercased().hasPrefix(q.text.lowercased())
                 if !meta, matches?[e.sessionId] == nil { return false }
             }
             return true
         }
+    }
+
+    /// The filter bar on top of the query: agent and recency (by the last message). `now` / `calendar` are parameters so the tests are exact.
+    public static func filter(_ entries: [HistoryEntry], _ f: SessionFilters, now: Foundation.Date, calendar: Calendar = .current) -> [HistoryEntry] {
+        let nowMs = now.timeIntervalSince1970 * 1000
+        let cutoff: Double? = switch f.date {
+        case .any: nil
+        case .today: calendar.startOfDay(for: now).timeIntervalSince1970 * 1000
+        case .week: nowMs - 7 * 86_400_000
+        case .month: nowMs - 30 * 86_400_000
+        }
+        return entries.filter { e in
+            if f.agent != .all, e.agent != f.agent.rawValue { return false }
+            if let cutoff, Double(e.lastActivity) < cutoff { return false }
+            return true
+        }
+    }
+
+    /// The running sessions the page lists: the same agent / name / folder / id filters as the past ones, and the content hits when the search has finished.
+    /// The date filter and grouping are for past sessions only.
+    public static func filterLive(_ rows: [AgentRow], _ q: SessionQuery, matches: [String: ContentMatch]?, filters f: SessionFilters) -> [AgentRow] {
+        rows.filter { a in
+            let kind = a.isCodex ? "codex" : a.isOpencode ? "opencode" : "claude"
+            if f.agent != .all, kind != f.agent.rawValue { return false }
+            if !q.name.isEmpty, !a.name.localizedCaseInsensitiveContains(q.name) { return false }
+            if !q.path.isEmpty, !a.cwd.localizedCaseInsensitiveContains(q.path) { return false }
+            if !q.id.isEmpty, !a.sessionId.lowercased().hasPrefix(q.id.lowercased()) { return false }
+            if !q.branch.isEmpty { return false }   // the live list knows no branch from a transcript
+            if !q.include.isEmpty, let matches, matches[a.sessionId] == nil { return false }
+            if q.include.isEmpty, !q.text.isEmpty {
+                let meta = a.name.localizedCaseInsensitiveContains(q.text) || a.cwd.localizedCaseInsensitiveContains(q.text) || a.sessionId.lowercased().hasPrefix(q.text.lowercased())
+                if !meta, matches?[a.sessionId] == nil { return false }
+            }
+            return true
+        }
+    }
+
+    /// Where a resume starts: the session's own folder, or nowhere (gone / never recorded) until the user picks the home folder.
+    public enum ResumePlace: Equatable, Sendable { case folder(String), missing(String), unknown }
+
+    public static func resumePlace(cwd: String, known: Bool, isDirectory: (String) -> Bool) -> ResumePlace {
+        guard known, !cwd.isEmpty else { return .unknown }
+        return isDirectory(cwd) ? .folder(cwd) : .missing(cwd)
+    }
+
+    /// The words of the "folder is gone" toast: title, message, and the one line for the status bar.
+    public static func folderGoneNotice(name: String, place: ResumePlace) -> (title: String, message: String, status: String) {
+        switch place {
+        case let .missing(path):
+            return ("Folder no longer exists", "“\(path)” is gone, so “\(name)” cannot continue there. You can resume it in your home folder instead.", "Folder \(path) no longer exists")
+        default:
+            return ("Folder unknown", "“\(name)” does not record which folder it ran in. You can resume it in your home folder instead.", "The folder of this session is unknown")
+        }
+    }
+
+    /// Adds `id` to the list, or removes it when it is there (Pin / Unpin).
+    public static func toggled(_ list: [String], _ id: String) -> [String] { list.contains(id) ? list.filter { $0 != id } : list + [id] }
+
+    /// Codex / opencode rows of a session that is running now are shown once, under "Running now". Claude rows stay (the clean-up needs them).
+    public static func dedupe(_ entries: [HistoryEntry], live: Set<String>) -> [HistoryEntry] {
+        entries.filter { $0.isClaude || !live.contains($0.sessionId) }
+    }
+
+    /// Pinned sessions first, each part newest first.
+    public static func pinnedFirst(_ entries: [HistoryEntry], pinned: Set<String>) -> [HistoryEntry] {
+        let sorted = entries.sorted { $0.lastActivity > $1.lastActivity }
+        return sorted.filter { pinned.contains($0.sessionId) } + sorted.filter { !pinned.contains($0.sessionId) }
+    }
+
+    /// One block of the list: the flat "PAST SESSIONS", the "PINNED" block, or one project.
+    public struct Section: Equatable, Sendable {
+        public var key: String        // stable id, used for the collapsed state
+        public var cwd: String         // "" for the flat list, the pinned block and unknown folders
+        public var title: String
+        public var entries: [HistoryEntry]
+    }
+
+    public static let flatKey = "past", pinnedKey = "pinned", unknownKey = "unknown"
+
+    /// What the list shows. Flat: one block, pinned on top. Grouped: a "Pinned" block (when anything is pinned), then one block per
+    /// project, newest project first; sessions without a known folder share one "Unknown folder" block.
+    public static func sections(_ entries: [HistoryEntry], pinned: Set<String>, grouped: Bool, home: String = "") -> [Section] {
+        guard !entries.isEmpty else { return [] }
+        if !grouped { return [Section(key: flatKey, cwd: "", title: "Past sessions", entries: pinnedFirst(entries, pinned: pinned))] }
+        var out: [Section] = []
+        let pins = entries.filter { pinned.contains($0.sessionId) }
+        if !pins.isEmpty { out.append(Section(key: pinnedKey, cwd: "", title: "Pinned", entries: pinnedFirst(pins, pinned: pinned))) }
+        let rest = entries.filter { !pinned.contains($0.sessionId) }
+        var byFolder: [String: [HistoryEntry]] = [:]
+        for e in rest { byFolder[e.cwdKnown ? e.cwd : "", default: []].append(e) }
+        let groups = byFolder.map { Section(key: $0.key.isEmpty ? unknownKey : "cwd:" + $0.key, cwd: $0.key,
+                                            title: $0.key.isEmpty ? "Unknown folder" : abbreviate($0.key, home: home),
+                                            entries: $0.value.sorted { $0.lastActivity > $1.lastActivity }) }
+            .sorted { ($0.entries.first?.lastActivity ?? 0, $1.key) > ($1.entries.first?.lastActivity ?? 0, $0.key) }
+        return out + groups
+    }
+
+    static func abbreviate(_ path: String, home: String) -> String {
+        guard !home.isEmpty, path == home || path.hasPrefix(home + "/") else { return path }
+        return "~" + path.dropFirst(home.count)
     }
 
     public struct Group: Equatable, Sendable {
@@ -130,13 +277,24 @@ public enum SessionsLogic {
         return out + ".md"
     }
 
-    public static func relativeTime(ms: Int64, now: Date) -> String {
+    /// "just now", "5 min ago", "3 h ago", "6 d ago" up to a week, then the date ("3 Dec", with the year when it is not this one).
+    public static func relativeTime(ms: Int64, now: Foundation.Date, calendar: Calendar = .current) -> String {
         let secs = Int(now.timeIntervalSince1970 - Double(ms) / 1000)
         if secs < 45 { return "just now" }
         if secs < 3600 { return "\(max(1, secs / 60)) min ago" }
         if secs < 86400 { return "\(secs / 3600) h ago" }
-        if secs < 86400 * 30 { return "\(secs / 86400) d ago" }
-        return "\(secs / (86400 * 30)) mo ago"
+        if secs <= 86400 * 7 { return "\(secs / 86400) d ago" }
+        let date = Foundation.Date(timeIntervalSince1970: Double(ms) / 1000)
+        let f = DateFormatter(); f.calendar = calendar; f.timeZone = calendar.timeZone; f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = calendar.isDate(date, equalTo: now, toGranularity: .year) ? "d MMM" : "d MMM yyyy"
+        return f.string(from: date)
+    }
+
+    /// The tooltip of a card: the full date and time of the last message.
+    public static func fullDate(ms: Int64, calendar: Calendar = .current) -> String {
+        let f = DateFormatter(); f.calendar = calendar; f.timeZone = calendar.timeZone; f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "EEE d MMM yyyy, HH:mm"
+        return f.string(from: Foundation.Date(timeIntervalSince1970: Double(ms) / 1000))
     }
 
     public static func byteSize(_ n: Int64) -> String {
@@ -488,6 +646,8 @@ public final class UIPrefs: @unchecked Sendable {
         self.url = url
         values = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
     }
+
+    public var fileURL: URL { url }
 
     public func get(_ key: String) -> Any? {
         lock.lock(); defer { lock.unlock() }

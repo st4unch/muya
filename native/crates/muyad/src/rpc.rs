@@ -137,6 +137,23 @@ struct SearchParams {
     query: String,
     #[serde(default)]
     sessions: Vec<sessions::SessionRef>,
+    /// Also search every transcript under ~/.claude/projects, live sessions included (matches carry their `path`).
+    #[serde(default)]
+    all: bool,
+}
+
+/// `sessions.history`: which agents' past sessions to list (default `["claude"]`, the original shape).
+#[derive(Deserialize, Default)]
+struct HistoryParams {
+    #[serde(default)]
+    agents: Option<Vec<String>>,
+}
+
+/// `sessions.rename`: a transcript path (from `sessions.history`) and the new name.
+#[derive(Deserialize)]
+struct RenameParams {
+    path: String,
+    name: String,
 }
 
 /// `sessions.archive` / `sessions.restore`: transcript paths (live ones for archive, archived ones for restore) and, for archive, the ids of running sessions.
@@ -519,6 +536,30 @@ impl Rpc {
                 run_async(async { gateway.discover(name, self.vault.as_ref()).await.map_err(error) })?;
                 Ok(gateway.list())
             }
+            // Per-server tool policies. All app-only: an agent must never loosen or read its own limits.
+            "gateway.tool_policies" => gateway.tool_policies(name()?).map_err(error),
+            "gateway.tool_policy_save" => {
+                let tool = v["tool"].as_str().ok_or("Tool name required")?;
+                gateway.tool_policy_save(name()?, tool, &v["policy"]).map_err(error)
+            }
+            "gateway.tool_policy_reset" => {
+                let tool = v["tool"].as_str().ok_or("Tool name required")?;
+                gateway.tool_policy_reset(name()?, tool).map_err(error)?;
+                Ok(json!({"ok": true}))
+            }
+            "gateway.tool_test" => {
+                let tool = v["tool"].as_str().ok_or("Tool name required")?;
+                let arguments = v.get("arguments").filter(|a| !a.is_null()).cloned().unwrap_or_else(|| json!({}));
+                run_async(async { gateway.tool_test(name()?, tool, &arguments, self.vault.as_ref()).await.map_err(error) })
+            }
+            "gateway.calls_pending" => Ok(gateway.calls_pending()),
+            "gateway.call_decide" => {
+                let id = v["id"].as_str().ok_or("Call id required")?;
+                let hash = v["hash"].as_str().ok_or("Call hash required")?;
+                let allow = v["allow"].as_bool().ok_or("allow must be a boolean")?;
+                gateway.call_decide(id, hash, allow).map_err(error)?;
+                Ok(json!({"ok": true}))
+            }
             _ => Err("Unknown gateway operation".into()),
         }
     }
@@ -538,7 +579,7 @@ impl Rpc {
             return Err("BadRequest: folder_access.probe is app-only".into());
         }
         // Tab names are the app's: no agent needs other sessions' titles.
-        if method == "sessions.titles" && caller != crate::rpc_bridge::Caller::Operator {
+        if matches!(method, "sessions.titles" | "sessions.rename") && caller != crate::rpc_bridge::Caller::Operator {
             return Err(format!("BadRequest: {method} is app-only"));
         }
         if matches!(method, "gateway.search_models" | "gateway.search_test" | "gateway.search_status")
@@ -551,7 +592,8 @@ impl Rpc {
             "gateway.client_hook_preview" | "gateway.client_hook_configure" | "gateway.client_preview" |
             "gateway.client_move" | "gateway.client_restore" | "gateway.server_preview" | "gateway.server_save"
             | "gateway.server_enabled" | "gateway.server_remove" | "gateway.server_discover"
-            | "gateway.server_approve" | "gateway.server_reject")
+            | "gateway.server_approve" | "gateway.server_reject" | "gateway.tool_policies" | "gateway.tool_policy_save"
+            | "gateway.tool_policy_reset" | "gateway.tool_test" | "gateway.calls_pending" | "gateway.call_decide")
         {
             if caller != crate::rpc_bridge::Caller::Operator {
                 return Err(format!("BadRequest: {method} is app-only"));
@@ -564,7 +606,17 @@ impl Rpc {
             }
         }
         match method {
-            "sessions.history" => to_value(&history::list_session_history()?),
+            "sessions.history" => {
+                let p: HistoryParams = serde_json::from_str(params).unwrap_or_default(); // empty or null: the old shape
+                match p.agents {
+                    None => to_value(&history::list_session_history()?),
+                    Some(agents) => to_value(&history::list_session_history_for(&agents)?),
+                }
+            }
+            "sessions.rename" => {
+                let p: RenameParams = parse(params)?;
+                Ok(json!({ "name": history::rename_session(&p.path, &p.name)? }))
+            }
             // Today's Clean up → Archive / Restore (src-tauri history.rs): files only ever move, between ~/.claude/projects and Muya's session-archive.
             "sessions.archived" => to_value(&history::list_archived_sessions()?),
             "sessions.archive" => {
@@ -577,7 +629,13 @@ impl Rpc {
             }
             "sessions.search" => {
                 let p: SearchParams = parse(params)?;
-                let found = sessions::search_sessions_blocking(&p.query, &p.sessions, cancel);
+                let mut refs = p.sessions;
+                if p.all {
+                    // The named refs first (they keep the caller's order), then every other transcript.
+                    let named: std::collections::HashSet<String> = refs.iter().map(|r| r.id.clone()).collect();
+                    refs.extend(sessions::all_transcript_refs().into_iter().filter(|r| !named.contains(&r.id)));
+                }
+                let found = sessions::search_sessions_blocking(&p.query, &refs, cancel);
                 to_value(&found)
             }
             "sessions.export" => {
@@ -1075,5 +1133,17 @@ mod operator_only_tests {
             assert!(!e.contains("operator-only"), "{m}: {e}");
         }
         assert!(!vault_operator_only("vault.list") && !vault_operator_only("vault.status"));
+    }
+
+    #[test]
+    fn an_agent_caller_cannot_read_or_change_tool_policies_or_answer_an_approval() {
+        let rpc = Rpc::new(schedules::ScheduleState::client());
+        let cancel = AtomicBool::new(false);
+        for m in ["gateway.tool_policies", "gateway.tool_policy_save", "gateway.tool_policy_reset", "gateway.tool_test", "gateway.calls_pending", "gateway.call_decide"] {
+            let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, "{}", &cancel).unwrap_err();
+            assert_eq!(e, format!("BadRequest: {m} is app-only"));
+            let e = rpc.call_as(crate::rpc_bridge::Caller::Operator, m, "{}", &cancel).unwrap_err();
+            assert!(!e.contains("app-only"), "{m}: {e}");
+        }
     }
 }

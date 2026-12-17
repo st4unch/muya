@@ -106,6 +106,17 @@ pub(super) fn prefs() -> Option<Value> {
 thread_local! {
     // A stdio request and its audit record are built in order on the same thread.
     static SEARCH_AUDIT: RefCell<Option<String>> = const { RefCell::new(None) };
+    // The broker's note on the last `run_tool` (which tool an alias stood for, what the policy decided).
+    static RUN_AUDIT: RefCell<Option<Value>> = const { RefCell::new(None) };
+}
+
+/// How long a downstream call may take end to end: up to 45 s for the operator's approval, then the 60 s the
+/// broker allows the tool itself, and a margin.
+const RUN_WAIT: Duration = Duration::from_secs(115);
+
+/// Take the broker's audit note out of a `gw.run` reply, so the agent never sees it.
+fn take_run_audit(reply: &mut Value) -> Option<Value> {
+    reply.as_object_mut()?.remove("muyaAudit")
 }
 
 /// When the broker is missing there is no model path. Once connected, an incomplete
@@ -438,7 +449,9 @@ fn run_tool(args: &Value) -> Result<Value, (i64, String)> {
     };
     if downstream_id(&id) {
         let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
-        if let Some(reply) = downstream_call(json!({"op":"gw.run","id":id,"arguments":arguments}), Duration::from_secs(72)) {
+        RUN_AUDIT.set(None);
+        if let Some(mut reply) = downstream_call(json!({"op":"gw.run","id":id,"arguments":arguments}), RUN_WAIT) {
+            RUN_AUDIT.set(take_run_audit(&mut reply));
             return Ok(reply);
         }
     }
@@ -515,7 +528,8 @@ pub fn client_stdio(server: &str) {
             Some("tools/call") => {
                 let Some(tool) = request["params"]["name"].as_str() else { continue; };
                 let arguments = request["params"].get("arguments").cloned().unwrap_or_else(|| json!({}));
-                downstream_call(json!({"op":"gw.client_run","id":format!("{server}.{tool}"),"arguments":arguments}), Duration::from_secs(72))
+                downstream_call(json!({"op":"gw.client_run","id":format!("{server}.{tool}"),"arguments":arguments}), RUN_WAIT)
+                    .map(|mut reply| { take_run_audit(&mut reply); reply })
             }
             _ => None,
         };
@@ -683,6 +697,14 @@ pub fn audit_record(name: &str, args: &Value, result: &Result<Value, (i64, Strin
         if let Some(id) = downstream {
             record["id"] = json!(id);
             if name == "run_tool" {
+                if let Some(note) = RUN_AUDIT.take() {
+                    if let Some(canonical) = note["canonicalTool"].as_str() {
+                        record["canonicalTool"] = json!(canonical);
+                    }
+                    if let Some(decision) = note["decision"].as_str() {
+                        record["decision"] = json!(decision);
+                    }
+                }
                 if let Some(bytes) = reply.and_then(|result| serde_json::to_vec(result).ok()).map(|bytes| bytes.len()) {
                     record["resultBytes"] = json!(bytes);
                 }

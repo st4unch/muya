@@ -50,9 +50,9 @@ enum GatewayCardLogic {
     }
 
     /// The newest `shownRecords` of a `gateway.audit_tail` reply (newest first); any failure or undecodable reply is `.unavailable`.
-    static func list(_ reply: Result<Any, RpcFailure>) -> GatewayList {
+    static func list(_ reply: Result<Any, RpcFailure>, limit: Int = shownRecords) -> GatewayList {
         guard case let .success(v) = reply, let d = v as? [String: Any], let raw = d["records"] as? [[String: Any]] else { return .unavailable }
-        return .records(Array(raw.compactMap(GatewayRecord.init(json:)).prefix(shownRecords)))
+        return .records(Array(raw.compactMap(GatewayRecord.init(json:)).prefix(limit)))
     }
 
     /// `HH:mm:ss` of `ts` in `timeZone`, with the date in front when it is not `now`'s day there.
@@ -81,7 +81,7 @@ struct GatewayCardState: Equatable {
     var modeUnavailable = false
     var list: GatewayList?     // nil: loading
 
-    func applying(list reply: Result<Any, RpcFailure>) -> GatewayCardState {
-        var s = self; s.list = GatewayCardLogic.list(reply); return s
+    func applying(list reply: Result<Any, RpcFailure>, limit: Int = GatewayCardLogic.shownRecords) -> GatewayCardState {
+        var s = self; s.list = GatewayCardLogic.list(reply, limit: limit); return s
     }
 }

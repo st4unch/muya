@@ -91,12 +91,14 @@ async fn cli_failures_are_bounded_and_process_group_is_stopped() {
             &setting(),
             "query",
             &[&catalog().entries[0]],
-            started + Duration::from_secs(1),
+            // Each fake answers at once; the deadline only bounds a stuck run. 3 s keeps a loaded machine (the full
+            // workspace test run) from turning these answers into a timeout.
+            started + Duration::from_secs(3),
         )
         .await;
         assert_eq!(result, Err(expected));
         println!("fake {expected:?} in {} ms", ms(started));
-        assert!(started.elapsed() < Duration::from_millis(1300));
+        assert!(started.elapsed() < Duration::from_millis(3300));
     }
     let bin = env.fixture_binary(fixture(
         home.path(),

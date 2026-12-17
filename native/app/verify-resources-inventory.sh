@@ -359,7 +359,7 @@ step_fallback() {
     dbg "resources-open skills" >/dev/null
     eq "$variant: the Resources tab bar has no MCPs and no Plugins" "$(dbg resources-state | tr ' ' '\n' | sed -n 's/^tabs=//p')" "Skills,Agents,Hooks,Marketplace"
     dbg "inv-rows mcps" >/dev/null
-    has "$variant: the gateway card sits first on the MCPs tab" "$(gw_line)" "position=first"
+    has "$variant: the gateway mode and calls live on the MCP page's Gateway and Activity tabs" "$(gw_line)" "position=tabs"
     stack_down
   done
 }
@@ -449,7 +449,7 @@ step_gateway() {
   stack_up gateway || return
   wait_state 90 state=ready || { fail "no ready snapshot: $(state_line)"; stack_down; return; }
   dbg mcp-open >/dev/null; dbg "inv-rows mcps" >/dev/null
-  wait_gw 20 position=first mode=full helper=hidden rows=0 switch=enabled && pass "the card is first, Full, no helper, no rows" || fail "the card is not as expected: $(gw_line)"
+  wait_gw 20 position=tabs mode=full helper=visible rows=0 switch=enabled && pass "Gateway tab: Full, the permission warning already visible, no call rows" || fail "the card is not as expected: $(gw_line)"
   has "the empty state says the calls are not recorded" "$(dbg gw-card | sed -n 's/^note //p')" "not recorded"
   [ ! -e "$H/.claude/muya-app.json" ] && pass "no pref file before the first change" || fail "a pref file exists before the first change"
   dbg "gw-mode compact" >/dev/null
@@ -470,7 +470,7 @@ step_gateway() {
   done
   [ -n "${INV_SHOTS:-}" ] && { mkdir -p "$INV_SHOTS"; sleep 0.6; dbg "snap $INV_SHOTS/gateway-card-compact.png" >/dev/null; }
   dbg "gw-mode full" >/dev/null
-  wait_gw 20 mode=full helper=hidden && pass "the switch returns to Full" || fail "the switch did not return: $(gw_line)"
+  wait_gw 20 mode=full helper=visible && pass "the switch returns to Full (the warning stays visible)" || fail "the switch did not return: $(gw_line)"
   stack_down
 }
 

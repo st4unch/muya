@@ -84,7 +84,7 @@ final class SessionCard: NSView {
     /// Live sessions: folder · branch icon + branch · clock icon + duration (today's meta row); wins over `meta`.
     var agentMeta: (folder: String, branch: String, duration: String)? { didSet { needsDisplay = true } }
     /// Past sessions: folder · clock icon + age · copy icon + session id (today's meta row); wins over `meta`.
-    var histMeta: (folder: String, age: String, id: String)? { didSet { needsDisplay = true } }
+    var histMeta: (folder: String, branch: String, age: String, id: String)? { didSet { needsDisplay = true } }
     /// Small muted size after the name of a past session ("239 MB").
     var sizeText = "" { didSet { needsDisplay = true } }
     var model = "" { didSet { needsDisplay = true } }   // e.g. claude-sonnet-4.5, after the pills
@@ -156,7 +156,7 @@ final class SessionCard: NSView {
             (model as NSString).draw(at: NSPoint(x: mx, y: rowCenter - 6), withAttributes: [.font: ThemeFont.mono(9), .foregroundColor: Theme.dynamic(.textFaint)])
         }
         if !sizeText.isEmpty {
-            let mx = nx + min((title as NSString).size(withAttributes: [.font: Self.nameFont]).width, nameMax) + 6
+            let mx = (pillViews.last?.frame.maxX).map { $0 + 8 } ?? nx + min((title as NSString).size(withAttributes: [.font: Self.nameFont]).width, nameMax) + 6   // after the badge when there is one
             (sizeText as NSString).draw(at: NSPoint(x: mx, y: rowCenter - 6), withAttributes: [.font: ThemeFont.mono(9), .foregroundColor: Theme.dynamic(.textFaint)])
         }
         let my: CGFloat = 32   // top of the meta row (centre ≈ 39)
@@ -172,7 +172,9 @@ final class SessionCard: NSView {
                 let w = min(maxW, (text as NSString).size(withAttributes: metaAttrs).width + 2)
                 (text as NSString).draw(in: NSRect(x: x + lead, y: my, width: w, height: 15), withAttributes: metaAttrs); x += lead + w + 12
             }
-            seg(nil, m.folder, maxW: max(80, bounds.width - 460)); seg(Self.clockPath, m.age, maxW: 90); seg(Self.copyPath, m.id, maxW: 300)
+            seg(nil, m.folder, maxW: max(80, bounds.width - (m.branch.isEmpty ? 460 : 640)))
+            if !m.branch.isEmpty { seg(Self.branchPath, m.branch, maxW: 140) }
+            seg(Self.clockPath, m.age, maxW: 90); seg(Self.copyPath, m.id, maxW: 300)
         } else if let m = agentMeta, let ctx = NSGraphicsContext.current?.cgContext {
             var x: CGFloat = 13
             func seg(_ path: String?, _ text: String, maxW: CGFloat) {
@@ -208,6 +210,32 @@ final class SessionSectionHeader: NSView {
         setAccessibilityLabel(text)
     }
     required init?(coder: NSCoder) { fatalError() }
+}
+
+/// A collapsible section header of the grouped list: chevron, project and count ("▾ ~/work/alpha (3)"); a click folds it.
+final class SessionGroupHeader: NSView {
+    private let label = NSTextField(labelWithString: "")
+    private let chevron = NSTextField(labelWithString: "")
+    var onToggle: (() -> Void)?
+    init(title: String, count: Int, collapsed: Bool, tooltip: String?) {
+        super.init(frame: .zero)
+        chevron.attributedStringValue = NSAttributedString(string: collapsed ? "▸" : "▾", attributes: [.font: ThemeFont.mono(11, .bold), .foregroundColor: Theme.dynamic(.textMuted)])
+        label.attributedStringValue = NSAttributedString(string: "\(title) (\(count))", attributes: [.font: ThemeFont.mono(11, .bold), .kern: 0.4, .foregroundColor: Theme.dynamic(.textMuted)])
+        label.lineBreakMode = .byTruncatingMiddle
+        for l in [chevron, label] { l.translatesAutoresizingMaskIntoConstraints = false; addSubview(l) }
+        NSLayoutConstraint.activate([
+            chevron.leadingAnchor.constraint(equalTo: leadingAnchor), chevron.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            label.leadingAnchor.constraint(equalTo: chevron.trailingAnchor, constant: 6), label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+        ])
+        toolTip = tooltip
+        setAccessibilityElement(true); setAccessibilityRole(.button)
+        setAccessibilityLabel("\(title), \(count) sessions, \(collapsed ? "collapsed" : "expanded")")
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func mouseDown(with event: NSEvent) { onToggle?() }
+    override func accessibilityPerformPress() -> Bool { onToggle?(); return true }
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
 /// The "Terminal History" tab: one card per terminal with its command count and the last commands.

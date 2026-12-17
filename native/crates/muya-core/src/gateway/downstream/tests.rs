@@ -599,7 +599,7 @@ fn a_legacy_agent_record_is_pending_with_no_tools_after_load() {
     fs::write(&file, stored.to_string()).unwrap();
     // The legacy shape as it would be read without the load step: offered to every session.
     let raw: super::config::Store = serde_json::from_str(&stored.to_string()).unwrap();
-    assert_eq!(Gateway::projection(&raw).unwrap()["entries"], json!([]), "the projection filters pending itself");
+    assert_eq!(Gateway::projection(&raw, &Default::default()).unwrap()["entries"], json!([]), "the projection filters pending itself");
     let reopened = Gateway::open(temp.path(), temp.path()).unwrap();
     assert!(reopened.entries().is_empty());
     let record = raw_record(&reopened, "old");
@@ -651,4 +651,112 @@ async fn a_pending_row_carries_the_network_of_its_host() {
     let rows = gateway.list();
     let prog = rows["servers"].as_array().unwrap().iter().find(|r| r["definition"]["name"] == "prog").unwrap();
     assert!(prog["wants"]["network"].is_null());
+}
+
+// ---- local servers started by a package runner ----
+
+/// A stdio MCP server in one file with no dependencies, so `uv run --script` starts it without any network.
+const TINY_SERVER: &str = r#"
+import sys, json
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    if m["method"] == "initialize":
+        r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "tiny", "version": "1"}}
+    elif m["method"] == "tools/list":
+        r = {"tools": [{"name": "ping", "description": "p", "inputSchema": {"type": "object"}}]}
+    else:
+        r = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+
+#[tokio::test]
+async fn a_uv_server_starts_under_the_sandbox() {
+    if !Path::new("/usr/bin/sandbox-exec").is_file() || !Path::new("/opt/homebrew/bin/uv").is_file() {
+        eprintln!("SKIP: needs /usr/bin/sandbox-exec and /opt/homebrew/bin/uv");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(temp.path()).unwrap().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let state = fs::canonicalize(temp.path()).unwrap().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let script = home.join("tiny.py");
+    fs::write(&script, TINY_SERVER).unwrap();
+    let gateway = Gateway::open(&state, &home).unwrap();
+    let def: Definition = serde_json::from_value(json!({
+        "name": "tiny", "kind": "stdio", "command": "/opt/homebrew/bin/uv",
+        "args": ["run", "--no-project", "--script", script.to_string_lossy()],
+        "sandbox": {"enabled": true, "paths": [script.to_string_lossy()]}
+    })).unwrap();
+    gateway.put(def.clone(), Some(&def.fingerprint().unwrap())).unwrap();
+    let got = gateway.discover("tiny", &Closed).await;
+    assert!(got.is_ok(), "{:?}", got.err().map(|e| e.message));
+}
+
+fn names(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn runtime_table_grants_only_what_each_runner_needs() {
+    use super::process::{runtime_grants, Grant};
+    let home = Path::new("/h");
+    let g = |name: &str| runtime_grants(home, &names(&[name]), &[]);
+    let paths = |grants: &[Grant], write: bool| -> Vec<String> {
+        grants.iter().filter(|x| x.write == write).map(|x| x.path.to_string_lossy().into_owned()).collect()
+    };
+    for runner in ["uv", "uvx"] {
+        assert_eq!(paths(&g(runner), true), ["/h/.cache/uv"]);
+        assert!(paths(&g(runner), false).contains(&"/h/.local/share/uv".to_string()));
+    }
+    assert_eq!(paths(&g("npx"), true), ["/h/.npm"]);
+    assert!(paths(&g("node"), false).contains(&"/h/.nvm".to_string()));
+    assert_eq!(paths(&g("bunx"), true), ["/h/.bun/install/cache"]);
+    assert_eq!(paths(&g("pipx"), true), Vec::<String>::new());
+    assert!(g("python3").is_empty() && g("/bin/cat").is_empty() && g("cat").is_empty());
+    // A cache the operator placed is honoured; a relative one is ignored.
+    let set = |v: &str| runtime_grants(home, &names(&["uv"]), &[("UV_CACHE_DIR".into(), v.into())]);
+    assert_eq!(paths(&set("/elsewhere/uvc"), true), ["/elsewhere/uvc"]);
+    assert_eq!(paths(&set("relative"), true), ["/h/.cache/uv"]);
+    // Nothing under the home directory is ever granted whole.
+    assert!(["uv", "npx", "bunx", "pipx"].iter().all(|r| g(r).iter().all(|x| x.path != home)));
+}
+
+/// A runtime folder never reopens a credential folder: the deny rules come after the grants.
+#[test]
+fn a_runtime_grant_cannot_reach_a_credential_folder() {
+    use super::process::{profile_for_test, runtime_grants};
+    let temp = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(temp.path()).unwrap();
+    let work = home.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let secret_dir = home.join(".ssh/cache");
+    fs::create_dir_all(&secret_dir).unwrap();
+    fs::write(secret_dir.join("key"), "TOPSECRET").unwrap();
+    let grants = runtime_grants(&home, &names(&["uv"]), &[("UV_CACHE_DIR".into(), secret_dir.to_string_lossy().into())]);
+    let profile = profile_for_test(&home, &work, Path::new("/bin/cat"), &grants);
+    let grant_at = profile.find(&*secret_dir.to_string_lossy()).expect("grant is in the profile");
+    let deny_at = profile.rfind(&*format!("(deny file-read* file-write* (subpath {}", json!(home.join(".ssh").to_string_lossy()))).expect("deny is in the profile");
+    assert!(grant_at < deny_at, "the deny must come after the grant");
+    if !Path::new("/usr/bin/sandbox-exec").is_file() {
+        eprintln!("SKIP: no sandbox-exec");
+        return;
+    }
+    let run = |args: &[&str]| std::process::Command::new("/usr/bin/sandbox-exec").arg("-p").arg(&profile).args(args).output().unwrap();
+    let read = run(&["/bin/cat", &secret_dir.join("key").to_string_lossy()]);
+    assert!(!read.status.success() && !String::from_utf8_lossy(&read.stdout).contains("TOPSECRET"));
+    let write = run(&["/bin/sh", "-c", &format!("echo x > {}", secret_dir.join("new").to_string_lossy())]);
+    assert!(!write.status.success() && !secret_dir.join("new").exists());
+}
+
+#[test]
+fn the_last_stderr_lines_are_shown_and_secrets_are_redacted() {
+    use super::process::stderr_summary;
+    let secrets: Vec<Secret> = vec![("api".into(), Zeroizing::new("hunter2-secret".to_string()))];
+    let out = stderr_summary(b"one\n\n two \nthree hunter2-secret\x1b[31m\nfour\n", &secrets);
+    assert!(!out.contains("hunter2-secret") && !out.contains('\x1b'), "{out}");
+    assert!(out.contains("three") && out.contains("four") && !out.contains("one"), "{out}");
+    assert_eq!(stderr_summary(b"", &secrets), "");
 }

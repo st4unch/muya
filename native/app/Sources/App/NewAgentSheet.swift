@@ -36,6 +36,9 @@ final class NewAgentSheet: NSObject {
     private var codexPath: String?
     /// muyad probed the installed opencode and it lists `--standalone` (`agents.bins`): the command then carries it.
     private var opencodeStandalone = false
+    /// This sheet's own `agents.bins` answer arrived; opencode's command line is only right (`--standalone`) after it.
+    private var binsAnswered = false
+    private var afterBins: (() -> Void)?
     private var checkedCodex = false
     private let branch = Kit.field("feature/my-task", label: "Branch")
     private let branchHelper = ThemedText.helper("Creates an isolated git worktree")
@@ -129,8 +132,13 @@ final class NewAgentSheet: NSObject {
         panel.setAccessibilityLabel("New agent")
         updateChannels()
         kindChanged()
+        // The store already has the answer (any sheet opened after the first second): no wait at all.
+        if store.agentBinsAnswered { binsAnswered = true; opencodeStandalone = store.opencodeStandalone }
         store.call("agents.bins") { [weak self] r in
             if case let .success(v) = r, let d = v as? [String: Any] { self?.bins = (d["claude"] as? String, d["opencode"] as? String); self?.opencodeStandalone = (d["opencodeStandalone"] as? Bool) == true }
+            // Answer or failure: either way the wait ends (a failed probe leaves the plain command, as before).
+            self?.binsAnswered = true
+            let w = self?.afterBins; self?.afterBins = nil; w?()
         }
         store.call("agents.codex_bin") { [weak self] result in
             guard let self else { return }
@@ -260,6 +268,12 @@ final class NewAgentSheet: NSObject {
         if let b = bins {
             if kind == 0 && b.claude == nil { showError("Claude Code was not found on this Mac (or it is too old). Install it from claude.com/claude-code, then try again."); return }
             if kind == 1 && b.opencode == nil { showError("opencode was not found on this Mac. Install it, then try again."); return }
+        }
+        if kind == 1 && !binsAnswered && !store.mockMode {
+            // The installed opencode's flags are not known yet: wait for the answer (async, never block), then launch with the right line.
+            launch.isEnabled = false
+            afterBins = { [weak self] in self?.launch.isEnabled = true; self?.launchTapped() }
+            return
         }
         error.isHidden = true
         let cmd = command

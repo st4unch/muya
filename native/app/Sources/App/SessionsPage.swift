@@ -1,11 +1,12 @@
-// Sessions view: the Claude sessions found in ~/.claude/projects, grouped per project folder (muyad:
-// `sessions.history`), content search that runs in the daemon and can be cancelled (`sessions.search`),
-// resume in a new terminal, export to Markdown (`sessions.export`).
+// Sessions view: the past Claude, Codex and opencode sessions (muyad: `sessions.history`), as one list or one block per project,
+// filters (agent, recency), pins, rename (`sessions.rename`), content search that runs in the daemon and can be cancelled
+// (`sessions.search`), resume in a new terminal, export to Markdown (`sessions.export`). docs/prd-sessions-polish.md.
 
 import AppKit
 
 private final class SessionNode: NSObject {
-    let group: SessionsLogic.Group?
+    let section: SessionsLogic.Section?
+    let collapsed: Bool
     let entry: HistoryEntry?
     /// The "Running now" header (its children are `agent` nodes).
     let liveHeader: Int?
@@ -14,12 +15,12 @@ private final class SessionNode: NSObject {
     let isBanner: Bool
     /// Stable child nodes: NSOutlineView tracks items by identity.
     let children: [SessionNode]
-    init(group: SessionsLogic.Group) { self.group = group; entry = nil; liveHeader = nil; agent = nil; isBanner = false; children = group.entries.map(SessionNode.init(entry:)) }
-    init(entry: HistoryEntry) { self.entry = entry; group = nil; liveHeader = nil; agent = nil; isBanner = false; children = [] }
-    init(live rows: [AgentRow]) { group = nil; entry = nil; liveHeader = rows.count; agent = nil; isBanner = false; children = rows.map(SessionNode.init(agent:)) }
-    init(agent: AgentRow) { self.agent = agent; group = nil; entry = nil; liveHeader = nil; isBanner = false; children = [] }
-    init(banner: Bool) { isBanner = true; group = nil; entry = nil; liveHeader = nil; agent = nil; children = [] }
-    var isHeader: Bool { group != nil || liveHeader != nil }
+    init(section: SessionsLogic.Section, collapsed: Bool) { self.section = section; self.collapsed = collapsed; entry = nil; liveHeader = nil; agent = nil; isBanner = false; children = collapsed ? [] : section.entries.map(SessionNode.init(entry:)) }
+    init(entry: HistoryEntry) { self.entry = entry; section = nil; collapsed = false; liveHeader = nil; agent = nil; isBanner = false; children = [] }
+    init(live rows: [AgentRow]) { section = nil; collapsed = false; entry = nil; liveHeader = rows.count; agent = nil; isBanner = false; children = rows.map(SessionNode.init(agent:)) }
+    init(agent: AgentRow) { self.agent = agent; section = nil; collapsed = false; entry = nil; liveHeader = nil; isBanner = false; children = [] }
+    init(banner: Bool) { isBanner = true; section = nil; collapsed = false; entry = nil; liveHeader = nil; agent = nil; children = [] }
+    var isHeader: Bool { section != nil || liveHeader != nil }
 }
 
 final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldDelegate, NSMenuDelegate {
@@ -39,7 +40,6 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     private(set) var agentRows: [AgentRow] = []
     private var codexRows: [AgentRow] = []
     private(set) var agentError: String?
-    private var agentTimer: Timer?
     /// Called with every fresh live-session list (the resume-on-launch snapshot listens).
     var onAgents: (([AgentRow]) -> Void)?
     private let empty = Kit.label("", color: Token.textSecondary)
@@ -48,7 +48,20 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     let termView = TermHistoryView()
     var termHistoryLoader: ((@escaping ([TermHistoryEntries]) -> Void) -> Void)? { didSet { termView.load = termHistoryLoader } }
     private var bannerShown = false
+    private let agentSeg = ThemedSegmented(options: SessionFilters.Agent.allCases.map(\.title))
+    private let dateSeg = ThemedSegmented(options: SessionFilters.Recency.allCases.map(\.title))
+    private let groupSwitch = ThemedSwitch()
+    private var filterBar: NSView!
+    /// The agent / date / group-by-project choices; kept in the app's UI prefs (`sessionsAgent`, `sessionsDate`, `sessionsGroup`).
+    private(set) var filters = SessionFilters()
+    private var collapsedKeys = Set<String>()
+    private(set) var sections: [SessionsLogic.Section] = []
+    /// The id of the selected session: the selection survives a reload and drives the preview.
+    private var selectedKey: String?
+    /// The last "folder is gone" message (also shown as a toast); nil after a successful resume.
+    private(set) var resumeNotice: String?
 
+    /// Past sessions of every agent, as the daemon listed them (Claude rows have a transcript file, the others do not).
     private(set) var entries: [HistoryEntry] = []
     private(set) var matches: [String: ContentMatch]?
     private var nodes: [SessionNode] = []
@@ -60,6 +73,9 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     /// Set by the test hook: where an export goes instead of asking with a save panel.
     var exportDestination: URL?
     var onResume: ((HistoryEntry) -> Void)?
+    /// Pinned session ids (a Muya-only choice, `sessionsPinned`).
+    var pinned: [String] { (store.prefs.get("sessionsPinned") as? [String]) ?? [] }
+    var claudeEntries: [HistoryEntry] { entries.filter(\.isClaude) }
     /// "Schedule…" on a live agent row; nil result = the row maps to no single open terminal (the item is left out).
     var onSchedule: ((AgentRow) -> Void)?
     var canSchedule: ((AgentRow) -> Bool)?
@@ -77,15 +93,27 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         for b in [resumeButton, exportButton, copyButton, viewButton, cleanupButton] { b.target = self }
         useOwnHeading()   // WP6: heading "Agent Sessions" + Clean up… / Refresh like today's Muya
 
-        search.placeholderString = "Search — or filter: session=muya include=v4.1 path=… id=…"
+        search.placeholderString = "Search — or filter: session=muya include=v4.1 path=… branch=… id=…"
         search.setSpokenLabel("Search sessions")
         search.font = ThemeFont.mono(11); search.focusRingType = .none   // today's input: mono 11, no focus ring, not focused on arrival
         search.delegate = self
         search.sendsSearchStringImmediately = false
         searchBox = FieldBox(search, height: 28)
         let refresh = Kit.button("Refresh", self, #selector(refreshTapped), label: "Refresh the session list")
-        let hint = Kit.label("Filters: session=name  include=text in the conversation  path=  id=  — combine them, e.g. session=muya include=v4.1", size: 11, color: Token.textSecondary)
+        let hint = Kit.label("Filters: session=name  include=text in the conversation  path=  branch=  id=  — combine them, e.g. session=muya branch=main", size: 11, color: Token.textSecondary)
         hint.font = ThemeFont.mono(11)
+
+        filters = SessionFilters(agent: store.prefs.string("sessionsAgent"), date: store.prefs.string("sessionsDate"), groupByProject: store.prefs.bool("sessionsGroup"))
+        agentSeg.compact = true; dateSeg.compact = true
+        agentSeg.setAccessibilityLabel("Agent filter"); dateSeg.setAccessibilityLabel("Date filter"); groupSwitch.setAccessibilityLabel("Group by project")
+        agentSeg.selected = SessionFilters.Agent.allCases.firstIndex(of: filters.agent) ?? 0
+        dateSeg.selected = SessionFilters.Recency.allCases.firstIndex(of: filters.date) ?? 0
+        groupSwitch.isOn = filters.groupByProject
+        agentSeg.onChange = { [weak self] i in self?.setFilters { $0.agent = SessionFilters.Agent.allCases[i] } }
+        dateSeg.onChange = { [weak self] i in self?.setFilters { $0.date = SessionFilters.Recency.allCases[i] } }
+        groupSwitch.onChange = { [weak self] on in self?.setFilters { $0.groupByProject = on } }
+        let groupLabel = Kit.label("Group by project", size: 12, color: Token.textSecondary)
+        filterBar = Kit.hstack([agentSeg, dateSeg, NSView(), groupLabel, groupSwitch], spacing: 10)
 
         let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("s"))
         col.resizingMask = .autoresizingMask
@@ -101,12 +129,13 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         outline.doubleAction = #selector(resumeTapped)
         outline.target = self
         outline.onReturn = { [weak self] in self?.resumeTapped() }
+        outline.onKey = { [weak self] e in self?.listKey(e) ?? false }
         outline.menu = { let m = NSMenu(); m.delegate = self; return m }()
         let scroll = Kit.scroll(outline, label: "Sessions list")
 
         empty.alignment = .center
         let bottom = Kit.hstack([resumeButton, viewButton, exportButton, copyButton, NSView(), status], spacing: 8)
-        for v in [searchBox!, hint, scroll, empty, bottom] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(v) }
+        for v in [searchBox!, hint, filterBar!, scroll, empty, bottom] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(v) }
         accessory.addArrangedSubview(cleanupButton)
         accessory.addArrangedSubview(refresh)
         let heading = tabs
@@ -134,7 +163,9 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
             hint.topAnchor.constraint(equalTo: searchBox.bottomAnchor, constant: 5),
             hint.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor),
             hint.trailingAnchor.constraint(lessThanOrEqualTo: searchBox.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: hint.bottomAnchor, constant: 6),
+            filterBar.topAnchor.constraint(equalTo: hint.bottomAnchor, constant: 6),
+            filterBar.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor), filterBar.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: filterBar.bottomAnchor, constant: 2),
             scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             bottom.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor), bottom.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor),
@@ -148,7 +179,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
             termView.topAnchor.constraint(equalTo: content.topAnchor, constant: 56), termView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             termView.leadingAnchor.constraint(equalTo: content.leadingAnchor), termView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
         ])
-        listViews = [searchBox, hint, scroll, empty]
+        listViews = [searchBox, hint, filterBar, scroll, empty]
         updateButtons()
     }
 
@@ -162,19 +193,30 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
 
     required init?(coder: NSCoder) { fatalError() }
 
+    override var acceptsFirstResponder: Bool { true }
+
+    /// The list is read when the page is shown, by Refresh and after the page's own actions. There is no timer: the live list costs a
+    /// `claude` process (~0.2 s CPU) and the daemon sends no event when a transcript changes, so nothing is polled behind the user's back.
     override func didShow() {
         reload()
         window?.makeFirstResponder(self)   // the search field is not focused on arrival (no focus ring), like today's page
-        agentTimer?.invalidate()
-        // The live list costs a `claude` process (~0.2 s CPU): once every 10 s, and only while this page is shown.
-        agentTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.reloadAgents() }
-        agentTimer?.tolerance = 3
     }
 
     override func didHide() {
         cancelSearch()
-        agentTimer?.invalidate(); agentTimer = nil
         transcript.closeTapped()
+    }
+
+    /// Changes the filter bar choices, remembers them and redraws the list.
+    func setFilters(_ change: (inout SessionFilters) -> Void) {
+        change(&filters)
+        store.prefs.set("sessionsAgent", filters.agent.rawValue)
+        store.prefs.set("sessionsDate", filters.date.rawValue)
+        store.prefs.set("sessionsGroup", filters.groupByProject)
+        agentSeg.selected = SessionFilters.Agent.allCases.firstIndex(of: filters.agent) ?? 0
+        dateSeg.selected = SessionFilters.Recency.allCases.firstIndex(of: filters.date) ?? 0
+        groupSwitch.isOn = filters.groupByProject
+        applyFilter()
     }
 
     // MARK: Data
@@ -208,6 +250,11 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         }
     }
 
+    /// Codex threads a terminal is running (the daemon reports `agentKind` / `agentSessionId` per terminal); the other threads are past rows.
+    private var liveCodexRows: [AgentRow] {
+        SessionsLogic.liveCodex(codexRows, running: store.sessions.map { (kind: $0.screen?.agentKind, sessionId: $0.screen?.agentSessionId) })
+    }
+
     /// Ids of the sessions that are running: the clean-up never touches them.
     var liveIds: Set<String> { Set(agentRows.map(\.sessionId)) }
 
@@ -215,12 +262,12 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         reloadAgents()
         if store.mockMode { entries = MockData.history(home: store.home); loadError = nil; applyFilter(); return }
         status.stringValue = "Loading…"
-        store.call("sessions.history") { [weak self] r in
+        store.call("sessions.history", ["agents": ["claude", "codex", "opencode"]]) { [weak self] r in
             guard let self else { return }
             switch r {
             case let .success(v):
                 self.entries = jsonObjects(v).compactMap(HistoryEntry.init(json:))
-                self.cleanup?.setEntries(self.entries)
+                self.cleanup?.setEntries(self.claudeEntries)   // the clean-up works on transcript files: Claude's only
                 self.loadError = nil
             case let .failure(e):
                 self.loadError = describe(e)
@@ -235,28 +282,28 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     /// The entries the search request covers: every filter except the content term itself.
     private func searchScope() -> [HistoryEntry] {
         var q = query; q.text = ""; q.include = ""
-        return SessionsLogic.filter(entries, q, matches: nil)
+        return SessionsLogic.filter(claudeEntries, q, matches: nil)
+    }
+
+    /// Past rows after the search box, the filter bar and the live list (a codex / opencode session that is running is listed once).
+    private func shownEntries() -> [HistoryEntry] {
+        let live = Set((agentRows + liveCodexRows).map(\.sessionId))
+        let byQuery = SessionsLogic.filter(entries, query, matches: matches)
+        return SessionsLogic.dedupe(SessionsLogic.filter(byQuery, filters, now: Date()), live: live)
     }
 
     func applyFilter() {
-        let shown = SessionsLogic.filter(entries, query, matches: matches)
-        let q = query
-        // Content filters cannot apply to a running session's live list: `include=` hides it.
-        let liveShown = !q.include.isEmpty ? [] : (agentRows + codexRows).filter { a in
-            (q.name.isEmpty || a.name.localizedCaseInsensitiveContains(q.name)) && (q.path.isEmpty || a.cwd.localizedCaseInsensitiveContains(q.path))
-                && (q.id.isEmpty || a.sessionId.lowercased().hasPrefix(q.id.lowercased()))
-                && (q.text.isEmpty || a.name.localizedCaseInsensitiveContains(q.text) || a.cwd.localizedCaseInsensitiveContains(q.text) || a.sessionId.lowercased().hasPrefix(q.text.lowercased()))
-        }
-        let flat = shown.sorted { $0.lastActivity > $1.lastActivity }
+        if let k = selectedKeyNow { selectedKey = k }
+        let shown = shownEntries()
+        // `include=` and free text also find a running session, through the same transcript search (all:true).
+        let liveShown = SessionsLogic.filterLive(agentRows + liveCodexRows, query, matches: matches, filters: filters)
+        sections = SessionsLogic.sections(shown, pinned: Set(pinned), grouped: filters.groupByProject, home: store.home)
         updateBanner()
-        nodes = (liveShown.isEmpty ? [] : [SessionNode(live: liveShown)]) + (bannerShown ? [SessionNode(banner: true)] : []) + (flat.isEmpty ? [] : [SessionNode(group: SessionsLogic.Group(cwd: "", entries: flat))])
+        nodes = (liveShown.isEmpty ? [] : [SessionNode(live: liveShown)]) + (bannerShown ? [SessionNode(banner: true)] : [])
+            + sections.map { SessionNode(section: $0, collapsed: filters.groupByProject && collapsedKeys.contains($0.key)) }
         outline.reloadData()
         for n in nodes { outline.expandItem(n) }
-        if let first = nodes.first(where: { $0.group != nil })?.group?.entries.first, outline.selectedRow < 0 {
-            if let row = (0 ..< outline.numberOfRows).first(where: { (outline.item(atRow: $0) as? SessionNode)?.entry == first }) {
-                outline.selectRowIndexes([row], byExtendingSelection: false)
-            }
-        }
+        restoreSelection()
         if let loadError {
             empty.stringValue = "Could not read the sessions: \(loadError)"; empty.isHidden = false
             status.stringValue = ""
@@ -268,14 +315,27 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         updateButtons()
     }
 
+    private var selectedKeyNow: String? {
+        guard outline.selectedRow >= 0, let n = outline.item(atRow: outline.selectedRow) as? SessionNode else { return nil }
+        return n.entry?.sessionId ?? n.agent?.sessionId
+    }
+
+    /// Keeps the selected session selected across a reload; else the first past session.
+    private func restoreSelection() {
+        func row(_ pick: (SessionNode) -> Bool) -> Int? { (0 ..< outline.numberOfRows).first { (outline.item(atRow: $0) as? SessionNode).map(pick) == true } }
+        let target = selectedKey.flatMap { k in row { ($0.entry?.sessionId ?? $0.agent?.sessionId) == k } } ?? row { $0.entry != nil }
+        if let target { outline.selectRowIndexes([target], byExtendingSelection: false) } else { outline.deselectAll(nil) }
+    }
+
     /// The amber strip of today's Muya: how much history there is, and what clean-up would take.
     private func updateBanner() {
         let now = Date().timeIntervalSince1970 * 1000, day = 86_400_000.0
-        let old = entries.filter { now - Double($0.lastModified) > 30 * day }.count
-        let big = entries.filter { $0.sizeBytes > 100 * 1_048_576 }.count
-        let total = entries.reduce(Int64(0)) { $0 + $1.sizeBytes }
+        let mine = claudeEntries
+        let old = mine.filter { now - Double($0.lastModified) > 30 * day }.count
+        let big = mine.filter { $0.sizeBytes > 100 * 1_048_576 }.count
+        let total = mine.reduce(Int64(0)) { $0 + $1.sizeBytes }
         let show = old > 0 || big > 0
-        banner.set(text: "\(entries.count) sessions · \(SessionsLogic.byteSize(total))" + (old > 0 ? " · \(old) not used for 30+ days" : "") + (big > 0 ? " · \(big) over 100 MB" : "") + " — big histories slow Muya and Claude down")
+        banner.set(text: "\(mine.count) sessions · \(SessionsLogic.byteSize(total))" + (old > 0 ? " · \(old) not used for 30+ days" : "") + (big > 0 ? " · \(big) over 100 MB" : "") + " — big histories slow Muya and Claude down")
         banner.onClean = { [weak self] in self?.cleanupTapped() }
         bannerShown = show
     }
@@ -317,7 +377,8 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         searching = true
         applyFilter()
         let refs = searchScope().map { ["id": $0.sessionId, "cwd": $0.cwd, "path": $0.path] }
-        searchReq = store.call("sessions.search", ["query": term, "sessions": refs]) { [weak self] r in
+        // all: every transcript, so a session that is running now matches too (the filter above only narrows what is listed).
+        searchReq = store.call("sessions.search", ["query": term, "sessions": refs, "all": true]) { [weak self] r in
             guard let self, serial == self.searchSerial else { return }
             self.searching = false
             self.searchReq = 0
@@ -326,6 +387,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
             } else if case let .failure(e) = r {
                 self.status.stringValue = "Search failed: \(describe(e))"
             }
+            self.transcript.highlightTerm = self.query.contentTerm
             self.applyFilter()
         }
     }
@@ -342,24 +404,58 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     var selectedEntry: HistoryEntry? { (outline.item(atRow: outline.selectedRow) as? SessionNode)?.entry }
     var selectedAgent: AgentRow? { (outline.item(atRow: outline.selectedRow) as? SessionNode)?.agent }
 
+    /// What a past row can do: Claude rows have a transcript file; Codex rows a transcript through the daemon; opencode rows only resume.
+    private func canView(_ e: HistoryEntry) -> Bool { e.isClaude || e.agent == "codex" }
+
     private func updateButtons() {
-        let on = selectedEntry != nil || selectedAgent?.isCodex == true
-        for b in [resumeButton, exportButton, viewButton] { b.isEnabled = on }
-        copyButton.isEnabled = on || selectedAgent != nil
+        let e = selectedEntry
+        let viewable = e.map(canView) ?? (selectedAgent?.isCodex == true)
+        resumeButton.isEnabled = e != nil || selectedAgent?.isCodex == true
+        exportButton.isEnabled = viewable; viewButton.isEnabled = viewable
+        copyButton.isEnabled = e != nil || selectedAgent != nil
     }
 
     @objc func viewTapped() {
         if let e = selectedEntry { showTranscript(e) }
         else if let a = selectedAgent, a.isCodex { viewCodex(a) }
     }
-    func showTranscript(_ e: HistoryEntry) { transcript.show(e, projectsRoot: store.home + "/.claude/projects") }
+
+    /// Opens the preview panel on a past session. Search hits are marked (I6).
+    func showTranscript(_ e: HistoryEntry) {
+        transcript.highlightTerm = query.contentTerm
+        switch e.agent {
+        case "claude": transcript.show(e, projectsRoot: store.home + "/.claude/projects")
+        case "codex":
+            wantedPreview = e.sessionId
+            readCodex(id: e.sessionId) { [weak self] markdown in
+                guard let self, self.wantedPreview == e.sessionId else { return }
+                self.transcript.show(id: e.sessionId, title: e.displayName, markdown: markdown)
+            }
+        default: status.stringValue = "opencode keeps no conversation file Muya can show."
+        }
+    }
+    private var wantedPreview: String?
     var transcriptPanel: TranscriptPanel { transcript }
+    var outlineForTests: NSView { outline }
+    var searchText: String { search.stringValue }
+
+    /// Space: opens the preview on the selection, or closes it.
+    func togglePreview() {
+        if !transcript.isHidden { transcript.closeTapped(); return }
+        viewTapped()
+    }
+
+    /// The preview follows the selection while it is open (I6).
+    private func followSelection() {
+        guard !transcript.isHidden, let e = selectedEntry, canView(e), transcript.shownId != e.sessionId else { return }
+        showTranscript(e)
+    }
 
     @objc func cleanupTapped() { openCleanup() }
     @discardableResult
     func openCleanup() -> CleanupSheet? {
         guard cleanup == nil, let w = window else { return nil }
-        let sheet = CleanupSheet(window: w, home: store.home, entries: entries, live: liveIds, rpc: { [weak self] m, p, done in self?.store.call(m, p, completion: done) }) { [weak self] in self?.reload() }
+        let sheet = CleanupSheet(window: w, home: store.home, entries: claudeEntries, live: liveIds, rpc: { [weak self] m, p, done in self?.store.call(m, p, completion: done) }) { [weak self] in self?.reload() }
         sheet.onClosed = { [weak self] in self?.cleanup = nil }
         cleanup = sheet
         return sheet
@@ -386,8 +482,8 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         }
     }
 
-    private func readCodex(_ row: AgentRow, use: @escaping (String) -> Void) {
-        store.call("agents.codex_transcript", ["sessionId": row.sessionId]) { [weak self] result in
+    private func readCodex(id: String, use: @escaping (String) -> Void) {
+        store.call("agents.codex_transcript", ["sessionId": id]) { [weak self] result in
             guard let self else { return }
             switch result {
             case let .success(value):
@@ -399,19 +495,20 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     }
 
     private func viewCodex(_ row: AgentRow) {
-        readCodex(row) { [weak self] markdown in
+        wantedPreview = row.sessionId
+        readCodex(id: row.sessionId) { [weak self] markdown in
             self?.transcript.show(id: row.sessionId, title: row.name, markdown: markdown)
         }
     }
 
-    private func exportCodex(_ row: AgentRow) {
+    private func exportCodex(id: String, name: String) {
         let panel = NSSavePanel()
         panel.title = "Export conversation as Markdown"
-        panel.nameFieldStringValue = SessionsLogic.exportFilename(label: row.name, id: row.sessionId)
+        panel.nameFieldStringValue = SessionsLogic.exportFilename(label: name, id: id)
         panel.allowedContentTypes = [.init(filenameExtension: "md") ?? .plainText]
         panel.beginSheetModal(for: window ?? NSApp.mainWindow ?? NSWindow()) { [weak self] response in
             guard response == .OK, let self, let url = panel.url else { return }
-            self.readCodex(row) { [weak self] markdown in
+            self.readCodex(id: id) { [weak self] markdown in
                 do {
                     try markdown.write(to: url, atomically: true, encoding: .utf8)
                     self?.status.stringValue = "Exported to \(url.lastPathComponent)"
@@ -422,23 +519,55 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         }
     }
     @objc func exportTapped() {
-        if let e = selectedEntry { export(e) }
-        else if let a = selectedAgent, a.isCodex { exportCodex(a) }
+        if let e = selectedEntry {
+            if e.isClaude { export(e) } else if e.agent == "codex" { exportCodex(id: e.sessionId, name: e.displayName) }
+        } else if let a = selectedAgent, a.isCodex { exportCodex(id: a.sessionId, name: a.name) }
     }
     @objc func copyIDTapped() {
         guard let id = selectedEntry?.sessionId ?? selectedAgent?.sessionId else { return }
+        copyToPasteboard(id); status.stringValue = "Copied \(id)"
+    }
+
+    private(set) var lastCopied: String?
+    private func copyToPasteboard(_ text: String) {
+        lastCopied = text
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(id, forType: .string)
-        status.stringValue = "Copied \(id)"
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     func entry(id: String) -> HistoryEntry? { entries.first { $0.sessionId == id || $0.sessionId.hasPrefix(id) } }
 
-    func resume(_ e: HistoryEntry) {
-        guard let cmd = SessionsLogic.resumeCommand(e.sessionId, mode: store.permissionMode, claude: store.claudeProgram) else { status.stringValue = "This session id cannot be resumed safely."; return }
-        let cwd = FileManager.default.fileExists(atPath: e.cwd) ? e.cwd : store.home
-        store.openShell(cwd: cwd, name: "↻ \(e.displayName)", typing: cmd, launch: .claude(mode: store.permissionMode, resume: e.sessionId))
+    private static func isDirectory(_ path: String) -> Bool {
+        var dir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &dir) && dir.boolValue
+    }
+
+    /// The command a terminal runs to continue this session: Claude's with the stored permission mode, the others' from the CLI itself.
+    func resumeCommandText(_ e: HistoryEntry) -> String? {
+        if e.isClaude { return SessionsLogic.resumeCommand(e.sessionId, mode: store.permissionMode, claude: store.claudeProgram) }
+        guard let cmd = e.resumeCommand, AgentsLogic.isSafeId(e.sessionId), cmd.contains(e.sessionId) else { return nil }
+        return cmd
+    }
+
+    /// Resume in the session's own folder. When that folder is gone (or the transcript never named one) nothing starts: a message says so
+    /// and offers "Resume in home folder" (`inHome: true` is that explicit choice).
+    func resume(_ e: HistoryEntry, inHome: Bool = false) {
+        guard let cmd = resumeCommandText(e) else { status.stringValue = "This session id cannot be resumed safely."; return }
+        var cwd = store.home
+        let place = SessionsLogic.resumePlace(cwd: e.cwd, known: e.cwdKnown, isDirectory: Self.isDirectory)
+        if case let .folder(path) = place { cwd = path }
+        else if !inHome { warnFolderGone(e, place); return }
+        resumeNotice = nil
+        store.openShell(cwd: cwd, name: "↻ \(e.displayName)", typing: cmd, agent: e.isClaude ? nil : e.agent,
+                        launch: e.isClaude ? .claude(mode: store.permissionMode, resume: e.sessionId) : nil)
         onResume?(e)
+    }
+
+    private func warnFolderGone(_ e: HistoryEntry, _ place: SessionsLogic.ResumePlace) {
+        let n = SessionsLogic.folderGoneNotice(name: e.displayName, place: place)
+        resumeNotice = n.status
+        status.stringValue = n.status
+        Toasts.center?.show(title: n.title, message: n.message, actions: [("Cancel", false, {}), ("Resume in home folder", true, { [weak self] in self?.resume(e, inHome: true) })], seconds: 30)
     }
 
     /// Asks where to save (or uses `exportDestination`), then the daemon writes the Markdown.
@@ -460,6 +589,126 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
             case .success: self?.status.stringValue = "Exported to \(url.lastPathComponent)"; self?.lastExport = url.path
             case let .failure(err): self?.status.stringValue = "Export failed: \(describe(err))"; self?.lastExport = nil
             }
+        }
+    }
+
+    // MARK: Rename, pin, reveal, copy
+
+    @objc func renameTapped() {
+        guard let e = selectedEntry, e.isClaude, let w = window else { return }
+        Dialogs.shared.rename(over: w, title: "Rename session", current: e.displayName) { [weak self] name in self?.rename(e, to: name) }
+    }
+
+    /// `sessions.rename`: the daemon appends the same `custom-title` line Claude Code's /rename writes, so the CLI shows the same name.
+    func rename(_ e: HistoryEntry, to name: String) {
+        guard e.isClaude else { return }
+        store.call("sessions.rename", ["path": e.path, "name": name]) { [weak self] r in
+            guard let self else { return }
+            switch r {
+            case let .success(v):
+                let stored = ((v as? [String: Any])?["name"] as? String) ?? name
+                self.status.stringValue = "Renamed to “\(stored)”"
+                self.selectedKey = e.sessionId
+                self.reload()
+            case let .failure(err): self.status.stringValue = "Rename failed: \(describe(err))"
+            }
+        }
+    }
+
+    @objc func pinTapped() { if let e = selectedEntry { togglePin(e.sessionId) } }
+    func togglePin(_ id: String) {
+        store.prefs.set("sessionsPinned", SessionsLogic.toggled(pinned, id))
+        selectedKey = id
+        applyFilter()
+    }
+
+    private func folderURL(_ e: HistoryEntry) -> URL? {
+        if e.cwdKnown, Self.isDirectory(e.cwd) { return URL(fileURLWithPath: e.cwd) }
+        return e.path.isEmpty ? nil : URL(fileURLWithPath: e.path)
+    }
+    /// "Reveal in Finder": the session's folder (or its transcript file when the folder is gone).
+    @objc func revealTapped() {
+        guard let e = selectedEntry, let url = folderURL(e) else { status.stringValue = "There is nothing to show in Finder for this session."; return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+    @objc func copyPathTapped() {
+        guard let e = selectedEntry else { return }
+        guard e.cwdKnown, !e.cwd.isEmpty else { status.stringValue = "This session has no known folder."; return }
+        copyToPasteboard(e.cwd); status.stringValue = "Copied \(e.cwd.abbreviatingHome(store.home))"
+    }
+    /// `cd '<folder>' && <resume command>` when the folder exists (the CLIs resume per folder), else just the command.
+    @objc func copyResumeTapped() {
+        guard let e = selectedEntry, let cmd = resumeCommandText(e) else { status.stringValue = "This session id cannot be resumed safely."; return }
+        let text = e.cwdKnown && Self.isDirectory(e.cwd) ? "cd \(NewAgentCommand.singleQuote(e.cwd)) && \(cmd)" : cmd
+        copyToPasteboard(text); status.stringValue = "Copied the resume command"
+    }
+
+    // MARK: Keyboard (I5)
+
+    private var selectableRows: [Int] { (0 ..< outline.numberOfRows).filter { (outline.item(atRow: $0) as? SessionNode).map { !$0.isHeader && !$0.isBanner } == true } }
+
+    /// ↑ / ↓ from anywhere on the page (also from the search box).
+    func moveSelection(_ delta: Int) {
+        let rows = selectableRows
+        guard !rows.isEmpty else { return }
+        let cur = rows.firstIndex(of: outline.selectedRow)
+        let next = cur.map { min(rows.count - 1, max(0, $0 + delta)) } ?? (delta > 0 ? 0 : rows.count - 1)
+        outline.selectRowIndexes([rows[next]], byExtendingSelection: false)
+        outline.scrollRowToVisible(rows[next])
+    }
+
+    func focusSearch() {
+        guard tabs.selected == 0 else { return }
+        window?.makeFirstResponder(search)
+        search.selectText(nil)
+    }
+
+    /// Esc: the first press clears the search; with an empty box Esc closes the page as before.
+    func clearSearch() {
+        search.stringValue = ""
+        searchTextChanged()
+    }
+    override func cancelOperation(_ sender: Any?) {
+        if !search.stringValue.isEmpty { clearSearch() } else { super.cancelOperation(sender) }
+    }
+
+    /// Space (preview) and ⌫ (archive) in the list.
+    func listKey(_ e: NSEvent) -> Bool {
+        let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard mods.isEmpty || mods == .function else { return false }
+        switch e.keyCode {
+        case 49: guard selectedEntry != nil || selectedAgent?.isCodex == true else { return false }; togglePreview(); return true
+        case 51, 117: guard selectedEntry != nil else { return false }; archiveRowTapped(); return true
+        default: return false
+        }
+    }
+
+    /// The page is first responder on arrival: arrow keys and Return already work, without a Tab into the list.
+    override func keyDown(with event: NSEvent) {
+        if [125, 126, 36, 76, 49, 51, 117].contains(event.keyCode), tabs.selected == 0, window?.firstResponder !== outline, window?.makeFirstResponder(outline) == true { outline.keyDown(with: event); return }   // not when the list already is first responder: an unhandled key would come back here
+        super.keyDown(with: event)
+    }
+
+    /// ⌘F is the Edit menu's Find…: on this page it focuses the search box.
+    override func performTextFinderAction(_ sender: Any?) {
+        guard (sender as? NSMenuItem)?.tag == NSTextFinder.Action.showFindInterface.rawValue || sender == nil else { return }
+        focusSearch()
+    }
+
+    /// ⌘R (the menu's Resources item calls this first): renames the selected Claude session. False when there is nothing to rename here.
+    func renameShortcut() -> Bool {
+        guard tabs.selected == 0, cleanup == nil, window?.attachedSheet == nil, selectedEntry?.isClaude == true else { return false }
+        renameTapped()
+        return true
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        switch selector {
+        case #selector(NSResponder.moveDown(_:)): moveSelection(1); return true
+        case #selector(NSResponder.moveUp(_:)): moveSelection(-1); return true
+        case #selector(NSResponder.insertNewline(_:)): if !searching { resumeTapped() }; return true
+        case #selector(NSResponder.cancelOperation(_:)): if search.stringValue.isEmpty { return false }; clearSearch(); return true
+        default: return false
         }
     }
 
@@ -508,9 +757,16 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
             cell.setAccessibilityLabel("Live sessions, \(n)")
             return cell
         }
-        if let g = node.group {
-            let h = SessionSectionHeader("PAST SESSIONS (\(g.entries.count))", color: .textMuted); Kit.pin(h, in: cell, insets: NSEdgeInsets(top: 0, left: 20, bottom: 0, right: 20))
-            cell.setAccessibilityLabel("Past sessions, \(g.entries.count)")
+        if let sec = node.section {
+            if filters.groupByProject {
+                let key = sec.key
+                let h = SessionGroupHeader(title: sec.key == SessionsLogic.pinnedKey ? "PINNED" : sec.title, count: sec.entries.count, collapsed: node.collapsed, tooltip: sec.cwd.isEmpty ? nil : sec.cwd)
+                h.onToggle = { [weak self] in self?.toggleSection(key) }
+                Kit.pin(h, in: cell, insets: NSEdgeInsets(top: 0, left: 20, bottom: 0, right: 20))
+                return cell
+            }
+            let h = SessionSectionHeader("PAST SESSIONS (\(sec.entries.count))", color: .textMuted); Kit.pin(h, in: cell, insets: NSEdgeInsets(top: 0, left: 20, bottom: 0, right: 20))
+            cell.setAccessibilityLabel("Past sessions, \(sec.entries.count)")
             return cell
         }
         let card = SessionCard()
@@ -536,7 +792,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
             let cwd = FileManager.default.fileExists(atPath: a.cwd) ? a.cwd : store.home
             if a.isCodex {
                 acts = [
-                    (".md", .ghost, { [weak self] in self?.exportCodex(a) }),
+                    (".md", .ghost, { [weak self] in self?.exportCodex(id: a.sessionId, name: a.name) }),
                     ("View", .ghost, { [weak self] in self?.viewCodex(a) }),
                     ("Resume", .ghost, { [weak self] in self?.resumeCodex(a) }),
                 ]
@@ -565,14 +821,27 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
             spoken = "\(a.name), \(a.status), \(card.agentMeta!.folder)"
         } else if let e = node.entry {
             card.title = e.displayName
-            var meta = "\(e.cwd.abbreviatingHome(store.home)) · \(SessionsLogic.relativeTime(ms: e.lastActivity, now: now)) · \(SessionsLogic.byteSize(e.sizeBytes))"
-            if meta.hasPrefix(" · ") { meta.removeFirst(3) }
+            let folder = e.folderLabel(home: store.home), age = SessionsLogic.relativeTime(ms: e.lastActivity, now: now)
+            let meta = "\(folder) · \(age)" + (e.isClaude ? " · \(SessionsLogic.byteSize(e.sizeBytes))" : "")
             card.meta = meta
-            card.sizeText = SessionsLogic.byteSize(e.sizeBytes)
-            card.histMeta = (e.cwd.abbreviatingHome(store.home), SessionsLogic.relativeTime(ms: e.lastActivity, now: now), e.sessionId)
+            card.sizeText = e.isClaude ? SessionsLogic.byteSize(e.sizeBytes) : ""
+            card.histMeta = (folder, e.gitBranch ?? "", age, e.sessionId)
+            card.toolTip = "Last activity \(SessionsLogic.fullDate(ms: e.lastActivity))" + (e.cwdKnown && !e.cwd.isEmpty ? "\n\(e.cwd)" : "")
+            var pills: [SessionCard.Pill] = []
+            if pinned.contains(e.sessionId) { pills.append(.init(text: "PINNED", fg: .accent, bg: nil)) }
+            switch e.agent {
+            case "codex": pills.append(.init(text: "CODEX", fg: .accent, bg: nil))
+            case "opencode": pills.append(.init(text: "OPENCODE", fg: .successText, bg: nil, raw: StatusPillColors.opencode))
+            default: pills.append(.init(text: "CLAUDE", fg: .textMuted, bg: nil))
+            }
+            card.pills = pills
             if let m = matches?[e.sessionId], !m.snippet.isEmpty { card.snippet = "…\(m.snippet)…" }
-            card.actions = [(".md", .ghost, { [weak self] in self?.export(e) }), ("View", .ghost, { [weak self] in self?.showTranscript(e) }), ("Resume", .ghost, { [weak self] in self?.resume(e) }), ("···", .ghost, { [weak self] in self?.rowMenu(e) })]
-            spoken = "\(e.displayName), \(meta)"
+            // opencode keeps no conversation file Muya can read: it only resumes (View / Export need a transcript).
+            var acts: [(String, ThemedButton.Style, () -> Void)] = []
+            if canView(e) { acts += [(".md", .ghost, { [weak self] in self?.selectAndExport(e) }), ("View", .ghost, { [weak self] in self?.showTranscript(e) })] }
+            acts += [("Resume", .ghost, { [weak self] in self?.resume(e) }), ("···", .ghost, { [weak self] in self?.rowMenu(e) })]
+            card.actions = acts
+            spoken = "\(e.displayName), \(e.agent), \(meta)"
         }
         card.selected = outline.row(forItem: node) == outline.selectedRow && outline.selectedRow >= 0
         card.translatesAutoresizingMaskIntoConstraints = false
@@ -584,14 +853,28 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     }
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
+        if let k = selectedKeyNow { selectedKey = k }
         updateButtons()
         outline.reloadData(forRowIndexes: IndexSet(0 ..< outline.numberOfRows), columnIndexes: IndexSet(integer: 0))
+        followSelection()
+    }
+
+    /// Folds or opens one block of the grouped list.
+    func toggleSection(_ key: String) {
+        if collapsedKeys.contains(key) { collapsedKeys.remove(key) } else { collapsedKeys.insert(key) }
+        applyFilter()
+    }
+
+    private func selectAndExport(_ e: HistoryEntry) {
+        if let row = (0 ..< outline.numberOfRows).first(where: { (outline.item(atRow: $0) as? SessionNode)?.entry?.sessionId == e.sessionId }) { outline.selectRowIndexes([row], byExtendingSelection: false) }
+        exportTapped()
     }
 
     // MARK: Context menu
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        menu.autoenablesItems = false
         let row = outline.clickedRow
         if row >= 0, let n = outline.item(atRow: row) as? SessionNode, n.entry != nil { outline.selectRowIndexes([row], byExtendingSelection: false) }
         if let a = selectedAgent {
@@ -604,47 +887,100 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
             if canSchedule?(a) == true { let sc = menu.addItem(withTitle: "Schedule…", action: #selector(scheduleAgentTapped), keyEquivalent: ""); sc.target = self }
             return
         }
-        guard selectedEntry != nil else { return }
-        for (t, a) in [("Resume", #selector(resumeTapped)), ("View", #selector(viewTapped)), ("Export .md…", #selector(exportTapped)), ("Copy ID", #selector(copyIDTapped))] {
-            let i = menu.addItem(withTitle: t, action: a, keyEquivalent: ""); i.target = self
+        guard let e = selectedEntry else { return }
+        for item in pastMenuItems(e) { menu.addItem(item) }
+    }
+
+    /// The menu of a past session (right click and the "···" button): what a row of this agent can do is enabled, the rest is greyed.
+    func pastMenuItems(_ e: HistoryEntry) -> [NSMenuItem] {
+        func item(_ title: String, _ action: Selector, enabled: Bool = true) -> NSMenuItem {
+            let i = NSMenuItem(title: title, action: action, keyEquivalent: ""); i.target = self; i.isEnabled = enabled; return i
         }
-        menu.addItem(.separator())
-        let ar = menu.addItem(withTitle: "Archive", action: #selector(archiveRowTapped), keyEquivalent: ""); ar.target = self
-        let tr = menu.addItem(withTitle: "Move to Trash…", action: #selector(trashRowTapped), keyEquivalent: ""); tr.target = self
+        let live = liveIds.contains(e.sessionId)
+        return [
+            item("Resume", #selector(resumeTapped)),
+            item("View", #selector(viewTapped), enabled: canView(e)),
+            item("Export .md…", #selector(exportTapped), enabled: canView(e)),
+            item("Rename…", #selector(renameTapped), enabled: e.isClaude),
+            item(pinned.contains(e.sessionId) ? "Unpin" : "Pin to top", #selector(pinTapped)),
+            .separator(),
+            item("Reveal in Finder", #selector(revealTapped), enabled: folderURL(e) != nil),
+            item("Copy path", #selector(copyPathTapped), enabled: e.cwdKnown && !e.cwd.isEmpty),
+            item("Copy resume command", #selector(copyResumeTapped), enabled: resumeCommandText(e) != nil),
+            item("Copy ID", #selector(copyIDTapped)),
+            .separator(),
+            item("Archive", #selector(archiveRowTapped), enabled: e.isClaude && !live),
+            item("Move to Trash…", #selector(trashRowTapped), enabled: e.isClaude && !live),
+        ]
     }
 
     @objc private func scheduleAgentTapped() { if let a = selectedAgent { onSchedule?(a) } }
 
-    /// The "···" button of a past session (today's "Archive or move to the Trash" menu).
+    /// The "···" button of a past session.
     private func rowMenu(_ e: HistoryEntry) {
         guard let w = window else { return }
-        if let row = (0 ..< outline.numberOfRows).first(where: { (outline.item(atRow: $0) as? SessionNode)?.entry?.path == e.path }) { outline.selectRowIndexes([row], byExtendingSelection: false) }
+        if let row = (0 ..< outline.numberOfRows).first(where: { (outline.item(atRow: $0) as? SessionNode)?.entry?.sessionId == e.sessionId }) { outline.selectRowIndexes([row], byExtendingSelection: false) }
         let m = NSMenu()
         m.autoenablesItems = false
-        let live = liveIds.contains(e.sessionId)
-        let a = m.addItem(withTitle: "Archive", action: #selector(archiveRowTapped), keyEquivalent: ""); a.target = self; a.isEnabled = !live
-        let t = m.addItem(withTitle: "Move to Trash…", action: #selector(trashRowTapped), keyEquivalent: ""); t.target = self; t.isEnabled = !live
+        for i in pastMenuItems(e) { m.addItem(i) }
         m.popUp(positioning: nil, at: outline.convert(w.mouseLocationOutsideOfEventStream, from: nil), in: outline)
     }
 
-    /// "Archive" of a past session: the daemon moves the transcript and its folder into Muya's archive (restorable from Clean up → Archived).
+    /// The session that gets the selection when the selected one leaves the list (archive): the next one, else the previous.
+    private func neighbourKey() -> String? {
+        let rows = selectableRows
+        guard let i = rows.firstIndex(of: outline.selectedRow) else { return nil }
+        let pick = i + 1 < rows.count ? rows[i + 1] : (i > 0 ? rows[i - 1] : nil)
+        return pick.flatMap { (outline.item(atRow: $0) as? SessionNode).flatMap { $0.entry?.sessionId ?? $0.agent?.sessionId } }
+    }
+
+    private(set) var lastArchived: HistoryEntry?
+
+    /// "Archive" of a past session: the daemon moves the transcript and its folder into Muya's archive (restorable from Clean up → Archived,
+    /// or at once with the toast's Undo).
     @objc func archiveRowTapped() {
-        guard let e = selectedEntry else { return }
+        guard let e = selectedEntry, e.isClaude else { return }
         status.stringValue = "Archiving…"
+        let next = neighbourKey()
         store.call("sessions.archive", ["paths": [e.path], "liveIds": Array(liveIds)]) { [weak self] r in
             guard let self else { return }
             switch r {
             case let .success(v):
-                if let o = CleanupLogic.parseOutcome(v) { self.status.stringValue = CleanupLogic.resultLine(verb: "Archived", done: o.done, skipped: o.skipped) }
+                if let o = CleanupLogic.parseOutcome(v) {
+                    self.status.stringValue = CleanupLogic.resultLine(verb: "Archived", done: o.done, skipped: o.skipped)
+                    if o.done > 0 {
+                        self.lastArchived = e
+                        Toasts.center?.show(title: "Session archived", message: "“\(e.displayName)” is in Muya's archive.", actions: [("Undo", true, { [weak self] in self?.undoArchive() })], seconds: 10)
+                    }
+                }
+                self.selectedKey = next
                 self.reload()
             case let .failure(err): self.status.stringValue = describe(err)
             }
         }
     }
 
+    /// Puts the last archived session back where Claude finds it (the daemon restores by the archived file, so it is looked up by id first).
+    func undoArchive() {
+        guard let e = lastArchived else { return }
+        store.call("sessions.archived") { [weak self] r in
+            guard let self else { return }
+            guard case let .success(v) = r, let hit = jsonObjects(v).compactMap(HistoryEntry.init(json:)).first(where: { $0.sessionId == e.sessionId }) else {
+                self.status.stringValue = "Undo failed: the archived copy was not found."; return
+            }
+            self.store.call("sessions.restore", ["paths": [hit.path]]) { [weak self] r in
+                guard let self else { return }
+                switch r {
+                case .success: self.status.stringValue = "Restored “\(e.displayName)”"; self.lastArchived = nil; self.selectedKey = e.sessionId; self.reload()
+                case let .failure(err): self.status.stringValue = "Undo failed: \(describe(err))"
+                }
+            }
+        }
+    }
+
     /// "Move to Trash…" of a past session: asks first (the web's Confirm dialog), then the transcript and its folder go to the Trash.
     @objc func trashRowTapped() {
-        guard let e = selectedEntry, let w = window else { return }
+        guard let e = selectedEntry, e.isClaude, let w = window else { return }
         Dialogs.shared.confirm(over: w, title: "Move to Trash?", message: "“\(e.displayName)” and its folder go to the Trash. You can put them back from there.", confirmTitle: "Move to Trash", danger: true) { [weak self] in
             guard let self else { return }
             switch CleanupSheet.moveToTrash(e, root: self.store.home + "/.claude/projects", live: self.liveIds) {
@@ -657,7 +993,9 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     // MARK: Test hook
 
     func debugState() -> String {
-        var lines = ["status=\(status.stringValue)", "searching=\(searching)", "matches=\(matches.map { String($0.count) } ?? "nil")"]
+        var lines = ["status=\(status.stringValue)", "searching=\(searching)", "matches=\(matches.map { String($0.count) } ?? "nil")",
+                     "filters=\(filters.agent.rawValue),\(filters.date.rawValue),\(filters.groupByProject ? "grouped" : "flat")", "preview=\(transcript.isHidden ? "closed" : (transcript.shownId ?? "open"))"]
+        let pins = Set(pinned)
         for n in nodes {
             if n.isBanner { lines.append("banner"); continue }   // the clean-up strip row: neither live nor past
             if n.liveHeader != nil {
@@ -665,22 +1003,28 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
                 for c in n.children { guard let a = c.agent else { continue }; lines.append("  \(a.sessionId)\t\(a.name)\t\(a.status)\t\(a.cwd)\t\(a.waitingFor ?? "")") }
                 continue
             }
-            // The history is one flat list under a "PAST SESSIONS" header; every card carries its own folder (cwd, last field).
-            guard let g = n.group else { continue }
-            lines.append("past\t\(g.entries.count)")
-            for e in g.entries { lines.append("  \(e.sessionId)\t\(e.displayName)\t\(matches?[e.sessionId]?.snippet ?? "")\t\(e.cwd)") }
+            guard let sec = n.section else { continue }
+            if filters.groupByProject { lines.append("group\t\(sec.title)\t\(sec.entries.count)\t\(n.collapsed ? "collapsed" : "open")\t\(sec.key)") }
+            else { lines.append("past\t\(sec.entries.count)") }
+            // Every card carries its own folder (cwd, 4th field); then agent, branch, pinned, the folder as the card says it.
+            for e in n.collapsed ? [] : sec.entries {
+                lines.append("  \(e.sessionId)\t\(e.displayName)\t\(matches?[e.sessionId]?.snippet ?? "")\t\(e.cwd)\t\(e.agent)\t\(e.gitBranch ?? "")\t\(pins.contains(e.sessionId) ? "pinned" : "-")\t\(e.folderLabel(home: store.home))\t\(SessionsLogic.relativeTime(ms: e.lastActivity, now: Date()))")
+            }
         }
         return lines.joined(separator: "\n")
     }
 
+    /// Selects the row of a session by its id (or id prefix); a past session wins over the live row of the same id.
     func select(id: String) -> Bool {
-        for r in 0 ..< outline.numberOfRows {
-            let node = outline.item(atRow: r) as? SessionNode
-            if (node?.entry?.sessionId ?? node?.agent?.sessionId)?.hasPrefix(id) == true {
-                outline.selectRowIndexes([r], byExtendingSelection: false); return true
+        func row(_ pastOnly: Bool) -> Int? {
+            (0 ..< outline.numberOfRows).first { r in
+                let node = outline.item(atRow: r) as? SessionNode
+                return (pastOnly ? node?.entry?.sessionId : (node?.entry?.sessionId ?? node?.agent?.sessionId))?.hasPrefix(id) == true
             }
         }
-        return false
+        guard let r = row(true) ?? row(false) else { return false }
+        outline.selectRowIndexes([r], byExtendingSelection: false)
+        return true
     }
 }
 

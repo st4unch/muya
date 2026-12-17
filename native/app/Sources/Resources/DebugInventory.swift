@@ -59,14 +59,11 @@ extension DebugServer {
             return (["roots " + roots.map { ($0 as NSString).lastPathComponent }.joined(separator: " ")] + m.map { "\(clean($0.item.name)) (\($0.item.origin)) | " + $0.cells.map { $0 ?? "-" }.joined(separator: " | ") }).joined(separator: "\n")
         case "inv-perf": return "listBuilds=\(p.listBuilds) lastListBuildMs=\(String(format: "%.1f", p.lastListBuildMs)) loads=\(p.model.loads) sameModel=\(controller.resourcesPage.model === controller.mcpPage.model ? "yes" : "no")"
         case "gw-card":
-            // the MCP Gateway card: where it sits, the switch, the helper, the error line, and the five fields of each row
+            // the gateway's mode and call list: the mode row lives on the Gateway tab, the call rows on the Activity tab
             controller.mcpPage.window?.layoutIfNeeded()
             let mp = controller.mcpPage
-            let g = mp.gatewayCard, col = mp.listColumnView
-            // window coordinates are y-up: "above" is a larger y
-            let above = g.convert(g.bounds, to: nil).minY >= mp.listRowsView.convert(mp.listRowsView.bounds, to: nil).maxY - 0.5
-            let position = g.isHidden ? "hidden" : (col.subviews.first === g && above ? "first" : "other")
-            var out = ["position=\(position) mode=\(g.currentMode) helper=\(g.helperVisible ? "visible" : "hidden") rows=\(g.rowFields.count) switch=\(g.switchEnabled ? "enabled" : "disabled") error=\(clean(g.errorShown))"]
+            let g = mp.gatewayCard
+            var out = ["position=tabs mode=\(g.currentMode) helper=\(g.helperVisible ? "visible" : "hidden") rows=\(g.rowFields.count) switch=\(g.switchEnabled ? "enabled" : "disabled") error=\(clean(g.errorShown))"]
             out.append("note \(clean(g.listNote))")
             if g.helperVisible { out.append("helper \(clean(GatewayCardLogic.helperText))") }
             for r in g.rowFields { out.append("row\ttime=\(clean(r.time))\tsession=\(clean(r.session))\tvia=\(clean(r.via))\ttool=\(clean(r.tool))\toutcome=\(clean(r.outcome))") }

@@ -1,12 +1,16 @@
 //! Consent, catalog and runtime for gateway-managed MCP servers.
 
 mod agent;
+mod approval;
 mod clients;
 mod config;
 mod oauth;
 mod oauth_protocol;
+mod policy;
 mod process;
 mod remote;
+#[cfg(test)]
+mod policy_tests;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +31,7 @@ use zeroize::Zeroizing;
 pub use agent::{agent_definition, system_addresses};
 pub use clients::{Client, ClientSource};
 pub use config::Definition;
+pub use process::Audited;
 use config::{Consent, Record, Store};
 
 const OUTPUT_LIMIT: usize = 256 * 1024;
@@ -81,6 +86,8 @@ struct State {
     last_call: HashMap<String, String>,
     oauth: HashMap<String, oauth::Status>,
     next_oauth: u64,
+    policies: policy::Policies,
+    pending: HashMap<String, approval::Pending>,
 }
 
 pub struct Gateway {
@@ -94,6 +101,7 @@ pub struct Gateway {
     vault: std::sync::OnceLock<std::sync::Weak<crate::credstore::CredStore>>,
     executor: std::sync::OnceLock<tokio::runtime::Handle>,
     oauth_vault: std::sync::OnceLock<Arc<dyn OAuthVault>>,
+    approval_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Gateway {
@@ -103,11 +111,13 @@ impl Gateway {
 
     pub fn open_with_events(dir: &Path, home: &Path, emit: Arc<Emit>) -> io::Result<Arc<Self>> {
         let config = config::load(&dir.join(config::FILE))?;
+        let policies = policy::load(&dir.join(policy::FILE));
         let gateway = Arc::new(Self {
             dir: dir.to_path_buf(),
             home: home.to_path_buf(),
             state: Mutex::new(State {
                 config,
+                policies,
                 ..Default::default()
             }),
             slots: Arc::new(Semaphore::new(8)),
@@ -116,6 +126,17 @@ impl Gateway {
             vault: Default::default(),
             executor: Default::default(),
             oauth_vault: Default::default(),
+            approval_ms: std::sync::atomic::AtomicU64::new(
+                if cfg!(feature = "test-hooks") {
+                    std::env::var("MUYA_TEST_GATEWAY_APPROVAL_MS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|n| *n > 0)
+                        .unwrap_or(approval::WAIT.as_millis() as u64)
+                } else {
+                    approval::WAIT.as_millis() as u64
+                },
+            ),
             idle: if cfg!(feature = "test-hooks") {
                 std::env::var("MUYA_TEST_GATEWAY_IDLE_MS")
                     .ok()
@@ -127,7 +148,10 @@ impl Gateway {
                 IDLE
             },
         });
-        gateway.publish(&gateway.state.lock().unwrap().config)?;
+        {
+            let state = gateway.state.lock().unwrap();
+            gateway.publish(&state.config, &state.policies)?;
+        }
         Ok(gateway)
     }
 
@@ -146,7 +170,7 @@ impl Gateway {
         secrets
     }
 
-    fn projection(store: &Store) -> Option<Value> {
+    fn projection(store: &Store, policies: &policy::Policies) -> Option<Value> {
         if store.servers.is_empty() {
             return None;
         }
@@ -160,14 +184,14 @@ impl Gateway {
             .servers
             .iter()
             .filter(|r| r.enabled && !r.pending() && !r.client_relay)
-            .flat_map(|r| r.tools.iter())
+            .flat_map(|r| policy::exposed(r, policies))
             .collect();
         Some(json!({"servers":servers, "entries":tools}))
     }
 
-    fn publish(&self, store: &Store) -> io::Result<()> {
+    fn publish(&self, store: &Store, policies: &policy::Policies) -> io::Result<()> {
         let path = self.home.join(config::VIEW);
-        if let Some(view) = Self::projection(store) {
+        if let Some(view) = Self::projection(store, policies) {
             config::save(&path, &view)?;
         } else if path.exists() {
             fs::remove_file(path)?;
@@ -179,7 +203,7 @@ impl Gateway {
         let next_bytes = serde_json::to_vec(&next)
             .map_err(|_| Failure::bad("Invalid gateway configuration."))?
             .len();
-        let view_bytes = Self::projection(&next)
+        let view_bytes = Self::projection(&next, &state.policies)
             .map(|view| view.to_string().len())
             .unwrap_or(0);
         if next_bytes + view_bytes > config::LIMIT {
@@ -192,7 +216,7 @@ impl Gateway {
         state.config = next;
         // The broker always checks the authoritative configuration, including when a
         // read-only filesystem prevents publication of a fresh search snapshot.
-        self.publish(&state.config)
+        self.publish(&state.config, &state.policies)
             .map_err(|_| Failure::unavailable("Could not publish the tool catalog."))
     }
 
@@ -345,6 +369,7 @@ impl Gateway {
             state.last_call.remove(name);
             state.oauth.remove(name);
             self.delete_oauth(name);
+            self.drop_policies(state, name);
         }
         result
     }
@@ -516,15 +541,7 @@ impl Gateway {
     }
 
     pub fn entries(&self) -> Vec<CatalogEntry> {
-        self.state
-            .lock()
-            .unwrap()
-            .config
-            .servers
-            .iter()
-            .filter(|r| r.enabled && !r.pending() && !r.client_relay)
-            .flat_map(|r| r.tools.iter().cloned())
-            .collect()
+        self.exposed_entries()
     }
 
     fn record(&self, name: &str) -> Result<Record> {
@@ -563,18 +580,28 @@ impl Gateway {
     }
 
     pub fn describe(&self, id: &str) -> Result<Value> {
-        let (server, _) =
+        let (server, requested) =
             muya_tool_catalog::split_id(id).ok_or_else(|| Failure::bad("Use a server.tool id."))?;
         let record = self.record(server)?;
         if record.client_relay {
             return Err(Failure::unavailable("The server is managed by its client."));
         }
-        let tool = record
+        let policies = self.state.lock().unwrap().policies.clone();
+        let view = policy::view(&record, &policies);
+        let found = view
             .tools
             .iter()
-            .find(|e| e.id == id)
+            .find(|t| t.alias.as_deref() == Some(requested))
+            .or_else(|| view.tools.iter().find(|t| t.original.name == requested))
             .ok_or_else(|| Failure::new("not_found", "The requested tool is unavailable."))?;
+        if !found.enabled {
+            return Err(Self::disabled(server, requested));
+        }
+        let tool = &found.entry();
         let mut info = tool.to_json(true);
+        if found.ask {
+            info["requiresApproval"] = json!(true);
+        }
         info["serverStatus"] = self.list()["servers"]
             .as_array()
             .and_then(|items| {
@@ -628,6 +655,13 @@ impl Gateway {
             });
         }
         Ok(())
+    }
+
+    fn disabled(server: &str, tool: &str) -> Failure {
+        Failure::new(
+            "tool_disabled",
+            format!("The operator disabled {server}.{tool} in Muya. Do not retry it; ask the operator to turn it on in Muya's MCP page."),
+        )
     }
 
     fn failed(&self, name: &str, fingerprint: &str) {

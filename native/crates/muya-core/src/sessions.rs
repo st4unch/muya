@@ -10,7 +10,9 @@
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +29,7 @@ const SNIPPET_RADIUS: usize = 60;
 /// rows do) — always preferred over re-deriving from `cwd`, because Claude Code's
 /// project-dir encoding is not a simple `/`→`-` for every path (dots, etc.), so
 /// derivation silently misses. Live sessions omit `path` and fall back to derivation.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SessionRef {
     pub id: String,
     pub cwd: String,
@@ -41,6 +43,9 @@ pub struct SessionMatch {
     pub session_id: String,
     pub snippet: String,
     pub match_count: u32,
+    /// The transcript the match is in (set by `sessions.search`; absent in older callers' results).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// `~/.claude/projects/<cwd '/'→'-'>/<sessionId>.jsonl`. Claude names the folder after the
@@ -170,25 +175,26 @@ fn make_snippet(text: &str, needle_lower: &str) -> Option<String> {
 }
 
 fn search_one(path: &Path, id: &str, needle_lower: &str) -> Option<SessionMatch> {
-    search_one_c(path, id, needle_lower, &AtomicBool::new(false))
+    search_one_c(path, id, needle_lower, &|| false).ok().flatten()
 }
 
-/// [`search_one`] that gives up (None) as soon as `cancel` is set, also in the middle of a big file.
-fn search_one_c(path: &Path, id: &str, needle_lower: &str, cancel: &AtomicBool) -> Option<SessionMatch> {
-    let meta = std::fs::metadata(path).ok()?;
+/// Matches of one transcript. `Err(())` when `stop` said so (also in the middle of a big file): nothing is known
+/// about the file then, so the answer must not be cached. `Ok(None)` is a real "not in this transcript".
+fn search_one_c(path: &Path, id: &str, needle_lower: &str, stop: &dyn Fn() -> bool) -> Result<Option<SessionMatch>, ()> {
+    let Ok(meta) = std::fs::metadata(path) else { return Ok(None) };
     if meta.len() > SEARCH_FILE_CAP {
-        return None;
+        return Ok(None);
     }
+    let Ok(file) = std::fs::File::open(path) else { return Ok(None) };
     // Stream line-by-line so a 40 MB+ transcript never lands in memory whole. Each JSONL
     // line is one message; we only parse lines whose raw bytes already contain the needle
     // (cheap reject per line, replacing the old whole-file read_to_string).
-    let file = std::fs::File::open(path).ok()?;
     let reader = std::io::BufReader::new(file);
     let mut count = 0u32;
     let mut snippet: Option<String> = None;
     for line in reader.lines() {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
+        if stop() {
+            return Err(());
         }
         let line = match line {
             Ok(l) => l,
@@ -215,13 +221,14 @@ fn search_one_c(path: &Path, id: &str, needle_lower: &str, cancel: &AtomicBool) 
         }
     }
     if count == 0 {
-        return None; // the raw hit was JSON structure, not conversation text
+        return Ok(None); // the raw hit was JSON structure, not conversation text
     }
-    Some(SessionMatch {
+    Ok(Some(SessionMatch {
         session_id: id.to_string(),
         snippet: snippet.unwrap_or_default(),
         match_count: count,
-    })
+        path: None,
+    }))
 }
 
 /// Resolve a session's transcript path: the caller-supplied exact `path` if it exists,
@@ -237,8 +244,18 @@ fn resolve_transcript(s: &SessionRef) -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let derived = transcript_path(&s.cwd, &s.id)?;
-    crate::history::checked_transcript_path(&derived).ok()
+    if let Some(pb) = transcript_path(&s.cwd, &s.id).and_then(|d| crate::history::checked_transcript_path(&d).ok()) {
+        return Some(pb);
+    }
+    // The cwd -> folder-name guess missed (dots, non-ASCII, a live session with no known cwd): find the file by its id.
+    // The id becomes a file name, so it must be a plain id.
+    if !crate::history::safe_session_id(&s.id) {
+        return None;
+    }
+    let projects = Path::new(&std::env::var_os("HOME")?).join(".claude/projects");
+    let file = format!("{}.jsonl", s.id);
+    std::fs::read_dir(projects).ok()?.flatten().map(|d| d.path().join(&file)).find(|p| p.is_file())
+        .and_then(|p| crate::history::checked_transcript_path(&p).ok())
 }
 
 /// Read the last `limit` conversation turns of a session's transcript as plain labelled
@@ -323,27 +340,109 @@ pub async fn search_session_contents(
     .map_err(|e| format!("search task failed: {e}"))
 }
 
-/// Blocking, cancellable content search for a daemon thread: the matches found so far when `cancel`
-/// is set (the caller decides whether a partial result is still shown). Same rules as
-/// [`search_session_contents`] (>= 2 characters, at most 200 matches, transcripts only).
-pub fn search_sessions_blocking(query: &str, sessions: &[SessionRef], cancel: &AtomicBool) -> Vec<SessionMatch> {
-    let q = query.trim().to_lowercase();
-    let mut out = Vec::new();
-    if q.chars().count() < 2 {
-        return out;
-    }
-    for s in sessions {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let Some(path) = resolve_transcript(s) else { continue };
-        if let Some(m) = search_one_c(&path, &s.id, &q, cancel) {
-            out.push(m);
-            if out.len() >= MAX_MATCHES {
-                break;
+/// Newest search request; a search whose number is no longer this one has been superseded and stops.
+static SEARCH_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Per-transcript results, keyed by (path, needle) and valid while (size, mtime) are unchanged.
+type SearchCache = HashMap<(PathBuf, String), (u64, i64, Option<(String, u32)>)>;
+const CACHE_MAX: usize = 50_000;
+
+fn search_cache() -> &'static Mutex<SearchCache> {
+    static C: OnceLock<Mutex<SearchCache>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
+}
+
+/// One transcript, through the cache. `Err(())` = stopped before an answer.
+fn search_cached(path: &Path, id: &str, needle: &str, stop: &dyn Fn() -> bool) -> Result<Option<SessionMatch>, ()> {
+    let meta = std::fs::metadata(path).ok();
+    let stamp = meta.as_ref().map(|m| (m.len(), mtime_ms(m)));
+    let key = (path.to_path_buf(), needle.to_string());
+    if let Some((len, mt)) = stamp {
+        let hit = search_cache().lock().ok().and_then(|c| c.get(&key).cloned());
+        if let Some((l, m, found)) = hit {
+            if l == len && m == mt {
+                return Ok(found.map(|(snippet, match_count)| SessionMatch { session_id: id.to_string(), snippet, match_count, path: None }));
             }
         }
     }
+    let r = search_one_c(path, id, needle, stop)?;
+    if let (Some((len, mt)), Ok(mut c)) = (stamp, search_cache().lock()) {
+        if c.len() >= CACHE_MAX {
+            c.clear();
+        }
+        c.insert(key, (len, mt, r.as_ref().map(|m| (m.snippet.clone(), m.match_count))));
+    }
+    Ok(r)
+}
+
+/// Every transcript under `~/.claude/projects` (live and past), as search refs.
+pub fn all_transcript_refs() -> Vec<SessionRef> {
+    let Some(home) = std::env::var_os("HOME") else { return vec![] };
+    all_transcript_refs_in(&Path::new(&home).join(".claude/projects"))
+}
+
+fn all_transcript_refs_in(projects: &Path) -> Vec<SessionRef> {
+    let mut out = Vec::new();
+    for proj in std::fs::read_dir(projects).into_iter().flatten().flatten() {
+        for f in std::fs::read_dir(proj.path()).into_iter().flatten().flatten() {
+            let p = f.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(id) = p.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+            out.push(SessionRef { id, cwd: String::new(), path: Some(p.to_string_lossy().into_owned()) });
+        }
+    }
+    out
+}
+
+/// Blocking, cancellable content search for a daemon thread: the matches found so far when `cancel` is set (the
+/// caller decides whether a partial result is still shown). Same rules as [`search_session_contents`] (>= 2
+/// characters, at most 200 matches, transcripts only), plus:
+/// - transcripts are scanned by several threads, and each file's answer is cached per (path, query) while its size
+///   and mtime are unchanged, so repeating a query only stats the files;
+/// - a newer call supersedes this one (it stops, returning what it has): the app issues one search per keystroke.
+pub fn search_sessions_blocking(query: &str, sessions: &[SessionRef], cancel: &AtomicBool) -> Vec<SessionMatch> {
+    search_with(query, sessions, cancel, &resolve_transcript)
+}
+
+/// [`search_sessions_blocking`] with the trust check that maps a ref to a transcript path passed in (tests use a temp root).
+fn search_with(query: &str, sessions: &[SessionRef], cancel: &AtomicBool, resolve: &(dyn Fn(&SessionRef) -> Option<PathBuf> + Sync)) -> Vec<SessionMatch> {
+    let q = query.trim().to_lowercase();
+    if q.chars().count() < 2 {
+        return Vec::new();
+    }
+    let me = SEARCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let stop = || cancel.load(Ordering::Relaxed) || SEARCH_GEN.load(Ordering::SeqCst) != me;
+    let next = AtomicUsize::new(0);
+    let hits = AtomicUsize::new(0);
+    let slots: Mutex<Vec<Option<SessionMatch>>> = Mutex::new((0..sessions.len()).map(|_| None).collect());
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8).min(sessions.len().max(1));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if stop() || hits.load(Ordering::Relaxed) >= MAX_MATCHES {
+                    break;
+                }
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(s) = sessions.get(i) else { break };
+                let Some(path) = resolve(s) else { continue };
+                if let Ok(Some(mut m)) = search_cached(&path, &s.id, &q, &stop) {
+                    m.path = Some(path.to_string_lossy().into_owned());
+                    if let Ok(mut v) = slots.lock() {
+                        v[i] = Some(m);
+                    }
+                    hits.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let mut out: Vec<SessionMatch> = slots.into_inner().unwrap_or_default().into_iter().flatten().collect();
+    out.truncate(MAX_MATCHES);
     out
 }
 
@@ -649,5 +748,119 @@ mod tests {
             .build()
             .unwrap()
             .block_on(f)
+    }
+
+    // ── Sessions polish: parallel, cached, supersedable search ───────────────
+
+    /// The search generation is process-wide, so the tests that search must not overlap.
+    static SEARCH_TESTS: Mutex<()> = Mutex::new(());
+
+    fn corpus(n: usize, lines: usize) -> (tempfile::TempDir, Vec<SessionRef>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut refs = Vec::new();
+        for i in 0..n {
+            let proj = dir.path().join(format!("-w-p{}", i % 7));
+            std::fs::create_dir_all(&proj).unwrap();
+            let p = proj.join(format!("s{i}.jsonl"));
+            let mut body = String::new();
+            for l in 0..lines {
+                let text = if i % 50 == 3 && l == lines / 2 { "the needle-token is here".to_string() } else { format!("filler line {l} of session {i} about nothing in particular, padding padding padding padding") };
+                body.push_str(&format!("{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n"));
+            }
+            std::fs::write(&p, body).unwrap();
+            refs.push(SessionRef { id: format!("s{i}"), cwd: String::new(), path: Some(p.to_string_lossy().into_owned()) });
+        }
+        (dir, refs)
+    }
+
+    fn resolver(root: &Path) -> impl Fn(&SessionRef) -> Option<PathBuf> + Sync + '_ {
+        move |r| r.path.as_ref().and_then(|p| crate::history::checked_transcript_path_in(root, Path::new(p)).ok())
+    }
+
+    fn search(root: &Path, q: &str, refs: &[SessionRef], cancel: &AtomicBool) -> Vec<SessionMatch> {
+        search_with(q, refs, cancel, &resolver(root))
+    }
+
+    #[test]
+    fn repeating_a_search_over_200_transcripts_is_at_least_5x_faster() {
+        let _g = SEARCH_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, refs) = corpus(200, 4000);
+        let cancel = AtomicBool::new(false);
+        let t = std::time::Instant::now();
+        let first = search(dir.path(), "needle-token", &refs, &cancel);
+        let cold = t.elapsed();
+        let t = std::time::Instant::now();
+        let second = search(dir.path(), "needle-token", &refs, &cancel);
+        let warm = t.elapsed();
+        assert_eq!(first.len(), 4, "s3, s53, s103, s153");
+        assert_eq!(first.iter().map(|m| (&m.session_id, m.match_count)).collect::<Vec<_>>(), second.iter().map(|m| (&m.session_id, m.match_count)).collect::<Vec<_>>());
+        assert!(first[0].snippet.contains("needle-token"));
+        println!("cold {cold:?} warm {warm:?}");
+        assert!(warm * 5 <= cold, "cold {cold:?}, warm {warm:?}");
+        // A changed transcript is rescanned, not served from the cache.
+        let p = PathBuf::from(refs[4].path.as_ref().unwrap());
+        let mut body = std::fs::read_to_string(&p).unwrap();
+        body.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"a new needle-token\"}}\n");
+        std::fs::write(&p, body).unwrap();
+        let third = search(dir.path(), "needle-token", &refs, &cancel);
+        assert_eq!(third.len(), 5);
+    }
+
+    #[test]
+    fn results_keep_the_callers_order_and_carry_the_path() {
+        let _g = SEARCH_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, refs) = corpus(120, 4);
+        let found = search(dir.path(), "needle-token", &refs, &AtomicBool::new(false));
+        let ids: Vec<_> = found.iter().map(|m| m.session_id.as_str()).collect();
+        assert_eq!(ids, ["s3", "s53", "s103"]);
+        assert!(found.iter().all(|m| m.path.as_deref().is_some_and(|p| p.ends_with(".jsonl"))));
+        assert!(search(dir.path(), "x", &refs, &AtomicBool::new(false)).is_empty(), "under 2 characters");
+    }
+
+    #[test]
+    fn a_set_cancel_flag_stops_the_search_and_caches_nothing() {
+        let _g = SEARCH_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, refs) = corpus(60, 50);
+        let cancelled = AtomicBool::new(true);
+        assert!(search(dir.path(), "padding", &refs, &cancelled).is_empty());
+        // Nothing was remembered from the stopped run: the real run still finds everything.
+        let all = search(dir.path(), "padding", &refs, &AtomicBool::new(false));
+        assert_eq!(all.len(), 60);
+    }
+
+    #[test]
+    fn a_newer_search_supersedes_the_older_one() {
+        let _g = SEARCH_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, refs) = corpus(200, 1500);
+        let root = dir.path().to_path_buf();
+        let started = std::sync::Arc::new(AtomicBool::new(false));
+        let older = {
+            let (refs, started, root) = (refs.clone(), started.clone(), root.clone());
+            std::thread::spawn(move || {
+                let r = resolver(&root);
+                started.store(true, Ordering::SeqCst);
+                let t = std::time::Instant::now();
+                let found = search_with("padding", &refs, &AtomicBool::new(false), &r);
+                (found.len(), t.elapsed())
+            })
+        };
+        while !started.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // The newer request (here a different query, as when typing) takes over.
+        let newer = search(dir.path(), "needle-token", &refs, &AtomicBool::new(false));
+        let (older_found, _) = older.join().unwrap();
+        assert!(older_found < 200, "the older search stopped early, it found {older_found} of 200");
+        assert_eq!(newer.len(), 4, "the newer search ran to the end");
+    }
+
+    #[test]
+    fn all_transcript_refs_lists_every_jsonl_and_nothing_else() {
+        let (dir, _) = corpus(10, 1);
+        std::fs::write(dir.path().join("-w-p0/readme.txt"), "x").unwrap();
+        let refs = all_transcript_refs_in(dir.path());
+        assert_eq!(refs.len(), 10);
+        assert!(refs.iter().all(|r| r.path.as_deref().unwrap().ends_with(&format!("{}.jsonl", r.id))));
     }
 }

@@ -1,14 +1,14 @@
 import AppKit
 
+/// The MCP page's server data and the actions on a server. It is not drawn: `McpServersView` lists `serverRows` and the
+/// inspector calls the actions here; the Gateway tab shows `replyFormatContent`. Every load and reply ends in `onChange`.
 @MainActor
-final class GatewayManager: NSView {
+final class GatewayManager: NSObject {
     let service: ResourcesService
-    private let rows = NSStackView()
-    private let message = Kit.label("", size: 12, color: Theme.dynamic(.textMuted), lines: 0)
-    private let add = ThemedButton("Add Server", style: .primary)
-    private let audit = ThemedButton("Audit")
-    private let hooks = ThemedButton("Client Audit")
-    private let importButton = ThemedButton("Import")
+    /// The window the sheets and confirmations attach to (the page's window).
+    var hostWindow: () -> NSWindow? = { nil }
+    private var window: NSWindow? { hostWindow() }
+    private(set) var notice = ""
     private let replyFormats = ["toon", "json"]
     private let replyFormatPicker = ThemedSegmented(options: ["TOON", "JSON"])
     private let replyFormatError = Kit.label("", size: 12, color: Theme.dynamic(.dangerText), lines: 0)
@@ -17,31 +17,28 @@ final class GatewayManager: NSView {
     private var replyFormatSave = 0
     var replyFormatState: String { savingReplyFormat ? "saving" : replyFormat ?? "unavailable" }
     private var revision = 0
-    private var switches: [String: ThemedSwitch] = [:]
     private(set) var records: [[String: Any]] = []
     private(set) var editor: GatewayServerEditor?
     private(set) var auditSheet: GatewayAuditSheet?
     private var importSheet: GatewayImportSheet?
     private(set) var hooksSheet: GatewayHooksSheet?
     private var healthRequested = false
-    private struct ClaudeServer: Hashable {
-        let name: String
-        let project: String?
-    }
-    private var health: [ClaudeServer: String] = [:]
+    private var health: [McpHealthKey: String] = [:]
     private(set) var clientRows: [[String: Any]] = []
+    /// True until the first `servers` reply (or its failure) arrived.
+    private(set) var loading = true
+    private(set) var loadError: String?
+    /// The servers, clients or notice changed: the lists redraw.
+    var onChange: (() -> Void)?
+    /// The Reply format row of the Gateway tab (a title, the TOON / JSON switch and its error line).
+    private(set) var replyFormatContent: NSView = NSView()
+
+    /// The built-in entry, the managed servers and the other clients' servers, in the list's stable order.
+    var serverRows: [McpRow] { McpPageLogic.rows(servers: records, clients: clientRows, health: health) }
 
     init(service: ResourcesService) {
         self.service = service
-        super.init(frame: .zero)
-        rows.orientation = .vertical
-        rows.alignment = .leading
-        rows.spacing = 10
-        let title = Kit.label("MCP Servers", size: 16, bold: true)
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let tools = Kit.hstack([title, spacer, importButton, hooks, audit, add], spacing: 8)
-        tools.distribution = .fill
+        super.init()
         let formatTitle = "MCP tool reply format"
         replyFormatPicker.setAccessibilityLabel(formatTitle)
         replyFormatPicker.onChange = { [weak self] i in
@@ -56,42 +53,10 @@ final class GatewayManager: NSView {
             formatRow.widthAnchor.constraint(equalTo: formatContent.widthAnchor),
             formatHelp.trailingAnchor.constraint(equalTo: replyFormatPicker.leadingAnchor, constant: -16),
         ])
-        let formatBox = ModalLayout.rowsBox([formatContent])
+        replyFormatContent = formatContent
         refreshReplyFormat()
-        let content = Kit.vstack([tools, formatBox, message, rows], spacing: 14)
-        content.alignment = .leading
-        for view in [tools, formatBox, message, rows] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            view.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
-        }
-        let document = ModalDocView()
-        document.translatesAutoresizingMaskIntoConstraints = false
-        document.addSubview(content)
-        content.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 18),
-            content.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -18),
-            content.topAnchor.constraint(equalTo: document.topAnchor, constant: 16),
-            content.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -16),
-        ])
-        let scroll = Kit.scroll(document, label: "MCP Servers")
-        addSubview(scroll)
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
-            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-        ])
-        add.onClick = { [weak self] in self?.edit(nil) }
-        audit.onClick = { [weak self] in self?.openAudit() }
-        hooks.onClick = { [weak self] in self?.openHooks() }
-        importButton.onClick = { [weak self] in self?.openImport() }
         NotificationCenter.default.addObserver(self, selector: #selector(notice(_:)), name: .gatewayNotice, object: nil)
     }
-
-    required init?(coder: NSCoder) { fatalError() }
 
     @objc private func notice(_ notification: Notification) {
         if let body = notification.userInfo?["body"] as? String {
@@ -101,8 +66,8 @@ final class GatewayManager: NSView {
     }
 
     func note(_ text: String) {
-        message.stringValue = text
-        message.isHidden = text.isEmpty
+        notice = text
+        onChange?()
     }
 
     func load(refreshHealth: Bool = false) {
@@ -116,13 +81,14 @@ final class GatewayManager: NSView {
         }
         service.gateway("servers", [:]) { [weak self] reply in
             guard let self, self.revision == request else { return }
+            if case let .failure(error) = reply { self.loading = false; self.loadError = error.message }
             self.apply(reply)
         }
         service.gateway("client_entries", [:]) { [weak self] reply in
             guard let self, self.revision == request else { return }
             if case let .success(value) = reply {
                 self.clientRows = (value as? [String: Any])?["clients"] as? [[String: Any]] ?? []
-                self.render()
+                self.onChange?()
                 if refreshHealth || !self.healthRequested { self.refreshClientHealth() }
             }
         }
@@ -172,10 +138,10 @@ final class GatewayManager: NSView {
                   let payload = value as? [String: Any], let rows = payload["health"] as? [[String: String]] else { return }
             self.health = rows.reduce(into: [:]) { result, row in
                 if let name = row["name"], let status = row["status"] {
-                    result[ClaudeServer(name: name, project: row["project"])] = status
+                    result[McpHealthKey(name: name, project: row["project"])] = status
                 }
             }
-            self.render()
+            self.onChange?()
         }
     }
 
@@ -184,89 +150,12 @@ final class GatewayManager: NSView {
         case .failure(let error): note(error.message)
         case .success(let value):
             guard let payload = value as? [String: Any] else { return }
+            loading = false
+            loadError = nil
             records = payload["servers"] as? [[String: Any]] ?? []
-            if let warning = payload["discoveryWarning"] as? String, !warning.isEmpty { note(warning) }
-            render()
+            if let warning = payload["discoveryWarning"] as? String, !warning.isEmpty { notice = warning }
+            onChange?()
         }
-    }
-
-    private func render() {
-        for row in rows.arrangedSubviews {
-            rows.removeArrangedSubview(row)
-            row.removeFromSuperview()
-        }
-        switches.removeAll()
-        let local = Kit.label("Muya", size: 13, bold: true)
-        let builtin = Kit.label("Built-in MCP tools", size: 11, color: Theme.dynamic(.textMuted))
-        appendCard([local, builtin])
-        for entry in records {
-            guard let definition = entry["definition"] as? [String: Any],
-                  let name = definition["name"] as? String else { continue }
-            let status = entry["status"] as? String ?? "idle"
-            let auth = (entry["auth"] as? String ?? "none").replacingOccurrences(of: "_", with: " ")
-            let kind = definition["kind"] as? String == "remote" ? "Remote" : "Local"
-            let state = status.replacingOccurrences(of: "_", with: " ").capitalized
-            let count = entry["toolCount"] as? Int ?? 0
-            let title = Kit.label(name, size: 13, bold: true)
-            let toolLabel = count == 1 ? "1 tool" : "\(count) tools"
-            let summary = Kit.label("\(kind) · \(state) · \(auth.capitalized) · \(toolLabel)", size: 11, color: Theme.dynamic(.textMuted))
-            let expiry = entry["tokenExpiry"] as? String
-            let last = entry["lastCall"] as? String
-            let agent = (entry["addedBy"] as? [String: Any])?["session"] as? String
-            let details = [agent.map { "Added by agent \(String($0.prefix(12)))" }, expiry.map { "Expires \($0)" }, last.map { "Last call \($0)" }].compactMap { $0 }.joined(separator: "  ·  ")
-            let toggle = ThemedSwitch(isOn: entry["enabled"] as? Bool == true)
-            toggle.setAccessibilityLabel("Enable \(name)")
-            toggle.onChange = { [weak self] on in self?.setEnabled(name, on) }
-            switches[name] = toggle
-            let edit = ThemedButton("Edit", style: .ghost)
-            edit.onClick = { [weak self] in self?.edit(definition) }
-            let remove = ThemedButton("Remove", style: .ghost)
-            remove.onClick = { [weak self] in self?.remove(name) }
-            var actions: [NSView] = [edit, remove, toggle]
-            let wants = entry["wants"] as? [String: Any]
-            let waiting = entry["pending"] as? Bool == true
-            if waiting {
-                // An agent added this server: it does nothing until the operator approves exactly what is shown.
-                let approve = ThemedButton("Approve", style: .primary)
-                approve.onClick = { [weak self] in
-                    let hash = (entry["consent"] as? [String: Any])?["definitionHash"] as? String ?? ""
-                    self?.service.gateway("server_approve", ["name": name, "consentHash": hash]) { [weak self] reply in
-                        self?.apply(reply)
-                        self?.load()
-                    }
-                }
-                let reject = ThemedButton("Reject", style: .ghost)
-                reject.onClick = { [weak self] in
-                    self?.service.gateway("server_reject", ["name": name]) { [weak self] in self?.apply($0) }
-                }
-                actions = [reject, approve]
-            }
-            if definition["importedFrom"] != nil {
-                let move = ThemedButton("Move Back", style: .ghost)
-                move.onClick = { [weak self] in self?.moveBack(name) }
-                actions.insert(move, at: 0)
-            }
-            if auth == "oauth" && status != "disabled" {
-                let login = ThemedButton("Log In", style: .ghost)
-                login.onClick = { [weak self] in self?.login(name) }
-                actions.insert(login, at: 0)
-            }
-            let line = Kit.hstack([title, NSView()] + actions, spacing: 8)
-            line.distribution = .fill
-            var fields: [NSView] = [line, summary]
-            if entry["unsandboxed"] as? Bool == true {
-                fields.append(Kit.label("Sandbox disabled", size: 11, color: Theme.dynamic(.dangerText)))
-            }
-            if waiting, let wants {
-                fields.append(Kit.label("Waiting for your approval. Nothing is connected or started until you approve.", size: 11, color: Theme.dynamic(.dangerText), lines: 0))
-                fields.append(Kit.label(Self.wantsText(wants), size: 11, color: Theme.dynamic(.textMuted), lines: 0))
-            }
-            if !details.isEmpty {
-                fields.append(Kit.label(details, size: 11, color: Theme.dynamic(.textMuted), lines: 0))
-            }
-            appendCard(fields, primary: line)
-        }
-        for item in clientRows { addClient(item) }
     }
 
     /// "Connects to <host>" or "Runs <program> <args>", then the vault secret NAMES it wants and how each is sent.
@@ -287,19 +176,6 @@ final class GatewayManager: NSView {
         return lines.joined(separator: "\n")
     }
 
-    private func appendCard(_ fields: [NSView], primary: NSView? = nil) {
-        let body = Kit.vstack(fields, spacing: 4)
-        if let primary {
-            primary.translatesAutoresizingMaskIntoConstraints = false
-            primary.widthAnchor.constraint(equalTo: body.widthAnchor).isActive = true
-        }
-        let card = ThemedBox(.card)
-        Kit.pin(body, in: card, insets: NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12))
-        rows.addArrangedSubview(card)
-        card.translatesAutoresizingMaskIntoConstraints = false
-        card.widthAnchor.constraint(equalTo: rows.widthAnchor).isActive = true
-    }
-
     private func clientStatus(_ item: [String: Any]) -> String {
         guard let source = item["source"] as? [String: Any],
               let sourceName = source["name"] as? String,
@@ -309,7 +185,7 @@ final class GatewayManager: NSView {
         var pieces = ["Managed by " + client.capitalized, scope, kind]
         if item["enabled"] as? Bool == false {
             pieces.append("Disabled")
-        } else if client == "claude", let status = health[ClaudeServer(name: sourceName, project: source["project"] as? String)] {
+        } else if client == "claude", let status = health[McpHealthKey(name: sourceName, project: source["project"] as? String)] {
             pieces.append(status.replacingOccurrences(of: "_", with: " ").capitalized)
         }
         if client == "opencode" {
@@ -320,34 +196,6 @@ final class GatewayManager: NSView {
         return pieces.joined(separator: " · ")
     }
 
-    private func addClient(_ item: [String: Any]) {
-        guard let source = item["source"] as? [String: Any],
-              let name = source["name"] as? String, let client = source["client"] as? String else { return }
-        let title = Kit.label(name, size: 13, bold: true)
-        let summary = Kit.label(clientStatus(item), size: 11, color: Theme.dynamic(.textMuted), lines: 0)
-        if client == "codex" || (client == "opencode" && item["enabled"] is Bool) {
-            let on = item["enabled"] as? Bool ?? true
-            let toggle = ThemedSwitch(isOn: on)
-            toggle.setAccessibilityLabel("Enable \(name)")
-            toggle.onChange = { [weak self, weak toggle] enabled in
-                self?.service.gateway("client_toggle", ["source": source, "enabled": enabled]) { [weak self, weak toggle] reply in
-                    switch reply {
-                    case .failure(let error):
-                        toggle?.isOn = on
-                        self?.note(error.message)
-                    case .success:
-                        self?.load()
-                    }
-                }
-            }
-            let line = Kit.hstack([title, NSView(), toggle], spacing: 8)
-            line.distribution = .fill
-            appendCard([line, summary], primary: line)
-        } else {
-            appendCard([title, summary])
-        }
-    }
-
     func openHooks() {
         guard let window, window.attachedSheet == nil else { return }
         let sheet = GatewayHooksSheet(service: service) { [weak self] in self?.load() }
@@ -355,14 +203,30 @@ final class GatewayManager: NSView {
         sheet.present(on: window)
     }
 
-    private func setEnabled(_ name: String, _ enabled: Bool) {
+    /// The switch of a managed server. `done(false)` lets the row put its switch back; the error is the page notice.
+    func setEnabled(_ name: String, _ enabled: Bool, done: @escaping (Bool) -> Void = { _ in }) {
         service.gateway("server_enabled", ["name": name, "enabled": enabled]) { [weak self] reply in
+            if case .failure = reply { done(false) } else { done(true) }
             self?.apply(reply)
             self?.load()
         }
     }
 
-    private func remove(_ name: String) {
+    /// The switch of a Codex or OpenCode entry. Same contract as `setEnabled`.
+    func setClientEnabled(_ source: [String: Any], _ enabled: Bool, done: @escaping (Bool) -> Void = { _ in }) {
+        service.gateway("client_toggle", ["source": source, "enabled": enabled]) { [weak self] reply in
+            switch reply {
+            case .failure(let error):
+                done(false)
+                self?.note(error.message)
+            case .success:
+                done(true)
+                self?.load()
+            }
+        }
+    }
+
+    func remove(_ name: String) {
         guard let window else { return }
         Dialogs.shared.confirm(over: window, title: "Remove MCP Server",
                                message: "Remove \(name) from the gateway?", confirmTitle: "Remove", danger: true) { [weak self] in
@@ -370,7 +234,7 @@ final class GatewayManager: NSView {
         }
     }
 
-    private func login(_ name: String) {
+    func login(_ name: String) {
         service.gateway("oauth_start", ["name": name]) { [weak self] result in
             switch result {
             case .failure(let error): self?.note(error.message)
@@ -393,7 +257,7 @@ final class GatewayManager: NSView {
         form.present(on: window)
     }
 
-    private func moveBack(_ name: String) {
+    func moveBack(_ name: String) {
         guard let window else { return }
         Dialogs.shared.confirm(over: window, title: "Move Server Back",
                                message: "The client will manage this server. When credentials are needed, its connection will use Muya's unlocked Password Store.",
@@ -404,7 +268,7 @@ final class GatewayManager: NSView {
         }
     }
 
-    private func openImport() {
+    func openImport() {
         guard let window, window.attachedSheet == nil else { return }
         let sheet = GatewayImportSheet(service: service) { [weak self, weak window] proof in
             guard let self, let window, let definition = proof["definition"] as? [String: Any],
@@ -429,17 +293,17 @@ final class GatewayManager: NSView {
     }
 
     #if MUYA_TEST_HOOKS
-    var debugNotice: String { message.stringValue }
+    var debugNotice: String { notice }
     var debugClients: String {
         clientRows.map { item in
             let source = item["source"] as? [String: Any]
             return "\(source?["name"] ?? ""): \(clientStatus(item))"
         }.joined(separator: "\n")
     }
+    /// Flips the switch of the managed server `name` through the same call the row's switch makes.
     func debugToggle(_ name: String) -> Bool {
-        guard let control = switches[name] else { return false }
-        control.isOn.toggle()
-        control.onChange?(control.isOn)
+        guard let entry = records.first(where: { ($0["definition"] as? [String: Any])?["name"] as? String == name }) else { return false }
+        setEnabled(name, entry["enabled"] as? Bool != true)
         return true
     }
     #endif

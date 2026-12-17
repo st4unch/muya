@@ -402,6 +402,40 @@ fn text_format_preserves_redaction_downstream_results_and_terminal_hints() {
     assert_eq!(parsed(&default[2])["result"], downstream);
 }
 
+/// The broker's note on a `gw.run` (`muyaAudit`) never reaches the agent; it becomes `canonicalTool` and
+/// `decision` in the audit record, and a refusal of the policy is recorded under its own outcome. The call may
+/// wait for the operator's approval, so the sidecar waits longer than approval plus the tool's own limit.
+#[test]
+fn a_policy_note_is_removed_from_the_reply_and_recorded() {
+    let dir = work("policy");
+    std::fs::write(dir.join("home/.claude/muya-gateway-tools.json"), r#"{"entries":[],"servers":["fixture"]}"#).unwrap();
+    let ok = json!({"content": [{"type": "text", "text": "done"}], "isError": false,
+        "muyaAudit": {"canonicalTool": "list_things", "decision": "approved"}});
+    let refused = json!({"content": [{"type": "text", "text": "The operator disabled fixture.look in Muya."}], "isError": true,
+        "structuredContent": {"error": {"kind": "tool_disabled", "message": "The operator disabled fixture.look in Muya."}},
+        "muyaAudit": {"canonicalTool": "list_things", "decision": "deny"}});
+    for (reply, outcome, decision) in [(ok, "ok", "approved"), (refused, "tool_disabled", "deny")] {
+        let b = Broker::start(&dir, Stub::Scripted(HashMap::from([("gw.run".to_string(), reply), ("gw.record".to_string(), json!({"ok": true, "recorded": true}))])));
+        // A live session: the record is sent after the reply, and a session that ends at once may drop it.
+        let mut live = Live::start(&dir, &b.sock);
+        let out = live.call("run_tool", json!({"id": "fixture.look", "arguments": {"q": "SENTINEL-policy-note"}}));
+        assert!(!out.to_string().contains("muyaAudit"), "{out}");
+        let records = b.wait_records(1);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["id"], "fixture.look");
+        assert_eq!((records[0]["outcome"].as_str(), records[0]["decision"].as_str(), records[0]["canonicalTool"].as_str()), (Some(outcome), Some(decision), Some("list_things")));
+        assert!(!records[0].to_string().contains("SENTINEL"), "no argument value in the record");
+    }
+    // The client relay strips the note too.
+    let relayed = json!({"content": [{"type": "text", "text": "done"}], "isError": false, "muyaAudit": {"canonicalTool": "list_things", "decision": "allow"}});
+    let b = Broker::start(&dir, Stub::Scripted(HashMap::from([("gw.client_run".to_string(), relayed)])));
+    let out = relay_session(&dir, &b.sock, "fixture", &[rpc(1, "tools/call", json!({"name": "look", "arguments": {}}))]);
+    assert_eq!(out[0]["result"]["content"][0]["text"], "done");
+    assert!(!out[0].to_string().contains("muyaAudit"), "{}", out[0]);
+    let source = std::fs::read_to_string(repo_file("native/crates/muya-mcp/src/gateway.rs")).unwrap();
+    assert!(source.contains("RUN_WAIT: Duration = Duration::from_secs(115)") && !source.contains("from_secs(72)"));
+}
+
 #[test]
 fn describe_tool_cases() {
     let dir = work("desc");

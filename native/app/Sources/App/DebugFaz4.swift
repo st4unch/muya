@@ -74,6 +74,52 @@ extension DebugServer {
             sp.exportDestination = nil
             return "ok"
         case "sessions-last-export": return sp.lastExport ?? ""
+        // Sessions polish (docs/prd-sessions-polish.md): filters, pins, rename, keys, menu actions
+        case "sessions-filter":   // sessions-filter agent=codex date=week group=on
+            sp.setFilters { f in
+                for kv in arg.split(separator: " ") {
+                    let p = kv.split(separator: "=", maxSplits: 1).map(String.init)
+                    guard p.count == 2 else { continue }
+                    switch p[0] {
+                    case "agent": f.agent = SessionFilters.Agent(rawValue: p[1]) ?? .all
+                    case "date": f.date = SessionFilters.Recency(rawValue: p[1]) ?? .any
+                    case "group": f.groupByProject = p[1] == "on"
+                    default: break
+                    }
+                }
+            }
+            return "ok"
+        case "sessions-fold": sp.toggleSection(arg); return "ok"
+        case "sessions-pin": guard sp.select(id: arg), let e = sp.selectedEntry else { return "error: not listed" }; sp.togglePin(e.sessionId); return "ok"
+        case "sessions-prefs":   // what a restarted app would read from disk
+            c.store.prefs.flush()
+            let fresh = UIPrefs(url: c.store.prefs.fileURL)
+            return "pinned=\(((fresh.get("sessionsPinned") as? [String]) ?? []).joined(separator: ",")) agent=\(fresh.string("sessionsAgent")) date=\(fresh.string("sessionsDate")) group=\(fresh.bool("sessionsGroup"))"
+        case "sessions-rename":   // sessions-rename <id> <name>
+            guard w.count == 2, sp.select(id: w[0]), let e = sp.selectedEntry else { return "error: sessions-rename <id> <name>" }
+            sp.rename(e, to: w[1]); return "ok"
+        case "sessions-resume-home":
+            guard sp.select(id: arg), let e = sp.selectedEntry else { return "error: not listed" }
+            sp.resume(e, inHome: true); return "ok"
+        case "sessions-query": return "[\(sp.searchText)]"
+        case "sessions-notice": return sp.resumeNotice ?? "none"
+        case "sessions-toast": return Toasts.center?.current != nil ? "title=\(Toasts.center?.title ?? "")" : "none"
+        case "sessions-toast-press":   // press the toast's button by its title
+            guard let toast = Toasts.center?.current else { return "none" }
+            func find(_ v: NSView) -> ThemedButton? { if let b = v as? ThemedButton, b.title == arg { return b }; for s in v.subviews { if let f = find(s) { return f } }; return nil }
+            guard let b = find(toast) else { return "error: no button \(arg)" }
+            b.onClick?(); return "ok"
+        case "sessions-archive": guard sp.select(id: arg) else { return "error: not listed" }; sp.archiveRowTapped(); return "ok"
+        case "sessions-undo": sp.undoArchive(); return "ok"
+        case "sessions-focus": if arg == "search" { sp.focusSearch() } else { _ = c.window.makeFirstResponder(sp.outlineForTests) }; return "ok"
+        case "sessions-preview": return sp.transcriptPanel.isHidden ? "closed" : "id=\(sp.transcriptPanel.shownId ?? "") highlights=\(sp.transcriptPanel.highlightCount) term=\(sp.transcriptPanel.highlightTerm ?? "")"
+        case "sessions-menu":   // sessions-menu <id>: the right-click menu of a past session
+            guard sp.select(id: arg), let e = sp.selectedEntry else { return "error: not listed" }
+            return sp.pastMenuItems(e).map { $0.isSeparatorItem ? "-" : ($0.title + ($0.isEnabled ? "" : " (off)")) }.joined(separator: "|")
+        case "sessions-menu-do":   // sessions-menu-do <id> <reveal|path|command>
+            guard w.count == 2, sp.select(id: w[0]) else { return "error: sessions-menu-do <id> <path|command>" }
+            if w[1] == "path" { sp.copyPathTapped() } else if w[1] == "command" { sp.copyResumeTapped() } else { return "error: unknown action" }
+            return sp.lastCopied ?? "none"
 
         // Schedules
         case "sched-view": return sc.debugState()
@@ -223,8 +269,18 @@ extension DebugServer {
                 "tab": ("\t", 48, []), "shift-tab": ("\u{19}", 48, [.shift]), "return": ("\r", 36, []), "esc": ("\u{1b}", 53, []),
                 "down": (String(UnicodeScalar(0xF701)!), 125, []), "up": (String(UnicodeScalar(0xF700)!), 126, []), "space": (" ", 49, []),
                 "cmd-k": ("k", 40, [.command]), "cmd-comma": (",", 43, [.command]), "cmd-return": ("\r", 36, [.command]),
+                "cmd-f": ("f", 3, [.command]), "cmd-r": ("r", 15, [.command]), "backspace": ("\u{7f}", 51, []),
             ]
             guard let k = table[arg] else { return "error: unknown key" }
+            if arg == "cmd-f" {
+                // ⌘F is the Edit menu's Find… (no fixed target): the action goes down the first responder chain, as the menu sends it. A key
+                // window is not needed for that here (the app may sit behind a locked screen).
+                guard let item = NSApp.mainMenu?.items.flatMap({ $0.submenu?.items ?? [] }).first(where: { $0.tag == NSTextFinder.Action.showFindInterface.rawValue && $0.keyEquivalent == "f" }), let action = item.action else { return "error: no Find item" }
+                var r = c.window.firstResponder
+                while let target = r, !target.responds(to: action) { r = target.nextResponder }
+                guard let target = r else { return "error: nobody handled Find" }
+                return NSApp.sendAction(action, to: target, from: item) ? "ok" : "error: nobody handled Find"
+            }
             if k.2.contains(.command) {
                 // Command shortcuts are menu key equivalents: route like NSApplication does.
                 let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: k.2, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: c.window.windowNumber, context: nil, characters: k.0, charactersIgnoringModifiers: k.0, isARepeat: false, keyCode: k.1)

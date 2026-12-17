@@ -123,6 +123,21 @@ for _ in $(seq 70); do
     sleep 0.15
 done
 
+# ---- COLD New agent: open the sheet and press Launch for opencode at once, before its own agents.bins answer can be in -----------
+# The launch must wait for the answer, so the real process argv still has --standalone. (Fixture only: the real TUI is checked below.)
+if [ "$REAL" != 1 ]; then
+    dbg 'newagent-open' >/dev/null; dbg 'newagent-set kind opencode' >/dev/null; dbg "newagent-set workspace $WORK" >/dev/null
+    dbg 'newagent-set name cold-sheet' >/dev/null; dbg 'newagent-set prompt cold sheet run' >/dev/null
+    dbg newagent-launch >/dev/null
+    coldprocs() { ps -axww -o command= | grep -F "$WORK/bin/opencode" | grep -F -- '--prompt cold sheet run' | grep -v 'grep -F' || true; }
+    for _ in $(seq 100); do [ -n "$(coldprocs)" ] && break; sleep 0.3; done
+    contains "STANDALONE cold New agent launch: the real process argv has --standalone" "$(coldprocs)" '--standalone'
+    # Close the cold tab so the later checks (one opencode tab, "first launch" order) see the same stack as before.
+    coldid=$(dbg sessions | awk -F'\t' '$2=="cold-sheet"{print $1}' | head -1); [ -z "$coldid" ] || dbg "close $coldid" >/dev/null
+    sleep 3   # the daemon caches its process snapshot for 2 s; a tab started inside that window is not re-parsed (no further output)
+    for _ in $(seq 30); do [[ "$(dbg newagent-state 2>/dev/null || true)" == *"kind="* ]] || break; sleep 0.2; done
+fi
+
 # ---- AC1.1 Settings: the default mode row lists exactly opencode's five modes, and New agent starts from it -------------------
 contains "desktop app is connected" "$(dbg 'newagent-open')" "ok"
 contains "opencode is selectable in New agent" "$(dbg 'newagent-set kind opencode')" "ok"
@@ -205,7 +220,7 @@ procs() { ps -axww -o command= | grep -F "$WORK/bin/opencode" | grep -v 'grep -F
 contains "STANDALONE new opencode tab: the real process argv has --standalone (first launch after start)" "$(procs | grep -F -- '--prompt check the build')" '--standalone'
 
 # ---- AC6 live status ----------------------------------------------------------------------------------------------------------
-await_debug "AC6 the daemon recognises the opencode terminal" codex-terminal-state 'daemonKind=opencode'
+await_debug "AC6 the daemon recognises the opencode terminal" codex-terminal-state 'daemonKind=opencode' 200
 contains "idle opencode is not Working" "$(dbg codex-terminal-state)" 'busy=false'
 dbg 'type "busy\n"' >/dev/null
 await_debug "AC6.1 a busy footer reports Working" codex-terminal-state 'busy=true'

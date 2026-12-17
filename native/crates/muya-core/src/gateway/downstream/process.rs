@@ -23,7 +23,20 @@ use super::{
     arguments_for, bounded_result, config::Transport, Failure, Gateway, Record, Result, Secret,
     VaultAccess, CALL_TIMEOUT,
 };
-use super::{fs, json, CancellationToken, CatalogEntry, Map, Path, PathBuf, Value};
+use super::{approval, fs, json, policy, CancellationToken, CatalogEntry, Map, Path, PathBuf, Value};
+
+/// What one `run` learned about the call, for the audit: the tool the name resolved to and the policy's decision
+/// (`allow`, `approved` or `deny`).
+pub struct Audited {
+    pub result: Result<Value>,
+    pub canonical: Option<String>,
+    pub decision: &'static str,
+}
+
+struct Meta {
+    canonical: Option<String>,
+    decision: &'static str,
+}
 
 const START_TIMEOUT: Duration = Duration::from_secs(8);
 pub(super) const FRAME_LIMIT: usize = 1024 * 1024;
@@ -114,6 +127,67 @@ impl Drop for ChildGroup {
     }
 }
 
+const STDERR_KEEP: usize = 2048;
+
+/// The last bytes a child wrote to stderr. A task reads the pipe so the child never blocks on it, and
+/// keeps only the tail. The task ends at end-of-file, when every writer of the pipe is gone: the
+/// connection kills the whole process group when it is dropped. It is never aborted while the
+/// child runs, because closing the pipe would hand the child a broken stderr.
+struct StderrTail {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StderrTail {
+    fn new(mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static) -> Self {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let keep = bytes.clone();
+        let task = tokio::spawn(async move {
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = pipe.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let mut tail = keep.lock().unwrap();
+                tail.extend_from_slice(&chunk[..n]);
+                let extra = tail.len().saturating_sub(STDERR_KEEP);
+                tail.drain(..extra);
+            }
+        });
+        Self { bytes, task }
+    }
+
+    /// Gives the reader a moment to drain a child that just died, then returns what it printed.
+    async fn finish(self) -> Vec<u8> {
+        let Self { bytes, mut task } = self;
+        if tokio::time::timeout(Duration::from_millis(300), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+        }
+        let tail = bytes.lock().unwrap().clone();
+        tail
+    }
+}
+
+/// The last few non-empty lines of a child's stderr, with every known secret redacted and control
+/// characters removed, ready to show to the operator.
+pub(super) fn stderr_summary(tail: &[u8], secrets: &[Secret]) -> String {
+    let text = String::from_utf8_lossy(tail);
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
+        .collect();
+    let lines: Vec<&str> = clean
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let last = &lines[lines.len().saturating_sub(3)..];
+    crate::secret_refs::redact(&last.join(" | "), secrets)
+}
+
 struct Started {
     child: Option<ChildGroup>,
     service: RunningService<RoleClient, ListChanges>,
@@ -197,7 +271,77 @@ fn path_rule(name: &str, path: &Path) -> String {
     format!("({name} {})", json!(path.to_string_lossy()))
 }
 
-fn profile(home: &Path, work: &Path, executable: &Path, allowed: &[PathBuf]) -> Result<String> {
+/// A folder under the home directory that a package runner needs, and whether it also writes there.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Grant {
+    pub(super) path: PathBuf,
+    pub(super) write: bool,
+}
+
+/// The extra folders the known package runners need, so `uv run`, `uvx`, `npx` or `bunx` start inside the
+/// sandbox. `names` are the program names to look at (the command, what it resolves to, and the first
+/// argument of a wrapper). A cache location the operator set through the server's own variables wins over the
+/// default. Only absolute paths count. The caller keeps the credential deny rules after these grants.
+pub(super) fn runtime_grants(home: &Path, names: &[String], env: &[(String, String)]) -> Vec<Grant> {
+    let var = |key: &str| {
+        env.iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| PathBuf::from(v))
+            .filter(|p| p.is_absolute())
+    };
+    let read = |rel: &str| Grant { path: home.join(rel), write: false };
+    let write = |path: PathBuf| Grant { path, write: true };
+    let mut grants = Vec::new();
+    for name in names {
+        match name.as_str() {
+            "uv" | "uvx" => grants.extend([
+                write(var("UV_CACHE_DIR").unwrap_or_else(|| home.join(".cache/uv"))),
+                read(".local/share/uv"),
+                read(".local/bin"),
+                read(".config/uv"),
+            ]),
+            "npm" | "npx" | "node" | "pnpm" | "pnpx" | "corepack" => grants.extend([
+                write(var("npm_config_cache").unwrap_or_else(|| home.join(".npm"))),
+                read(".nvm"),
+                read(".volta"),
+                read(".fnm"),
+                read(".local/share/fnm"),
+            ]),
+            "bun" | "bunx" => grants.extend([
+                write(var("BUN_INSTALL_CACHE_DIR").unwrap_or_else(|| home.join(".bun/install/cache"))),
+                read(".bun"),
+            ]),
+            "pipx" => grants.extend([read(".local/pipx"), read(".local/share/pipx")]),
+            _ => {}
+        }
+    }
+    grants
+}
+
+/// Program names to match against the runtime table.
+fn runtime_names(command: &str, executable: &Path, args: &[String]) -> Vec<String> {
+    let base = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    let mut names: Vec<String> = [
+        base(Path::new(command)),
+        base(executable),
+        fs::canonicalize(executable).ok().and_then(|p| base(&p)),
+        // `env uvx …`, `sh -c`-less wrappers: the first argument names the real program.
+        args.first().and_then(|a| base(Path::new(a))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    names.dedup();
+    names
+}
+
+fn profile(
+    home: &Path,
+    work: &Path,
+    executable: &Path,
+    allowed: &[PathBuf],
+    runtime: &[Grant],
+) -> Result<String> {
     let rule = path_rule("subpath", work);
     let mut profile = format!(
         "(version 1)(deny default)(allow process*)(allow sysctl-read)(allow mach-lookup)\
@@ -220,6 +364,15 @@ fn profile(home: &Path, work: &Path, executable: &Path, allowed: &[PathBuf]) -> 
             path_rule("subpath", &path)
         ));
     }
+    for grant in runtime {
+        // Only folders that exist: the caches are created before launch, everything else is read-only
+        // and optional. A path that cannot be resolved grants nothing.
+        let Ok(path) = fs::canonicalize(&grant.path) else {
+            continue;
+        };
+        let operation = if grant.write { "file*" } else { "file-read*" };
+        profile.push_str(&format!("(allow {operation} {})", path_rule("subpath", &path)));
+    }
     for relative in [
         ".ssh",
         ".aws",
@@ -230,7 +383,7 @@ fn profile(home: &Path, work: &Path, executable: &Path, allowed: &[PathBuf]) -> 
     ] {
         let denied = home.join(relative);
         profile.push_str(&format!(
-            "(deny file-read* {})",
+            "(deny file-read* file-write* {})",
             path_rule("subpath", &denied)
         ));
     }
@@ -240,15 +393,30 @@ fn profile(home: &Path, work: &Path, executable: &Path, allowed: &[PathBuf]) -> 
             .filter(|e| e.file_name().to_string_lossy().starts_with(".claude"))
         {
             profile.push_str(&format!(
-                "(deny file-read* {})",
+                "(deny file-read* file-write* {})",
                 path_rule("subpath", &item.path())
             ));
         }
     }
     // State frequently sits under .claude. Only the dedicated child workspace is
     // reopened after the credential-directory deny rules.
-    profile.push_str(&format!("(allow file-read* {rule})"));
+    profile.push_str(&format!("(allow file-read* file-write* {rule})"));
     Ok(profile)
+}
+
+fn init_failure(command: &str, last: &str) -> String {
+    let mut message = format!(
+        "Could not initialize {command}. It may need a folder the sandbox blocks: add it under Sandbox paths or turn the sandbox off for this server."
+    );
+    if !last.is_empty() {
+        message.push_str(&format!(" Last output: {last}"));
+    }
+    message
+}
+
+#[cfg(test)]
+pub(super) fn profile_for_test(home: &Path, work: &Path, executable: &Path, runtime: &[Grant]) -> String {
+    profile(home, work, executable, &[], runtime).unwrap()
 }
 
 async fn tools(
@@ -427,6 +595,18 @@ impl Gateway {
         let (executable, path) = executable(command, &self.home)
             .await
             .ok_or_else(|| Failure::unavailable(format!("Could not find {command}.")))?;
+        let grants = runtime_grants(
+            &self.home,
+            &runtime_names(command, &executable, args),
+            &injected
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_string()))
+                .collect::<Vec<_>>(),
+        );
+        for grant in grants.iter().filter(|g| g.write) {
+            // A first run has no cache yet, and the sandboxed child may not create its parent.
+            let _ = fs::create_dir_all(&grant.path);
+        }
         let sandbox = Path::new("/usr/bin/sandbox-exec");
         let mut child_command = if definition.sandbox.enabled {
             if !sandbox.is_file() {
@@ -443,6 +623,7 @@ impl Gateway {
                     &work,
                     &executable,
                     &definition.sandbox.paths,
+                    &grants,
                 )?)
                 .arg(executable);
             cmd
@@ -460,7 +641,7 @@ impl Gateway {
             .envs(injected.iter().map(|(key, value)| (key, value.as_str())))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .process_group(0);
         let child = {
@@ -473,7 +654,7 @@ impl Gateway {
             }
             child_command
                 .spawn()
-                .map_err(|_| Failure::unavailable(format!("Could not start {command}.")))?
+                .map_err(|e| Failure::unavailable(format!("Could not start {command}: {}.", e.kind())))?
         };
         let mut child = ChildGroup {
             pid: child
@@ -481,6 +662,7 @@ impl Gateway {
                 .ok_or_else(|| Failure::unavailable("The server exited."))?,
             child,
         };
+        let stderr = child.child.stderr.take().map(StderrTail::new);
         let read = child
             .child
             .stdout
@@ -495,12 +677,18 @@ impl Gateway {
         let transport = AsyncRwTransport::new_client(read, write).with_max_line_length(FRAME_LIMIT);
         let service = ListChanges(tx)
             .serve_with_ct(transport, token.clone())
-            .await
-            .map_err(|_| {
-                Failure::unavailable(format!(
-                    "Could not initialize {command}. Check its runtime and sandbox paths."
-                ))
-            })?;
+            .await;
+        let service = match service {
+            Ok(service) => service,
+            Err(_) => {
+                drop(child);
+                let last = match stderr {
+                    Some(tail) => stderr_summary(&tail.finish().await, &redactions),
+                    None => String::new(),
+                };
+                return Err(Failure::unavailable(init_failure(command, &last)));
+            }
+        };
         let tools = tools(service.peer(), record, &redactions).await?;
         Ok(Started {
             child: Some(child),
@@ -758,7 +946,8 @@ impl Gateway {
                 "This server is not registered as a client relay.",
             ));
         }
-        let tools: Vec<_> = record.tools.iter().map(|tool| {
+        let policies = self.state.lock().unwrap().policies.clone();
+        let tools: Vec<_> = policy::exposed(&record, &policies).iter().map(|tool| {
             let mut value = json!({"name":tool.name,"description":tool.description,"inputSchema":tool.input_schema});
             if tool.read_only { value["annotations"]["readOnlyHint"] = json!(true); }
             if let Some(destructive) = tool.destructive { value["annotations"]["destructiveHint"] = json!(destructive); }
@@ -774,7 +963,34 @@ impl Gateway {
         access: &(impl VaultAccess + ?Sized),
         client_relay: bool,
     ) -> Result<Value> {
-        let (server, name) =
+        self.run_audited(id, arguments, access, client_relay, "").await.result
+    }
+
+    /// `run`, also saying which tool the call resolved to and what the operator's policy decided, for the audit.
+    /// `session` is the verified session that asked ("" when unknown); it is shown beside a pending approval.
+    pub async fn run_audited(
+        self: &Arc<Self>,
+        id: &str,
+        arguments: &Value,
+        access: &(impl VaultAccess + ?Sized),
+        client_relay: bool,
+        session: &str,
+    ) -> Audited {
+        let mut meta = Meta { canonical: None, decision: "allow" };
+        let result = self.run_inner(id, arguments, access, client_relay, session, &mut meta).await;
+        Audited { result, canonical: meta.canonical, decision: meta.decision }
+    }
+
+    async fn run_inner(
+        self: &Arc<Self>,
+        id: &str,
+        arguments: &Value,
+        access: &(impl VaultAccess + ?Sized),
+        client_relay: bool,
+        session: &str,
+        meta: &mut Meta,
+    ) -> Result<Value> {
+        let (server, requested) =
             muya_tool_catalog::split_id(id).ok_or_else(|| Failure::bad("Use a server.tool id."))?;
         let record = self.record(server)?;
         if record.client_relay != client_relay {
@@ -782,11 +998,51 @@ impl Gateway {
                 "The requested server belongs to another client.",
             ));
         }
+        // The operator's policy is resolved first: an alias becomes the real tool before any check, and a
+        // disabled tool is refused whichever name was used.
+        let policies = self.state.lock().unwrap().policies.clone();
+        let plan = policy::plan(&record, &policies, requested);
+        if let Some(plan) = &plan {
+            meta.canonical = Some(plan.tool.name.clone());
+            if !plan.enabled {
+                meta.decision = "deny";
+                return Err(Self::disabled(server, requested));
+            }
+        }
         if record.definition.has_credentials() && !access.unlocked() {
             return Err(Failure::new("vault_locked", "Unlock the vault in Muya."));
         }
-        if let Some(tool) = record.tools.iter().find(|t| t.id == id) {
-            arguments_for(tool, arguments)?;
+        let name = plan.as_ref().map_or(requested, |p| p.tool.name.as_str());
+        let canonical_id = format!("{server}.{name}");
+        let effective = match &plan {
+            Some(plan) => policy::merge_defaults(arguments, &plan.defaults),
+            None => arguments.clone(),
+        };
+        if let Some(plan) = &plan {
+            arguments_for(&plan.tool, &effective)?;
+        }
+        if let Some(plan) = plan.as_ref().filter(|p| p.ask) {
+            if let Err(error) = self.await_approval(server, &plan.tool.name, plan.alias.as_deref(), &effective, session).await {
+                meta.decision = "deny";
+                return Err(error);
+            }
+            // The approval covers this exact request. If the operator changed the tool's policy while it
+            // waited, the call is not made.
+            let record = self.record(server)?;
+            let policies = self.state.lock().unwrap().policies.clone();
+            match policy::plan(&record, &policies, requested) {
+                Some(now) if now.enabled && now.tool.name == plan.tool.name
+                    && approval::canonical(&policy::merge_defaults(arguments, &now.defaults)) == approval::canonical(&effective) => {}
+                Some(now) if !now.enabled => {
+                    meta.decision = "deny";
+                    return Err(Self::disabled(server, requested));
+                }
+                _ => {
+                    meta.decision = "deny";
+                    return Err(Failure::new("approval_denied", "The tool's settings changed while the operator was asked. Try again."));
+                }
+            }
+            meta.decision = "approved";
         }
         let mut lease = self.checkout(server, access).await?;
         if !super::remote::credentials_current(&record, access, &lease.0.secrets) {
@@ -801,9 +1057,9 @@ impl Gateway {
         let tool = current
             .tools
             .iter()
-            .find(|t| t.id == id)
+            .find(|t| t.id == canonical_id)
             .ok_or_else(|| Failure::new("not_found", "The requested tool is unavailable."))?;
-        let args: Map<String, Value> = arguments_for(tool, arguments)?;
+        let args: Map<String, Value> = arguments_for(tool, &effective)?;
         let reply = lease
             .0
             .peer

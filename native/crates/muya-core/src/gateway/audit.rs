@@ -183,7 +183,7 @@ fn remember_preview(record: &mut Value, request: &Value, timestamp: &str) {
 /// with a byte and record budget; the original card keeps its six-field shape.
 pub fn query(dir: &Path, filters: &Value, limit: usize) -> Vec<Value> {
     const FILTERS: &[&str] = &["server", "tool", "session", "outcome"];
-    const EXTRA: &[&str] = &["server", "client", "durationMs", "argsSummary", "schemaMismatch", "resultBytes", "managed_by"];
+    const EXTRA: &[&str] = &["server", "client", "durationMs", "argsSummary", "schemaMismatch", "resultBytes", "managed_by", "decision", "canonicalTool"];
     read_recent(dir, limit.min(100), 2 * 1024 * 1024, |record| {
         if !FILTERS.iter().all(|key| {
             filters.get(key).and_then(Value::as_str)
@@ -371,6 +371,21 @@ mod tests {
         }
         assert_eq!(ts(&tail(&dir, 4, 300)), ["2026-12-09T10:00:00.000Z"]);
         assert!(tail(&t.path().join("missing"), 4, 300).is_empty());
+    }
+
+    /// The Tools tab's Activity list shows which tool an alias stood for and a deny: the query must carry both.
+    #[test]
+    fn query_carries_the_canonical_tool_and_the_decision() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = r#"{"v":1,"ts":"2026-12-09T08:00:00.000Z","session":"s","sessionVerified":true,"via":"test","tool":"look","outcome":"approval_denied","server":"loc","decision":"deny","canonicalTool":"loc.inspect_fixture","secret":"SENTINEL"}"#;
+        std::fs::write(dir.join("2026-12-09.jsonl"), line.to_string() + "\n").unwrap();
+        let rows = query(&dir, &serde_json::json!({"server": "loc"}), 10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["decision"], "deny");
+        assert_eq!(rows[0]["canonicalTool"], "loc.inspect_fixture");
+        assert!(rows[0].get("secret").is_none(), "only the known fields are returned");
     }
 
     #[test]

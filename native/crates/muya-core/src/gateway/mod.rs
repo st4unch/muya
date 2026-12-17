@@ -8,13 +8,21 @@ pub mod rerank;
 
 use serde_json::{json, Map, Value};
 
-const VIA: [&str; 4] = ["search_tools", "describe_tool", "run_tool", "set_reply_format"];
+const VIA: [&str; 5] = ["search_tools", "describe_tool", "run_tool", "set_reply_format", "test"];
+const DECISION: [&str; 3] = ["allow", "approved", "deny"];
 const CLIENT: [&str; 3] = ["claude", "codex", "unknown"];
-const OUTCOME: [&str; 14] = ["ok", "tool_error", "protocol_error", "not_found", "invalid_arguments", "server_unavailable", "server_disabled", "auth_required", "vault_locked", "timeout", "output_truncated", "egress_blocked", "auth_expired", "oauth_client_required"];
+const OUTCOME: [&str; 17] = ["ok", "tool_error", "protocol_error", "not_found", "invalid_arguments", "server_unavailable", "server_disabled", "auth_required", "vault_locked", "timeout", "output_truncated", "egress_blocked", "auth_expired", "oauth_client_required", "tool_disabled", "approval_denied", "approval_timeout"];
 const JSON_TYPES: [&str; 6] = ["string", "number", "boolean", "array", "object", "null"];
 const MAX_SUMMARY: usize = 64;
 const MAX_ID: usize = 128;
 const MAX_UNKNOWN: u64 = 1024;
+
+fn one_of_or(v: &Value, known: &[&str], fallback: &str) -> String {
+    match v.as_str() {
+        Some(s) if known.contains(&s) => s.to_string(),
+        _ => fallback.into(),
+    }
+}
 
 fn one_of(v: &Value, known: &[&str]) -> String {
     match v.as_str() {
@@ -87,13 +95,18 @@ pub fn sanitize(req: &Value, session: &str, ts: &str) -> Value {
         "server": server,
         "tool": tool,
         "via": one_of(&req["via"], &VIA),
-        "decision": "allow",
+        "decision": one_of_or(&req["decision"], &DECISION, "allow"),
         "outcome": one_of(&req["outcome"], &OUTCOME),
         "durationMs": duration,
         "argsSummary": clean_summary(&req["argsSummary"]),
         "unknownArgCount": unknown,
         "schemaMismatch": clean_mismatch(&req["schemaMismatch"]),
     });
+    // The tool an alias stands for, when the call went through an alias.
+    let canonical = clean_id(&req["canonicalTool"]);
+    if server != "muya" && !canonical.is_empty() {
+        record["canonicalTool"] = json!(canonical);
+    }
     if server != "muya" {
         if let Some(bytes) = req["resultBytes"].as_u64().filter(|bytes| *bytes <= 1024 * 1024) {
             record["resultBytes"] = json!(bytes);
@@ -134,7 +147,13 @@ pub async fn handle<H: crate::broker::BrokerHost>(host: &H, op: &str, line: &str
             "gw.search" => Ok(gateway.search(request["query"].as_str().unwrap_or(""), request["limit"].as_u64().unwrap_or(5).clamp(1, 10) as usize)),
             "gw.describe" => gateway.describe(id),
             "gw.client_tools" => gateway.client_tools(id, &downstream::BrokerVault(host)).await,
-            _ => gateway.run(id, request.get("arguments").unwrap_or(&json!({})), &downstream::BrokerVault(host), op == "gw.client_run").await,
+            _ => {
+                let audited = gateway.run_audited(id, request.get("arguments").unwrap_or(&json!({})), &downstream::BrokerVault(host), op == "gw.client_run", caller).await;
+                // What the sidecar needs for the audit record; it removes this before the agent sees the reply.
+                let mut reply = audited.result.unwrap_or_else(downstream::Failure::reply);
+                reply["muyaAudit"] = json!({"canonicalTool": audited.canonical, "decision": audited.decision});
+                Ok(reply)
+            }
         };
         return Some(reply.unwrap_or_else(downstream::Failure::reply).to_string());
     }

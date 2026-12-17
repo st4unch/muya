@@ -179,7 +179,10 @@ final class KeyTable: NSTableView {
 
 final class KeyOutline: NSOutlineView {
     var onReturn: (() -> Void)?
+    /// Keys the owner wants first (Space, Delete): return true when handled.
+    var onKey: ((NSEvent) -> Bool)?
     override func keyDown(with event: NSEvent) {
+        if let onKey, onKey(event) { return }
         if event.keyCode == 36 || event.keyCode == 76, selectedRow >= 0, let onReturn { onReturn(); return }
         super.keyDown(with: event)
     }

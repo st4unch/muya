@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 fn main() -> io::Result<()> {
     let mut revision = 1;
+    let mut calls = 0u64;
     let mut stdout = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;
@@ -35,6 +36,7 @@ fn main() -> io::Result<()> {
                     let mut log = OpenOptions::new().create(true).append(true).open(marker)?;
                     writeln!(log, "{}", request["params"]["name"])?;
                 }
+                calls += 1;
                 let args = &request["params"]["arguments"];
                 std::thread::sleep(Duration::from_millis(args["delayMs"].as_u64().unwrap_or(0)));
                 match args["action"].as_str() {
@@ -60,6 +62,7 @@ fn main() -> io::Result<()> {
                         json!({"content":[],"structuredContent":{"revision":revision}})
                     }
                     _ => json!({"content":[],"structuredContent":{"pid":std::process::id(),
+                        "calls":calls,"received":args,
                         "valuePresent":std::env::var_os("FIXTURE_VALUE").is_some(),
                         "echo":std::env::var("FIXTURE_VALUE").ok()}}),
                 }

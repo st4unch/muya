@@ -168,6 +168,26 @@ fn sessions_history_search_export_work_over_rpc() {
     assert!(app.rpc("sessions.export", json!({ "sessionId": "s-one", "cwd": "/work/alpha", "path": one["path"], "dest": one["path"] })).is_err());
     assert!(app.rpc("sessions.export", json!({ "sessionId": "x", "cwd": "/", "path": "/etc/hosts", "dest": env.dir.join("n.md") })).is_err());
     assert!(app.rpc("nope", json!({})).unwrap_err().contains("unknown method"));
+
+    // Sessions polish: the new fields are additive, `agents` selects whose history, `all` searches every transcript.
+    assert_eq!((one["agent"].as_str(), one["cwdKnown"].as_bool()), (Some("claude"), Some(true)));
+    let only_claude = app.rpc("sessions.history", json!({ "agents": ["claude"] })).unwrap();
+    assert_eq!(only_claude.as_array().unwrap().len(), 2);
+    assert!(app.rpc("sessions.history", json!({ "agents": ["opencode"] })).unwrap().as_array().unwrap().is_empty(), "the stand-in opencode lists nothing");
+    let by_all = app.rpc("sessions.search", json!({ "query": "zebra", "sessions": [], "all": true })).unwrap();
+    assert_eq!(by_all.as_array().unwrap().len(), 1, "{by_all}");
+    assert_eq!(by_all[0]["sessionId"], "s-one");
+    assert!(by_all[0]["path"].as_str().unwrap().ends_with("/-work-alpha/s-one.jsonl"), "the canonical path");
+    // Rename: one appended line, the list shows the new name; a path outside the projects folder is refused.
+    let renamed = app.rpc("sessions.rename", json!({ "path": one["path"], "name": "Renamed \"A\"" })).unwrap();
+    assert_eq!(renamed["name"], "Renamed \"A\"");
+    let lines = std::fs::read_to_string(one["path"].as_str().unwrap()).unwrap();
+    assert_eq!(lines.lines().count(), 4);
+    assert_eq!(lines.lines().last().unwrap(), r#"{"type":"custom-title","customTitle":"Renamed \"A\"","sessionId":"s-one"}"#);
+    let again = app.rpc("sessions.history", json!({})).unwrap();
+    assert_eq!(again.as_array().unwrap().iter().find(|e| e["sessionId"] == "s-one").unwrap()["name"], "Renamed \"A\"");
+    assert!(app.rpc("sessions.rename", json!({ "path": "/etc/hosts", "name": "x" })).is_err());
+    assert!(app.rpc("sessions.rename", json!({ "path": one["path"], "name": "  " })).is_err());
 }
 
 #[test]

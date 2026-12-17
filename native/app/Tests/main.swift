@@ -493,6 +493,8 @@ runSessionUIStoreTests()
 runPromptAnswerTests()
 runInventoryLogicTests()
 runGatewayCardTests()
+runMcpPageTests()
+runToolPolicyTests()
 runTerminalGroupTests()
 
 print("\(ran) tests, \(failures) failures")

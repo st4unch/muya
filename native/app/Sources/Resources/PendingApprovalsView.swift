@@ -1,10 +1,13 @@
 import AppKit
 
-/// The MCP servers an agent added that wait for the operator's word (docs/prd-pending-approvals-everywhere.md).
+/// The MCP servers an agent added that wait for the operator's word (docs/prd-pending-approvals-everywhere.md), and the tool
+/// calls that wait for it (docs/prd-mcp-layout.md, "Ask every time").
 /// One card per server, with the same Approve / Reject as its row in the MCP page's server list, so an agent's
-/// request can be answered from the Control page without opening the MCP page. Zero height when none is waiting.
-/// It reloads on `.gatewayNotice` (the broker's agent-added / updated / removed events), when its host asks, and
-/// after its own actions: no polling. Approve always sends the consent hash of the card that was SHOWN.
+/// request can be answered from the Control page without opening the MCP page; one card per waiting call with Approve / Deny.
+/// Zero height when none is waiting. It reloads on `.gatewayNotice` (the broker's agent-added / updated / removed and
+/// call-pending / call-resolved events), when its host asks, and after its own actions: no polling (the one timer runs only while
+/// a call waits, and only hides a request once it lapsed). Approve always sends the consent hash of the card that was SHOWN,
+/// and a call is answered with the hash of the call that was SHOWN.
 @MainActor
 final class PendingApprovalsView: NSView {
     struct Card {
@@ -23,7 +26,17 @@ final class PendingApprovalsView: NSView {
     private var revision = 0
     private var signature = ""
     private(set) var cards: [Card] = []
+    /// Tool calls waiting for the operator (those that lapsed are not drawn).
+    private(set) var calls: [ToolPolicyLogic.PendingCall] = []
+    private var allCalls: [ToolPolicyLogic.PendingCall] = []
+    private var callErrors: [String: String] = [:]
+    private var callRevision = 0
+    private var callSignature = ""
+    private var callCards: [PendingCallCard] = []
+    private var countdown: Timer?
+    private var items: Int { cards.count + calls.count }
     private var buttons: [String: (approve: ThemedButton, reject: ThemedButton)] = [:]
+    private var callButtons: [String: (approve: ThemedButton, deny: ThemedButton)] = [:]
     /// Space around the cards, for a host that draws them in a padded column (the MCP page); none in the Control column.
     var insets = NSEdgeInsets() {
         didSet {
@@ -77,6 +90,43 @@ final class PendingApprovalsView: NSView {
                   let rows = (value as? [String: Any])?["servers"] as? [[String: Any]] else { return }
             self.apply(rows)
         }
+        callRevision += 1
+        let callRequest = callRevision
+        service.gateway("calls_pending", [:]) { [weak self] reply in
+            // An older daemon has no such call: then there is simply nothing waiting.
+            guard let self, self.callRevision == callRequest else { return }
+            if case let .success(value) = reply { self.applyCalls(ToolPolicyLogic.parseCalls(value)) } else { self.applyCalls([]) }
+        }
+    }
+
+    func applyCalls(_ next: [ToolPolicyLogic.PendingCall]) {
+        allCalls = next
+        let live = ToolPolicyLogic.live(next, now: Date())
+        callErrors = callErrors.filter { error in live.contains { $0.id == error.key } }
+        let sign = live.map { "\($0.id)|\($0.hash)|\(callErrors[$0.id] ?? "")" }.joined(separator: "\n")
+        guard sign != callSignature else { return }
+        callSignature = sign
+        calls = live
+        rebuild()
+    }
+
+    /// The timer runs only while a call waits: it counts the expiry down and drops a request once it lapsed.
+    private func syncCountdown() {
+        if allCalls.isEmpty {
+            countdown?.invalidate(); countdown = nil
+            return
+        }
+        guard countdown == nil else { return }
+        countdown = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+    }
+
+    private func tick() {
+        let now = Date()
+        let live = ToolPolicyLogic.live(allCalls, now: now)
+        if live.count != calls.count { applyCalls(allCalls); return }
+        callCards.forEach { $0.tick(now: now) }
     }
 
     func apply(_ rows: [[String: Any]]) {
@@ -106,7 +156,13 @@ final class PendingApprovalsView: NSView {
         wrapped = []
         barLabels = []
         buttons = [:]
-        if compact { addBar() } else { for card in cards { addCard(card) } }
+        callButtons = [:]
+        callCards = []
+        if compact { addBar() } else {
+            for card in cards { addCard(card) }
+            for call in calls { addCallCard(call) }
+        }
+        syncCountdown()
         refreshHidden()
         invalidateIntrinsicContentSize()
         needsLayout = true
@@ -115,7 +171,7 @@ final class PendingApprovalsView: NSView {
 
     /// The host hides the view while its page is not up (the Control bar belongs to the Control page only).
     var suppressed = false { didSet { if suppressed != oldValue { refreshHidden() } } }
-    private func refreshHidden() { isHidden = cards.isEmpty || suppressed }
+    private func refreshHidden() { isHidden = items == 0 || suppressed }
 
     private func text(_ s: String, size: CGFloat = 11, bold: Bool = false, color: NSColor = Theme.dynamic(.textMuted)) -> NSTextField {
         let label = Kit.label(s, size: size, bold: bold, color: color, lines: 0)
@@ -161,6 +217,33 @@ final class PendingApprovalsView: NSView {
         box.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
 
+    private func addCallCard(_ call: ToolPolicyLogic.PendingCall) {
+        let card = PendingCallCard(call: call, error: callErrors[call.id])
+        wrapped.append(contentsOf: card.wrapped)
+        callCards.append(card)
+        card.onDecide = { [weak self] allow in self?.decide(call, allow: allow) }
+        stack.addArrangedSubview(card)
+        card.translatesAutoresizingMaskIntoConstraints = false
+        card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+
+    /// The answer carries the hash of the call as it was shown: a call that changed since is refused by the daemon.
+    private func decide(_ call: ToolPolicyLogic.PendingCall, allow: Bool) {
+        callCards.filter { $0.call.id == call.id }.forEach { $0.setBusy(true) }
+        service?.gateway("call_decide", ["id": call.id, "hash": call.hash, "allow": allow]) { [weak self] reply in
+            guard let self else { return }
+            switch reply {
+            case .success:
+                self.callErrors[call.id] = nil
+                NotificationCenter.default.post(name: .gatewayNotice, object: nil, userInfo: ["callDecided": call.id])
+            case .failure(let error):
+                self.callErrors[call.id] = error.message
+                self.callSignature = ""
+                self.load()
+            }
+        }
+    }
+
     /// "<name> — an agent wants to add this MCP server · Connects to <host> (<network>) · wants <secrets> · added by <agent>".
     private func barText(_ card: Card) -> NSAttributedString {
         let muted: NSColor = Theme.dynamic(.textMuted), danger: NSColor = Theme.dynamic(.dangerText)
@@ -182,6 +265,30 @@ final class PendingApprovalsView: NSView {
         if !card.session.isEmpty { add("  ·  added by \(String(card.session.prefix(12)))") }
         if let error = errors[card.name] { add("  ·  \(error)", font, danger) }
         return out
+    }
+
+    private func callBarRow(_ call: ToolPolicyLogic.PendingCall) -> NSView {
+        let out = NSMutableAttributedString()
+        func add(_ s: String, _ f: NSFont, _ c: NSColor) { out.append(NSAttributedString(string: s, attributes: [.font: f, .foregroundColor: c])) }
+        add("\(call.title) — an agent wants to call this tool", ThemeFont.sans(12, .semibold), Theme.dynamic(.text))
+        add("  ·  \(ToolPolicyLogic.sessionText(call.session))  ·  \(ToolPolicyLogic.expiryText(call, now: Date()))", ThemeFont.sans(12), Theme.dynamic(.textMuted))
+        let args = call.arguments.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "  ", with: "")
+        add("  ·  " + String(args.prefix(120)), ThemeFont.mono(11), Theme.dynamic(.textMuted))
+        if let error = callErrors[call.id] { add("  ·  \(error)", ThemeFont.sans(12), Theme.dynamic(.dangerText)) }
+        let label = NSTextField(labelWithAttributedString: out)
+        label.lineBreakMode = .byWordWrapping; label.maximumNumberOfLines = 0
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        barLabels.append(label)
+        let deny = ThemedButton("Deny", style: .ghost), approve = ThemedButton("Approve", style: .primary)
+        deny.setAccessibilityLabel("Deny \(call.title)"); approve.setAccessibilityLabel("Approve \(call.title)")
+        deny.onClick = { [weak self] in self?.decide(call, allow: false) }
+        approve.onClick = { [weak self] in self?.decide(call, allow: true) }
+        callButtons[call.id] = (approve, deny)
+        for b in [deny, approve] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
+        let row = Kit.hstack([label, deny, approve], spacing: 8)
+        row.distribution = .fill
+        return row
     }
 
     private func addBar() {
@@ -206,8 +313,10 @@ final class PendingApprovalsView: NSView {
             return row
         }
         var views: [NSView] = rows
-        if cards.count > Self.barRows {
-            let more = ThemedButton("+\(cards.count - Self.barRows) more — open MCP page", style: .ghost)
+        let room = max(0, Self.barRows - cards.count)
+        for call in calls.prefix(room) { views.append(callBarRow(call)) }
+        if items > Self.barRows {
+            let more = ThemedButton("+\(items - Self.barRows) more — open MCP page", style: .ghost)
             more.onClick = { [weak self] in self?.onOpenMCP?() }
             views.append(Kit.hstack([NSView(), more], spacing: 8))
         }
@@ -240,7 +349,7 @@ final class PendingApprovalsView: NSView {
 
     /// The height the cards need at `width` (the host lays this view out by frame).
     func height(forWidth width: CGFloat) -> CGFloat {
-        guard !cards.isEmpty else { return 0 }
+        guard items > 0 else { return 0 }
         fitLabels(width: width)
         stack.layoutSubtreeIfNeeded()
         return ceil(stack.fittingSize.height + insets.top + insets.bottom)
@@ -260,12 +369,30 @@ final class PendingApprovalsView: NSView {
     }
 
     override var intrinsicContentSize: NSSize {
-        cards.isEmpty ? NSSize(width: NSView.noIntrinsicMetric, height: 0) : NSSize(width: NSView.noIntrinsicMetric, height: stack.fittingSize.height + insets.top + insets.bottom)
+        items == 0 ? NSSize(width: NSView.noIntrinsicMetric, height: 0) : NSSize(width: NSView.noIntrinsicMetric, height: stack.fittingSize.height + insets.top + insets.bottom)
     }
 
     #if MUYA_TEST_HOOKS
     /// One line per card: name, network, and the error shown (if any).
     var debugRows: [String] { cards.map { "\($0.name)\t\($0.network ?? "-")\t\(errors[$0.name] ?? "-")" } }
+
+    /// One line per waiting call: id prefix, server.tool, alias, the masked arguments on one line, and the error shown (if any).
+    var debugCalls: [[String: Any]] {
+        calls.map { ["id": $0.id, "server": $0.server, "tool": $0.tool, "alias": $0.alias, "session": $0.session, "arguments": $0.arguments, "hash": $0.hash,
+                     "expires": ToolPolicyLogic.expiryText($0, now: Date()), "error": callErrors[$0.id] ?? ""] }
+    }
+
+    /// Presses the REAL Approve / Deny of the call at `index`.
+    func debugPressCall(approve: Bool, index: Int) -> Bool {
+        guard calls.indices.contains(index) else { return false }
+        let id = calls[index].id
+        if let card = callCards.first(where: { $0.call.id == id }) {
+            guard let click = (approve ? card.approve : card.deny).onClick else { return false }
+            click(); return true
+        }
+        guard let pair = callButtons[id], let click = (approve ? pair.approve : pair.deny).onClick else { return false }
+        click(); return true
+    }
 
     /// Presses the REAL button of the card.
     func debugPress(approve: Bool, name: String) -> Bool {

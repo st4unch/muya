@@ -9,7 +9,17 @@ private func entry(_ id: String, cwd: String, name: String? = nil, at: Int64 = 0
     return HistoryEntry(json: d)!
 }
 
+private func rich(_ id: String, agent: String = "claude", cwd: String = "/w/a", at: Int64 = 0, branch: String? = nil, cwdKnown: Bool? = nil, name: String? = nil) -> HistoryEntry {
+    var d: [String: Any] = ["sessionId": id, "cwd": cwd, "path": agent == "claude" ? "/p/\(id).jsonl" : "", "lastModified": NSNumber(value: at), "sizeBytes": 10, "agent": agent]
+    if let branch { d["gitBranch"] = branch }
+    if let cwdKnown { d["cwdKnown"] = cwdKnown }
+    if let name { d["name"] = name }
+    if agent != "claude" { d["resumeCommand"] = "\(agent) resume \(id)" }
+    return HistoryEntry(json: d)!
+}
+
 func runPageTests() {
+    sessionsPolishTests()
     test("session query parses filters and free text") {
         let q = SessionQuery.parse("deploy session=muya include=v4.1 path=work id=ab12 branch=main s2=x")
         check(q.text == "deploy s2=x", "free text \(q.text)")
@@ -214,5 +224,138 @@ func runPageTests() {
             conn.cancelCall(req)
             conn.close()
         }
+    }
+}
+
+
+private let dayMs: Int64 = 86_400_000
+
+private func sessionsPolishTests() {
+    var utc = Calendar(identifier: .gregorian); utc.timeZone = TimeZone(identifier: "UTC")!
+    // 2026-12-17 12:00 UTC
+    let now = Date(timeIntervalSince1970: 1_797_508_800)
+    let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+
+    test("history rows carry agent, branch, resume command and an unknown folder") {
+        let c = HistoryEntry(json: ["sessionId": "a1", "path": "/p/a1.jsonl", "cwd": "/w/x", "gitBranch": "main"])!
+        check(c.agent == "claude" && c.cwdKnown && c.gitBranch == "main" && c.resumeCommand == nil && c.isClaude, "an old Claude row: defaults")
+        let x = HistoryEntry(json: ["sessionId": "c1", "path": "", "cwd": "/w/y", "agent": "codex", "resumeCommand": "codex resume c1"])!
+        check(x.agent == "codex" && !x.isClaude && x.resumeCommand == "codex resume c1", "a codex row")
+        let u = HistoryEntry(json: ["sessionId": "u1", "path": "/p/u1.jsonl", "cwd": "", "cwdKnown": false])!
+        check(!u.cwdKnown && u.folderLabel(home: "/h") == "unknown folder", "no cwd: unknown folder")
+        check(HistoryEntry(json: ["sessionId": "u2", "path": "/p", "cwd": ""])!.cwdKnown == false, "an old daemon's empty cwd is unknown too")
+        check(c.folderLabel(home: "/w") == "~/x" && c.folderLabel(home: "/other") == "/w/x", "home is abbreviated")
+    }
+
+    test("branch= keeps the sessions whose transcript branch matches; path= skips an unknown folder") {
+        let es = [rich("a", at: 1, branch: "main"), rich("b", at: 2, branch: "feat/x"), rich("c", at: 3), rich("d", cwd: "", at: 4, cwdKnown: false)]
+        func ids(_ q: String) -> [String] { SessionsLogic.filter(es, .parse(q), matches: nil).map(\.sessionId) }
+        check(ids("branch=main") == ["a"], "main only: \(ids("branch=main"))")
+        check(ids("branch=MAIN") == ["a"], "case-insensitive")
+        check(ids("branch=feat/x") == ["b"], "the whole branch name")
+        check(ids("path=w") == ["a", "b", "c"], "the unknown folder matches no path: \(ids("path=w"))")
+        check(ids("path=unknown") == [], "the label is not a folder")
+        check(ids("session=zzz") == [], "name")
+        check(SessionQuery.parse("branch=main zebra").text == "zebra", "free text stays")
+    }
+
+    test("agent and date filters") {
+        let es = [rich("cl", at: nowMs - 3600_000), rich("cx", agent: "codex", at: nowMs - 2 * dayMs), rich("oc", agent: "opencode", at: nowMs - 10 * dayMs), rich("old", at: nowMs - 40 * dayMs)]
+        func ids(_ agent: SessionFilters.Agent, _ date: SessionFilters.Recency) -> [String] {
+            var f = SessionFilters(); f.agent = agent; f.date = date
+            return SessionsLogic.filter(es, f, now: now, calendar: utc).map(\.sessionId)
+        }
+        check(ids(.all, .any) == ["cl", "cx", "oc", "old"], "no filter")
+        check(ids(.claude, .any) == ["cl", "old"] && ids(.codex, .any) == ["cx"] && ids(.opencode, .any) == ["oc"], "one agent")
+        check(ids(.all, .today) == ["cl"], "today (since midnight): \(ids(.all, .today))")
+        check(ids(.all, .week) == ["cl", "cx"], "7 days")
+        check(ids(.all, .month) == ["cl", "cx", "oc"], "30 days")
+        check(ids(.codex, .today) == [], "both filters")
+        check(SessionFilters(agent: "nonsense", date: "", groupByProject: true) == { var f = SessionFilters(); f.groupByProject = true; return f }(), "unknown stored values fall back")
+        check(SessionFilters(agent: "codex", date: "week", groupByProject: false).agent == .codex, "stored values round trip")
+    }
+
+    test("only a codex thread a terminal runs is live; the rest are past rows") {
+        let rows = ["t1", "t2", "t3"].compactMap { AgentRow(json: ["sessionId": $0, "kind": "codex", "cwd": "/w"]) }
+        let live = SessionsLogic.liveCodex(rows, running: [(kind: "codex", sessionId: "t2"), (kind: "claude", sessionId: "t3"), (kind: nil, sessionId: nil)])
+        check(live.map(\.sessionId) == ["t2"], "only t2 runs in a terminal (a claude terminal with t3 does not count)")
+        check(SessionsLogic.liveCodex(rows, running: []).isEmpty, "no terminal: no live codex row")
+        let past = [rich("t1", agent: "codex"), rich("t2", agent: "codex"), rich("t3", agent: "codex")]
+        check(SessionsLogic.dedupe(past, live: Set(live.map(\.sessionId))).map(\.sessionId) == ["t1", "t3"], "idle threads stay in the past list; the running one is listed once")
+    }
+    test("a running codex or opencode session is listed once; Claude rows stay") {
+        let es = [rich("cl"), rich("cx", agent: "codex"), rich("oc", agent: "opencode")]
+        check(SessionsLogic.dedupe(es, live: ["cl", "cx"]).map(\.sessionId) == ["cl", "oc"], "dedupe by id")
+    }
+
+    test("pinned sessions come first, newest first inside each part") {
+        let es = [rich("a", at: 10), rich("b", at: 50), rich("c", at: 30), rich("d", at: 20)]
+        check(SessionsLogic.pinnedFirst(es, pinned: []).map(\.sessionId) == ["b", "c", "d", "a"], "no pins: newest first")
+        check(SessionsLogic.pinnedFirst(es, pinned: ["a", "d"]).map(\.sessionId) == ["d", "a", "b", "c"], "pins on top")
+        check(SessionsLogic.toggled([], "x") == ["x"] && SessionsLogic.toggled(["x", "y"], "x") == ["y"], "pin toggles")
+    }
+
+    test("grouping by project: one block per folder with counts, pinned block first, unknown folder last-resort block") {
+        let es = [rich("a", cwd: "/w/old", at: 100), rich("b", cwd: "/w/new", at: 900), rich("c", cwd: "/w/old", at: 500), rich("d", cwd: "", at: 50, cwdKnown: false), rich("e", agent: "codex", cwd: "/w/new", at: 800)]
+        let flat = SessionsLogic.sections(es, pinned: [], grouped: false)
+        check(flat.count == 1 && flat[0].key == SessionsLogic.flatKey && flat[0].entries.map(\.sessionId) == ["b", "e", "c", "a", "d"], "flat: one block, newest first")
+        let g = SessionsLogic.sections(es, pinned: [], grouped: true, home: "/w")
+        check(g.map(\.title) == ["~/new", "~/old", "Unknown folder"], "projects by their newest session: \(g.map(\.title))")
+        check(g.map(\.entries.count) == [2, 2, 1], "counts")
+        check(g[0].entries.map(\.sessionId) == ["b", "e"] && g[1].entries.map(\.sessionId) == ["c", "a"], "sessions newest first")
+        let p = SessionsLogic.sections(es, pinned: ["a"], grouped: true, home: "/w")
+        check(p.first?.key == SessionsLogic.pinnedKey && p[0].entries.map(\.sessionId) == ["a"], "a pinned block first")
+        check(p.flatMap(\.entries).count == 5 && p.dropFirst().flatMap(\.entries).contains { $0.sessionId == "a" } == false, "a pinned session is not repeated in its project")
+        check(SessionsLogic.sections([], pinned: [], grouped: true).isEmpty, "nothing, no block")
+        let pf = SessionsLogic.sections(es, pinned: ["d"], grouped: false)
+        check(pf[0].entries.first?.sessionId == "d", "flat: the pinned row is on top")
+    }
+
+    test("relative time up to 7 days, then a date; the tooltip has date and time") {
+        func rel(_ ageSecs: Int) -> String { SessionsLogic.relativeTime(ms: nowMs - Int64(ageSecs) * 1000, now: now, calendar: utc) }
+        check(rel(10) == "just now" && rel(120) == "2 min ago" && rel(3 * 3600) == "3 h ago", "short ages")
+        check(rel(2 * 86400) == "2 d ago" && rel(7 * 86400) == "7 d ago", "up to 7 days: \(rel(7 * 86400))")
+        check(rel(8 * 86400 + 60) == "9 Dec", "older than 7 days: the date \(rel(8 * 86400 + 60))")
+        check(rel(40 * 86400) == "7 Nov", "no more 'mo ago': \(rel(40 * 86400))")
+        check(rel(400 * 86400) == "12 Nov 2025", "another year has the year: \(rel(400 * 86400))")
+        check(SessionsLogic.fullDate(ms: nowMs, calendar: utc) == "Thu 17 Dec 2026, 12:00", SessionsLogic.fullDate(ms: nowMs, calendar: utc))
+    }
+
+    test("resume place: the folder, a gone folder, an unknown folder; the notice names it") {
+        check(SessionsLogic.resumePlace(cwd: "/w/a", known: true, isDirectory: { _ in true }) == .folder("/w/a"), "exists")
+        check(SessionsLogic.resumePlace(cwd: "/w/a", known: true, isDirectory: { _ in false }) == .missing("/w/a"), "gone")
+        check(SessionsLogic.resumePlace(cwd: "", known: false, isDirectory: { _ in true }) == .unknown, "unknown")
+        check(SessionsLogic.resumePlace(cwd: "/w/a", known: false, isDirectory: { _ in true }) == .unknown, "not known beats a guess")
+        let gone = SessionsLogic.folderGoneNotice(name: "Fix login", place: .missing("/w/a"))
+        check(gone.title == "Folder no longer exists" && gone.message.contains("/w/a") && gone.message.contains("home folder") && gone.status == "Folder /w/a no longer exists", "gone notice")
+        check(SessionsLogic.folderGoneNotice(name: "x", place: .unknown).title == "Folder unknown", "unknown notice")
+    }
+
+    test("a live row follows the same filters; content hits find a running session") {
+        func row(_ id: String, _ name: String, kind: String = "interactive") -> AgentRow { AgentRow(json: ["sessionId": id, "name": name, "cwd": "/w/a", "kind": kind, "state": "idle"])! }
+        let rows = [row("l1", "Zebra work"), row("l2", "Other"), row("l3", "Codex one", kind: "codex")]
+        let hit = ContentMatch(json: ["sessionId": "l2", "snippet": "..zebra..", "matchCount": 1])!
+        func ids(_ q: String, _ m: [String: ContentMatch]? = nil, _ f: SessionFilters = SessionFilters()) -> [String] { SessionsLogic.filterLive(rows, .parse(q), matches: m, filters: f).map(\.sessionId) }
+        check(ids("") == ["l1", "l2", "l3"], "no filter")
+        check(ids("zebra") == ["l1"], "the name, while the search runs ... \(ids("zebra"))")
+        check(ids("zebra", ["l2": hit]).sorted() == ["l1", "l2"], "name hit or content hit")
+        check(ids("include=zebra", ["l2": hit]) == ["l2"], "include= finds a running session by its transcript")
+        check(ids("include=zebra", nil).count == 3, "include= hides nothing while the search runs")
+        var f = SessionFilters(); f.agent = .codex
+        check(ids("", nil, f) == ["l3"], "agent filter")
+        check(ids("branch=main") == [], "a live row has no transcript branch")
+    }
+
+    test("the filter bar choices are saved in the UI prefs and read back after a restart") {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("sessions-prefs-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let a = UIPrefs(url: url)
+        a.set("sessionsAgent", "codex"); a.set("sessionsDate", "week"); a.set("sessionsGroup", true); a.set("sessionsPinned", ["p1", "p2"])
+        a.flush()
+        let b = UIPrefs(url: url)
+        let f = SessionFilters(agent: b.string("sessionsAgent"), date: b.string("sessionsDate"), groupByProject: b.bool("sessionsGroup"))
+        check(f.agent == .codex && f.date == .week && f.groupByProject, "filters")
+        check((b.get("sessionsPinned") as? [String]) == ["p1", "p2"], "pins")
+        check(SessionFilters(agent: UIPrefs(url: url.appendingPathExtension("none")).string("sessionsAgent"), date: "", groupByProject: false) == SessionFilters(), "a fresh install starts with no filter")
     }
 }

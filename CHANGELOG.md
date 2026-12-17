@@ -6,6 +6,34 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.0.24] - 2026-12-17
+
+### Changed
+
+- **A better Sessions page.** Past Codex and opencode sessions are listed next to Claude's, each with its agent
+  badge. Filter by agent and by date, group the list by project, pin sessions to the top, and rename a Claude session
+  (Claude Code shows the same name). Keys: ⌘F search, ↑/↓, Enter resumes, Space previews, ⌘R renames, ⌫ archives
+  (with Undo), Esc clears. The preview follows the selection and highlights the search term. Right-click a row to
+  reveal it in Finder or copy its path or resume command. Content search is faster and also covers running sessions.
+
+- **A redesigned MCP page.** Servers, Inventory, Activity and Gateway tabs, with a server list on the left and the
+  selected server's details on the right.
+
+### Added
+
+- **A Tools editor for each MCP server.** Rename a tool, rewrite the description the model sees, turn a tool off,
+  require your approval for every call, set default values for its parameters, and test it from Muya. The changes
+  apply to every call that goes through Muya.
+
+### Fixed
+
+- **Local MCP servers started with uv, npx or bun work in the sandbox.** Their package caches and installed runtimes are now reachable (read-only except the cache), while credential folders stay blocked, and when a server fails to start, Muya now shows the last lines it printed.
+- **opencode tabs started from the New agent window right after Muya opens** also get their own server.
+- **Sessions page:** the `branch=` filter now works for past sessions; resuming a session whose folder was deleted
+  asks first instead of silently starting in your home folder; a session with no known folder says so; dates older
+  than a week show as a date; closed Codex conversations are no longer listed as running; the page no longer starts
+  a `claude` process every 10 seconds while it is open.
+
 ## [5.0.23] - 2026-12-17
 
 ### Changed

@@ -20,6 +20,7 @@ trap './run-dev.sh stop >/dev/null 2>&1' EXIT
 trap 'exit 130' INT TERM   # Ctrl-C / kill: leave through the EXIT trap so the stack is stopped
 HOMEDIR=$DEV/home
 python3 -I make-pages-fixtures.py "$HOMEDIR" 12 >/dev/null
+python3 -I make-sessions-polish-fixtures.py "$HOMEDIR" bin >/dev/null   # fake codex / opencode: they list nothing until the polish section switches them on
 ./run-dev.sh app >/dev/null
 . "$STATE" # APP_PID
 sleep 2.5
@@ -102,8 +103,15 @@ wait_for "export writes Markdown" "head -1 $EXPORT 2>/dev/null" "# Session"
 expect "export holds the conversation" "$(cat "$EXPORT" 2>/dev/null)" "zebra parser now streams line by line"
 expect "export names the folder" "$(cat "$EXPORT" 2>/dev/null)" "Working directory: \`/work/alpha\`"
 BEFORE=$(dbg sessions | grep -c .)
-dbg "sessions-resume 00000000" >/dev/null; sleep 2
-expect "resume opens a new terminal" "$(dbg sessions | grep -c .)" "$((BEFORE + 1))"
+# B2: the synthetic session's folder (/work/alpha) does not exist: nothing may start silently in HOME.
+dbg "sessions-resume 00000000" >/dev/null; sleep 1.5
+expect "B2: resume of a session whose folder is gone starts no terminal" "$(dbg sessions | grep -c .)" "$BEFORE"
+expect "B2: the page says which folder is gone" "$(dbg sessions-notice)" "Folder /work/alpha no longer exists"
+expect "B2: a toast offers the explicit choice" "$(dbg sessions-toast)" "title=Folder no longer exists"
+expect "B2: the page stays open" "$(dbg page)" "Sessions"
+shot "$(mainwin)" pages-sessions-folder-gone-light
+dbg "sessions-toast-press Resume in home folder" >/dev/null; sleep 2
+expect "B2: 'Resume in home folder' opens a new terminal" "$(dbg sessions | grep -c .)" "$((BEFORE + 1))"
 expect "the new terminal belongs to that conversation" "$(dbg sessions | tail -1)" "↻"
 # What the resume TYPES is asserted as a string by the unit tests (Tests/PageTests.swift:46 —
 # the exact `claude --resume '<id>' --permission-mode auto`, quote injection refused). Live, the
@@ -111,6 +119,175 @@ expect "the new terminal belongs to that conversation" "$(dbg sessions | tail -1
 # is not on screen to be read — the shell's echo is gone by the time the output arrives.
 wait_for "the resumed command really runs claude" "dbg text" "fake run ok" 15
 expect "the page closes after resume" "$(dbg page)" "none"
+
+echo "=== Sessions polish (docs/prd-sessions-polish.md)"
+python3 -I make-sessions-polish-fixtures.py "$HOMEDIR" data >/dev/null
+KEEP=$(dbg sessions | cut -f1)   # the terminals that exist now: the ones this section opens are closed again before the palette checks
+line() { dbg sessions-view | grep -F "$1" | tail -1; }   # the list line of one session (the past row: it comes after the live one)
+dbg "page sessions" >/dev/null; sleep 1
+wait_for "I1: the opencode session is listed (the CLI listings refresh every 15-20 s)" "dbg sessions-reload >/dev/null; sleep 1; dbg sessions-view" "ses_polish1" 60
+wait_for "I1: the codex session is listed" "dbg sessions-reload >/dev/null; sleep 1; dbg sessions-view" "0199aaaa-bbbb" 60
+V=$(dbg sessions-view)
+expect "I1: Claude rows carry their agent" "$(line pol-main-0001)" "	claude	"
+expect "I1: the opencode row carries its agent" "$(line ses_polish1)" "	opencode	"
+expect "I1: the codex session is listed" "$V" "0199aaaa-bbbb-cccc-dddd-eeeeffff0000"
+expect "I1: ...once (a running codex session is not listed twice)" "$(printf '%s\n' "$V" | grep -c 0199aaaa-bbbb)" "1"
+dbg "sessions-filter agent=opencode" >/dev/null; sleep 0.4; V=$(dbg sessions-view)
+expect "1: the agent filter keeps opencode" "$V" "ses_polish1"
+refuse "1: ...and hides Claude" "$V" "pol-main-0001"
+refuse "1: ...and hides codex" "$V" "0199aaaa"
+dbg "sessions-filter agent=codex" >/dev/null; sleep 0.4; V=$(dbg sessions-view)
+expect "1: the codex filter keeps codex" "$V" "0199aaaa"
+refuse "1: ...and hides opencode" "$V" "ses_polish1"
+dbg "sessions-filter agent=claude" >/dev/null; sleep 0.4; V=$(dbg sessions-view)
+expect "1: the Claude filter keeps Claude" "$V" "pol-main-0001"
+refuse "1: ...and hides opencode" "$V" "ses_polish1"
+dbg "sessions-filter agent=all" >/dev/null
+# I1: Resume of an opencode row runs its resume command in the row's folder
+BEFORE=$(dbg sessions | grep -c .)
+dbg "sessions-resume ses_polish1" >/dev/null; sleep 2
+expect "I1: Resume of an opencode row opens a terminal" "$(dbg sessions | grep -c .)" "$((BEFORE + 1))"
+wait_for "I1: ...which runs the opencode resume command" "dbg text" "Usage: opencode" 15
+dbg "page sessions" >/dev/null; sleep 1
+
+# B1 branch
+dbg "sessions-search branch=main" >/dev/null; sleep 0.5; V=$(dbg sessions-view)
+expect "2/B1: branch=main keeps a main transcript" "$V" "pol-main-0001"
+expect "2/B1: ...also an old one" "$V" "pol-old-0004"
+refuse "2/B1: ...and drops the feature branch" "$V" "pol-feat-0002"
+refuse "2/B1: ...and the sessions without a branch" "$V" "00000000-aaaa"
+dbg "sessions-search branch=feat/x" >/dev/null; sleep 0.4
+expect "2/B1: the whole branch name matches" "$(dbg sessions-view)" "pol-feat-0002"
+# B3 unknown folder
+dbg "sessions-search " >/dev/null; sleep 0.4
+expect "4/B3: a transcript without a cwd shows 'unknown folder'" "$(line pol-nocwd-0003)" "unknown folder"
+dbg "sessions-search path=report" >/dev/null; sleep 0.4
+refuse "4/B3: path= does not match an unknown folder" "$(dbg sessions-view)" "pol-nocwd-0003"
+dbg "sessions-search " >/dev/null; sleep 0.4
+BEFORE=$(dbg sessions | grep -c .)
+dbg "sessions-resume pol-nocwd-0003" >/dev/null; sleep 1.2
+expect "3/B3: resume of an unknown folder starts nothing silently" "$(dbg sessions | grep -c .)" "$BEFORE"
+expect "3/B3: ...and says so" "$(dbg sessions-toast)" "title=Folder unknown"
+dbg "sessions-toast-press Cancel" >/dev/null
+# B5 dates
+expect "5/B5: a recent session is relative" "$(line pol-main-0001)" "h ago"
+expect "5/B5: a 20-day-old session is an absolute date" "$(line pol-old-0004 | awk -F'\t' '{print $NF}')" "$(LC_ALL=C date -v-20d +%-d\ %b)"
+refuse "5/B5: no 'mo ago' any more" "$(dbg sessions-view)" "mo ago"
+dbg "sessions-filter date=week" >/dev/null; sleep 0.4; V=$(dbg sessions-view)
+refuse "I2: the 7-day filter drops the 20-day-old session" "$V" "pol-old-0004"
+expect "I2: ...and keeps recent ones" "$V" "pol-main-0001"
+dbg "sessions-filter date=month" >/dev/null; sleep 0.4
+expect "I2: the 30-day filter keeps it" "$(dbg sessions-view)" "pol-old-0004"
+dbg "sessions-filter date=any" >/dev/null
+
+# B4: a running session is found by what is said in its conversation
+dbg "sessions-search include=tune" >/dev/null
+wait_for "B4: the search runs over all transcripts" "dbg sessions-view" "matches=" 15
+wait_for "B4: a running session whose conversation has the word stays listed" "dbg sessions-view | grep -A3 '^live'" "pol-main-0001" 15
+dbg "sessions-search include=nosuchwordanywhere" >/dev/null
+wait_for "B4: ...and goes when the word is not in it" "dbg sessions-view | grep -c '^live'" "0" 15
+dbg "sessions-search " >/dev/null; sleep 0.4
+
+# I4 pin
+dbg "sessions-pin pol-feat-0002" >/dev/null; sleep 0.4
+FIRST=$(dbg sessions-view | awk '/^past/{f=1;next} f{print;exit}')
+expect "7/I4: a pinned session moves to the top" "$FIRST" "pol-feat-0002"
+expect "7/I4: ...and says it is pinned" "$FIRST" "	pinned	"
+expect "7/I4: the pin is on disk (a restarted app reads it)" "$(dbg sessions-prefs)" "pinned=pol-feat-0002"
+# I4 rename
+F=$(find "$HOMEDIR/.claude/projects" -name pol-feat-0002.jsonl)
+T0=$(grep -c custom-title "$F")
+dbg "sessions-rename pol-feat-0002 Renamed in the test" >/dev/null
+wait_for "6/I4: the list shows the new name" "dbg sessions-view" "Renamed in the test" 10
+expect "6/I4: the transcript got exactly one more custom-title line" "$(grep -c custom-title "$F")" "$((T0 + 1))"
+expect "6/I4: ...as the last line" "$(tail -1 "$F")" "\"customTitle\":\"Renamed in the test\""
+# I2 group by project + persistence
+dbg "sessions-filter agent=all date=any group=on" >/dev/null; sleep 0.5; V=$(dbg sessions-view)
+expect "10: one header per project with its count" "$V" "group	Pinned	1	open"
+expect "10: ...a project block" "$V" "group	~/work/report	"
+expect "10: ...the sessions of the 'unknown folder'" "$V" "group	Unknown folder	1"
+expect "10: ...the synthetic alpha project" "$V" "group	/work/alpha	"
+both mainwin pages-sessions-grouped
+KEY=$(printf '%s\n' "$V" | awk -F'\t' '$1=="group" && $2=="/work/alpha"{print $5}')
+dbg "sessions-fold $KEY" >/dev/null; sleep 0.4; V=$(dbg sessions-view)
+expect "10: a header can be folded" "$V" "	collapsed	"
+refuse "10: ...its sessions are hidden" "$V" "Refactor the zebra parser"
+dbg "sessions-fold $KEY" >/dev/null; sleep 0.3
+dbg "sessions-filter agent=opencode date=month group=on" >/dev/null
+expect "10: the choices are on disk" "$(dbg sessions-prefs)" "agent=opencode date=month group=true"
+dbg "page none" >/dev/null; sleep 0.3; dbg "page sessions" >/dev/null; sleep 1
+expect "10: ...and are still there after reopening the page" "$(dbg sessions-view)" "filters=opencode,month,grouped"
+dbg "sessions-filter agent=all date=any group=off" >/dev/null; sleep 0.4
+dbg "sessions-search " >/dev/null; sleep 0.4
+both mainwin pages-sessions-polish
+
+# I7 menu
+M=$(dbg "sessions-menu pol-main-0001")
+expect "I7: the row menu reveals in Finder" "$M" "Reveal in Finder"
+expect "I7: ...copies the path" "$M" "Copy path"
+expect "I7: ...copies the resume command" "$M" "Copy resume command"
+expect "I7: ...renames and pins" "$M" "Rename…|"
+expect "I7: copy path copies the folder" "$(dbg 'sessions-menu-do pol-main-0001 path')" "/work/report"
+CMD=$(dbg 'sessions-menu-do pol-main-0001 command')
+expect "I7: copy resume command goes to the folder first" "$CMD" "cd '"
+expect "I7: ...and resumes this session" "$CMD" "--resume 'pol-main-0001'"
+expect "I1: an opencode row can only resume, pin and copy (no rename, archive)" "$(dbg 'sessions-menu ses_polish1')" "Rename… (off)"
+expect "I7: ...its resume command is the CLI's own" "$(dbg 'sessions-menu-do ses_polish1 command')" "--session"
+
+# I5 keys
+dbg "sessions-select pol-main-0001" >/dev/null; dbg "sessions-focus list" >/dev/null
+S0=$(dbg sessions-selected)
+dbg "press down" >/dev/null; sleep 0.3; S1=$(dbg sessions-selected)
+[ "$S1" != "$S0" ] && echo "PASS 8: Down moves the selection ($S0 -> $S1)" || { echo "FAIL 8: Down did not move: $S0 -> $S1"; FAILS=$((FAILS + 1)); }
+dbg "press up" >/dev/null; sleep 0.3
+expect "8: Up moves it back" "$(dbg sessions-selected)" "$S0"
+dbg "press cmd-f" >/dev/null; sleep 0.3
+expect "8: Cmd-F focuses the search box" "$(dbg focus)" "label=Search sessions"
+dbg "sessions-search tune" >/dev/null
+expect "8: ...the box holds the typed text" "$(dbg sessions-query)" "tune"
+dbg "press esc" >/dev/null; sleep 0.5
+expect "8: Esc clears the search" "$(dbg sessions-query)" "[]"
+expect "8: ...and keeps the page open" "$(dbg page)" "Sessions"
+dbg "sessions-select pol-main-0001" >/dev/null; dbg "sessions-focus list" >/dev/null
+dbg "press space" >/dev/null; sleep 1
+expect "8: Space opens the preview on the selection" "$(dbg sessions-preview)" "id=pol-main-0001"
+dbg "press down" >/dev/null; sleep 0.5
+SEL=$(dbg sessions-selected)
+[ "$SEL" != "pol-main-0001" ] && echo "PASS I6: Down moved the selection ($SEL)" || { echo "FAIL I6: Down did not move"; FAILS=$((FAILS + 1)); }
+wait_for "I6: the open preview follows the selection" "dbg sessions-preview" "id=$SEL" 8
+dbg "press space" >/dev/null; sleep 0.4
+expect "8: Space closes the preview" "$(dbg sessions-preview)" "closed"
+dbg "sessions-search zebra" >/dev/null
+wait_for "I6: the search finds the word" "dbg sessions-view" "matches=1" 15
+dbg "sessions-select 00000000-aaaa" >/dev/null; dbg "sessions-focus list" >/dev/null; dbg "press space" >/dev/null
+wait_for "I6: the search word is marked in the preview" "dbg sessions-preview | grep -Eo 'highlights=[1-9]'" "highlights=" 10
+expect "I6: ...it is the search term" "$(dbg sessions-preview)" "term=zebra"
+both mainwin pages-sessions-preview
+dbg "press space" >/dev/null; dbg "sessions-search " >/dev/null; sleep 0.4
+dbg "sessions-select pol-main-0001" >/dev/null; dbg "sessions-focus list" >/dev/null
+dbg "press cmd-r" >/dev/null; sleep 0.6
+expect "8: Cmd-R opens the rename dialog" "$(dbg 'dialog state')" "open=true"
+dbg "dialog close" >/dev/null; sleep 0.3
+dbg "sessions-select pol-old-0004" >/dev/null; dbg "sessions-focus list" >/dev/null
+dbg "press backspace" >/dev/null
+wait_for "8: Backspace archives the selected session (an Undo toast)" "dbg sessions-toast" "title=Session archived" 10
+refuse "8: ...it leaves the list" "$(dbg sessions-view)" "pol-old-0004"
+dbg "sessions-toast-press Undo" >/dev/null
+wait_for "8: Undo puts it back" "dbg sessions-view" "pol-old-0004" 10
+dbg "sessions-select pol-main-0001" >/dev/null; dbg "sessions-focus list" >/dev/null
+BEFORE=$(dbg sessions | grep -c .)
+dbg "press return" >/dev/null; sleep 2
+expect "8: Return resumes the selected session" "$(dbg sessions | grep -c .)" "$((BEFORE + 1))"
+
+# I8: no periodic `claude agents` while the page is open (no terminal of ours left to ask the CLI for a title either)
+closenew() { dbg sessions | cut -f1 | while read -r id; do [ -n "$id" ] && ! printf '%s\n' "$KEEP" | grep -qx "$id" && dbg "close $id" >/dev/null; done; }
+closenew; sleep 1
+dbg "page sessions" >/dev/null; sleep 7   # the page's own refresh (a few daemon probes) is over after a few seconds
+C0=$(grep -c agents "$HOMEDIR/claude-calls.log")
+[ "${C0:-0}" -ge 1 ] && echo "PASS I8: showing the page asked for the live list ($C0 time(s))" || { echo "FAIL I8: the page never asked for the live list"; FAILS=$((FAILS + 1)); }
+sleep 14
+expect "I8: no claude agents process is spawned by a timer while the page is open" "$(grep -c agents "$HOMEDIR/claude-calls.log")" "$C0"
+dbg "page none" >/dev/null
 
 echo "=== Schedules"
 dbg "page schedules" >/dev/null; sleep 1

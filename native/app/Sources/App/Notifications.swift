@@ -91,8 +91,25 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
         guard !disabled, let data = payload.data(using: .utf8),
               let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let server = fields["server"] as? String else { return }
+        // The operator's own tool settings (alias, description, Enabled, Ask every time) changed: the Tools tab reloads, and nothing
+        // is said about a definition an agent or server changed. A call that waited for the operator was answered or lapsed: the
+        // pending list reloads. Neither is news worth a banner or a system notification.
+        if event == "muya://gateway-tool-changed", fields["policy"] as? Bool == true {
+            NotificationCenter.default.post(name: .gatewayNotice, object: nil, userInfo: ["policy": true, "server": server])
+            return
+        }
+        if event == "muya://gateway-call-resolved" {
+            NotificationCenter.default.post(name: .gatewayNotice, object: nil, userInfo: ["callResolved": fields["id"] as? String ?? "", "server": server])
+            return
+        }
         let body: String
+        var banner = true
         switch event {
+        case "muya://gateway-call-pending":
+            // The pending list shows the call itself; a banner would outlive the answer. The system notification still tells the operator.
+            let tool = fields["tool"] as? String ?? "a tool"
+            body = "A call to \(server).\(tool) waits for your approval. Answer it at the top of the MCP page; without an answer the tool is not called."
+            banner = false
         case "muya://gateway-auth-expiry":
             body = fields["level"] as? String == "seven_days" ? "\(server) expires in seven days." : "\(server) expires within one day."
         case "muya://gateway-authenticated": body = "\(server) signed in."
@@ -107,7 +124,7 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
         case "muya://gateway-agent-removed": body = "An agent removed the MCP server \(server)."
         default: return
         }
-        NotificationCenter.default.post(name: .gatewayNotice, object: nil, userInfo: ["body": body])
+        NotificationCenter.default.post(name: .gatewayNotice, object: nil, userInfo: banner ? ["body": body] : ["callPending": fields["id"] as? String ?? "", "server": server])
         guard event != "muya://gateway-authenticated", let center else { return }
         let send: @Sendable () -> Void = {
             let content = UNMutableNotificationContent()

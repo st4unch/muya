@@ -626,7 +626,11 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     @objc func showSessions() { showPage(currentPage === sessionsPage ? nil : sessionsPage) }
     @objc func showSchedules() { showPage(currentPage === schedulesPage ? nil : schedulesPage) }
     @objc func showMCP() { showPage(currentPage === mcpPage ? nil : mcpPage) }
-    @objc func showResources() { showPage(currentPage === resourcesPage ? nil : resourcesPage) }
+    /// ⌘R: Resources, except on the Sessions page, where it renames the selected session (docs/prd-sessions-polish.md I5).
+    @objc func showResources() {
+        if currentPage === sessionsPage, sessionsPage.renameShortcut() { return }
+        showPage(currentPage === resourcesPage ? nil : resourcesPage)
+    }
     @objc func showSSH() { showPage(currentPage === sshPage ? nil : sshPage) }
     @objc func showQueue() { openQueue(.queue) }
     func openQueue(_ tab: QueueTab) {
