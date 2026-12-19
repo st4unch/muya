@@ -1,6 +1,6 @@
 //! Walk the vault into a manifest (PRD §6.2 Scan), applying the §6.1 exclusions.
 
-use super::manifest::{hash_file, mtime_ms, Entry, Manifest};
+use super::manifest::{add_supersedes, hash_file, mtime_ms, Entry, Manifest};
 use super::path::{is_excluded, is_temp_name, RelPath};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -146,8 +146,11 @@ fn walk(dir: &Path, rel: &str, prev: &Manifest, limits: &Limits, acc: &mut Acc) 
             Some(e) => e.clone(),
             None => {
                 let hash = hash_file(&ent.path())?;
-                let supersedes = prev.entries.get(&p).filter(|e| e.hash == hash).map(|e| e.supersedes.clone());
-                Entry { hash, size: meta.len(), mtime_ms: mtime, supersedes: supersedes.unwrap_or_default() }
+                let mut supersedes = Vec::new();
+                for h in prev.entries.get(&p).filter(|e| e.hash == hash).iter().flat_map(|e| e.supersedes.iter()) {
+                    add_supersedes(&mut supersedes, h);
+                }
+                Entry { hash, size: meta.len(), mtime_ms: mtime, supersedes }
             }
         };
         acc.found.insert(p, entry);
@@ -261,6 +264,18 @@ mod tests {
                 ("linkdir".to_string(), SkipReason::Symlink),
             ]
         );
+    }
+
+    #[test]
+    fn scan_ignores_dotfiles_entirely() {
+        let v = vault();
+        put(v.path(), ".hidden.md", b"h");
+        put(v.path(), "notes/.gitattributes", b"g");
+        put(v.path(), "ok.md", b"ok");
+        let r = do_scan(v.path(), &Manifest::default());
+        let keys: Vec<_> = r.manifest.entries.keys().map(|k| k.as_str().to_string()).collect();
+        assert_eq!(keys, ["ok.md"]);
+        assert!(r.manifest.unsynced.is_empty() && r.skipped.is_empty());
     }
 
     #[test]

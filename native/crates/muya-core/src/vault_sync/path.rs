@@ -69,19 +69,9 @@ pub(crate) fn is_temp_name(name: &str) -> bool {
     name.starts_with(".muya-sync-") && name.ends_with(".tmp")
 }
 
-/// Dot-folders anywhere in the path, `.DS_Store` and apply temp files are never synced.
+/// Any file or folder whose name starts with a dot is never synced (this also covers `.DS_Store` and temp files).
 pub fn is_excluded(p: &RelPath) -> bool {
-    let mut parts = p.0.split('/').peekable();
-    while let Some(part) = parts.next() {
-        if parts.peek().is_some() {
-            if part.starts_with('.') {
-                return true;
-            }
-        } else if part == ".DS_Store" || is_temp_name(part) {
-            return true;
-        }
-    }
-    false
+    p.0.split('/').any(|part| part.starts_with('.'))
 }
 
 /// Absolute path of `p` under `root`; refuses a symlinked root, a symlinked existing component, or a path that leaves `root`.
@@ -135,7 +125,7 @@ mod tests {
 
     #[test]
     fn excluded() {
-        for p in [".obsidian/app.json", ".smart-env/x.ajson", ".trash/a.md", ".git/HEAD", "a/.DS_Store", ".hidden/x.md", ".muya-sync-ab12.tmp", "d/.muya-sync-ab12.tmp"] {
+        for p in [".obsidian/app.json", ".smart-env/x.ajson", ".trash/a.md", ".git/HEAD", "a/.DS_Store", ".hidden/x.md", ".muya-sync-ab12.tmp", "d/.muya-sync-ab12.tmp", ".envrc", ".gitmodules", "notes/.gitattributes", ".git", "a/.hidden.md"] {
             assert!(is_excluded(&rp(p)), "{p}");
         }
         for p in ["notes/a.md", "assets/img.png", "a.b/c.md"] {

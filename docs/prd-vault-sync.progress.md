@@ -168,3 +168,16 @@ Negative controls (disabled, red, restored, files diffed identical):
 
 Not covered: the stash-hash mismatch branch (a file changing during the copy) has no deterministic test without a hook; it is exercised only through the happy path.
 `mass_delete` with `max_deletes` (more than 50) has no dedicated test; the 5-and-half rule is tested.
+
+## Post-commit security review (2026-12-19)
+
+Two findings, fixed test-first (all new tests were run red before the fix). `cargo test -p muya-core vault_sync`: 81 passed (was 76); clippy: 0 warnings in `vault_sync`.
+
+| # | Finding | Tests | Fix |
+|---|---|---|---|
+| 1 | `is_excluded` skipped dot-names in the last component, so a peer could write `.envrc`, `.gitmodules`, `notes/.gitattributes`, a file named `.git` | `path::excluded` (extended), `engine::remote_dotfile_is_never_fetched`, `engine::dotfile_only_vault_changes_nothing_on_peer` (A holds only dot-files, B stays empty), `scan::scan_ignores_dotfiles_entirely` (not in `entries`, not in `unsynced`, not in `skipped`) | any component starting with `.` excludes the path; scan and the remote-manifest filter call the same `is_excluded`, so both sides agree. PRD 6.1 row reworded |
+| 2 | `supersedes` grew without bound; the `Entry` loader rejects more than 8, so the engine could no longer load its own `manifest.json` | `manifest::add_supersedes_dedups_and_drops_oldest`, `engine::supersedes_is_capped_and_manifest_reloads` (10 resolutions on one path) | one helper `add_supersedes` (dedup, keep newest `MAX_SUPERSEDES = 8`, the same constant the loader checks) used by the merge branch, the conflict-copy branch and the rescan carry-over |
+
+Negative controls (disabled, red, restored, diffed identical): dot rule limited to folders -> `excluded`, `remote_dotfile_is_never_fetched`, `dotfile_only_vault_changes_nothing_on_peer`, `scan_ignores_dotfiles_entirely`, `remote_temp_name_is_ignored`; cap removed -> `add_supersedes_dedups_and_drops_oldest`, `supersedes_is_capped_and_manifest_reloads`.
+
+Consequence: dot-files at the vault root (for example `.gitignore`) are no longer synced; this supersedes the earlier deviation note "dot-files are synced".

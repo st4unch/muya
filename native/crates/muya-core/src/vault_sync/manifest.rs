@@ -8,7 +8,18 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-const MAX_SUPERSEDES: usize = 8;
+pub(crate) const MAX_SUPERSEDES: usize = 8;
+
+/// Records an absorbed remote hash once, keeping the newest `MAX_SUPERSEDES` so the list always reloads.
+pub(crate) fn add_supersedes(list: &mut Vec<String>, hash: &str) {
+    if list.iter().any(|h| h == hash) {
+        return;
+    }
+    list.push(hash.to_string());
+    if list.len() > MAX_SUPERSEDES {
+        list.remove(0);
+    }
+}
 
 fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -107,6 +118,19 @@ pub(crate) fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_supersedes_dedups_and_drops_oldest() {
+        let hs: Vec<String> = (0..10).map(|i| format!("{i:064x}")).collect();
+        let mut list = Vec::new();
+        for h in &hs {
+            add_supersedes(&mut list, h);
+            add_supersedes(&mut list, h);
+        }
+        assert_eq!(list.len(), MAX_SUPERSEDES);
+        assert_eq!(list.first(), Some(&hs[2]));
+        assert_eq!(list.last(), Some(&hs[9]));
+    }
 
     #[test]
     fn hash_refuses_symlink_target() {

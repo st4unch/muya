@@ -106,7 +106,7 @@ Not added: `rusqlite`, `blake3`, `ignore`, `fastcdc`, any CRDT crate.
 |---|---|
 | Notes and attachments (every regular file not listed below) | Yes |
 | `.obsidian/` | No (later: optional switch; `workspace*.json` never) |
-| `.smart-env/`, `.trash/`, `.git/`, any other dot-folder, `.DS_Store` | No |
+| `.smart-env/`, `.trash/`, `.git/`, any file or folder whose name starts with a dot (incl. `.DS_Store`) | No |
 | Symlinks | Never followed, never created |
 | Files over the size limit (default 200 MB) | Skipped and listed in the status |
 

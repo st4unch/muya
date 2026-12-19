@@ -1,7 +1,7 @@
 //! One sync round against one peer (PRD §6.2): scan, compare with remote and base, apply, record the new base.
 
 use super::apply::{delete_file, write_file, ApplyError};
-use super::manifest::{sha256_hex, Entry, Manifest};
+use super::manifest::{add_supersedes, sha256_hex, Entry, Manifest};
 use super::merge::{conflict_name, merge_md, MergeOutcome};
 use super::path::{is_excluded, resolve_in, PathError, RelPath};
 use super::plan::{plan, Action};
@@ -300,7 +300,7 @@ impl<T: SyncTransport> Round<'_, T> {
         if let Some(text) = self.try_merge(p, &local, &remote_bytes) {
             match write_file(self.root, p, text.as_bytes(), Some(&local), &self.versions, self.now) {
                 Ok(mut entry) => {
-                    entry.supersedes = vec![remote.hash];
+                    add_supersedes(&mut entry.supersedes, &remote.hash);
                     self.local.entries.insert(p.clone(), entry);
                     self.report.merged += 1;
                 }
@@ -324,7 +324,7 @@ impl<T: SyncTransport> Round<'_, T> {
             }
         }
         if let Some(entry) = self.local.entries.get_mut(p) {
-            entry.supersedes.push(remote.hash);
+            add_supersedes(&mut entry.supersedes, &remote.hash);
         }
         Ok(())
     }
@@ -867,6 +867,53 @@ mod tests {
         assert_eq!(r.taken, 0);
         assert_eq!(r.failed.len(), 1, "a payload bigger than the manifest size is refused even if its hash matches");
         assert!(files(&w.b.root).is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_dotfile_is_never_fetched() {
+        let w = World::new();
+        World::put(&w.a, "ok.md", b"ok\n");
+        let mut t = MemTransport::new(&w.a.root, &w.a.state);
+        t.extra = vec![(".envrc", entry_of(b"e")), ("notes/.gitattributes", entry_of(b"e"))];
+        let r = World::round(&w.b, w.a.device, &mut t, false).await.unwrap();
+        assert_eq!(t.fetched, ["ok.md"]);
+        assert!(r.failed.is_empty());
+        assert_eq!(files(&w.b.root).keys().collect::<Vec<_>>(), ["ok.md"]);
+        assert!(!w.b.root.join(".envrc").exists() && !w.b.root.join("notes").exists());
+    }
+
+    #[tokio::test]
+    async fn dotfile_only_vault_changes_nothing_on_peer() {
+        let w = World::new();
+        World::put(&w.a, ".envrc", b"secret\n");
+        World::put(&w.a, "notes/.hidden.md", b"h\n");
+        let r = w.round_b().await.unwrap();
+        assert_eq!((r.taken, r.deleted, r.failed.len()), (0, 0, 0));
+        assert!(fs::read_dir(&w.b.root).unwrap().all(|e| e.unwrap().file_name() == ".obsidian"));
+        w.quiet().await;
+        assert!(!w.b.root.join(".envrc").exists());
+    }
+
+    #[tokio::test]
+    async fn supersedes_is_capped_and_manifest_reloads() {
+        let w = World::new();
+        World::put(&w.a, "a.md", b"A\n");
+        let mut newest = String::new();
+        for i in 1..=10usize {
+            let bytes = format!("B{}\n", "x".repeat(i));
+            World::put(&w.b, "a.md", bytes.as_bytes());
+            newest = sha256_hex(bytes.as_bytes());
+            let mut t = MemTransport::new(&w.b.root, &w.b.state);
+            let at = now() + chrono::Duration::minutes(i as i64);
+            sync_round(&w.a.root, &w.a.state, "peer1", "bbb", true, &mut t, &Limits::default(), false, at).await.unwrap();
+        }
+        let path = w.a.state.dir.join("manifest.json");
+        let loaded = Manifest::load(&path).expect("the engine must be able to reload its own manifest");
+        let sup = &loaded.entries[&rp("a.md")].supersedes;
+        assert!(sup.len() <= 8, "{}", sup.len());
+        assert!(sup.contains(&newest));
+        loaded.save(&path).unwrap();
+        Manifest::load(&path).unwrap();
     }
 
     #[tokio::test]
