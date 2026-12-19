@@ -44,6 +44,8 @@ pub struct Rpc {
     send_host: std::sync::OnceLock<crate::broker_host::MuyadBrokerHost>,
     /// The resources inventory (`resources.inventory*`); None = this Rpc does not know those methods.
     inventory: Option<std::sync::Arc<crate::inventory_host::InventoryHost>>,
+    /// Notes vault sync (`notes_sync.*`); None = this Rpc does not know those methods.
+    sync: Option<crate::sync_host::SyncHost>,
 }
 
 #[derive(Deserialize)]
@@ -356,7 +358,7 @@ fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, String> {
 
 impl Rpc {
     pub fn new(schedules: schedules::ScheduleState) -> Self {
-        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None }
+        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None }
     }
 
     /// Lets the git/plan methods see the folders of the sessions this daemon spawned.
@@ -391,6 +393,11 @@ impl Rpc {
 
     pub fn with_bridge(mut self, bridge: crate::bridge_host::MuyadBridgeHost) -> Self {
         self.bridge = Some(bridge);
+        self
+    }
+
+    pub fn with_sync(mut self, sync: crate::sync_host::SyncHost) -> Self {
+        self.sync = Some(sync);
         self
     }
 
@@ -602,6 +609,11 @@ impl Rpc {
         }
         if let Some(bridge) = &self.bridge {
             if let Some(r) = crate::rpc_bridge::call(bridge, method, caller, || parse_or_default::<Value>(params)) {
+                return r;
+            }
+        }
+        if let Some(sync) = &self.sync {
+            if let Some(r) = crate::rpc_notes_sync::call(sync, method, caller, params) {
                 return r;
             }
         }

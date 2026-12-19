@@ -263,3 +263,121 @@ Notes:
 - `tokio` `test-util` was added to `muya-core` dev-dependencies for the paused-clock tests (a feature of the existing crate, dev only).
 - Watcher: when the vault root is deleted, the next round stops with "vault missing" (the engine's root check); the watcher itself reports nothing.
 - Not done: writes to a peer that stops reading (response side) have no timeout yet; the request, response-header and body-read sides do.
+
+## P2 Task 7-9 results (2026-12-20)
+
+Tasks 10-11 not started. The P2 box stays unchecked. Environment as always: `export PATH=/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/zig@0.15/bin:$PATH`, from `native/`, `eval "$(bash scripts/ghostty-env.sh)"` first (not inside a pipe, or the environment is lost).
+
+| Task | Code | Tests | Count | Red first |
+|---|---|---|---|---|
+| 7 iroh endpoint | `muyad/src/sync_net.rs` | `member_connects_and_exchanges_hello`, `non_member_rejected_at_handshake`, `member_removed_mid_connection_is_refused_on_next_request`, `local_mode_binds_only_expected_sockets`, `a_silent_peer_loses_the_connection_after_the_idle_timeout` | 5 | yes: 4/4 failed against a `todo!()` `start`; the idle test was red when the endpoint ignored `NetOptions.idle` (control below) |
+| 8 sync host | `muyad/src/sync_host.rs` | `next_interval_due_for_each_interval`, `next_interval_due_never_for_realtime_and_manual`, `peer_book_caps_addresses_and_pins_the_vault_id`, `status_is_off_by_default`, `endpoint_exists_only_while_enabled`, `no_watcher_while_off`, `applying_a_sync_does_not_echo_changed`, `a_local_edit_while_passive_claims_and_notifies`, `app_active_claims_and_the_peer_turns_passive`, `mass_delete_waits_for_confirm`, `vault_path_change_stops_sync_and_clears_bases`, `vault_missing_pauses_and_the_same_folder_resumes`, `a_different_vault_id_is_refused_until_the_device_is_switched_off_and_on`, `a_device_removed_from_the_group_gets_nothing`, `set_device_validates_addresses_and_unknown_devices`, `audit_lines_hold_counts_and_no_names`, `a_revoke_made_elsewhere_closes_the_connection_within_a_tick` | 17 | yes: 16/16 failed against `todo!()` for `start`, `learn`, `clean_addrs`, `check_addrs`, `next_interval_due`; the 17th (revoke) was red before `SyncNet::retain` existed |
+| 9 RPCs | `muyad/src/rpc_notes_sync.rs`, `rpc.rs` (`with_sync`), `main.rs` | `tests/notes_sync_rpc.rs`: `agent_caller_is_refused_on_every_method`, `the_operator_reaches_every_method`, `status_when_off`, `set_config_rejects_enable_without_network`, `set_config_takes_only_known_fields_and_keeps_the_rest` | 5 | yes: 5/5 failed against a `call` that returned `None` |
+
+Runs (all from `native/`): host and net tests `cargo test -p muyad --lib sync_` (22 passed; the 16 host tests of the first pass ran 8 times in a row, all green, ~1.8 s; the full `sync_` set ~13 s because of the 7 s idle test).
+
+| Check | Command | Before | After |
+|---|---|---|---|
+| muyad | `cargo test -p muyad --no-fail-fast` (after: `-- --skip muyactl_secret_exec_reaches_200_and_stays_redacted`, see below) | 253 passed, 25 failed (+1 hung, killed) | 281 passed, 27 failed |
+| muya-core | `cargo test -p muya-core --no-fail-fast` | 869 passed (lib 851), 0 failed, 18 ignored (`slow_codex` happened to pass) | lib 851, 868 passed, 1 failed (`slow_codex`, the known timing test), 18 ignored |
+| clippy | `RUSTFLAGS="--cap-lints=warn" CARGO_TARGET_DIR=/tmp/clippy-target cargo clippy -p muyad --all-targets` | - | 0 warnings in `sync_net.rs`, `sync_host.rs`, `rpc_notes_sync.rs`, `notes_sync_rpc.rs` |
+| release | `cargo build -p muyad --release` | 35,178,512 B | 46,267,088 B (+11,088,576 B, +31.5%) |
+| licences | `bash native/scripts/licence-check.sh` | 415 components, 0 copyleft, 0 unknown | 542 components, 0 copyleft, 0 unknown |
+| advisories | `osv-scanner scan source --lockfile native/Cargo.lock` (sends crate names and versions only) | HEAD lock: 418 packages, 3 advisories | 545 packages, the same 3 (`chrono 0.4.45` RUSTSEC-2026-0543, `curve25519-dalek 4.1.3` RUSTSEC-2026-0620, `fxhash 0.2.1` RUSTSEC-2025-0057); none in the 127 added registry packages |
+
+Plain `cargo clippy -p muyad` stops at a deny-level lint in `muya-proto` that exists on a clean tree, hence the `--cap-lints=warn` run in a separate target dir.
+
+muyad baseline failures (all environment: no verified Muya session, `claude agents --json` without `--all`, keychain, timing): `ac19` 3, `ac22` 3, `ac25` 2, `agent_mcp` 6, `gateway_audit` 1, `handoff_link` 1, `rpc` 2, `secrets_parity` 1 (+ `muyactl_secret_exec_reaches_200_and_stays_redacted` hung over 5 minutes in `secrets_parity` and was killed by pid in the baseline run; it is skipped in the after runs), `term_tools` 3, `tool_policies` 4 = 26. After: the same names plus `inventory_cli_limits` once (a load flake: it passes 3 of 3 alone, and passed at baseline). No test of this work is among the failures.
+
+### Dependencies
+
+`iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }` in `muyad`. `tokio` in `muyad` gained the `io-util` feature and a dev-only `macros` + `test-util` (features of the existing crate, no new crate). `native/Cargo.lock`: 127 new registry (name, version) pairs; no existing package changed version or was removed (only second versions next to existing ones: `aead`, `aes`, `aes-gcm`, `cipher`, `ctr`, `curve25519-dalek 5.1.0`, `derive_more 2`, `ghash`, `jni`, `polyval`, `windows-*`, ...).
+
+### Negative controls (disabled -> red -> restored, diffed identical)
+
+| Check disabled | Red |
+|---|---|
+| `after_handshake` always accepts | `non_member_rejected_at_handshake` (the connection must be closed by the hook with "not in group" before any stream) |
+| per-request membership check in `serve_conn` | `member_removed_mid_connection_is_refused_on_next_request` |
+| idle timeout taken from the constant instead of `NetOptions.idle` | `a_silent_peer_loses_the_connection_after_the_idle_timeout` (15 s, no close) |
+| echo check in `on_local_change` (`known == fp`) | `applying_a_sync_does_not_echo_changed` |
+| vault binding check (`bind_vault` result ignored) | `vault_missing_pauses_and_the_same_folder_resumes`, `a_different_vault_id_is_refused_...` (b's folder change goes unnoticed), `vault_path_change_stops_sync_and_clears_bases` |
+| `clear_bases` call | `vault_path_change_stops_sync_and_clears_bases` |
+| `PeerBook::learn` mismatch arm | `peer_book_caps_addresses_and_pins_the_vault_id`, `a_different_vault_id_is_refused_...` |
+| mass-delete flag forced to `true` | `mass_delete_waits_for_confirm` |
+| `Caller::Operator` guard in `rpc_notes_sync::call` | `agent_caller_is_refused_on_every_method` |
+
+### Live check (real binary, throwaway HOME, own sockets)
+
+A real `target/debug/muyad` with a fake HOME (the p10 harness, a temporary test file, deleted afterwards): `notes_sync.status` -> `state: "Off"`, `lsof -a -p <pid> -i UDP` empty, no `muya-vault-sync` directory. After `set_config {enabled, network: Local, mode: Manual}`: `state: "Idle"`, two UDP sockets (`*:port`, IPv4 and IPv6), `local_addrs` lists the LAN IPv4 and the global IPv6 address (no loopback). After `{enabled: false}` the sockets are gone and the vault listing is unchanged. The two-daemon version is Task 10.
+
+### Deviations from the plan
+
+- `SyncNet::start` takes a `Members` oracle and a `Handler` trait object instead of a `RemoteBridgeState` and a closure (a test then needs no `HOME` and no bridge); `close` takes `&self`; `SyncNet::peer` and `SyncNet::retain` were added. See the plan.
+- `SyncHost::spawn` returns `Result`; the real constructor is `SyncHost::start(Env)`. `Directory` is the seam to the bridge registry.
+- `muya_core::vault_sync` re-exports `chrono` (`pub use chrono;`): the engine takes a `DateTime<Utc>` and `muyad` has no `chrono` of its own. The only change in `muya-core`.
+- Hello-learned addresses replace the stored list when non-empty (the peer's own view is the freshest); the operator's `set_device` addresses replace it too. One list per peer, at most 8, each at most 64 characters, parsed as `SocketAddr`, not unspecified, not multicast, port not 0.
+- A first bind and a path change clear the `base-*` files and also `manifest.json` (its `supersedes` and mtimes describe the old folder).
+- A vault folder that changed while sync was on switches sync off (`enabled = false`, saved) with a reason shown as `state: Error(..)`; a vault that is only missing pauses it (`NoVault`) and resumes when the same folder returns.
+- `changed` from a peer is acted on only in Realtime mode; Interval and Manual devices pull on their own schedule (AC3).
+- A host tick closes connections of peers that left the group (`SyncNet::retain`), so a revoke done through the bridge, the MCP tool or classic Muya ends open sessions within one tick (15 s) and new requests at once. Only `notes_sync.set_device(off)` drops the connection immediately.
+- `Timing` has a fourth field `scan_ttl` (tests use zero, production 3 s).
+
+### Findings for Task 10 and later
+
+- Local mode binds every interface (wildcard, IPv4 and IPv6). The group allow-list keeps strangers out of the data, but a peer that knows our id can learn our addresses (as noted in P0). Two daemons on one Mac reach each other at `127.0.0.1:<port>` with the port taken from any entry of the other's `local_addrs`; `local_addrs` itself holds no loopback.
+- AC12 by `lsof`: iroh's UDP sockets are unconnected (`*:port`), so `lsof -i` shows no peer address. The check needs another way to see where packets go (a sandbox profile that denies non-loopback, or `nettop`/`tcpdump` on the interface).
+- RPC order for two daemons: pair over the bridge (stores `pub_key`) -> `notes_sync.set_config {enabled: true, network: "Local", mode}` on both -> read `notes_sync.status.local_addrs` on both -> `notes_sync.set_device {spki_hash, sync: true, addrs: ["127.0.0.1:<port>"]}` on both. The vault folder is the one `muya_core::vault` resolves (`vault_path` in `~/.claude/muya-vault-config.json`; the folder needs `.obsidian/`; without one the status is `NoVault`). `muyad` emits `notes-sync-changed` (payload `null`) after each status change.
+- Production timing: watcher debounce 2 s, host tick 15 s, reconnect backoff up to 5 min, realtime rescan 30 min. Reconnection after a restart can take up to one tick plus backoff; poll with a timeout well above that. A device switched on or off through `set_device` queues a round at once.
+- `stats` in `notes_sync.status` (rounds, claims sent, `changed` sent / received) tells a test what happened without reading the audit.
+- A watcher event is a local edit only if the vault differs from `known`, which folds in the delta each finished round wrote. A round that fails after writing some files does not fold its writes in, so one spurious claim and `changed` is possible after such a failure (it stops there: the next round converges).
+- The `Local` the host serves from is built at start with the addresses of that moment; after a network change the `hello` still offers the old list. Task 11 (mDNS) or a later pass should refresh it.
+- Serving is bounded by serve.rs' 4-permit semaphore and its read timeouts; writes to a peer that stays connected but stops reading are bounded only by iroh's idle timeout, which flow-control stalls do not trigger. A group member could therefore hold the 4 permits. Not fixed here.
+- An open `Get` is not aborted when a device is removed; the connection is closed within a tick (or at once through `set_device`), the receiver rejects the short body, and the round reports the path as failed.
+- `Network::Any` (`presets::N0`) compiles and is wired but was not run: no test may reach the n0 servers.
+
+### Not verified
+
+`Network::Any`; two real Macs, sleep and wake, IPv6-only paths, a vault on iCloud Drive; two daemons in two processes (Task 10); `notes_sync.app_active` called by the app (no Swift side yet); the advisory scan was run on the lock file as a whole, not per crate.
+
+## P2 Task 7-9 review fixes (2026-12-20)
+
+18 review findings (19 skipped by decision), each fixed test-first. Numbers: `cargo test -p muyad --lib sync_` 43 passed (was 22); `--test notes_sync_rpc` 6 passed (5); `cargo test -p muya-core --lib vault_sync` 144 passed (138); `--lib bridge` 104 passed (104); `cargo build -p muyad` builds; clippy (`--cap-lints=warn`, separate target dir): 0 warnings in the files in scope; `licence-check.sh`: 542 components, 0 copyleft, 0 unknown. Flake runs: `sync_host` 22 runs and `sync_net` 12 runs all green after the two test races below were fixed.
+
+"Red" means the test failed against the old behaviour for the reason named; "compile" means the test needs a new type, so it first failed to build, and was then run red against a stub with the old behaviour where noted.
+
+| # | Finding | Fix | Tests | Red seen | Negative control |
+|---|---|---|---|---|---|
+| 1 | Write side held a serve permit for good | `StallGuard` in `serve_request` (a write with no progress for `IDLE_TIMEOUT` fails; progress resets); `max_concurrent_bidi_streams` 8, uni 0 (`MAX_STREAMS`) | `a_peer_that_never_reads_gives_its_permit_back`, `a_slow_reader_that_keeps_reading_is_served_past_the_idle_limit` (green before: guards "no total cap"), `a_member_cannot_keep_more_than_the_stream_cap_open` | yes (permit: another peer never served; cap: 9th stream opened) | guard removed -> permit test red; cap removed -> cap test red |
+| 2 | `confirm_deletes` not bound to what was shown | `count` required (RPC, host); `sync_round(.., confirmed_deletes: Option<usize>, ..)` holds again when the re-planned count is larger | engine `a_confirmed_count_does_not_cover_more_deletes`, host `confirm_deletes_is_bound_to_the_count_that_was_shown`, rpc `confirm_deletes_needs_the_count_that_was_shown` | engine: yes (deleted 9 on `Some(5)`); host: written after the engine fix, so first seen red only in the control; rpc: same | `is_none_or(\|n\| deletes > n)` -> `is_none()`: engine + host red; `count` made `serde(default)`: rpc red |
+| 3 | Echo suppression could swallow a user edit | no host-side before/after scan; `known` takes only `Report::wrote` (`fold_known`) | engine `the_report_lists_what_the_round_wrote`, host `fold_known_takes_only_what_the_round_wrote` | engine yes (`wrote` empty); host: new pure function, green on creation | not a guard |
+| 4 | Unbounded handshake tasks | semaphore of 16 around `accepting`; excess `incoming.refuse()`; 15 s handshake timeout; membership stays live | `unfinished_handshakes_are_bounded_and_a_member_still_gets_in` | yes (30 entered at once) | semaphore 1000 -> red |
+| 5 | Serial dial of every member | `Ctx::fan_out` (`JoinSet`, 25 s per member) for the `changed` notices and the claim sends; notices skip members in backoff | `one_unreachable_member_does_not_delay_notifying_another` (blackhole UDP address listed before the reachable member) | yes (timed out at 4 s) | not required |
+| 6 | Dropped `JoinHandle` | the handle is awaited; a panic sends `Done` with `Failed("the sync job crashed")` | `a_panicking_job_does_not_wedge_the_queue` | yes (no failure ever shown) | - |
+| 7 | "starting" refusal sticky | `bind` then `serve` (slot set before the accept loop is live); an answer "starting" is `Unreachable` (backoff) | `a_peer_that_says_starting_is_unreachable_not_refused` | yes (`Refused("starting")`) | - |
+| 8 | Peer text and addresses | `clean_text` (no control chars, 64 chars) at the one place text is stored; `PeerInfo.addrs` is the operator's, `learned` is the peer's (<= 8, `SocketAddr`), `dial_addrs` = operator first | `clean_text_strips_controls_and_caps_the_length`, `a_peers_refusal_text_is_capped_and_cleaned_in_the_status` (real endpoint answering a hostile `Refused`), `learned_addresses_never_replace_the_operators` | yes (3/3) | `clean_text` off -> 2 red; learn writing `addrs` -> red |
+| 9 | Note path in `last_error` | `BadContent` displays a fixed string | `a_bad_content_error_names_no_file` | yes | - |
+| 10 | Failed round left writes unfolded | `SyncError::Interrupted { wrote, cause }`; `classify` returns the writes with the failure | engine `a_save_failure_still_reports_what_was_written` (read-only state dir), host `a_round_that_stopped_after_writing_still_reports_what_it_wrote` | yes (`Err(Io)`; `wrote` empty) | - |
+| 11 | `set_config` partial commit | `build` makes the new state first; config is saved, then memory and the running state change | `a_failed_set_config_leaves_the_old_state_running` | yes (old endpoint gone) | - |
+| 12 | Bound vault not visible | `SyncStatus.vault_path` | `the_status_names_the_bound_folder`, rpc `status_when_off` | yes | - |
+| 13 | Blocking IO on the 2-thread runtime | `clear_bases` and every `PeerBook` call in `spawn_blocking`; the book is written only when something changed; `manifest_fp` (a `Manifest::load` per round) is gone | `the_peer_book_writes_only_when_something_changed` | yes | - |
+| 14 | Unbounded channel | `Inbox`: `changed` and "touched" collapse into one `Cmd::Wake` plus a set of spki hashes (bounded by the group) | `a_flood_of_requests_leaves_one_wake_up_in_the_queue`, `the_limiter_...` | yes (2000 queued, against a stub that sent each) | - |
+| 15 | Duplicate connection survives revoke | `serve_conn` closes the connection it replaces | `a_second_connection_replaces_and_closes_the_first` | yes | - |
+| 16 | Audit logged only success | `outcome` is a parameter: `denied` for rejected handshakes, refused requests and refused rounds, `failed` for failed rounds (reason `unreachable`/`failed`, no text); `Limiter` (one line per peer and event per minute, 256 keys) | `a_failed_round_is_audited_without_the_reason_text`, `a_rejected_handshake_is_audited_once_per_minute_per_peer`, `the_limiter_lets_one_line_per_key_per_interval_and_stays_bounded` | yes (3/3) | - |
+| 17 | Seed copies | `Directory::seed` and the host hold `Zeroizing<[u8; 32]>`; `SyncNet::bind` takes `&[u8; 32]` | none (as agreed) | - | - |
+| 18 | `pub use chrono` | removed; `chrono` added to `muyad` (same version and features) | none | - | - |
+| - | `non_member_rejected_at_handshake` | kept as it was: the dial succeeds in 3 of 3 runs, because QUIC finishes the client's handshake before the server's hook runs; the test asserts the hook's close with "not in group" | - | - | - |
+| - | Forged epoch over the wire | `a_claim_with_a_huge_epoch_over_the_wire_does_not_move_the_epoch` (real endpoints, real `serve_request`) | green on first run (serve.rs already refused it) | no | - |
+| - | Stream open when a member is revoked | `a_stream_being_served_stops_when_its_member_is_removed`: the current design already stops it, because `SyncNet::retain` closes the connection (host tick, <= 15 s; `set_device(off)` at once) and the write fails. No per-chunk check was added. | green on first run | no | - |
+
+Notes and deviations:
+- Claim rounds still try every member, even one in backoff: a first version that skipped them made `a_local_edit_while_passive_claims_and_notifies` fail 1 run in 12 (the claiming device never reached its peer, then both claimed epoch 1). A request that arrives from a member now clears its backoff entry. The brief asked to skip members in backoff in both places; only the `changed` notices do.
+- The pull rounds of a claim stay one after another (they write the vault); only the notices and the claim sends are concurrent.
+- Closing the older connection on insert (15): if two Macs dial each other at the same instant, each may close the connection the other kept; the next request redials. Not seen in tests.
+- The exact window of finding 3 (an edit between the host's old `before` scan and the engine's scan) cannot be hit on purpose; the fix removes the host-side scan, so there is no window left, and the engine's `wrote` list is tested.
+- The ghost test for finding 5 builds a `Ctx` directly: through a whole host a dead member also gets a round job first (Realtime tick), which serialises behind its own 10 s connect timeout and would hide the effect.
+- Finding 13: moving the blocking calls off the runtime has no test of its own (it cannot be observed deterministically); the changed-only write is tested.
+- Finding 17 covers the host's copies. `identity_seed` (muya-core) still returns a plain array first; changing it was out of scope.
+- Two test races found and fixed while stabilising: the member connect in the handshake test could land while the pile was still draining (retry loop, as the tick would); the replace test read the map before the spawned insert ran (poll).
+- Disk: the volume filled during this work; the incremental caches of `muya-core` and `muyad` under `native/target/debug/incremental` (about 5 GB, regenerated by the next build) were removed, and builds ran with `CARGO_INCREMENTAL=0`.
+- Open for a later phase (UI): the bound folder is now in the status, but nothing asks the operator to confirm which folder a first enable binds. Not added, as agreed.

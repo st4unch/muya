@@ -40,6 +40,8 @@ pub struct Report {
     pub retried: usize,
     /// Paths that failed this round (the rest went on); their base is untouched.
     pub failed: Vec<(RelPath, String)>,
+    /// What this round itself wrote: `Some(hash)` for a file written, `None` for one deleted.
+    pub wrote: Vec<(RelPath, Option<String>)>,
 }
 
 #[derive(Debug)]
@@ -53,6 +55,8 @@ pub enum SyncError {
     /// A round would delete this many of `base` known files; needs the operator's confirmation.
     MassDelete { count: usize, base: usize },
     Io(io::Error),
+    /// The round wrote files and then stopped; `wrote` is what it changed (see `Report::wrote`).
+    Interrupted { wrote: Vec<(RelPath, Option<String>)>, cause: Box<SyncError> },
 }
 
 impl From<ScanError> for SyncError {
@@ -87,10 +91,11 @@ impl fmt::Display for SyncError {
             SyncError::Scan(e) => write!(f, "scan: {e:?}"),
             SyncError::Transport(e) => e.fmt(f),
             SyncError::Apply(e) => e.fmt(f),
-            SyncError::BadContent(p) => write!(f, "content of {p} does not match its hash"),
+            SyncError::BadContent(_) => f.write_str("content does not match its hash"),
             SyncError::BadPeer => f.write_str("invalid peer id"),
             SyncError::MassDelete { count, base } => write!(f, "refusing to delete {count} of {base} files"),
             SyncError::Io(e) => e.fmt(f),
+            SyncError::Interrupted { cause, .. } => cause.fmt(f),
         }
     }
 }
@@ -131,7 +136,7 @@ pub async fn sync_round(
     is_resolver: bool,
     t: &mut impl SyncTransport,
     limits: &Limits,
-    allow_mass_delete: bool,
+    confirmed_deletes: Option<usize>,
     now: DateTime<Utc>,
 ) -> Result<Report, SyncError> {
     if peer.is_empty() || !peer.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
@@ -166,7 +171,8 @@ pub async fn sync_round(
     let deletes = actions.iter().filter(|a| matches!(a, Action::DeleteLocal(_))).count();
     let emptied = deletes > 0 && remote.entries.is_empty() && remote.unsynced.is_empty();
     let mass = deletes > limits.max_deletes || (deletes >= 5 && deletes * 2 > base.entries.len());
-    if !allow_mass_delete && (mass || emptied) {
+    // A confirmation covers the count the operator was shown, not whatever the peer has deleted since.
+    if (mass || emptied) && confirmed_deletes.is_none_or(|n| deletes > n) {
         return Err(SyncError::MassDelete { count: deletes, base: base.entries.len() });
     }
 
@@ -187,8 +193,12 @@ pub async fn sync_round(
     let outcome = round.run(actions).await;
     // Persist what was done even when the round stopped early, so absorbed conflicts are not redone.
     let saved = round.local.save(&state.manifest_path()).and_then(|_| round.base.save(&base_path));
-    outcome?;
-    saved?;
+    if let Some(cause) = outcome.err().or(saved.err().map(SyncError::from)) {
+        if round.report.wrote.is_empty() {
+            return Err(cause);
+        }
+        return Err(SyncError::Interrupted { wrote: round.report.wrote, cause: Box::new(cause) });
+    }
     Ok(round.report)
 }
 
@@ -234,6 +244,7 @@ impl<T: SyncTransport> Round<'_, T> {
         let bytes = self.fetch_verified(p, &remote).await?;
         match write_file(self.root, p, &bytes, self.local.entries.get(p), &self.versions, self.now) {
             Ok(entry) => {
+                self.report.wrote.push((p.clone(), Some(entry.hash.clone())));
                 self.local.entries.insert(p.clone(), entry);
                 self.report.taken += 1;
                 self.set_base(p, &remote, Some(&bytes))?;
@@ -250,6 +261,7 @@ impl<T: SyncTransport> Round<'_, T> {
             Ok(()) => {
                 self.local.entries.remove(p);
                 self.drop_base(p);
+                self.report.wrote.push((p.clone(), None));
                 self.report.deleted += 1;
             }
             Err(ApplyError::LocalChanged) => self.report.retried += 1,
@@ -301,6 +313,7 @@ impl<T: SyncTransport> Round<'_, T> {
             match write_file(self.root, p, text.as_bytes(), Some(&local), &self.versions, self.now) {
                 Ok(mut entry) => {
                     add_supersedes(&mut entry.supersedes, &remote.hash);
+                    self.report.wrote.push((p.clone(), Some(entry.hash.clone())));
                     self.local.entries.insert(p.clone(), entry);
                     self.report.merged += 1;
                 }
@@ -313,6 +326,7 @@ impl<T: SyncTransport> Round<'_, T> {
         if self.local.entries.get(&copy).is_none_or(|e| e.hash != remote.hash) {
             match write_file(self.root, &copy, &remote_bytes, None, &self.versions, self.now) {
                 Ok(entry) => {
+                    self.report.wrote.push((copy.clone(), Some(entry.hash.clone())));
                     self.local.entries.insert(copy.clone(), entry);
                     self.report.conflicts.push(copy);
                 }
@@ -463,20 +477,20 @@ mod tests {
             fs::write(p, bytes).unwrap();
         }
 
-        async fn round(me: &Side, other_label: &str, t: &mut MemTransport, allow: bool) -> Result<Report, SyncError> {
-            sync_round(&me.root, &me.state, "peer1", other_label, me.resolver, t, &Limits::default(), allow, now()).await
+        async fn round(me: &Side, other_label: &str, t: &mut MemTransport, confirmed: Option<usize>) -> Result<Report, SyncError> {
+            sync_round(&me.root, &me.state, "peer1", other_label, me.resolver, t, &Limits::default(), confirmed, now()).await
         }
 
         async fn round_a(&self) -> Result<Report, SyncError> {
-            Self::round(&self.a, self.b.device, &mut MemTransport::new(&self.b.root, &self.b.state), false).await
+            Self::round(&self.a, self.b.device, &mut MemTransport::new(&self.b.root, &self.b.state), None).await
         }
 
         async fn round_b(&self) -> Result<Report, SyncError> {
-            Self::round(&self.b, self.a.device, &mut MemTransport::new(&self.a.root, &self.a.state), false).await
+            Self::round(&self.b, self.a.device, &mut MemTransport::new(&self.a.root, &self.a.state), None).await
         }
 
         async fn round_b_confirmed(&self) -> Result<Report, SyncError> {
-            Self::round(&self.b, self.a.device, &mut MemTransport::new(&self.a.root, &self.a.state), true).await
+            Self::round(&self.b, self.a.device, &mut MemTransport::new(&self.a.root, &self.a.state), Some(usize::MAX)).await
         }
 
         async fn quiet(&self) {
@@ -653,7 +667,7 @@ mod tests {
             (".git/hooks/pre-commit", entry_of(b"e")),
             ("d/.DS_Store", entry_of(b"e")),
         ];
-        let r = World::round(&w.b, w.a.device, &mut t, false).await.unwrap();
+        let r = World::round(&w.b, w.a.device, &mut t, None).await.unwrap();
         assert_eq!(t.fetched, ["ok.md"]);
         assert_eq!(r.taken, 1);
         assert_eq!(files(&w.b.root).keys().collect::<Vec<_>>(), ["ok.md"]);
@@ -697,7 +711,7 @@ mod tests {
             let mut t = MemTransport::new(&w.a.root, &w.a.state);
             t.raw_manifest = Some(raw);
             t.fixed_bytes = Some(b"evil".to_vec());
-            let r = World::round(&w.b, w.a.device, &mut t, false).await;
+            let r = World::round(&w.b, w.a.device, &mut t, None).await;
             assert!(matches!(r, Err(SyncError::Transport(_))), "the manifest is rejected as a whole: {r:?}");
             assert!(t.fetched.is_empty(), "nothing is fetched for a hostile manifest");
         }
@@ -713,7 +727,7 @@ mod tests {
         World::put(&w.a, "a.md", b"real\n");
         let mut t = MemTransport::new(&w.a.root, &w.a.state);
         t.fixed_bytes = Some(b"tampered\n".to_vec());
-        let r = World::round(&w.b, w.a.device, &mut t, false).await.unwrap();
+        let r = World::round(&w.b, w.a.device, &mut t, None).await.unwrap();
         assert_eq!(r.taken, 0);
         assert_eq!(r.failed.len(), 1);
         assert_eq!(r.failed[0].0, rp("a.md"));
@@ -734,7 +748,7 @@ mod tests {
         let mut t = MemTransport::new(&w.a.root, &w.a.state);
         let content = edited.clone();
         t.before_fetch = Some(Box::new(move |_| fs::write(&b_file, &content).unwrap()));
-        let r = World::round(&w.b, w.a.device, &mut t, false).await.unwrap();
+        let r = World::round(&w.b, w.a.device, &mut t, None).await.unwrap();
         assert_eq!((r.taken, r.retried), (0, 1));
         assert_eq!(fs::read_to_string(w.b.root.join("n.md")).unwrap(), edited);
 
@@ -782,7 +796,7 @@ mod tests {
         w.quiet().await;
         let mut t = MemTransport::new(&w.a.root, &w.a.state);
         t.limits.max_file_bytes = 10;
-        let r = World::round(&w.b, w.a.device, &mut t, false).await.unwrap();
+        let r = World::round(&w.b, w.a.device, &mut t, None).await.unwrap();
         assert_eq!(r.deleted, 0);
         assert_eq!(fs::read(w.b.root.join("big.bin")).unwrap(), [7u8; 50]);
     }
@@ -833,6 +847,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_confirmed_count_does_not_cover_more_deletes() {
+        let w = ten_files_world().await;
+        for i in 0..9 {
+            fs::remove_file(w.a.root.join(format!("n{i}.md"))).unwrap();
+        }
+        let b = World::round(&w.b, w.a.device, &mut MemTransport::new(&w.a.root, &w.a.state), Some(5)).await;
+        assert!(matches!(b, Err(SyncError::MassDelete { count: 9, base: 10 })), "{b:?}");
+        assert_eq!(files(&w.b.root).len(), 10, "nothing was deleted");
+        let r = World::round(&w.b, w.a.device, &mut MemTransport::new(&w.a.root, &w.a.state), Some(9)).await.unwrap();
+        assert_eq!(r.deleted, 9);
+    }
+
+    #[test]
+    fn a_bad_content_error_names_no_file() {
+        let e = SyncError::BadContent(rp("secret-title.md"));
+        assert!(!e.to_string().contains("secret"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn the_report_lists_what_the_round_wrote() {
+        let w = World::new();
+        World::put(&w.a, "x.md", b"x\n");
+        World::put(&w.a, "y.md", b"y\n");
+        w.quiet().await;
+        fs::remove_file(w.a.root.join("y.md")).unwrap();
+        World::put(&w.a, "z.md", b"z\n");
+        let r = w.round_b().await.unwrap();
+        let mut wrote = r.wrote.clone();
+        wrote.sort();
+        assert_eq!(wrote, vec![(rp("y.md"), None), (rp("z.md"), Some(sha256_hex(b"z\n")))]);
+    }
+
+    #[tokio::test]
+    async fn a_save_failure_still_reports_what_was_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = World::new();
+        World::put(&w.a, "pic.png", b"png bytes");
+        let state_dir = w.b.state.dir.clone();
+        let mut t = MemTransport::new(&w.a.root, &w.a.state);
+        // The manifest cannot be saved once the file is written.
+        t.before_fetch = Some(Box::new(move |_| {
+            fs::create_dir_all(&state_dir).unwrap();
+            fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }));
+        let out = World::round(&w.b, w.a.device, &mut t, None).await;
+        fs::set_permissions(&w.b.state.dir, fs::Permissions::from_mode(0o755)).unwrap();
+        match out {
+            Err(SyncError::Interrupted { wrote, .. }) => assert_eq!(wrote, vec![(rp("pic.png"), Some(sha256_hex(b"png bytes")))]),
+            other => panic!("{other:?}"),
+        }
+        assert!(w.b.root.join("pic.png").exists());
+    }
+
+    #[tokio::test]
     async fn small_delete_passes() {
         let w = ten_files_world().await;
         fs::remove_file(w.a.root.join("n0.md")).unwrap();
@@ -863,7 +931,7 @@ mod tests {
         let mut t = MemTransport::new(&w.a.root, &w.a.state);
         t.raw_manifest = Some(json);
         t.fixed_bytes = Some(big);
-        let r = World::round(&w.b, w.a.device, &mut t, false).await.unwrap();
+        let r = World::round(&w.b, w.a.device, &mut t, None).await.unwrap();
         assert_eq!(r.taken, 0);
         assert_eq!(r.failed.len(), 1, "a payload bigger than the manifest size is refused even if its hash matches");
         assert!(files(&w.b.root).is_empty());
@@ -875,7 +943,7 @@ mod tests {
         World::put(&w.a, "ok.md", b"ok\n");
         let mut t = MemTransport::new(&w.a.root, &w.a.state);
         t.extra = vec![(".envrc", entry_of(b"e")), ("notes/.gitattributes", entry_of(b"e"))];
-        let r = World::round(&w.b, w.a.device, &mut t, false).await.unwrap();
+        let r = World::round(&w.b, w.a.device, &mut t, None).await.unwrap();
         assert_eq!(t.fetched, ["ok.md"]);
         assert!(r.failed.is_empty());
         assert_eq!(files(&w.b.root).keys().collect::<Vec<_>>(), ["ok.md"]);
@@ -905,7 +973,7 @@ mod tests {
             newest = sha256_hex(bytes.as_bytes());
             let mut t = MemTransport::new(&w.b.root, &w.b.state);
             let at = now() + chrono::Duration::minutes(i as i64);
-            sync_round(&w.a.root, &w.a.state, "peer1", "bbb", true, &mut t, &Limits::default(), false, at).await.unwrap();
+            sync_round(&w.a.root, &w.a.state, "peer1", "bbb", true, &mut t, &Limits::default(), None, at).await.unwrap();
         }
         let path = w.a.state.dir.join("manifest.json");
         let loaded = Manifest::load(&path).expect("the engine must be able to reload its own manifest");
@@ -922,7 +990,7 @@ mod tests {
         World::put(&w.a, "ok.md", b"ok\n");
         let mut t = MemTransport::new(&w.a.root, &w.a.state);
         t.extra = vec![(".muya-sync-deadbeef.tmp", entry_of(b"e")), ("d/.muya-sync-deadbeef.tmp", entry_of(b"e"))];
-        let r = World::round(&w.b, w.a.device, &mut t, false).await.unwrap();
+        let r = World::round(&w.b, w.a.device, &mut t, None).await.unwrap();
         assert_eq!(t.fetched, ["ok.md"]);
         assert!(r.failed.is_empty() && r.retried == 0);
     }
@@ -938,7 +1006,7 @@ mod tests {
         // Stands in for the process dying after the Resolve action.
         t.before_fetch = Some(Box::new(|p| assert_ne!(p.as_str(), "z.md", "simulated crash")));
         let handle = tokio::spawn(async move {
-            sync_round(&root, &state, "peer1", "bbb", true, &mut t, &Limits::default(), false, now()).await
+            sync_round(&root, &state, "peer1", "bbb", true, &mut t, &Limits::default(), None, now()).await
         });
         assert!(handle.await.unwrap_err().is_panic());
         let saved = Manifest::load(&w.a.state.dir.join("manifest.json")).unwrap();
@@ -966,7 +1034,7 @@ mod tests {
     async fn bad_peer_id_is_refused() {
         let w = World::new();
         let mut t = MemTransport::new(&w.a.root, &w.a.state);
-        let r = sync_round(&w.b.root, &w.b.state, "../x", "aaa", false, &mut t, &Limits::default(), false, now()).await;
+        let r = sync_round(&w.b.root, &w.b.state, "../x", "aaa", false, &mut t, &Limits::default(), None, now()).await;
         assert!(matches!(r, Err(SyncError::BadPeer)));
     }
 }

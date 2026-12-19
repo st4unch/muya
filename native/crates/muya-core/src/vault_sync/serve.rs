@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 use tokio::sync::Semaphore;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 const CHUNK: usize = 256 * 1024;
@@ -25,6 +27,50 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Between two reads of a file body.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Fails a write that makes no progress for `IDLE_TIMEOUT`; a slow but moving link is never cut off.
+/// Without it a peer that stops reading holds a serve permit for as long as the connection lives.
+struct StallGuard<'a, S> {
+    inner: &'a mut S,
+    stall: Pin<Box<tokio::time::Sleep>>,
+    armed: bool,
+}
+
+impl<'a, S> StallGuard<'a, S> {
+    fn new(inner: &'a mut S) -> Self {
+        StallGuard { inner, stall: Box::pin(tokio::time::sleep(IDLE_TIMEOUT)), armed: false }
+    }
+
+    fn settle<T>(&mut self, cx: &mut Context<'_>, polled: Poll<std::io::Result<T>>) -> Poll<std::io::Result<T>> {
+        if polled.is_ready() {
+            self.armed = false;
+            return polled;
+        }
+        if !self.armed {
+            self.stall.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
+            self.armed = true;
+        }
+        match self.stall.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(std::io::ErrorKind::TimedOut.into())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for StallGuard<'_, S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let polled = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        self.settle(cx, polled)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let polled = Pin::new(&mut *self.inner).poll_flush(cx);
+        self.settle(cx, polled)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let polled = Pin::new(&mut *self.inner).poll_shutdown(cx);
+        self.settle(cx, polled)
+    }
+}
 
 pub struct Local {
     pub root: PathBuf,
@@ -103,6 +149,8 @@ pub async fn serve_request<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let mut guard = StallGuard::new(stream);
+    let stream = &mut guard;
     match req {
         Request::Hello { proto, .. } => {
             if proto != PROTO {
@@ -433,7 +481,7 @@ mod tests {
 
     async fn round(me: &Arc<Local>, other: &Arc<Local>, resolver: bool) -> Result<crate::vault_sync::Report, SyncError> {
         let mut t = StreamTransport::new(Opener::new(other, KEY_B, KEY_A), &me.limits);
-        sync_round(&me.root, &me.state, "peer1", "other", resolver, &mut t, &me.limits, false, now()).await
+        sync_round(&me.root, &me.state, "peer1", "other", resolver, &mut t, &me.limits, None, now()).await
     }
 
     async fn converge(a: &Arc<Local>, b: &Arc<Local>) {
@@ -592,7 +640,7 @@ mod tests {
         let mut opener = Opener::new(&b, KEY_B, KEY_A);
         opener.cut = Some("big.md".into());
         let mut t = StreamTransport::new(opener, &a.limits);
-        let report = sync_round(&a.root, &a.state, "peer1", "b", true, &mut t, &a.limits, false, now()).await.expect("the round goes on");
+        let report = sync_round(&a.root, &a.state, "peer1", "b", true, &mut t, &a.limits, None, now()).await.expect("the round goes on");
         assert_eq!(report.taken, 1);
         assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].0, rp("big.md"));
@@ -646,7 +694,7 @@ mod tests {
         opener.hang = true;
         let mut t = StreamTransport::new(opener, &a.limits);
         let started = tokio::time::Instant::now();
-        let round = sync_round(&a.root, &a.state, "peer1", "b", true, &mut t, &a.limits, false, now());
+        let round = sync_round(&a.root, &a.state, "peer1", "b", true, &mut t, &a.limits, None, now());
         let report = tokio::time::timeout(Duration::from_secs(3600), round).await.expect("a silent peer must not hold the round forever").expect("the round goes on");
         assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].0, rp("big.md"));
@@ -669,6 +717,66 @@ mod tests {
         c2.write_all(b"{\"t\":").await.unwrap();
         let out = tokio::time::timeout(Duration::from_secs(3600), read_request_timed(&mut s2)).await.expect("no request timeout");
         assert!(matches!(out, Err(WireError::Timeout)), "{out:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_never_reads_gives_its_permit_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = side_with_ttl(dir.path(), "a", Duration::ZERO);
+        let big = vec![b'x'; 2 << 20];
+        put(&a, "big.md", &big);
+        let g = fresh_group();
+        let mut stalled = Vec::new();
+        let mut keep = Vec::new();
+        for _ in 0..MAX_CONCURRENT {
+            let (mut client, mut server) = duplex(4096);
+            write_request(&mut client, &Request::Get { path: rp("big.md"), hash: sha256_hex(&big) }).await.unwrap();
+            let (l, g) = (a.clone(), g.clone());
+            stalled.push(tokio::spawn(async move {
+                let req = read_request_timed(&mut server).await.unwrap();
+                serve_request(&l, &g, KEY_A, KEY_B, req, &mut server).await
+            }));
+            keep.push(client); // open, but nobody reads
+        }
+        while a.permits.available_permits() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let other = tokio::spawn({
+            let (a, g) = (a.clone(), g.clone());
+            async move { ask(&a, &g, Request::Manifest).await.0 }
+        });
+        let resp = tokio::time::timeout(IDLE_TIMEOUT * 3, other).await.expect("a stalled peer must not hold the pool").unwrap();
+        assert!(matches!(resp, Response::Manifest(_)));
+        for t in stalled {
+            assert!(t.await.unwrap().is_err(), "the stalled stream is aborted");
+        }
+        assert_eq!(a.permits.available_permits(), MAX_CONCURRENT);
+        drop(keep);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_reader_that_keeps_reading_is_served_past_the_idle_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = side_with_ttl(dir.path(), "a", Duration::ZERO);
+        let big = vec![b'y'; 2 << 20];
+        put(&a, "big.md", &big);
+        let (mut client, mut server) = duplex(4096);
+        write_request(&mut client, &Request::Get { path: rp("big.md"), hash: sha256_hex(&big) }).await.unwrap();
+        let (l, g) = (a.clone(), fresh_group());
+        let task = tokio::spawn(async move {
+            let req = read_request_timed(&mut server).await.unwrap();
+            serve_request(&l, &g, KEY_A, KEY_B, req, &mut server).await
+        });
+        let Response::File { size } = read_response(&mut client).await.unwrap() else { panic!("no file") };
+        let started = tokio::time::Instant::now();
+        let mut got = 0u64;
+        let mut buf = vec![0u8; 64 * 1024];
+        while got < size {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            got += tokio::io::AsyncReadExt::read(&mut client, &mut buf).await.unwrap() as u64;
+        }
+        assert!(started.elapsed() > IDLE_TIMEOUT, "the transfer must outlast the idle limit to prove the point");
+        assert_eq!(task.await.unwrap().unwrap(), Served::File);
     }
 
     #[tokio::test]

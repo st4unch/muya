@@ -196,6 +196,11 @@ fn main() {
     let idle = muyad::vault_idle::IdleClock::new();
     muyad::vault_idle::spawn(vault.clone(), idle.clone(), muyad::vault_idle::configured_idle(), std::sync::Arc::downgrade(&muyad));
     let mut rpc = muyad::rpc::Rpc::new(schedules.clone()).with_muyad(std::sync::Arc::downgrade(&muyad)).with_bridge(bridge.clone()).with_vault(vault.clone()).with_cyberark(cyberark.clone()).with_idle(idle);
+    // Notes vault sync: idle (no socket, no watcher, no vault access) until the operator switches it on.
+    match muyad::sync_host::SyncHost::spawn(std::sync::Arc::downgrade(&muyad), bridge.clone()) {
+        Ok(sync) => rpc = rpc.with_sync(sync),
+        Err(e) => eprintln!("muyad: notes vault sync not started: {e}"),
+    }
     // A test-hooks build can make the two inventory methods unknown, to exercise the app's fallback.
     let no_inventory = cfg!(feature = "test-hooks") && std::env::var_os("MUYA_TEST_NO_INVENTORY").is_some();
     if !no_inventory {

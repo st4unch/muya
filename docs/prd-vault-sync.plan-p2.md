@@ -42,7 +42,7 @@ state, config, the watcher. `muyad` adds three thin files: the iroh endpoint (`s
 | P2-5 | `vault_id`: each device creates a random id for its vault folder (new id if the folder path changes). A peer's `vault_id` is remembered on the first successful `hello`; a later mismatch refuses sync with that peer until the operator switches the device off and on again | Replaces the spec's "copied to the joining device": same protection (a swapped folder is never merged silently), no join ceremony |
 | P2-6 | Addresses: **Any network** uses iroh's default discovery and relays (`presets::N0`). **Local network only** uses `presets::Minimal`, relay disabled, and the addresses in `peers.json` (learned from each `hello`, or given by the operator in `notes_sync.set_device`), plus mDNS (Task 11) | A manual address matches how the bridge already works and makes the two-daemon test possible on loopback |
 | P2-7 | `changed` carries no paths: it means "pull from me". Receiving it schedules one round; notices arriving during a round coalesce into one follow-up | Nothing to validate, nothing to flood |
-| P2-8 | `MassDelete` from the engine parks the peer as *needs confirmation*; `notes_sync.confirm_deletes` runs one round with `allow_mass_delete = true` | The operator confirms; P3 adds the dialog |
+| P2-8 | `MassDelete` from the engine parks the peer as *needs confirmation*; `notes_sync.confirm_deletes` runs one round that may delete at most the count the operator was shown (`sync_round` takes `confirmed_deletes: Option<usize>`; a peer that now asks for more is held again) | The operator confirms; P3 adds the dialog |
 | P2-9 | Config is its own file, not `AppPrefs` | `AppPrefs` drops unknown keys and needs a per-key allow-list |
 | P2-10 | No graceful shutdown: `muyad` has none; on SIGTERM the peer sees a timeout. State files are written atomically after each round, so a kill loses at most the round in flight | Matches the daemon as it is |
 
@@ -198,6 +198,14 @@ Tests (`muyad` unit tests, two `SyncNet` on loopback with `Network::Local` and e
 in), `member_removed_mid_connection_is_refused_on_next_request` (Review Focus 1), `local_mode_binds_only_expected_sockets`
 (the endpoint's bound addresses; no relay URL in its address).
 
+**As built (signatures differ from the list above):** `SyncNet::bind(&seed, NetOptions { network, bind, idle }, members: Members, handler: Arc<dyn Handler>)` then `SyncNet::serve()` (nothing is accepted before `serve`, so the host's handler is ready first).
+`Members` is `Arc<dyn Fn() -> BoxFuture<Vec<[u8; 32]>>>` (a live oracle: the host answers from `sync_members`, a test from a list; the
+bridge itself is not passed, so no test needs `HOME`). `Handler::handle(&self, peer_hex, Request, &mut BiStream)` replaces the closure
+(a trait avoids the higher-ranked closure type; `Handler::denied(peer, event)` reports turned-away peers for the audit). Bounds: 8 concurrent request streams per connection, 16 incoming handshakes at once (the rest are refused), a replaced connection is closed. `SyncNet::close` takes `&self` (the host shares the endpoint with its jobs). Added:
+`SyncNet::peer(key)` (live connection, no dial) and `SyncNet::retain(keep)` (closes connections of peers that left the group, called
+every host tick). `PeerConn::is_direct()` reads the selected path. The idle timeout (`NetOptions.idle`, 60 s in production) is
+shown by `a_silent_peer_loses_the_connection_after_the_idle_timeout` (UDP proxy that drops packets, 7 s idle).
+
 ### Task 8: Sync host — `muyad/src/sync_host.rs`
 
 **Consumes:** everything above. Pattern: `scheduler_host.rs` (own thread, own 2-worker runtime, `Weak<Muyad>`).
@@ -206,7 +214,7 @@ in), `member_removed_mid_connection_is_refused_on_next_request` (Review Focus 1)
   created in `main.rs` next to the bridge host and handed to `Rpc` with `.with_sync(..)`.
 - `pub fn status(&self) -> SyncStatus` — `{ enabled, mode, network, state: Off | NoVault | Idle | Syncing | Error(String), active: Option<label>, this_is_active, claim_confirmed, last_sync_ms, devices: Vec<DeviceStatus { spki_hash, label, in_group, connection: Offline | Direct | Relayed | Refused(String), needs_delete_confirm: Option<usize>, last_report }>, conflicts: Vec<String>, local_addrs }`
 - `set_config(SyncConfig) -> Result<(), String>` (validate → save → start or stop `SyncNet` and the watcher),
-  `set_device(spki_hash, on, addrs)`, `sync_now()`, `confirm_deletes(spki_hash)`, `app_active()`
+  `set_device(spki_hash, on, addrs)`, `sync_now()`, `confirm_deletes(spki_hash, count)`, `app_active()`
 - Loop, while enabled and a vault is bound:
   - on start, on reconnect, and every 30 min: `hello` + round with each member;
   - `Mode::Realtime`: watcher fires → claim if not active → `send_changed` to connected members;
@@ -225,15 +233,27 @@ in), `member_removed_mid_connection_is_refused_on_next_request` (Review Focus 1)
 
 Tests: `next_interval_due_*` (5 / 10 / 25 / 60, and never for `Manual` / `Realtime`); the rest is Task 10.
 
+**As built:** `SyncHost::start(Env)` is the real constructor (`Env` = `sync_dir`, `audit_dir`, `directory: Arc<dyn Directory>`,
+`vault_path`, `emit`, `Timing`, `bind`); `SyncHost::spawn(Weak<Muyad>, MuyadBridgeHost) -> Result<SyncHost, String>` fills it from `HOME`
+and the bridge. `Directory` (seed, members, peers, set_vault_sync) is the only door to the bridge registry, so two hosts run in one
+test process. One actor task owns the state; rounds, claims and `changed` notices run one at a time as jobs. Extras: `status().stats`
+(counts of rounds, claims sent, `changed` sent / received), `DeviceStatus.last_error`, `Timing { debounce, tick, rescan, scan_ttl }`.
+Echo suppression folds only the paths the round itself wrote (`Report::wrote`, also carried by `SyncError::Interrupted` when a round stops after writing) into `known`; the host never scans the vault around a round. A
+watcher event is a local edit only if the vault differs from `known`. 12 host tests are in `sync_host.rs`; the two-daemon ones are Task 10.
+
 ### Task 9: RPCs — `muyad/src/rpc_notes_sync.rs`
 
 **Produces:** `pub fn call(host: &SyncHost, method: &str, caller: Caller, params: &str) -> Option<Result<Value, String>>`
 wired in `rpc.rs` next to `rpc_vault_notes::call`; methods `notes_sync.status`, `.set_config`, `.devices`,
-`.set_device {spki_hash, sync, addrs?}`, `.sync_now`, `.conflicts`, `.confirm_deletes {spki_hash}`,
+`.set_device {spki_hash, sync, addrs?}`, `.sync_now`, `.conflicts`, `.confirm_deletes {spki_hash, count}` (`count` required: the delete count the status showed),
 `.app_active`. Every method returns `"BadRequest: <method> is app-only"` for `Caller::Agent`.
 
 Tests (`tests/common` `App::connect_as`): `agent_caller_is_refused_on_every_method` (table-driven over the
 eight names) + negative control recorded; `status_when_off`; `set_config_rejects_enable_without_network`.
+
+**As built:** `set_config` takes any of `enabled`, `mode`, `network`, `retention_days` (`null` = keep forever), `device_label`; other keys
+(including `vault_path` / `vault_id`) are an error, and what is not named stays as it is. `conflicts` lists conflict copies as the host
+last saw them. `Rpc::with_sync(SyncHost)`; without it the methods do not exist. Tests live in `tests/notes_sync_rpc.rs`.
 
 ### Task 10: Two daemons end to end — `muyad/tests/vault_sync.rs`
 
