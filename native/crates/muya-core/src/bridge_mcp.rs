@@ -817,6 +817,8 @@ mod tests {
             paired_at: 0,
             capability: "research".into(),
             paired_by: "operator".into(),
+        pub_key: None,
+        vault_sync: false,
         }
     }
 

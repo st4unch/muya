@@ -114,8 +114,8 @@ Tests: `defaults_are_off`, `enable_without_network_is_rejected`, `bad_interval_r
 - `#[serde(tag = "t")] pub enum Request { Hello { proto: u32, vault_id: String, epoch: u64, active: String, addrs: Vec<String> }, Manifest, Get { path: RelPath, hash: String }, Changed, Claim { epoch: u64 } }`
 - `pub enum Response { Hello { proto, vault_id, epoch, active, addrs }, Manifest(Manifest), File { size: u64 } /* followed by exactly `size` raw bytes */, Ok, ClaimAck { epoch: u64, active: String }, Refused(String) }`
 - `write_request`, `read_request`, `write_response`, `read_response` (u32 big-endian length + JSON),
-  `read_file_body(r, expect_size: u64, max: u64) -> Result<Vec<u8>, WireError>`
-- `WireError::{TooLarge, Short, Json, Io}`
+  `read_file_body(r, expect_size: u64, max: u64, idle: Duration) -> Result<Vec<u8>, WireError>` (chunked; `idle` between two reads)
+- `WireError::{TooLarge, Short, Timeout, Json, Io}`
 
 Tests (`tokio::io::duplex`): `request_roundtrip_each_variant`, `oversized_request_rejected_before_alloc`
 (length prefix 1 GiB → `TooLarge`, no allocation of that size), `manifest_over_cap_rejected`,
@@ -127,12 +127,13 @@ Tests (`tokio::io::duplex`): `request_roundtrip_each_variant`, `oversized_reques
 **Produces** (pure, no I/O except load/save):
 - `pub struct GroupState { pub epoch: u64, pub active: String /* pub key hex, "" = nobody */, pub confirmed: bool }`,
   `load(dir)`, `save(dir)`
-- `pub fn begin_claim(s: &GroupState, me: &str) -> u64` → `s.epoch + 1`
+- `pub const MAX_EPOCH_JUMP: u64 = 1024;` `pub fn begin_claim(s: &GroupState, me: &str) -> u64` → `s.epoch.saturating_add(1)`
 - `pub fn on_claim(s: &mut GroupState, from: &str, epoch: u64, me: &str) -> ClaimReply`,
   `enum ClaimReply { Accepted, Newer { epoch: u64, active: String } }` — accept if `epoch > s.epoch`, or
-  `epoch == s.epoch` and `from < s.active` (lower key wins a tie); otherwise answer with own state.
-- `pub fn finish_claim(s: &mut GroupState, me: &str, epoch: u64, replies: &[ClaimReply], reachable: usize)` —
-  all accepted → `active = me, confirmed = reachable > 0`; any `Newer` → adopt it.
+  `epoch == s.epoch` and `from <= s.active` (lower key wins a tie), and only if `epoch <= s.epoch + MAX_EPOCH_JUMP`; otherwise answer with own state and change nothing.
+- `pub fn finish_claim(s: &mut GroupState, me: &str, epoch: u64, replies: &[ClaimReply], reachable: usize, members: &[String])` —
+  all accepted → `active = me, confirmed = reachable > 0`; a `Newer` is adopted only if its `active` is a member (or `me`)
+  and its epoch is within `MAX_EPOCH_JUMP`, otherwise it counts as an unreachable peer.
 - `pub fn is_active(s: &GroupState, me: &str) -> bool`
 
 Tests: `claim_accepted_moves_active`, `stale_claim_is_answered_with_newer`, `simultaneous_claims_converge`
@@ -143,7 +144,8 @@ Tests: `claim_accepted_moves_active`, `stale_claim_is_answered_with_newer`, `sim
 
 **Consumes:** Tasks 3–4, P1 engine.
 **Produces:**
-- `pub struct Local { pub root: PathBuf, pub state: SyncState, pub limits: Limits, pub vault_id: String }`
+- `pub struct Local { pub root, pub state, pub limits, pub vault_id, pub addrs: Vec<String>, .. }` built with `Local::new(root, state, limits, vault_id, addrs, scan_ttl)`; it holds a 4-permit `Semaphore` (`MAX_CONCURRENT`) taken by `Manifest` and `Get`, and a scan cache of `SCAN_TTL = 3 s`
+- Constants: `REQUEST_TIMEOUT = 30 s`, `RESPONSE_TIMEOUT = 120 s`, `IDLE_TIMEOUT = 30 s`; the accept loop reads requests with `read_request_timed`
 - `pub async fn serve_request<S>(local: &Local, group: &Mutex<GroupState>, me: &str, peer: &str, req: Request, stream: &mut S) -> Result<Served, WireError>`,
   `enum Served { Hello, Manifest, File, Changed, Claim, Refused }`
   - `Manifest`: scan now, answer with the manifest (`supersedes` and `unsynced` included).

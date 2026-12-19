@@ -206,6 +206,48 @@ pub fn compute_spki_hash_from_cert_der(cert_der: &[u8]) -> Result<String, String
     Ok(hex_encode(&hash))
 }
 
+/// DER prefix of an Ed25519 SubjectPublicKeyInfo; the 32 key bytes follow.
+const ED25519_SPKI_PREFIX: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+
+/// The Ed25519 public key of a certificate, or `None` for any other key type.
+pub fn ed25519_key_from_cert(cert_der: &[u8]) -> Option<[u8; 32]> {
+    let spki = extract_spki_der(cert_der).ok()?;
+    if spki.len() != 44 || spki[..12] != ED25519_SPKI_PREFIX {
+        return None;
+    }
+    spki[12..].try_into().ok()
+}
+
+/// True when `key` is the key whose SPKI hash was pinned: a stored key verifies itself against the pin.
+pub fn key_matches_spki_hash(key: &[u8; 32], spki_hash: &str) -> bool {
+    let mut h = Sha256::new();
+    h.update(ED25519_SPKI_PREFIX);
+    h.update(key);
+    hex_encode(&h.finalize()) == spki_hash
+}
+
+fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The 32-byte Ed25519 seed inside the identity's PKCS#8 key (the same key the certificate carries).
+pub fn identity_seed(id: &BridgeIdentity) -> Result<[u8; 32], String> {
+    // PKCS#8 v1/v2 header for Ed25519 up to the seed: version byte at [4] differs, the rest is fixed.
+    const TAIL: [u8; 11] = [0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+    let k = &id.key_der;
+    if k.len() < 48 || k[0] != 0x30 || k[1] >= 0x80 || usize::from(k[1]) + 2 != k.len() || k[2..4] != [0x02, 0x01] || k[5..16] != TAIL {
+        return Err("identity key is not an Ed25519 PKCS#8 key".into());
+    }
+    k[16..48].try_into().map_err(|_| "identity key too short".to_string())
+}
+
 /// Extract the SubjectPublicKeyInfo DER bytes from a DER-encoded X.509 certificate.
 fn extract_spki_der(cert_der: &[u8]) -> Result<Vec<u8>, String> {
     // DER TLV parsing: Certificate SEQUENCE → TBSCertificate SEQUENCE → fields.
@@ -241,42 +283,47 @@ fn der_read_tlv<'a>(data: &'a [u8]) -> Result<(usize, &'a [u8]), String> {
     }
     let (len_bytes, body_len) = der_tlv_len(data, 1)?;
     let header = 1 + len_bytes;
-    if data.len() < header + body_len {
-        return Err(format!(
-            "DER: truncated (have {}, need {})",
-            data.len(),
-            header + body_len
-        ));
-    }
-    Ok((header + body_len, &data[header..header + body_len]))
+    let total = header
+        .checked_add(body_len)
+        .ok_or_else(|| "DER: length overflow".to_string())?;
+    let body = data.get(header..total).ok_or_else(|| {
+        format!("DER: truncated (have {}, need {total})", data.len())
+    })?;
+    Ok((total, body))
 }
 
+/// Certificates come from peers: lengths use at most 4 bytes and every offset is checked.
 fn der_tlv_len(data: &[u8], tag_offset: usize) -> Result<(usize, usize), String> {
-    if data.len() <= tag_offset {
-        return Err("DER: no length byte".to_string());
-    }
-    let first = data[tag_offset];
+    let first = *data
+        .get(tag_offset)
+        .ok_or_else(|| "DER: no length byte".to_string())?;
     if first < 0x80 {
-        Ok((1, first as usize))
-    } else {
-        let n = (first & 0x7F) as usize;
-        if n == 0 || data.len() < tag_offset + 1 + n {
-            return Err("DER: invalid length".to_string());
-        }
-        let mut len = 0usize;
-        for &b in &data[tag_offset + 1..tag_offset + 1 + n] {
-            len = (len << 8) | b as usize;
-        }
-        Ok((1 + n, len))
+        return Ok((1, first as usize));
     }
+    let n = (first & 0x7F) as usize;
+    if n == 0 || n > 4 {
+        return Err("DER: invalid length".to_string());
+    }
+    let bytes = data
+        .get(tag_offset + 1..tag_offset + 1 + n)
+        .ok_or_else(|| "DER: invalid length".to_string())?;
+    let len = bytes.iter().fold(0usize, |acc, &b| (acc << 8) | b as usize);
+    Ok((1 + n, len))
 }
 
+/// Total size of the first element in `data`; an element longer than the data is an error.
 fn der_element_len(data: &[u8]) -> Result<usize, String> {
     if data.is_empty() {
         return Err("DER: empty slice for element len".to_string());
     }
     let (len_bytes, body_len) = der_tlv_len(data, 1)?;
-    Ok(1 + len_bytes + body_len)
+    let total = (1 + len_bytes)
+        .checked_add(body_len)
+        .ok_or_else(|| "DER: length overflow".to_string())?;
+    if total > data.len() {
+        return Err("DER: element longer than its container".to_string());
+    }
+    Ok(total)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -305,6 +352,12 @@ pub struct PinnedPeer {
     /// Who confirmed the pairing: "operator" (Settings / app) or "agent" (MCP `bridge_confirm`).
     #[serde(default = "default_paired_by")]
     pub paired_by: String,
+    /// The peer's Ed25519 key (64 lowercase hex), learned at pairing or on a later data connection.
+    #[serde(default)]
+    pub pub_key: Option<String>,
+    /// The operator switched "Sync notes vault with this Mac" on for this peer.
+    #[serde(default)]
+    pub vault_sync: bool,
 }
 
 fn default_paired_by() -> String {
@@ -339,9 +392,16 @@ impl PeerRegistry {
         write_secret_file(&self.path, raw.as_bytes())
     }
 
+    /// A failed save puts the old entry back: memory never holds a state the disk does not.
     pub fn insert(&mut self, peer: PinnedPeer) -> Result<(), String> {
-        self.peers.insert(peer.spki_hash.clone(), peer);
-        self.save()
+        let key = peer.spki_hash.clone();
+        let previous = self.peers.insert(key.clone(), peer);
+        self.save().inspect_err(|_| {
+            match previous {
+                Some(p) => self.peers.insert(key, p),
+                None => self.peers.remove(&key),
+            };
+        })
     }
 
     pub fn remove(&mut self, spki_hash: &str) -> Result<(), String> {
@@ -390,6 +450,8 @@ pub struct PendingSas {
     /// source port, so the peer is stored without an address (messages to it wait in
     /// the outbox until it polls — see bridge_mcp).
     pub we_dialed: bool,
+    /// The peer certificate's Ed25519 key, stored as `pub_key` on confirm.
+    pub peer_key: Option<[u8; 32]>,
 }
 
 // ---------------------------------------------------------------------------
@@ -772,6 +834,7 @@ pub async fn remote_listen_impl<H: BridgeHost>(
     let listener = Arc::new(listener);
     let listener_clone = listener.clone();
     let app_clone = app.clone();
+    let registry_clone = registry.clone();
 
     let task = app.runtime().spawn(async move {
         loop {
@@ -779,20 +842,22 @@ pub async fn remote_listen_impl<H: BridgeHost>(
                 Ok((stream, peer_addr)) => {
                     let acceptor2 = acceptor.clone();
                     let app2 = app_clone.clone();
+                    let registry2 = registry_clone.clone();
                     tokio::spawn(async move {
                         match acceptor2.accept(stream).await {
                             Ok(tls_stream) => {
                                 // AC-2-4: handshake passed the verifier (pinned cert) —
                                 // the peer is already authenticated, fail-closed, before
                                 // we ever read a byte of application data.
-                                let peer_spki = {
+                                let peer_cert = {
                                     let (_io, conn) = tls_stream.get_ref();
                                     conn.peer_certificates()
                                         .and_then(|certs| certs.first())
-                                        .and_then(|cert| {
-                                            compute_spki_hash_from_cert_der(cert.as_ref()).ok()
-                                        })
+                                        .map(|cert| cert.as_ref().to_vec())
                                 };
+                                let peer_spki = peer_cert.as_deref().and_then(|c| {
+                                    compute_spki_hash_from_cert_der(c).ok()
+                                });
                                 let Some(peer_spki) = peer_spki else {
                                     let _ = app2.emit(
                                         "bridge://error",
@@ -800,6 +865,9 @@ pub async fn remote_listen_impl<H: BridgeHost>(
                                     );
                                     return;
                                 };
+                                if let Some(cert) = &peer_cert {
+                                    remember_peer_key(&registry2, &peer_spki, cert).await;
+                                }
                                 handle_remote_data_connection(tls_stream, peer_spki, app2).await;
                             }
                             Err(e) => {
@@ -1276,6 +1344,7 @@ pub async fn pair_start_listener_impl<H: BridgeHost>(
                         peer_label: result.peer_label.clone(),
                         peer_addr: result.peer_addr.clone(),
                         we_dialed: false,
+                        peer_key: result.peer_key,
                     });
                 }
             }
@@ -1370,6 +1439,8 @@ pub struct PairingResult {
     pub peer_label: String,
     /// TCP address the dialer connected from.
     pub peer_addr: String,
+    /// The dialer certificate's Ed25519 key.
+    pub peer_key: Option<[u8; 32]>,
 }
 
 /// Build a TLS ServerConfig using AnyCertVerifier (pairing-only; does NOT pin certs).
@@ -1444,7 +1515,10 @@ where
                     let fut = handle(stream, addr);
                     let tx = tx.clone();
                     tasks.spawn(async move {
-                        let _ = tx.send((addr, fut.await));
+                        let mut settle = Settle { tx, addr, done: false };
+                        let res = fut.await;
+                        settle.done = true;
+                        let _ = settle.tx.send((addr, res));
                     });
                 }
             },
@@ -1462,6 +1536,22 @@ where
         }
     }
 }
+/// Reports a failed attempt if the handler task dies (a panic) before it reports itself,
+/// so its in-flight slot is always given back and the failure counts toward the window's limit.
+struct Settle {
+    tx: tokio::sync::mpsc::UnboundedSender<(SocketAddr, Result<PairingResult, String>)>,
+    addr: SocketAddr,
+    done: bool,
+}
+
+impl Drop for Settle {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.tx.send((self.addr, Err("pairing handler stopped unexpectedly".into())));
+        }
+    }
+}
+
 const PAIRING_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Max time for the whole PAKE exchange on one pairing connection.
 const PAIRING_CONN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -1534,6 +1624,7 @@ where
         peer_spki: dialer_spki,
         peer_label: format!("peer@{peer_addr}"),
         peer_addr,
+        peer_key: ed25519_key_from_cert(&init.our_cert_der),
     })
 }
 
@@ -1644,6 +1735,7 @@ pub async fn pair_connect_impl(
         peer_label: label.clone(),
         peer_addr: addr.clone(),
         we_dialed: true,
+        peer_key: ed25519_key_from_cert(&peer_cert_der),
     };
     {
         let mut ap = state.active_pin.lock().await;
@@ -1753,6 +1845,10 @@ pub async fn pair_confirm_scoped(
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .unwrap_or_else(|| pending.peer_label.clone());
+    // Pairing the same device again keeps its group membership, as long as the key is the one already stored.
+    let new_key = pending.peer_key.map(|k| hex_encode(&k));
+    let previous = registry.lock().await.get(&pending.peer_spki).cloned();
+    let keeps_membership = previous.as_ref().is_some_and(|p| p.pub_key.is_none() || p.pub_key == new_key);
     let peer = PinnedPeer {
         schema_v: REGISTRY_SCHEMA_VERSION,
         spki_hash: pending.peer_spki.clone(),
@@ -1763,6 +1859,8 @@ pub async fn pair_confirm_scoped(
         paired_at: unix_now(),
         capability: capability_for_pairing(by_agent).to_string(),
         paired_by: if by_agent { "agent" } else { "operator" }.to_string(),
+        pub_key: new_key.or_else(|| previous.as_ref().and_then(|p| p.pub_key.clone())),
+        vault_sync: keeps_membership && previous.is_some_and(|p| p.vault_sync),
     };
     registry.lock().await.insert(peer.clone())?;
     state
@@ -1807,6 +1905,61 @@ pub async fn bridge_list_peers(state: &RemoteBridgeState) -> Result<Vec<PinnedPe
     let (_id, registry) = state.ensure_initialized().await?;
     let reg = registry.lock().await;
     Ok(reg.peers.values().cloned().collect())
+}
+
+/// Stores a pinned peer's Ed25519 key the first time a data connection shows its certificate (best effort).
+async fn remember_peer_key(registry: &Mutex<PeerRegistry>, spki_hash: &str, cert_der: &[u8]) {
+    let Some(key) = ed25519_key_from_cert(cert_der) else { return };
+    if !key_matches_spki_hash(&key, spki_hash) {
+        return;
+    }
+    let mut reg = registry.lock().await;
+    let Some(mut peer) = reg.peers.get(spki_hash).cloned() else { return };
+    if peer.pub_key.is_none() {
+        peer.pub_key = Some(hex_encode(&key));
+        let _ = reg.insert(peer);
+    }
+}
+
+/// Switches vault sync on or off for a paired peer. Switching on needs the peer's key.
+pub async fn set_peer_vault_sync(state: &RemoteBridgeState, spki_hash: &str, on: bool) -> Result<(), String> {
+    let (_id, registry) = state.ensure_initialized().await?;
+    let mut reg = registry.lock().await;
+    let mut peer = reg.peers.get(spki_hash).cloned().ok_or("unknown peer")?;
+    if on && peer.pub_key.is_none() {
+        return Err("this peer's key is not known yet: connect once over the bridge, or pair again".into());
+    }
+    peer.vault_sync = on;
+    reg.insert(peer)
+}
+
+/// A paired peer that is in the vault-sync group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncMember {
+    pub spki_hash: String,
+    pub label: String,
+    pub pub_key: [u8; 32],
+}
+
+/// Peers switched on for sync whose stored key matches their pinned SPKI hash. Read live on every call.
+pub async fn sync_members(state: &RemoteBridgeState) -> Vec<SyncMember> {
+    let Ok((_id, registry)) = state.ensure_initialized().await else { return Vec::new() };
+    let reg = registry.lock().await;
+    let mut out: Vec<SyncMember> = reg
+        .peers
+        .values()
+        .filter(|p| p.vault_sync)
+        .filter_map(|p| {
+            let key = hex_decode_32(p.pub_key.as_deref()?)?;
+            key_matches_spki_hash(&key, &p.spki_hash).then(|| SyncMember {
+                spki_hash: p.spki_hash.clone(),
+                label: p.label.clone(),
+                pub_key: key,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.spki_hash.cmp(&b.spki_hash));
+    out
 }
 
 pub async fn revoke_impl(state: &RemoteBridgeState, spki_hash: &str) -> Result<(), String> {
@@ -2019,6 +2172,16 @@ async fn open_and_write(
         .connect(server_name, tcp_stream)
         .await
         .map_err(|e| format!("TLS connect to {peer} at {addr}: {e}"))?;
+
+    let server_cert = tls_stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .map(|c| c.as_ref().to_vec());
+    if let Some(cert) = server_cert {
+        remember_peer_key(&registry, peer, &cert).await;
+    }
 
     let body = serde_json::to_vec(&env).map_err(|e| format!("serialize envelope: {e}"))?;
     write_raw_frame(&mut tls_stream, &body).await?;
@@ -2343,6 +2506,7 @@ mod tests {
                         peer_spki: "p".into(),
                         peer_label: "l".into(),
                         peer_addr: a.to_string(),
+                        peer_key: None,
                     })
                 },
                 |_, _| {},
@@ -2678,6 +2842,8 @@ mod tests {
             last_addr: Some("192.168.1.10:9876".to_string()),
             paired_at: unix_now(),
             capability: "research".to_string(),
+            pub_key: None,
+            vault_sync: false,
         };
         reg.insert(peer).expect("insert");
         assert!(reg.is_pinned(&spki), "peer must be pinned after insert");
@@ -2749,6 +2915,8 @@ mod tests {
                 last_addr: None,
                 paired_at: unix_now(),
                 capability: "research".to_string(),
+                pub_key: None,
+                vault_sync: false,
             })
             .expect("pin b in a");
 
@@ -2761,6 +2929,8 @@ mod tests {
                 last_addr: None,
                 paired_at: unix_now(),
                 capability: "research".to_string(),
+                pub_key: None,
+                vault_sync: false,
             })
             .expect("pin a in b");
 
@@ -3095,6 +3265,8 @@ mod tests {
             last_addr: Some("10.0.0.5:9876".to_string()),
             paired_at: 1700000000,
             capability: "research".to_string(),
+            pub_key: None,
+            vault_sync: false,
         };
         reg.insert(peer.clone()).expect("insert");
         assert!(reg.is_pinned("abc123"));
@@ -3144,6 +3316,8 @@ mod tests {
                 last_addr: None,
                 paired_at: unix_now(),
                 capability: "research".to_string(),
+                pub_key: None,
+                vault_sync: false,
             })
             .expect("pin a in b");
         let reg_b_arc = Arc::new(Mutex::new(reg_b));
@@ -3205,6 +3379,8 @@ mod tests {
                 last_addr: Some(addr.to_string()),
                 paired_at: unix_now(),
                 capability: "research".to_string(),
+                pub_key: None,
+                vault_sync: false,
             })
             .expect("pin b in a");
 
@@ -3220,6 +3396,10 @@ mod tests {
         )
         .await
         .expect("remote_send_impl must succeed with correct mutual pinning");
+
+        // The dialer learned the acceptor's key from the certificate it just verified.
+        let learned = state_a.registry.lock().await.as_ref().unwrap().lock().await.get(&id_b.spki_hash).unwrap().pub_key.clone();
+        assert_eq!(learned, ed25519_key_from_cert(&id_b.cert_der).map(|k| hex_encode(&k)));
 
         let observed_peer_spki = accept_task.await.expect("accept task");
         assert_eq!(
@@ -3334,6 +3514,8 @@ mod tests {
                 last_addr: None,
                 paired_at: unix_now(),
                 capability: "research".to_string(),
+                pub_key: None,
+                vault_sync: false,
             })
             .expect("pin a in b");
         let reg_b_arc = Arc::new(Mutex::new(reg_b));
@@ -3363,6 +3545,8 @@ mod tests {
                 last_addr: Some(addr.to_string()),
                 paired_at: unix_now(),
                 capability: "research".to_string(),
+                pub_key: None,
+                vault_sync: false,
             })
             .expect("pin c in a");
 
@@ -3400,5 +3584,370 @@ mod tests {
                 "server-side TLS accept must also fail/abort when the client rejects the handshake"
             );
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Vault-sync group membership (P2 Task 1)
+    // -------------------------------------------------------------------------
+
+    fn state_with(dir: &std::path::Path, id: &BridgeIdentity) -> RemoteBridgeState {
+        let state = RemoteBridgeState::default();
+        *state.identity.try_lock().unwrap() = Some(Arc::new(id.clone()));
+        let reg = PeerRegistry::load_or_create(&dir.to_path_buf()).expect("registry");
+        *state.registry.try_lock().unwrap() = Some(Arc::new(Mutex::new(reg)));
+        state
+    }
+
+    async fn pin(state: &RemoteBridgeState, id: &BridgeIdentity, label: &str, key: Option<[u8; 32]>) {
+        let (_i, reg) = state.ensure_initialized().await.unwrap();
+        reg.lock()
+            .await
+            .insert(PinnedPeer {
+                schema_v: REGISTRY_SCHEMA_VERSION,
+                spki_hash: id.spki_hash.clone(),
+                label: label.into(),
+                last_addr: None,
+                paired_at: 0,
+                capability: "research".into(),
+                paired_by: "operator".into(),
+                pub_key: key.map(|k| hex_encode(&k)),
+                vault_sync: false,
+            })
+            .unwrap();
+    }
+
+    fn fresh_identity() -> (TempDir, BridgeIdentity) {
+        let d = TempDir::new().unwrap();
+        let id = BridgeIdentity::load_or_generate(&d.path().to_path_buf()).unwrap();
+        (d, id)
+    }
+
+    #[test]
+    fn old_registry_json_loads_with_defaults() {
+        let dir = TempDir::new().unwrap();
+        let old = r#"{"abc":{"schema_v":1,"spki_hash":"abc","label":"old","last_addr":null,"paired_at":1,"capability":"research"}}"#;
+        fs::write(dir.path().join("peer_registry.json"), old).unwrap();
+        let reg = PeerRegistry::load_or_create(&dir.path().to_path_buf()).expect("old registry must load");
+        let p = reg.get("abc").unwrap();
+        assert_eq!(p.pub_key, None);
+        assert!(!p.vault_sync);
+        assert_eq!(p.paired_by, "operator");
+    }
+
+    #[test]
+    fn key_from_cert_matches_spki_hash() {
+        let (_d, id) = fresh_identity();
+        let key = ed25519_key_from_cert(&id.cert_der).expect("ed25519 cert");
+        assert!(key_matches_spki_hash(&key, &id.spki_hash));
+    }
+
+    #[test]
+    fn wrong_key_does_not_match() {
+        let (_d, a) = fresh_identity();
+        let (_d2, b) = fresh_identity();
+        let key_b = ed25519_key_from_cert(&b.cert_der).unwrap();
+        assert!(!key_matches_spki_hash(&key_b, &a.spki_hash));
+        assert!(!key_matches_spki_hash(&[0u8; 32], &a.spki_hash));
+        assert!(ed25519_key_from_cert(b"not a certificate").is_none());
+    }
+
+    #[tokio::test]
+    async fn pairing_stores_pub_key() {
+        let (_da, id_a) = fresh_identity();
+        let (db, id_b) = fresh_identity();
+        let (invitee_result, _sas) = run_pake_over_pipe(&id_a, &id_b, "12345678", "12345678").await;
+        let invitee = invitee_result.expect("pairing");
+        let key_a = ed25519_key_from_cert(&id_a.cert_der).unwrap();
+        assert_eq!(invitee.peer_key, Some(key_a));
+
+        // Confirm on the invitee side, as the listener task does, and read the registry back from disk.
+        let state_b = state_with(db.path(), &id_b);
+        *state_b.active_pin.lock().await = Some(ActivePin {
+            pin: String::new(),
+            created_at: Instant::now(),
+            attempts: 0,
+            used: true,
+            spake2_outmsg: None,
+            pending_sas: Some(PendingSas {
+                sas: invitee.sas.clone(),
+                peer_spki: invitee.peer_spki.clone(),
+                peer_label: invitee.peer_label.clone(),
+                peer_addr: invitee.peer_addr.clone(),
+                we_dialed: false,
+                peer_key: invitee.peer_key,
+            }),
+        });
+        let (peer, _) = pair_confirm_impl(&state_b, true, Some(&invitee.sas), Some("a".into())).await.unwrap();
+        assert_eq!(peer.pub_key.as_deref(), Some(hex_encode(&key_a).as_str()));
+        assert!(!peer.vault_sync, "pairing never switches sync on");
+        let reloaded = PeerRegistry::load_or_create(&db.path().to_path_buf()).unwrap();
+        assert_eq!(reloaded.get(&id_a.spki_hash).unwrap().pub_key, peer.pub_key);
+    }
+
+    #[tokio::test]
+    async fn set_vault_sync_requires_pub_key() {
+        let (d, me) = fresh_identity();
+        let (_dp, peer) = fresh_identity();
+        let state = state_with(d.path(), &me);
+        pin(&state, &peer, "p", None).await;
+        let err = set_peer_vault_sync(&state, &peer.spki_hash, true).await.unwrap_err();
+        assert!(err.contains("connect once over the bridge, or pair again"), "{err}");
+        assert!(sync_members(&state).await.is_empty());
+        assert!(set_peer_vault_sync(&state, &peer.spki_hash, false).await.is_ok(), "switching off needs no key");
+        assert!(set_peer_vault_sync(&state, "unknown", true).await.is_err());
+        pin(&state, &peer, "p", ed25519_key_from_cert(&peer.cert_der)).await;
+        set_peer_vault_sync(&state, &peer.spki_hash, true).await.unwrap();
+        assert_eq!(sync_members(&state).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sync_members_lists_only_switched_on_peers() {
+        let (d, me) = fresh_identity();
+        let (_d1, on) = fresh_identity();
+        let (_d2, off) = fresh_identity();
+        let (_d3, forged) = fresh_identity();
+        let (_d4, other) = fresh_identity();
+        let state = state_with(d.path(), &me);
+        pin(&state, &on, "on", ed25519_key_from_cert(&on.cert_der)).await;
+        pin(&state, &off, "off", ed25519_key_from_cert(&off.cert_der)).await;
+        // A registry edited by hand: a key that is not the pinned one must never become a member.
+        pin(&state, &forged, "forged", ed25519_key_from_cert(&other.cert_der)).await;
+        set_peer_vault_sync(&state, &on.spki_hash, true).await.unwrap();
+        set_peer_vault_sync(&state, &forged.spki_hash, true).await.unwrap();
+        let members = sync_members(&state).await;
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].spki_hash, on.spki_hash);
+        assert_eq!(members[0].label, "on");
+        assert_eq!(Some(members[0].pub_key), ed25519_key_from_cert(&on.cert_der));
+    }
+
+    #[tokio::test]
+    async fn revoke_removes_member() {
+        let (d, me) = fresh_identity();
+        let (_dp, peer) = fresh_identity();
+        let state = state_with(d.path(), &me);
+        pin(&state, &peer, "p", ed25519_key_from_cert(&peer.cert_der)).await;
+        set_peer_vault_sync(&state, &peer.spki_hash, true).await.unwrap();
+        assert_eq!(sync_members(&state).await.len(), 1);
+        revoke_impl(&state, &peer.spki_hash).await.unwrap();
+        assert!(sync_members(&state).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn data_connection_fills_a_missing_pub_key() {
+        let (d, me) = fresh_identity();
+        let (_dp, peer) = fresh_identity();
+        let (_dx, stranger) = fresh_identity();
+        let state = state_with(d.path(), &me);
+        pin(&state, &peer, "p", None).await;
+        let (_i, reg) = state.ensure_initialized().await.unwrap();
+        remember_peer_key(&reg, &stranger.spki_hash, &stranger.cert_der).await;
+        remember_peer_key(&reg, &peer.spki_hash, &stranger.cert_der).await;
+        assert_eq!(reg.lock().await.get(&peer.spki_hash).unwrap().pub_key, None, "a certificate of another identity must not be stored");
+        remember_peer_key(&reg, &peer.spki_hash, &peer.cert_der).await;
+        let key = ed25519_key_from_cert(&peer.cert_der).unwrap();
+        assert_eq!(reg.lock().await.get(&peer.spki_hash).unwrap().pub_key, Some(hex_encode(&key)));
+    }
+
+    #[test]
+    fn identity_seed_roundtrip() {
+        let (_d, id) = fresh_identity();
+        let seed = identity_seed(&id).expect("seed");
+        // A v1 PKCS#8 built from the seed alone must yield the key the certificate carries.
+        let mut v1 = vec![0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+        v1.extend_from_slice(&seed);
+        let pair = KeyPair::try_from(v1.as_slice()).expect("seed-only pkcs8 loads");
+        assert_eq!(pair.public_key_raw(), &ed25519_key_from_cert(&id.cert_der).unwrap());
+        let mut bad = id.clone();
+        bad.key_der = vec![0u8; 48];
+        assert!(identity_seed(&bad).is_err());
+    }
+
+    #[derive(Clone)]
+    struct NoopHost(Arc<RemoteBridgeState>);
+
+    impl BridgeHost for NoopHost {
+        fn emit<P: serde::Serialize + Clone>(&self, _event: &str, _payload: P) -> Result<(), String> {
+            Ok(())
+        }
+        fn runtime(&self) -> tokio::runtime::Handle {
+            tokio::runtime::Handle::current()
+        }
+        fn remote_state(&self) -> &RemoteBridgeState {
+            &self.0
+        }
+        fn running_sessions(&self) -> Result<Vec<crate::broker::AgentSession>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_fills_a_missing_pub_key() {
+        let (da, id_a) = fresh_identity();
+        let (db, id_b) = fresh_identity();
+        let host = NoopHost(Arc::new(state_with(db.path(), &id_b)));
+        pin(&host.0, &id_a, "a", None).await;
+        remote_listen_impl(&host.0, true, "127.0.0.1:0", &host).await.expect("listen");
+        let addr = host.0.listener.lock().await.as_ref().unwrap().local_addr().unwrap();
+
+        let state_a = state_with(da.path(), &id_a);
+        pin(&state_a, &id_b, "b", None).await;
+        let (_i, reg_a) = state_a.ensure_initialized().await.unwrap();
+        let mut b = reg_a.lock().await.get(&id_b.spki_hash).unwrap().clone();
+        b.last_addr = Some(addr.to_string());
+        reg_a.lock().await.insert(b).unwrap();
+        remote_send_impl(id_b.spki_hash.clone(), "question".into(), serde_json::json!({}), &state_a).await.expect("send");
+
+        let key_a = ed25519_key_from_cert(&id_a.cert_der).map(|k| hex_encode(&k));
+        let (_i, reg_b) = host.0.ensure_initialized().await.unwrap();
+        let mut learned = None;
+        for _ in 0..100 {
+            learned = reg_b.lock().await.get(&id_a.spki_hash).unwrap().pub_key.clone();
+            if learned.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        remote_listen_impl(&host.0, false, "", &host).await.unwrap();
+        assert_eq!(learned, key_a);
+        }
+
+    // A certificate recorded before the DER parser was hardened, with the hash the old parser gave for it.
+    const FIXED_CERT_HEX: &str = "3081e0308193a003020102021424e25f3d261b1ade3b458c73c85b3b669ff299aa300506032b657030003020170d3234303130313030303030305a180f32313234303130313030303030305a3000302a300506032b657003210039fc6c9a3ce4fbc8dd0bf2c1c0da795c81c0ce61e8cebc8ef50502a9e214f92ea31d301b30190603551d110101ff040f300d820b6d7579612d627269646765300506032b6570034100a83b09359a139119c60d6e5a1288e56de627f595efd2fa9fc422266d5f6aba906c258889640dd7c1374da0a52d836eae9673ffb2c1285210f20a745ce0c0450c";
+    const FIXED_CERT_SPKI_HASH: &str = "aa36066ef11f0ca9f86b33994444a61b3f25bc1a31559b09f1666d6b8f4e4804";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn valid_cert_hash_unchanged() {
+        let der = unhex(FIXED_CERT_HEX);
+        assert_eq!(compute_spki_hash_from_cert_der(&der).unwrap(), FIXED_CERT_SPKI_HASH);
+        let key = ed25519_key_from_cert(&der).expect("ed25519");
+        assert!(key_matches_spki_hash(&key, FIXED_CERT_SPKI_HASH));
+    }
+
+    #[test]
+    fn malformed_cert_never_panics() {
+        let probe = |der: &[u8]| {
+            // Only "does not panic" matters for most inputs; a result is fine either way.
+            let _ = compute_spki_hash_from_cert_der(der);
+            let _ = ed25519_key_from_cert(der);
+        };
+        let mut huge_len = vec![0x30, 0x88];
+        huge_len.extend_from_slice(&[0xFF; 8]);
+        huge_len.extend_from_slice(&[0u8; 16]);
+        for bad in [huge_len.clone(), vec![], vec![0x30], vec![0x30, 0x80], vec![0x30, 0x84, 0xFF, 0xFF, 0xFF, 0xFF], vec![0x30, 0x05, 0x30]] {
+            assert!(compute_spki_hash_from_cert_der(&bad).is_err(), "{bad:02x?}");
+            assert!(ed25519_key_from_cert(&bad).is_none(), "{bad:02x?}");
+        }
+        // An inner element that claims more bytes than the certificate has left.
+        let good = unhex(FIXED_CERT_HEX);
+        let mut inner = good.clone();
+        let sig_alg = good.windows(7).position(|w| w == [0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70]).unwrap();
+        inner[sig_alg + 1] = 0x7f;
+        assert!(compute_spki_hash_from_cert_der(&inner).is_err());
+        // Every truncation, and every length-looking byte replaced by an extreme value.
+        for n in 0..good.len() {
+            probe(&good[..n]);
+        }
+        for i in 0..good.len() {
+            for v in [0x00u8, 0x01, 0x7f, 0x80, 0x81, 0x82, 0x84, 0x88, 0xff] {
+                let mut m = good.clone();
+                m[i] = v;
+                probe(&m);
+            }
+        }
+        // Deterministic pseudo-random bytes, behind sequence-looking headers, up to 1 MB.
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        };
+        for size in [1usize, 2, 3, 9, 64, 1000, 65_536, 1 << 20] {
+            for head in [&[][..], &[0x30][..], &[0x30, 0x82][..], &[0x30, 0x84][..], &[0x30, 0x88][..]] {
+                let mut buf: Vec<u8> = head.to_vec();
+                buf.extend((0..size).map(|_| next()));
+                probe(&buf);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn panicking_pairing_handlers_do_not_pin_the_window_open() {
+        // 25 dialers from different addresses whose handler panics, then nobody. Each panic must count as a
+        // failed attempt (so the window closes at 20) instead of leaking an in-flight slot forever.
+        let mut n = 0u8;
+        let accept = move || {
+            n += 1;
+            let k = n;
+            async move {
+                if k <= 25 {
+                    Ok(((), SocketAddr::from(([10, 0, 0, k], 4000))))
+                } else {
+                    std::future::pending().await
+                }
+            }
+        };
+        let handle = |_s: (), _a: SocketAddr| async move {
+            if true {
+                panic!("hostile input reached a bug");
+            }
+            Err::<PairingResult, String>("unreachable".into())
+        };
+        let out = tokio::time::timeout(Duration::from_secs(5), pairing_accept_loop(accept, handle, |_, _| {}))
+            .await
+            .expect("the window stayed open: panics were not counted");
+        assert!(out.is_none());
+    }
+
+    #[tokio::test]
+    async fn repairing_same_peer_keeps_vault_sync() {
+        let (d, me) = fresh_identity();
+        let (_dp, peer) = fresh_identity();
+        let state = state_with(d.path(), &me);
+        let key = ed25519_key_from_cert(&peer.cert_der);
+        pin(&state, &peer, "p", key).await;
+        set_peer_vault_sync(&state, &peer.spki_hash, true).await.unwrap();
+        *state.active_pin.lock().await = Some(ActivePin {
+            pin: String::new(),
+            created_at: Instant::now(),
+            attempts: 0,
+            used: true,
+            spake2_outmsg: None,
+            pending_sas: Some(PendingSas {
+                sas: "ABC123".into(),
+                peer_spki: peer.spki_hash.clone(),
+                peer_label: "p again".into(),
+                peer_addr: "127.0.0.1:1".into(),
+                we_dialed: false,
+                peer_key: key,
+            }),
+        });
+        let (re, _) = pair_confirm_impl(&state, true, Some("ABC123"), None).await.unwrap();
+        assert!(re.vault_sync, "pairing the same device again must not drop it from the group");
+        assert_eq!(sync_members(&state).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_save_rolls_back_vault_sync() {
+        let (d, me) = fresh_identity();
+        let (_dp, peer) = fresh_identity();
+        let state = state_with(d.path(), &me);
+        pin(&state, &peer, "p", ed25519_key_from_cert(&peer.cert_der)).await;
+        // A registry file that cannot be written: the save fails after the in-memory change.
+        let file = d.path().join("peer_registry.json");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+        let err = set_peer_vault_sync(&state, &peer.spki_hash, true).await.unwrap_err();
+        assert!(err.contains("write"), "{err}");
+        let (_i, reg) = state.ensure_initialized().await.unwrap();
+        assert!(!reg.lock().await.get(&peer.spki_hash).unwrap().vault_sync, "memory must match what is on disk");
+        assert!(sync_members(&state).await.is_empty());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        set_peer_vault_sync(&state, &peer.spki_hash, true).await.unwrap();
+        assert_eq!(sync_members(&state).await.len(), 1);
     }
 }

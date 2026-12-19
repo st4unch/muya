@@ -259,6 +259,11 @@ fn scan_roots_for_vaults(roots: Vec<String>) -> Vec<String> {
     found.into_iter().map(|(_, p)| p).take(10).collect()
 }
 
+/// The vault folder notes sync would use right now; `None` when no vault resolves.
+pub fn resolved_vault_path() -> Option<String> {
+    resolve_vault_path()
+}
+
 /// Resolve the vault path to use, in priority order. No hardcoded fallback —
 /// if nothing resolves, the feature is simply unavailable on this machine.
 fn resolve_vault_path() -> Option<String> {

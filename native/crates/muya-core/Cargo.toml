@@ -48,6 +48,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 
 
 [dev-dependencies]
+# Paused clock for the timeout tests; dev-only (resolver 3 keeps it out of normal builds).
+tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"
 serde_json = "1.0.150"
 tempfile = "3"
