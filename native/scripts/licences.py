@@ -19,7 +19,7 @@ EXTRA = [
     ("Lucide icons", "lucide-react 0.546", "ISC", "https://github.com/lucide-icons/lucide"),
 ]
 OK = {"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "Unicode-DFS-2016",
-      "0BSD", "CDLA-Permissive-2.0", "CC0-1.0", "Unlicense", "MPL-2.0", "BSL-1.0", "LLVM-exception", "Apache-2.0 WITH LLVM-exception"}
+      "0BSD", "MIT-0", "OFL-1.1", "CDLA-Permissive-2.0", "CC0-1.0", "Unlicense", "MPL-2.0", "BSL-1.0", "LLVM-exception", "Apache-2.0 WITH LLVM-exception"}
 COPYLEFT = re.compile(r"\b(A?GPL|LGPL)", re.I)
 
 def deps():
