@@ -568,6 +568,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "diffy"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e3dc2f773b6aaa63b1a7684b8589f670a8a0146a510b74d23a401c882364b49"
+dependencies = [
+ "hashbrown",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1671,6 +1680,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "core-foundation",
+ "diffy",
  "dirs-next",
  "hkdf 0.13.0",
  "jsonschema",
@@ -1701,6 +1711,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "toml_edit",
+ "unicode-normalization",
  "wiremock",
  "zeroize",
 ]

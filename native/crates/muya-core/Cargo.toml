@@ -41,6 +41,8 @@ tokio-rustls = "0.26"
 rcgen = { version = "0.14.8", features = ["pem"] }
 spake2-conflux = { version = "0.6.0", features = ["std"] }
 hkdf = "0.13.0"
+diffy = "0.5.2"
+unicode-normalization = "0.1.26"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSFileManager", "NSURL", "NSError"] }
 

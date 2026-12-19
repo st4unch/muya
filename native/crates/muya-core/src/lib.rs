@@ -52,5 +52,6 @@ pub mod testutil;
 pub mod trash;
 pub mod validate;
 pub mod vault;
+pub mod vault_sync;
 pub mod watcher;
 pub mod workspace_roots;
