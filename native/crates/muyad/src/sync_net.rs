@@ -174,7 +174,7 @@ impl SyncNet {
             .map_err(|e| format!("connect: {e}"))?;
         // Decided here, before the caller sees the connection: a loser of a mutual dial hands back the winner.
         let local = *self.ep.id().as_bytes();
-        let offered = admit(&self.conns, &conn, local).await;
+        let offered = admit(&self.conns, &conn, local, &self.members).await;
         tokio::spawn(run_conn(conn.clone(), offered, self.members.clone(), self.handler.clone(), self.conns.clone()));
         Ok(self.peer_conn(peer_key, conn))
     }
@@ -257,7 +257,21 @@ async fn answers(c: &Connection) -> bool {
 /// Two Macs that dial each other at once make two connections; each side keeps the one whose dialer has the lower
 /// key, so both agree. A connection from the peer is proof it is alive now, so an older one that wins the rule must
 /// still answer before it is preferred: a peer that died without a close frame looks live until the idle timeout.
-async fn admit(conns: &Conns, conn: &Connection, local: [u8; 32]) -> bool {
+/// Lets a connection that is no longer offered finish what it carries, then closes it. `retain` cannot see a spare,
+/// so a revoke inside the grace is caught here instead of waiting it out.
+async fn retire(spare: Connection, members: Members, why: &'static [u8]) {
+    let key = *spare.remote_id().as_bytes();
+    let end = tokio::time::Instant::now() + SPARE_GRACE;
+    while live(&spare) && tokio::time::Instant::now() < end {
+        if !members().await.contains(&key) {
+            return spare.close(403u32.into(), NOT_IN_GROUP);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    spare.close(0u32.into(), why);
+}
+
+async fn admit(conns: &Conns, conn: &Connection, local: [u8; 32], members: &Members) -> bool {
     let key = *conn.remote_id().as_bytes();
     let client_of = |c: &Connection| if c.side().is_client() { local } else { key };
     let rival = conns
@@ -277,10 +291,7 @@ async fn admit(conns: &Conns, conn: &Connection, local: [u8; 32]) -> bool {
     if let Some(old) = older.filter(|o| o.stable_id() != conn.stable_id()) {
         if live(&old) && client_of(&old) != client_of(conn) {
             // The loser of a mutual dial may carry a request right now; each request still checks membership.
-            tokio::spawn(async move {
-                tokio::time::sleep(SPARE_GRACE).await;
-                old.close(0u32.into(), b"replaced");
-            });
+            tokio::spawn(retire(old, members.clone(), b"replaced"));
         } else {
             old.close(0u32.into(), b"replaced");
         }
@@ -290,7 +301,7 @@ async fn admit(conns: &Conns, conn: &Connection, local: [u8; 32]) -> bool {
 
 /// Serves the streams a peer opens on one connection until it closes. Each stream is one request.
 async fn serve_conn(conn: Connection, local: [u8; 32], members: Members, handler: Arc<dyn Handler>, conns: Conns) {
-    let offered = admit(&conns, &conn, local).await;
+    let offered = admit(&conns, &conn, local, &members).await;
     run_conn(conn, offered, members, handler, conns).await;
 }
 
@@ -298,10 +309,9 @@ async fn run_conn(conn: Connection, offered: bool, members: Members, handler: Ar
     if offered {
         serve_streams(conn, members, handler, conns).await;
     } else {
-        let spare = conn.clone();
         tokio::select! {
-            _ = serve_streams(conn, members, handler, conns) => {}
-            _ = tokio::time::sleep(SPARE_GRACE) => spare.close(0u32.into(), b"duplicate"),
+            _ = serve_streams(conn.clone(), members.clone(), handler, conns) => {}
+            _ = retire(conn, members, b"duplicate") => {}
         }
     }
 }
@@ -607,6 +617,31 @@ mod tests {
             let mut conn = a.net.peer(&b.key).unwrap();
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert!(hello(&mut conn, hello_req()).await.is_ok(), "the kept connection carries a request");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_revoke_also_closes_the_spare_of_a_mutual_dial() {
+        for round in 0..5 {
+            let (a, b) = (Node::new().await, Node::new().await);
+            a.allow(&b);
+            b.allow(&a);
+            let (addr_a, addr_b) = (a.addrs(), b.addrs());
+            let (ra, rb) = tokio::join!(a.net.connect(b.key, &addr_b), b.net.connect(a.key, &addr_a));
+            let (ra, rb) = (ra.unwrap(), rb.unwrap());
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // What the host does on a revoke: the member is gone and `retain` drops its offered connection.
+            a.allowed.lock().unwrap().clear();
+            a.net.retain(&[]);
+            let mut closed = false;
+            for _ in 0..40 {
+                closed = !live(&ra.conn) && !live(&rb.conn);
+                if closed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(closed, "round {round}: a connection to the revoked peer outlived the revoke");
         }
     }
 
