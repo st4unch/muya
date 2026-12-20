@@ -32,6 +32,10 @@ pub const MAX_ADDRS: usize = 8;
 pub const MAX_STREAMS: u32 = 8;
 /// Incoming connections that may be in their handshake at once.
 pub const MAX_HANDSHAKES: usize = 16;
+/// How long a connection that lost the duplicate rule is given to answer before it is judged dead.
+const PROBE: Duration = Duration::from_secs(2);
+/// A connection that lost the duplicate rule keeps serving, unoffered, so a request already on it still finishes.
+const SPARE_GRACE: Duration = Duration::from_secs(10);
 const NOT_IN_GROUP: &[u8] = b"not in group";
 
 pub struct NetOptions {
@@ -168,13 +172,20 @@ impl SyncNet {
             .await
             .map_err(|_| "connect timed out".to_string())?
             .map_err(|e| format!("connect: {e}"))?;
-        tokio::spawn(serve_conn(conn.clone(), self.members.clone(), self.handler.clone(), self.conns.clone()));
-        Ok(PeerConn { conn })
+        // Decided here, before the caller sees the connection: a loser of a mutual dial hands back the winner.
+        let local = *self.ep.id().as_bytes();
+        let offered = admit(&self.conns, &conn, local).await;
+        tokio::spawn(run_conn(conn.clone(), offered, self.members.clone(), self.handler.clone(), self.conns.clone()));
+        Ok(self.peer_conn(peer_key, conn))
+    }
+
+    fn peer_conn(&self, key: [u8; 32], own: Connection) -> PeerConn {
+        PeerConn { conn: own, key, conns: self.conns.clone() }
     }
 
     /// The live connection to the peer, without dialing.
     pub fn peer(&self, key: &[u8; 32]) -> Option<PeerConn> {
-        self.conns.lock().unwrap_or_else(|e| e.into_inner()).get(key).filter(|c| live(c)).cloned().map(|conn| PeerConn { conn })
+        self.conns.lock().unwrap_or_else(|e| e.into_inner()).get(key).filter(|c| live(c)).cloned().map(|conn| self.peer_conn(*key, conn))
     }
 
     /// Addresses a peer can dial us at, as `ip:port` (at most `MAX_ADDRS`).
@@ -221,25 +232,82 @@ async fn accept_loop(ep: Endpoint, members: Members, handler: Arc<dyn Handler>, 
             incoming.refuse();
             continue;
         };
-        let (members, handler, conns) = (members.clone(), handler.clone(), conns.clone());
+        let (members, handler, conns, local) = (members.clone(), handler.clone(), conns.clone(), *ep.id().as_bytes());
         tokio::spawn(async move {
             // The allow-list hook runs inside this await, before any stream exists.
             let Ok(accepting) = incoming.accept() else { return };
             let Ok(Ok(conn)) = tokio::time::timeout(CONNECT_TIMEOUT, accepting).await else { return };
             drop(slot);
-            serve_conn(conn, members, handler, conns).await;
+            serve_conn(conn, local, members, handler, conns).await;
         });
     }
 }
 
-/// Serves the streams a peer opens on one connection until it closes. Each stream is one request.
-async fn serve_conn(conn: Connection, members: Members, handler: Arc<dyn Handler>, conns: Conns) {
+/// Does the peer answer on this connection? An empty finished stream is acknowledged only by a live peer.
+async fn answers(c: &Connection) -> bool {
+    let probe = async {
+        let (mut send, _recv) = c.open_bi().await.ok()?;
+        send.finish().ok()?;
+        send.stopped().await.ok()
+    };
+    tokio::time::timeout(PROBE, probe).await.ok().flatten().is_some()
+}
+
+/// Registers `conn` as the offered connection to its peer, or leaves it a spare (`false`).
+/// Two Macs that dial each other at once make two connections; each side keeps the one whose dialer has the lower
+/// key, so both agree. A connection from the peer is proof it is alive now, so an older one that wins the rule must
+/// still answer before it is preferred: a peer that died without a close frame looks live until the idle timeout.
+async fn admit(conns: &Conns, conn: &Connection, local: [u8; 32]) -> bool {
     let key = *conn.remote_id().as_bytes();
+    let client_of = |c: &Connection| if c.side().is_client() { local } else { key };
+    let rival = conns
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|o| o.stable_id() != conn.stable_id() && live(o) && client_of(o) != client_of(conn) && client_of(o) < client_of(conn))
+        .cloned();
+    if let Some(old) = rival {
+        if answers(&old).await {
+            return false;
+        }
+        old.close(0u32.into(), b"unresponsive");
+    }
     let older = conns.lock().unwrap_or_else(|e| e.into_inner()).insert(key, conn.clone());
     // A connection that is no longer offered must not stay open, or a later revoke would miss it.
     if let Some(old) = older.filter(|o| o.stable_id() != conn.stable_id()) {
-        old.close(0u32.into(), b"replaced");
+        if live(&old) && client_of(&old) != client_of(conn) {
+            // The loser of a mutual dial may carry a request right now; each request still checks membership.
+            tokio::spawn(async move {
+                tokio::time::sleep(SPARE_GRACE).await;
+                old.close(0u32.into(), b"replaced");
+            });
+        } else {
+            old.close(0u32.into(), b"replaced");
+        }
     }
+    true
+}
+
+/// Serves the streams a peer opens on one connection until it closes. Each stream is one request.
+async fn serve_conn(conn: Connection, local: [u8; 32], members: Members, handler: Arc<dyn Handler>, conns: Conns) {
+    let offered = admit(&conns, &conn, local).await;
+    run_conn(conn, offered, members, handler, conns).await;
+}
+
+async fn run_conn(conn: Connection, offered: bool, members: Members, handler: Arc<dyn Handler>, conns: Conns) {
+    if offered {
+        serve_streams(conn, members, handler, conns).await;
+    } else {
+        let spare = conn.clone();
+        tokio::select! {
+            _ = serve_streams(conn, members, handler, conns) => {}
+            _ = tokio::time::sleep(SPARE_GRACE) => spare.close(0u32.into(), b"duplicate"),
+        }
+    }
+}
+
+async fn serve_streams(conn: Connection, members: Members, handler: Arc<dyn Handler>, conns: Conns) {
+    let key = *conn.remote_id().as_bytes();
     while let Ok((send, recv)) = conn.accept_bi().await {
         let (conn, members, handler) = (conn.clone(), members.clone(), handler.clone());
         tokio::spawn(async move {
@@ -264,19 +332,26 @@ async fn serve_conn(conn: Connection, members: Members, handler: Arc<dyn Handler
 #[derive(Clone)]
 pub struct PeerConn {
     conn: Connection,
+    key: [u8; 32],
+    conns: Conns,
 }
 
 impl PeerConn {
+    /// The connection to use now: the one offered for this peer, else the one this handle was made with.
+    fn current(&self) -> Connection {
+        self.conns.lock().unwrap_or_else(|e| e.into_inner()).get(&self.key).filter(|c| live(c)).cloned().unwrap_or_else(|| self.conn.clone())
+    }
+
     /// `Some(true)` when traffic flows over a direct path, `Some(false)` over a relay, `None` when no path is selected.
     pub fn is_direct(&self) -> Option<bool> {
-        self.conn.paths().iter().find(|p| p.is_selected()).map(|p| p.is_ip())
+        self.current().paths().iter().find(|p| p.is_selected()).map(|p| p.is_ip())
     }
 }
 
 impl OpenStream for PeerConn {
     type S = BiStream;
     fn open(&mut self) -> impl Future<Output = Result<BiStream, TransportError>> + Send {
-        let conn = self.conn.clone();
+        let conn = self.current();
         async move {
             let (send, recv) = conn.open_bi().await.map_err(|e| TransportError(format!("open stream: {e}")))?;
             Ok(BiStream { send, recv })
@@ -327,9 +402,18 @@ mod tests {
             Node::with_handler(idle, |allowed| allowed, Arc::new(Count { hits: hits.clone(), peer: peer.clone() }), hits, peer).await
         }
 
+        /// A node with a chosen identity: a restarted daemon of the same Mac.
+        async fn with_seed(seed: [u8; 32]) -> Node {
+            let (hits, peer) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(String::new())));
+            Node::build(seed, IDLE, |allowed| allowed, Arc::new(Count { hits: hits.clone(), peer: peer.clone() }), hits, peer).await
+        }
+
         /// `wrap` may put a gate in front of the members oracle.
         async fn with_handler(idle: Duration, wrap: impl FnOnce(Members) -> Members, handler: Arc<dyn Handler>, hits: Arc<AtomicUsize>, peer: Arc<Mutex<String>>) -> Node {
-            let seed: [u8; 32] = rand::random();
+            Node::build(rand::random(), idle, wrap, handler, hits, peer).await
+        }
+
+        async fn build(seed: [u8; 32], idle: Duration, wrap: impl FnOnce(Members) -> Members, handler: Arc<dyn Handler>, hits: Arc<AtomicUsize>, peer: Arc<Mutex<String>>) -> Node {
             let allowed: Arc<Mutex<Vec<[u8; 32]>>> = Default::default();
             let oracle = allowed.clone();
             let members: Members = wrap(Arc::new(move || {
@@ -482,7 +566,7 @@ mod tests {
         b.allow(&a);
         let first = a.net.connect(b.key, &b.addrs()).await.unwrap();
         let again = a.net.ep.connect(EndpointAddr::new(EndpointId::from_bytes(&b.key).unwrap()).with_ip_addr(b.net.ep.bound_sockets()[0]), ALPN).await.unwrap();
-        tokio::spawn(serve_conn(again.clone(), a.net.members.clone(), a.net.handler.clone(), a.net.conns.clone()));
+        tokio::spawn(serve_conn(again.clone(), *a.net.ep.id().as_bytes(), a.net.members.clone(), a.net.handler.clone(), a.net.conns.clone()));
         let closed = tokio::time::timeout(Duration::from_secs(3), first.conn.closed()).await;
         assert!(closed.is_ok(), "the older connection of the same peer must be closed");
         // The insert runs on its own task; the other side may close the old connection first.
@@ -495,6 +579,35 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(offered, "the newer one is the one offered");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_peers_dialing_each_other_at_once_keep_one_connection() {
+        for round in 0..20 {
+            let (a, b) = (Node::new().await, Node::new().await);
+            a.allow(&b);
+            b.allow(&a);
+            let (addr_a, addr_b) = (a.addrs(), b.addrs());
+            let (ra, rb) = tokio::join!(a.net.connect(b.key, &addr_b), b.net.connect(a.key, &addr_a));
+            let (mut ra, mut rb) = (ra.unwrap(), rb.unwrap());
+            // What `connect` hands back must carry a request at once, whichever side of the tie-break it was on.
+            let (x, y) = tokio::join!(hello(&mut ra, hello_req()), hello(&mut rb, hello_req()));
+            assert!(x.is_ok() && y.is_ok(), "round {round}: a request on the returned connection failed: {:?} / {:?}", x.err(), y.err());
+            // The inserts run on their own tasks: wait for both sides to settle on one live connection.
+            let mut agreed = false;
+            for _ in 0..60 {
+                let (ca, cb) = (a.net.peer(&b.key), b.net.peer(&a.key));
+                agreed = matches!((&ca, &cb), (Some(x), Some(y)) if x.conn.side() != y.conn.side());
+                if agreed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(agreed, "both sides must keep the same connection");
+            let mut conn = a.net.peer(&b.key).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(hello(&mut conn, hello_req()).await.is_ok(), "the kept connection carries a request");
+        }
     }
 
     /// Writes chunks until the stream breaks, then says so.
@@ -616,6 +729,42 @@ mod tests {
             }
         });
         front.local_addr().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_died_silently_is_replaced_by_its_fresh_connection() {
+        // The old connection is the one we dialed and our key is the lower one, so the duplicate rule favours it.
+        let (a, seed) = loop {
+            let a = Node::new().await;
+            let seed: [u8; 32] = rand::random();
+            if a.key < *SecretKey::from_bytes(&seed).public().as_bytes() {
+                break (a, seed);
+            }
+        };
+        let old_peer = Node::with_seed(seed).await;
+        a.allow(&old_peer);
+        old_peer.allow(&a);
+        let blackhole = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let via = proxy(old_peer.net.ep.bound_sockets()[0], blackhole.clone()).await;
+        let mut first = a.net.connect(old_peer.key, &[via.to_string()]).await.unwrap();
+        hello(&mut first, hello_req()).await.unwrap();
+        blackhole.store(true, Ordering::SeqCst); // the peer vanishes without a close frame
+        let reborn = Node::with_seed(seed).await;
+        reborn.allow(&a);
+        a.allow(&reborn);
+        let started = std::time::Instant::now();
+        let mut conn = reborn.net.connect(a.key, &a.addrs()).await.unwrap();
+        let answered = tokio::time::timeout(Duration::from_secs(10), hello(&mut conn, hello_req())).await;
+        assert!(answered.is_ok_and(|r| r.is_ok()), "the fresh connection must be usable long before the idle timeout (took {:?})", started.elapsed());
+        let mut offered = false;
+        for _ in 0..60 {
+            offered = a.net.peer(&reborn.key).is_some_and(|c| c.conn.stable_id() != first.conn.stable_id());
+            if offered {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(offered, "the dead connection must stop being offered");
     }
 
     #[tokio::test(flavor = "multi_thread")]

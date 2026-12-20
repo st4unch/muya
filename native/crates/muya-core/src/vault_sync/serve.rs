@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 use tokio::sync::Semaphore;
@@ -83,6 +84,8 @@ pub struct Local {
     permits: Semaphore,
     scan_ttl: Duration,
     scanned: Mutex<Option<(Instant, Manifest)>>,
+    /// Bumped by `forget_scan`; a scan that began before the bump must not be cached.
+    scan_gen: AtomicU64,
 }
 
 /// Concurrent `Manifest`/`Get` requests served at once; the rest wait.
@@ -92,7 +95,13 @@ pub const SCAN_TTL: Duration = Duration::from_secs(3);
 
 impl Local {
     pub fn new(root: PathBuf, state: SyncState, limits: Limits, vault_id: String, addrs: Vec<String>, scan_ttl: Duration) -> Local {
-        Local { root, state, limits, vault_id, addrs, permits: Semaphore::new(MAX_CONCURRENT), scan_ttl, scanned: Mutex::new(None) }
+        Local { root, state, limits, vault_id, addrs, permits: Semaphore::new(MAX_CONCURRENT), scan_ttl, scanned: Mutex::new(None), scan_gen: AtomicU64::new(0) }
+    }
+
+    /// Drops the cached scan: a local edit was seen, and the peer we are about to notify must not be answered from before it.
+    pub fn forget_scan(&self) {
+        self.scan_gen.fetch_add(1, Ordering::SeqCst);
+        *self.scanned.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -119,17 +128,22 @@ async fn refuse<S: AsyncWrite + Unpin>(stream: &mut S, why: &str) -> Result<Serv
 /// The vault's manifest: the last scan if it is younger than the TTL, else a new scan (off the async threads).
 /// `None` when the vault cannot be scanned.
 async fn scan_now(local: &Local) -> Option<Manifest> {
+    let (root, dir, limits) = (local.root.clone(), local.state.dir.clone(), local.limits.clone());
+    scan_with(local, move || local_manifest(&root, &SyncState { dir }, &limits).ok().map(|r| r.manifest)).await
+}
+
+async fn scan_with(local: &Local, scan: impl FnOnce() -> Option<Manifest> + Send + 'static) -> Option<Manifest> {
     if let Some((at, m)) = local.scanned.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if at.elapsed() < local.scan_ttl {
             return Some(m.clone());
         }
     }
-    let (root, dir, limits) = (local.root.clone(), local.state.dir.clone(), local.limits.clone());
-    let fresh = tokio::task::spawn_blocking(move || local_manifest(&root, &SyncState { dir }, &limits).ok().map(|r| r.manifest))
-        .await
-        .ok()
-        .flatten()?;
-    *local.scanned.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fresh.clone()));
+    let started = local.scan_gen.load(Ordering::SeqCst);
+    let fresh = tokio::task::spawn_blocking(scan).await.ok().flatten()?;
+    let mut cache = local.scanned.lock().unwrap_or_else(|e| e.into_inner());
+    if local.scan_gen.load(Ordering::SeqCst) == started {
+        *cache = Some((Instant::now(), fresh.clone()));
+    }
     Some(fresh)
 }
 
@@ -794,6 +808,49 @@ mod tests {
         assert_eq!(names(ask(&a, &g, Request::Manifest).await.0), ["first.md"], "within the TTL the earlier scan answers");
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert_eq!(names(ask(&a, &g, Request::Manifest).await.0), ["first.md", "second.md"]);
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_scan_shows_the_new_file_within_the_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = side_with_ttl(dir.path(), "a", Duration::from_secs(60));
+        put(&a, "first.md", b"1");
+        let g = fresh_group();
+        let count = |r: Response| match r {
+            Response::Manifest(m) => m.entries.len(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(count(ask(&a, &g, Request::Manifest).await.0), 1);
+        put(&a, "second.md", b"2");
+        a.forget_scan();
+        assert_eq!(count(ask(&a, &g, Request::Manifest).await.0), 2);
+    }
+
+    #[tokio::test]
+    async fn a_scan_in_flight_when_the_scan_is_forgotten_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = side_with_ttl(dir.path(), "a", Duration::from_secs(60));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let held = a.clone();
+        let old = tokio::spawn(async move {
+            scan_with(&held, move || {
+                started_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                Some(Manifest::default())
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap()).await.unwrap();
+        put(&a, "after.md", b"1");
+        a.forget_scan();
+        go_tx.send(()).unwrap();
+        old.await.unwrap();
+        let g = fresh_group();
+        match ask(&a, &g, Request::Manifest).await.0 {
+            Response::Manifest(m) => assert_eq!(m.entries.len(), 1, "the pre-edit scan must not have been cached"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

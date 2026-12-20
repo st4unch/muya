@@ -221,10 +221,34 @@ fn addr_ok(a: &str) -> Option<String> {
     (!sa.ip().is_unspecified() && !sa.ip().is_multicast() && sa.port() != 0).then(|| a.to_string())
 }
 
+// A group member must not be able to point our dials at this machine or at link-local services (cloud metadata).
+// LAN mode never dials peer-taught global or link-local IPv6; the operator's typed address covers that case.
+fn learnable(a: &str) -> bool {
+    a.parse::<SocketAddr>().is_ok_and(|sa| match sa.ip().to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast() || o[0] == 0 || o[0] >= 240 || (o[..3] == [192, 0, 0]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // NAT64 and 6to4 embed an IPv4 target we cannot judge cheaply, so both prefixes are refused outright.
+            !(v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unspecified() || v6.is_multicast() || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]) || s[0] == 0x2002)
+        }
+    })
+}
+
+fn private(a: &str) -> bool {
+    a.parse::<SocketAddr>().is_ok_and(|sa| match sa.ip().to_canonical() {
+        // 100.64/10 is carrier-grade NAT space, which overlay networks hand out as LAN addresses.
+        std::net::IpAddr::V4(v4) => v4.is_private() || (v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64),
+        std::net::IpAddr::V6(v6) => v6.is_unique_local(),
+    })
+}
+
 /// Addresses learned from a peer: the usable ones, at most `MAX_ADDRS`, without repeats.
 pub fn clean_addrs(raw: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for a in raw.iter().filter_map(|a| addr_ok(a)) {
+    for a in raw.iter().filter_map(|a| addr_ok(a)).filter(|a| learnable(a)) {
         if !out.contains(&a) && out.len() < MAX_ADDRS {
             out.push(a);
         }
@@ -261,11 +285,12 @@ impl PeerBook {
         self.peers.get(spki).cloned().unwrap_or_default()
     }
 
-    /// Where to dial a peer: the operator's addresses first, then the ones it told us, at most `MAX_ADDRS`.
-    pub fn dial_addrs(&self, spki: &str) -> Vec<String> {
+    /// Where to dial a peer: the operator's addresses first, then the ones it told us (private ranges only in LAN mode), at most `MAX_ADDRS`.
+    pub fn dial_addrs(&self, spki: &str, lan_only: bool) -> Vec<String> {
         let info = self.get(spki);
         let mut out = info.addrs;
-        for a in info.learned {
+        // Filtered again here: a peers.json written before the rule may still hold such addresses.
+        for a in info.learned.into_iter().filter(|a| learnable(a) && (!lan_only || private(a))) {
             if !out.contains(&a) {
                 out.push(a);
             }
@@ -461,8 +486,8 @@ enum Job {
     Round { spki: String, allow_mass: Option<usize> },
     /// Pull from every member, then claim the active role; `announce` also tells them to pull from us.
     Claim { announce: bool },
-    /// Tell members (all but `except`) to pull from us.
-    Notify { except: Option<String> },
+    /// Tell members to pull from us.
+    Notify,
 }
 
 impl Job {
@@ -470,7 +495,7 @@ impl Job {
     fn crashed(&self) -> Done {
         let rounds = match self {
             Job::Round { spki, .. } => vec![(spki.clone(), RoundOut::Failed("the sync job crashed".into()))],
-            Job::Claim { .. } | Job::Notify { .. } => Vec::new(),
+            Job::Claim { .. } | Job::Notify => Vec::new(),
         };
         Done { rounds, wrote: Vec::new(), claimed: false }
     }
@@ -636,6 +661,8 @@ struct Ctx {
     counters: Arc<Counters>,
     /// When each unreachable member may be tried again; shared with the actor, which writes it.
     backoff: Backoff,
+    /// LAN mode: peer-taught addresses outside the private ranges are not dialled.
+    lan_only: bool,
 }
 
 impl Ctx {
@@ -653,7 +680,7 @@ impl Ctx {
     }
 
     async fn dial(&self, m: &SyncMember) -> Result<crate::sync_net::PeerConn, String> {
-        let addrs = self.book.lock().unwrap_or_else(|e| e.into_inner()).dial_addrs(&m.spki_hash);
+        let addrs = self.book.lock().unwrap_or_else(|e| e.into_inner()).dial_addrs(&m.spki_hash, self.lan_only);
         self.net.connect(m.pub_key, &addrs).await
     }
 
@@ -731,10 +758,10 @@ impl Ctx {
         out
     }
 
-    async fn notify(&self, except: Option<&str>) {
+    async fn notify(&self) {
         // A member that just failed to answer is tried again by the tick, not by every edit.
         let waiting = self.waiting();
-        let members: Vec<SyncMember> = self.env.directory.members().await.into_iter().filter(|m| Some(m.spki_hash.as_str()) != except && !waiting.contains(&m.spki_hash)).collect();
+        let members: Vec<SyncMember> = self.env.directory.members().await.into_iter().filter(|m| !waiting.contains(&m.spki_hash)).collect();
         let sent = self
             .fan_out(members, |ctx, m| {
                 Box::pin(async move {
@@ -779,7 +806,7 @@ impl Ctx {
         self.counters.claims_sent.fetch_add(1, Ordering::SeqCst);
         audit_line(&self.env, "claim", "ok", json!({ "epoch": epoch, "reachable": reachable.len(), "members": members.len(), "confirmed": confirmed }));
         if announce {
-            self.notify(None).await;
+            self.notify().await;
         }
         Done { rounds, wrote, claimed: true }
     }
@@ -791,8 +818,8 @@ impl Ctx {
                 Done { rounds: vec![(spki, out)], wrote, claimed: false }
             }
             Job::Claim { announce } => self.claim(announce).await,
-            Job::Notify { except } => {
-                self.notify(except.as_deref()).await;
+            Job::Notify => {
+                self.notify().await;
                 Done { rounds: Vec::new(), wrote: Vec::new(), claimed: false }
             }
         }
@@ -1008,6 +1035,9 @@ impl Actor {
                 }
             }
             Cmd::LocalChange => {
+                if let Some(run) = &self.run {
+                    run.ctx.local.forget_scan();
+                }
                 if self.current.is_some() {
                     self.local_pending = true;
                 } else {
@@ -1051,8 +1081,8 @@ impl Actor {
                     return;
                 }
             }
-            Job::Notify { .. } => {
-                if self.queue.iter().any(|j| matches!(j, Job::Notify { .. })) {
+            Job::Notify => {
+                if self.queue.iter().any(|j| matches!(j, Job::Notify)) {
                     return;
                 }
             }
@@ -1081,9 +1111,8 @@ impl Actor {
     }
 
     async fn on_done(&mut self, done: Done) {
-        let finished = self.current.take();
+        self.current = None;
         let mut changed_local = false;
-        let mut conflict_copy = false;
         for (spki, out) in done.rounds {
             let rt = self.peers.entry(spki.clone()).or_default();
             rt.last_round_ms = now_ms();
@@ -1091,7 +1120,6 @@ impl Actor {
             match out {
                 RoundOut::Ok(summary) => {
                     changed_local |= summary.taken + summary.deleted + summary.merged + summary.conflicts > 0;
-                    conflict_copy |= summary.merged + summary.conflicts > 0;
                     (rt.refused, rt.last_error, rt.needs_confirm, rt.fails) = (None, None, None, 0);
                     self.backoff.lock().unwrap_or_else(|e| e.into_inner()).remove(&spki);
                     rt.last_report = Some(summary);
@@ -1123,13 +1151,15 @@ impl Actor {
         if let Some(known) = &mut self.known {
             fold_known(known, &done.wrote);
         }
-        // Realtime: what this round changed here must reach the members that have not seen it (P2-7).
+        // What the round wrote must show in the next manifest we serve, not a scan from before it.
+        if let (false, Some(run)) = (done.wrote.is_empty(), &self.run) {
+            run.ctx.local.forget_scan();
+        }
+        // Realtime: what this round changed here must reach every member, the one it came from included: that
+        // member's next round adopts the new base, or its own next edit would look like a concurrent one.
+        // It ends there, since a round that only adopts a base changes nothing and sends no notice.
         if changed_local && self.cfg.mode == Mode::Realtime && !done.claimed {
-            let except = match (&finished, conflict_copy) {
-                (Some(Job::Round { spki, .. }), false) => Some(spki.clone()),
-                _ => None,
-            };
-            self.enqueue(Job::Notify { except });
+            self.enqueue(Job::Notify);
         }
         if self.local_pending && self.queue.is_empty() {
             self.local_pending = false;
@@ -1148,7 +1178,7 @@ impl Actor {
         }
         self.known = Some(fp);
         let active = is_active(&self.group.lock().unwrap_or_else(|e| e.into_inner()), &self.me);
-        self.enqueue(if active { Job::Notify { except: None } } else { Job::Claim { announce: true } });
+        self.enqueue(if active { Job::Notify } else { Job::Claim { announce: true } });
     }
 
     async fn on_tick(&mut self) {
@@ -1284,7 +1314,7 @@ impl Actor {
                 return Err(e);
             }
         };
-        let ctx = Ctx { env: self.env.clone(), net, local, book: self.book.clone(), group: self.group.clone(), me: me.clone(), counters: self.counters.clone(), backoff: self.backoff.clone() };
+        let ctx = Ctx { env: self.env.clone(), net, local, book: self.book.clone(), group: self.group.clone(), me: me.clone(), counters: self.counters.clone(), backoff: self.backoff.clone(), lan_only: network == Network::Local };
         Ok(Some(Built { cfg, ctx, watcher, known, me, slot, rebound }))
     }
 
@@ -1848,11 +1878,11 @@ mod tests {
         let info = book.get("p1");
         assert_eq!(info.addrs, vec!["10.0.0.9:7000".to_string()], "the operator's list is untouched");
         assert_eq!(info.learned, vec!["10.0.0.1:4001".to_string(), "10.0.0.2:4002".to_string()]);
-        assert_eq!(book.dial_addrs("p1"), vec!["10.0.0.9:7000", "10.0.0.1:4001", "10.0.0.2:4002"]);
+        assert_eq!(book.dial_addrs("p1", true), vec!["10.0.0.9:7000", "10.0.0.1:4001", "10.0.0.2:4002"]);
         let many: Vec<String> = (1..=20).map(|p| format!("10.0.0.1:{}", 5000 + p)).collect();
         book.learn("p1", "v", &many).unwrap();
-        assert!(book.dial_addrs("p1").len() <= MAX_ADDRS);
-        assert_eq!(book.dial_addrs("p1")[0], "10.0.0.9:7000", "the operator's address stays first");
+        assert!(book.dial_addrs("p1", true).len() <= MAX_ADDRS);
+        assert_eq!(book.dial_addrs("p1", true)[0], "10.0.0.9:7000", "the operator's address stays first");
         assert!(PeerBook::load(dir.path()).get("p1").learned.len() <= MAX_ADDRS, "learned addresses keep the limits on disk too");
     }
 
@@ -1991,9 +2021,9 @@ mod tests {
             bind: None,
         });
         let local = Arc::new(Local::new(vault.path().to_path_buf(), SyncState { dir: state.path().to_path_buf() }, Limits::default(), "v".into(), vec![], Duration::ZERO));
-        let ctx = Ctx { env, net, local, book: Arc::new(Mutex::new(book)), group: Arc::default(), me: hex(&a_key), counters: Arc::default(), backoff: Arc::default() };
+        let ctx = Ctx { env, net, local, book: Arc::new(Mutex::new(book)), group: Arc::default(), me: hex(&a_key), counters: Arc::default(), backoff: Arc::default(), lan_only: true };
         let started = Instant::now();
-        tokio_block(async { tokio::spawn(async move { ctx.notify(None).await }); });
+        tokio_block(async { tokio::spawn(async move { ctx.notify().await }); });
         wait("the reachable member hears about it", 4, || changed.load(Ordering::SeqCst) == 1);
         assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
         drop((b_net, blackhole));
@@ -2016,6 +2046,28 @@ mod tests {
             assert!(!next_interval_due(mode, 0, i64::MAX));
             assert!(!next_interval_due(mode, 1, 1 + 24 * 3_600_000));
         }
+    }
+
+    #[test]
+    fn a_peer_cannot_teach_us_special_purpose_dial_targets() {
+        let raw: Vec<String> = ["127.0.0.1:80", "[::1]:80", "169.254.169.254:80", "255.255.255.255:9", "192.168.1.7:4001", "8.8.8.8:4001", "100.64.0.9:4001", "[fd00::1]:4001", "[2001:4860:4860::8888]:4001"].map(String::from).to_vec();
+        assert_eq!(clean_addrs(&raw), ["192.168.1.7:4001", "8.8.8.8:4001", "100.64.0.9:4001", "[fd00::1]:4001", "[2001:4860:4860::8888]:4001"], "loopback, link-local and broadcast are never learned");
+        let dir = tempfile::tempdir().unwrap();
+        let mut book = PeerBook::load(dir.path());
+        book.set_addrs("p1", check_addrs(&["127.0.0.1:7000".into()]).unwrap());
+        book.learn("p1", "v", &raw).unwrap();
+        assert_eq!(book.dial_addrs("p1", true), ["127.0.0.1:7000", "192.168.1.7:4001", "100.64.0.9:4001", "[fd00::1]:4001"], "LAN mode dials only private learned addresses; the operator's own stay");
+        assert_eq!(book.dial_addrs("p1", false).len(), 6, "internet mode keeps the public ones");
+
+        let special: Vec<String> = ["[::ffff:0.0.0.0]:4001", "[::ffff:224.0.0.1]:4001", "0.1.2.3:4001", "240.0.0.1:4001", "192.0.0.9:4001", "[ff02::1]:4001", "[::]:4001", "[64:ff9b::7f00:1]:4001", "[2002:7f00:1::1]:4001"].map(String::from).to_vec();
+        assert_eq!(clean_addrs(&special), Vec::<String>::new(), "unspecified, multicast, reserved and embedded-IPv4 prefixes are never learned");
+        let mapped: Vec<String> = ["[::ffff:10.0.0.1]:4001", "[::ffff:8.8.8.8]:4001"].map(String::from).to_vec();
+        assert_eq!(clean_addrs(&mapped), mapped, "mapped addresses are judged as their IPv4");
+        let mut book = PeerBook::load(dir.path());
+        book.learn("p2", "v", &mapped).unwrap();
+        assert_eq!(book.dial_addrs("p2", true), ["[::ffff:10.0.0.1]:4001"], "a mapped private address is dialed in LAN mode, a mapped public one is not");
+        let op = check_addrs(&["192.0.0.9:4001".into(), "[2002:7f00:1::1]:4001".into()]).unwrap();
+        assert_eq!(op.len(), 2, "the operator's own addresses are not filtered");
     }
 
     #[test]
@@ -2106,8 +2158,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1500));
         let (sa, sb) = (a.host.status(), b.host.status());
         assert_eq!(sa.stats.claims_sent, 0, "a must not take its own sync write for an edit: {sa:?}");
-        assert_eq!(sa.stats.changed_sent, 0);
-        assert_eq!(sb.stats.changed_received, 0, "nothing came back to b");
+        // One notice goes back to the source so it adopts the new base (a round that only adopts sends none); then silence.
+        assert_eq!((sa.stats.changed_sent, sb.stats.changed_received), (1, 1), "exactly one notice back, no loop: {sa:?} {sb:?}");
         assert_eq!(sa.active.as_deref(), Some("beta"), "b stays the active device");
         assert!(!sa.this_is_active && sb.this_is_active);
     }
@@ -2117,6 +2169,8 @@ mod tests {
         let (a, b) = pair(Mode::Realtime);
         put(&b, "first.md", "1");
         wait("first note reaches a", 15, || has(&a, "first.md", "1"));
+        // a's sync can fetch the note before b's watcher fires; b's claim then lands after a's edit and wins.
+        wait("b claimed and a knows", 15, || b.host.status().claim_confirmed && a.host.status().active.as_deref() == Some("beta"));
         put(&a, "second.md", "2");
         wait("second note reaches b", 15, || has(&b, "second.md", "2"));
         wait("a took over", 10, || a.host.status().this_is_active && !b.host.status().this_is_active);
