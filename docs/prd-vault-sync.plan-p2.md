@@ -251,7 +251,7 @@ wired in `rpc.rs` next to `rpc_vault_notes::call`; methods `notes_sync.status`, 
 Tests (`tests/common` `App::connect_as`): `agent_caller_is_refused_on_every_method` (table-driven over the
 eight names) + negative control recorded; `status_when_off`; `set_config_rejects_enable_without_network`.
 
-**As built:** `set_config` takes any of `enabled`, `mode`, `network`, `retention_days` (`null` = keep forever), `device_label`; other keys
+**As built:** `set_config` takes any of `enabled`, `mode`, `network`, `lan_discovery` (bool, default off), `retention_days` (`null` = keep forever), `device_label`; other keys
 (including `vault_path` / `vault_id`) are an error, and what is not named stays as it is. `conflicts` lists conflict copies as the host
 last saw them. `Rpc::with_sync(SyncHost)`; without it the methods do not exist. Tests live in `tests/notes_sync_rpc.rs`.
 
@@ -289,6 +289,16 @@ processes, two temp `HOME`s, each with a fixture vault (`.obsidian/` + notes) se
 
 If the mDNS prompt cannot be granted to a background daemon, Local mode ships with addresses learned from
 `hello` plus the manual address, and the finding goes to the operator.
+
+**As built (discovery opt-in and address filter):** LAN discovery is an explicit switch, `lan_discovery` in
+`SyncConfig` (default off, an old config file without the field loads as off, `notes_sync.set_config` takes it,
+a change while running rebuilds the endpoint). mDNS runs only when `enabled && network == Local &&
+lan_discovery` (`lan_service` in `sync_host.rs`); `notes_sync.status` carries `lan_discovery` (configured) and
+`lan_discovery_running` (the endpoint really has it). `NetOptions::new` no longer turns mDNS on. Addresses that
+mDNS resolves pass through `LanOnly` (`sync_net.rs`, an `AddressLookup` wrapper; `n0-future` 0.3.2 is a direct
+dependency, already in the lock): only `learnable() && private()` addresses survive, the predicates live in
+`sync_net.rs` and `PeerBook` uses the same ones. The net-level mDNS tests bind every interface (a loopback
+address would be filtered) and skip without a multicast interface that has a private IPv4 address.
 
 **Done for P2:** Tasks 1–10 green with numbers in the progress file; `cargo test --workspace --no-fail-fast`
 shows no new failure against a run taken before Task 1; Task 11's checklist filled in by the operator or its

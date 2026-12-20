@@ -1,13 +1,16 @@
 //! The iroh endpoint of notes vault sync (plan P2-1, P2-2, P2-6): one connection per peer pair, one stream per request.
 //! Membership is asked at the handshake and again before every request, so a revoked peer stops at once.
 
+use iroh::address_lookup::{AddressLookup, AddressLookupBuilder, AddressLookupBuilderError, EndpointData, EndpointInfo, Error as LookupError, Item};
 use iroh::endpoint::{presets, AfterHandshakeOutcome, Connection, EndpointHooks, IdleTimeout, QuicTransportConfig, RecvStream, RelayMode, SendStream, VarInt};
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use muya_core::vault_sync::config::Network;
 use muya_core::vault_sync::serve::{read_request_timed, OpenStream};
 use muya_core::vault_sync::transport::TransportError;
 use muya_core::vault_sync::wire::{Request, ALPN};
+use n0_future::boxed::BoxStream;
+use n0_future::StreamExt;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -44,6 +47,71 @@ const LOOKUP_WAIT: Duration = Duration::from_secs(4);
 pub(crate) const MDNS_SERVICE: &str = "muya-notes";
 const NOT_IN_GROUP: &[u8] = b"not in group";
 
+// A group member must not be able to point our dials at this machine or at link-local services (cloud metadata).
+// LAN mode never dials peer-taught global or link-local IPv6; the operator's typed address covers that case.
+pub(crate) fn learnable(a: &str) -> bool {
+    a.parse::<SocketAddr>().is_ok_and(|sa| match sa.ip().to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast() || o[0] == 0 || o[0] >= 240 || (o[..3] == [192, 0, 0]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // NAT64 and 6to4 embed an IPv4 target we cannot judge cheaply, so both prefixes are refused outright.
+            !(v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unspecified() || v6.is_multicast() || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]) || s[0] == 0x2002)
+        }
+    })
+}
+
+pub(crate) fn private(a: &str) -> bool {
+    a.parse::<SocketAddr>().is_ok_and(|sa| match sa.ip().to_canonical() {
+        // 100.64/10 is carrier-grade NAT space, which overlay networks hand out as LAN addresses.
+        std::net::IpAddr::V4(v4) => v4.is_private() || (v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64),
+        std::net::IpAddr::V6(v6) => v6.is_unique_local(),
+    })
+}
+
+/// Addresses taught by a LAN host obey the rule of peer-taught addresses and, as LAN mode, stay private.
+fn lan_addr(a: &SocketAddr) -> bool {
+    let a = a.to_string();
+    learnable(&a) && private(&a)
+}
+
+/// Wraps an address lookup so that what it resolves keeps only LAN-usable addresses; publishing is the inner one's.
+#[derive(Debug)]
+struct LanOnly<T>(T);
+
+impl<T: AddressLookup> AddressLookup for LanOnly<T> {
+    fn publish(&self, data: &EndpointData) {
+        self.0.publish(data);
+    }
+
+    fn resolve(&self, endpoint_id: EndpointId) -> Option<BoxStream<Result<Item, LookupError>>> {
+        let inner = self.0.resolve(endpoint_id)?;
+        Some(inner.filter_map(|r| r.map_or_else(|e| Some(Err(e)), |item| lan_only(item).map(Ok))).boxed())
+    }
+}
+
+/// An item with no LAN address left is dropped whole.
+fn lan_only(item: Item) -> Option<Item> {
+    let addrs: Vec<TransportAddr> = item.ip_addrs().filter(|a| lan_addr(a)).map(|a| TransportAddr::Ip(*a)).collect();
+    if addrs.is_empty() {
+        return None;
+    }
+    let mut data = EndpointData::new(addrs);
+    data.set_user_data(item.user_data());
+    Some(Item::new(EndpointInfo::from_parts(item.endpoint_id(), data), item.provenance(), item.last_updated()))
+}
+
+#[derive(Debug)]
+struct LanOnlyBuilder<B>(B);
+
+impl<B: AddressLookupBuilder> AddressLookupBuilder for LanOnlyBuilder<B> {
+    fn into_address_lookup(self, endpoint: &Endpoint) -> Result<impl AddressLookup, AddressLookupBuilderError> {
+        Ok(LanOnly(self.0.into_address_lookup(endpoint)?))
+    }
+}
+
 pub struct NetOptions {
     pub network: Network,
     /// `None` = every interface, a port chosen by the system. Tests pin loopback.
@@ -54,10 +122,12 @@ pub struct NetOptions {
 }
 
 impl NetOptions {
+    /// LAN discovery is opt-in, so the caller sets `mdns` from the operator's switch.
     pub fn new(network: Network) -> Self {
-        NetOptions { network, bind: None, idle: IDLE, mdns: (network == Network::Local).then(|| MDNS_SERVICE.to_string()) }
+        NetOptions { network, bind: None, idle: IDLE, mdns: None }
     }
 }
+
 
 /// One request stream: both halves of an iroh bi-directional stream behind tokio's I/O traits.
 pub struct BiStream {
@@ -148,9 +218,9 @@ impl SyncNet {
                 Network::Any => Endpoint::builder(presets::N0),
             };
             if let Some(name) = mdns {
-                // A private service name keeps us out of other iroh apps' lookups. Addresses found this way only ever
-                // reach a key we dial by id; the handshake allow-list still decides who is served.
-                b = b.address_lookup(MdnsAddressLookup::builder().service_name(name));
+                // A private service name keeps us out of other iroh apps' lookups; found addresses are range-filtered
+                // and only ever reach a key we dial by id, and the handshake allow-list still decides who is served.
+                b = b.address_lookup(LanOnlyBuilder(MdnsAddressLookup::builder().service_name(name)));
             }
             if let Some(addr) = opts.bind {
                 b = b.clear_ip_transports().bind_addr(addr).map_err(|e| format!("bind address: {e}"))?;
@@ -397,7 +467,8 @@ impl OpenStream for PeerConn {
     }
 }
 
-/// An IPv4 interface that is up, running and multicast-capable: without one no mDNS test can say anything, so those tests skip.
+/// An IPv4 interface that is up, running, multicast-capable and has a LAN-private address (discovery drops every
+/// other address): without one no mDNS test can say anything, so those tests skip.
 #[cfg(test)]
 pub(crate) fn multicast_interface() -> bool {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -410,7 +481,10 @@ pub(crate) fn multicast_interface() -> bool {
         while !cur.is_null() {
             let i = &*cur;
             let want = (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_MULTICAST) as u32;
-            found |= !i.ifa_addr.is_null() && i.ifa_addr.read().sa_family as i32 == libc::AF_INET && i.ifa_flags & want == want;
+            if !i.ifa_addr.is_null() && i.ifa_addr.read().sa_family as i32 == libc::AF_INET && i.ifa_flags & want == want {
+                let ip = std::net::Ipv4Addr::from(u32::from_be((*(i.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr));
+                found |= private(&format!("{ip}:1"));
+            }
             cur = i.ifa_next;
         }
         libc::freeifaddrs(list);
@@ -489,7 +563,9 @@ mod tests {
                 let now = oracle.lock().unwrap().clone();
                 Box::pin(async move { now })
             }));
-            let opts = NetOptions { network: Network::Local, bind: Some("127.0.0.1:0".parse().unwrap()), idle, mdns };
+            // A node that announces binds every interface: its loopback address would be filtered out by the peers.
+            let bind = mdns.is_none().then(|| "127.0.0.1:0".parse().unwrap());
+            let opts = NetOptions { network: Network::Local, bind, idle, mdns };
             let net = SyncNet::bind(&seed, opts, members, handler).await.unwrap();
             net.serve();
             Node { key: *SecretKey::from_bytes(&seed).public().as_bytes(), net, allowed, hits, peer }
@@ -550,6 +626,37 @@ mod tests {
         assert!(hello(&mut conn, hello_req()).await.is_err(), "the next request on the open connection must fail");
         assert_eq!(b.hits.load(Ordering::SeqCst), 1, "the handler never saw it");
         assert!(a.net.peer(&b.key).is_none(), "the dead connection is not offered again");
+    }
+
+    /// Yields one item with `addrs`, as the mDNS crate would for a peer it heard.
+    #[derive(Debug)]
+    struct Fake(Vec<&'static str>);
+
+    impl AddressLookup for Fake {
+        fn resolve(&self, id: EndpointId) -> Option<BoxStream<Result<Item, LookupError>>> {
+            let addrs = self.0.iter().map(|a| TransportAddr::Ip(a.parse().unwrap())).collect();
+            Some(n0_future::stream::once(Ok(Item::new(EndpointInfo::from_parts(id, EndpointData::new(addrs)), "fake", None))).boxed())
+        }
+    }
+
+    async fn resolved(addrs: Vec<&'static str>) -> Vec<Item> {
+        let id = SecretKey::from_bytes(&[7; 32]).public();
+        LanOnly(Fake(addrs)).resolve(id).unwrap().filter_map(Result::ok).collect().await
+    }
+
+    #[tokio::test]
+    async fn the_lookup_wrapper_keeps_only_private_learnable_addresses() {
+        let mixed = vec!["192.168.1.5:1", "10.0.0.3:2", "100.64.0.9:3", "[fd00::1]:4", "127.0.0.1:5", "169.254.169.254:6", "8.8.8.8:7", "[::ffff:8.8.8.8]:8", "[2001:db8::1]:9", "0.0.0.0:10"];
+        let items = resolved(mixed).await;
+        assert_eq!(items.len(), 1);
+        let kept: Vec<String> = items[0].ip_addrs().map(|a| a.to_string()).collect();
+        assert_eq!(kept, ["192.168.1.5:1", "10.0.0.3:2", "100.64.0.9:3", "[fd00::1]:4"]);
+        assert_eq!(items[0].provenance(), "fake", "the rest of the item is kept");
+    }
+
+    #[tokio::test]
+    async fn an_item_with_only_bad_addresses_is_dropped() {
+        assert!(resolved(vec!["127.0.0.1:1", "8.8.8.8:2", "169.254.169.254:3", "0.0.0.0:4"]).await.is_empty());
     }
 
     /// `Some(reason)` when an mDNS test cannot say anything on this machine; the caller prints it and returns.

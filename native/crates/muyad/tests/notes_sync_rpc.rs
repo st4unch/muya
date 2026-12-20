@@ -131,6 +131,20 @@ fn set_config_takes_only_known_fields_and_keeps_the_rest() {
 }
 
 #[test]
+fn lan_discovery_is_a_known_bool_field_and_off_by_default() {
+    let f = fixture();
+    let mut app = App::connect(&f.m, muya_proto::PROTO_MINOR);
+    let s = app.rpc("notes_sync.status", "{}").unwrap();
+    assert_eq!((&s["lan_discovery"], &s["lan_discovery_running"]), (&json!(false), &json!(false)), "{s}");
+    assert!(app.rpc("notes_sync.set_config", r#"{"lan_discovery":"yes"}"#).unwrap_err().contains("lan_discovery"));
+    app.rpc("notes_sync.set_config", r#"{"lan_discovery":true}"#).unwrap();
+    let s = app.rpc("notes_sync.status", "{}").unwrap();
+    assert_eq!((&s["lan_discovery"], &s["lan_discovery_running"]), (&json!(true), &json!(false)), "configured on, sync off: not running: {s}");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(f.state.path().join("config.json")).unwrap()).unwrap();
+    assert_eq!(saved["lan_discovery"], json!(true), "{saved}");
+}
+
+#[test]
 fn confirm_deletes_needs_the_count_that_was_shown() {
     let f = fixture();
     let mut app = App::connect(&f.m, muya_proto::PROTO_MINOR);

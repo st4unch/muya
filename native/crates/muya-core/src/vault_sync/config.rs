@@ -23,6 +23,8 @@ pub struct SyncConfig {
     pub enabled: bool,
     pub mode: Mode,
     pub network: Option<Network>,
+    /// Announce this device and look for members on the local network (mDNS); only used in `Network::Local`.
+    pub lan_discovery: bool,
     pub retention_days: Option<u32>,
     pub device_label: String,
     pub vault_id: String,
@@ -46,6 +48,7 @@ impl Default for SyncConfig {
             enabled: false,
             mode: Mode::Realtime,
             network: None,
+            lan_discovery: false,
             retention_days: Some(30),
             device_label: default_device_label(),
             vault_id: String::new(),
@@ -166,6 +169,18 @@ mod tests {
         assert_eq!(c.vault_id, "", "an id is made only when a folder is bound");
         assert_eq!(c.vault_path, None);
         assert!(c.validate().is_ok(), "off is always valid");
+    }
+
+    #[test]
+    fn lan_discovery_is_off_by_default_and_a_file_without_the_field_loads_off() {
+        assert!(!SyncConfig::default().lan_discovery);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), br#"{"enabled":true,"network":"Local","mode":"Manual"}"#).unwrap();
+        let c = SyncConfig::load(dir.path());
+        assert!(c.enabled && !c.lan_discovery);
+        let on = SyncConfig { lan_discovery: true, ..c };
+        on.save(dir.path()).unwrap();
+        assert!(SyncConfig::load(dir.path()).lan_discovery, "the switch survives a save and a load");
     }
 
     #[test]

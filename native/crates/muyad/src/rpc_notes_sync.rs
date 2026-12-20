@@ -7,7 +7,7 @@ use muya_core::vault_sync::config::{Mode, Network};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-const SET_CONFIG_FIELDS: [&str; 5] = ["enabled", "mode", "network", "retention_days", "device_label"];
+const SET_CONFIG_FIELDS: [&str; 6] = ["enabled", "mode", "network", "lan_discovery", "retention_days", "device_label"];
 const MAX_LABEL: usize = 64;
 
 #[derive(Deserialize)]
@@ -45,6 +45,7 @@ fn set_config(host: &SyncHost, params: &str) -> Result<Value, String> {
             "enabled" => cfg.enabled = field(v, name)?,
             "mode" => cfg.mode = field::<Mode>(v, name)?,
             "network" => cfg.network = field::<Option<Network>>(v, name)?,
+            "lan_discovery" => cfg.lan_discovery = field(v, name)?,
             "retention_days" => cfg.retention_days = field(v, name)?,
             "device_label" => {
                 let label: String = field(v, name)?;

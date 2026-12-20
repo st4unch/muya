@@ -348,7 +348,8 @@ impl Node {
     }
 }
 
-/// An IPv4 interface that is up, running and multicast-capable; mDNS tests skip without one.
+/// An IPv4 interface that is up, running, multicast-capable and has a LAN-private address (discovery drops every
+/// other address); mDNS tests skip without one.
 fn multicast_interface() -> bool {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `list` with a linked list that is read here and freed once.
@@ -360,7 +361,10 @@ fn multicast_interface() -> bool {
         while !cur.is_null() {
             let i = &*cur;
             let want = (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_MULTICAST) as u32;
-            found |= !i.ifa_addr.is_null() && i.ifa_addr.read().sa_family as i32 == libc::AF_INET && i.ifa_flags & want == want;
+            if !i.ifa_addr.is_null() && i.ifa_addr.read().sa_family as i32 == libc::AF_INET && i.ifa_flags & want == want {
+                let ip = std::net::Ipv4Addr::from(u32::from_be((*(i.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr));
+                found |= ip.is_private() || (ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64);
+            }
             cur = i.ifa_next;
         }
         libc::freeifaddrs(list);
@@ -420,6 +424,13 @@ fn pair(listener: &mut Node, dialer: &mut Node) {
 fn enable(n: &mut Node, mode: Value) {
     let label = n.label.clone();
     n.set_config(json!({ "enabled": true, "network": "Local", "mode": mode, "device_label": label }));
+    until("sync idle", 20, || n.status()["state"] == json!("Idle"));
+}
+
+/// Like `enable`, with LAN discovery switched on in the same call (one endpoint start).
+fn enable_lan(n: &mut Node, mode: Value) {
+    let label = n.label.clone();
+    n.set_config(json!({ "enabled": true, "network": "Local", "lan_discovery": true, "mode": mode, "device_label": label }));
     until("sync idle", 20, || n.status()["state"] == json!("Idle"));
 }
 
@@ -852,10 +863,9 @@ fn first_sync_of_two_full_vaults_deletes_nothing() {
 fn disabling_sync_closes_the_endpoint() {
     let (mut a, b) = duo();
     assert!(!a.udp_sockets().is_empty() && !b.udp_sockets().is_empty());
-    if multicast_interface() && !a.lan_discovery_off() {
-        assert!(a.udp_sockets().iter().any(|l| l.contains(":5353")), "Local mode listens for mDNS: {:?}", a.udp_sockets());
-    } else {
-        eprintln!("mDNS socket assertion skipped: no multicast interface, or the daemon reported discovery off");
+    // LAN discovery is an opt-in: a default config never holds the mDNS port.
+    for n in [&a, &b] {
+        assert!(!n.udp_sockets().iter().any(|l| l.contains(":5353")), "default config holds no mDNS socket: {:?}", n.udp_sockets());
     }
     a.set_config(json!({ "enabled": false }));
     until("a has no UDP socket", 30, || a.udp_sockets().is_empty());
@@ -871,8 +881,8 @@ fn devices_with_no_address_typed_find_each_other_over_mdns() {
     }
     let (mut a, mut b) = (Node::start("mac-a"), Node::start("mac-b"));
     pair(&mut a, &mut b);
-    enable(&mut a, json!("Realtime"));
-    enable(&mut b, json!("Realtime"));
+    enable_lan(&mut a, json!("Realtime"));
+    enable_lan(&mut b, json!("Realtime"));
     if a.lan_discovery_off() || b.lan_discovery_off() {
         eprintln!("SKIPPED devices_with_no_address_typed_find_each_other_over_mdns: mDNS could not start here (the daemon reported discovery off)");
         return;
@@ -883,6 +893,34 @@ fn devices_with_no_address_typed_find_each_other_over_mdns() {
     until("connected with no address typed", 60, || a.device(&b)["connection"] == json!("Direct") && b.device(&a)["connection"] == json!("Direct"));
     a.put("lan.md", "found by name");
     until("note on b", 30, || b.has("lan.md", "found by name"));
+}
+
+/// The switch is reported, runs only when asked for, and closes the mDNS socket again when turned off.
+#[test]
+fn lan_discovery_switch_opens_and_closes_the_mdns_socket() {
+    let mut a = Node::start("mac-a");
+    let mdns = |n: &Node| n.udp_sockets().iter().any(|l| l.contains(":5353"));
+    enable(&mut a, json!("Manual"));
+    let st = a.status();
+    assert_eq!((&st["lan_discovery"], &st["lan_discovery_running"]), (&json!(false), &json!(false)), "{st}");
+    assert!(!mdns(&a), "off by default: {:?}", a.udp_sockets());
+    a.set_config(json!({ "lan_discovery": true }));
+    until("endpoint back up", 20, || a.status()["state"] == json!("Idle"));
+    let st = a.status();
+    assert_eq!(st["lan_discovery"], json!(true), "the configured value is reported");
+    if !multicast_interface() || a.lan_discovery_off() {
+        eprintln!("mDNS socket assertions skipped: no multicast interface, or the daemon reported discovery off");
+        assert_eq!(st["lan_discovery_running"], json!(false), "configured on but not running is reported as such: {st}");
+    } else {
+        assert_eq!(st["lan_discovery_running"], json!(true), "{st}");
+        assert!(mdns(&a), "switched on: {:?}", a.udp_sockets());
+    }
+    a.set_config(json!({ "lan_discovery": false }));
+    until("endpoint back up", 20, || a.status()["state"] == json!("Idle"));
+    until("mdns socket closed", 30, || !mdns(&a));
+    let st = a.status();
+    assert_eq!((&st["lan_discovery"], &st["lan_discovery_running"]), (&json!(false), &json!(false)), "{st}");
+    assert!(!a.udp_sockets().is_empty(), "the sync endpoint itself still runs");
 }
 
 /// Three devices, one edit: all converge, and the counters stop growing (no notice loops around the triangle).

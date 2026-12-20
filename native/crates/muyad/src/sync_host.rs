@@ -2,7 +2,7 @@
 //! With sync off nothing here binds a socket, watches a folder or touches the vault (AC1).
 
 use crate::bridge_host::MuyadBridgeHost;
-use crate::sync_net::{hex, BiStream, BoxFuture, Handler, Members, NetOptions, SyncNet, MAX_ADDRS};
+use crate::sync_net::{hex, learnable, private, BiStream, BoxFuture, Handler, Members, NetOptions, SyncNet, MAX_ADDRS};
 use crate::Muyad;
 use iroh::SecretKey;
 use muya_core::bridge_host::BridgeHost;
@@ -173,6 +173,9 @@ pub struct SyncStatus {
     pub enabled: bool,
     pub mode: Mode,
     pub network: Option<Network>,
+    /// The configured switch; discovery is running only when `lan_discovery_running` too (it can fail to start).
+    pub lan_discovery: bool,
+    pub lan_discovery_running: bool,
     pub device_label: String,
     pub state: HostState,
     /// Label of the active device; `None` when nobody has claimed.
@@ -223,28 +226,9 @@ fn addr_ok(a: &str) -> Option<String> {
     (!sa.ip().is_unspecified() && !sa.ip().is_multicast() && sa.port() != 0).then(|| a.to_string())
 }
 
-// A group member must not be able to point our dials at this machine or at link-local services (cloud metadata).
-// LAN mode never dials peer-taught global or link-local IPv6; the operator's typed address covers that case.
-fn learnable(a: &str) -> bool {
-    a.parse::<SocketAddr>().is_ok_and(|sa| match sa.ip().to_canonical() {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !(v4.is_loopback() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast() || o[0] == 0 || o[0] >= 240 || (o[..3] == [192, 0, 0]))
-        }
-        std::net::IpAddr::V6(v6) => {
-            let s = v6.segments();
-            // NAT64 and 6to4 embed an IPv4 target we cannot judge cheaply, so both prefixes are refused outright.
-            !(v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unspecified() || v6.is_multicast() || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]) || s[0] == 0x2002)
-        }
-    })
-}
-
-fn private(a: &str) -> bool {
-    a.parse::<SocketAddr>().is_ok_and(|sa| match sa.ip().to_canonical() {
-        // 100.64/10 is carrier-grade NAT space, which overlay networks hand out as LAN addresses.
-        std::net::IpAddr::V4(v4) => v4.is_private() || (v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64),
-        std::net::IpAddr::V6(v6) => v6.is_unique_local(),
-    })
+/// The mDNS service name to use, or `None`: discovery runs only when sync is on in Local mode and the operator asked for it.
+fn lan_service(env_mdns: &Option<String>, cfg: &SyncConfig) -> Option<String> {
+    env_mdns.clone().filter(|_| cfg.enabled && cfg.network == Some(Network::Local) && cfg.lan_discovery)
 }
 
 /// Addresses learned from a peer: the usable ones, at most `MAX_ADDRS`, without repeats.
@@ -469,6 +453,8 @@ fn blank_status(cfg: &SyncConfig) -> SyncStatus {
         enabled: cfg.enabled,
         mode: cfg.mode,
         network: cfg.network,
+        lan_discovery: cfg.lan_discovery,
+        lan_discovery_running: false,
         device_label: cfg.device_label.clone(),
         state: HostState::Off,
         active: None,
@@ -1300,8 +1286,8 @@ impl Actor {
         });
         let mut opts = NetOptions::new(network);
         opts.bind = self.env.bind;
-        opts.mdns = self.env.mdns.clone();
-        let wanted_lan = opts.mdns.is_some() && network == Network::Local;
+        opts.mdns = lan_service(&self.env.mdns, &cfg);
+        let wanted_lan = opts.mdns.is_some();
         let net = Arc::new(SyncNet::bind(&seed, opts, members, Arc::new(inbound)).await?);
         if wanted_lan && !net.lan_discovery() {
             audit_line(&self.env, "lan_discovery", "failed", json!({ "reason": "mdns_unavailable" }));
@@ -1373,7 +1359,7 @@ impl Actor {
         new.vault_path = self.cfg.vault_path.clone();
         new.validate()?;
         let (was_enabled, was_mode) = (self.cfg.enabled, self.cfg.mode);
-        let fresh = new.enabled && (self.run.is_none() || self.cfg.network != new.network);
+        let fresh = new.enabled && (self.run.is_none() || self.cfg.network != new.network || self.cfg.lan_discovery != new.lan_discovery);
         let built = if fresh { self.build(&new).await? } else { None };
         let staying = new.enabled && !fresh && self.run.is_some();
         let watcher = match (&self.run, staying && was_mode != new.mode) {
@@ -1529,6 +1515,8 @@ impl Actor {
             enabled: self.cfg.enabled,
             mode: self.cfg.mode,
             network: self.cfg.network,
+            lan_discovery: self.cfg.lan_discovery,
+            lan_discovery_running: self.run.as_ref().is_some_and(|r| r.ctx.net.lan_discovery()),
             device_label: self.cfg.device_label.clone(),
             state,
             active: label_of(&g.active),
@@ -1681,7 +1669,7 @@ mod tests {
 
     fn enable(d: &Dev, mode: Mode) {
         let mut c = d.host.config();
-        (c.enabled, c.mode, c.network, c.device_label) = (true, mode, Some(Network::Local), d.label.clone());
+        (c.enabled, c.mode, c.network, c.device_label, c.lan_discovery) = (true, mode, Some(Network::Local), d.label.clone(), true);
         d.host.set_config(c).unwrap();
         wait("local address", 10, || !d.host.status().local_addrs.is_empty());
     }
@@ -2129,6 +2117,19 @@ mod tests {
     }
 
     /// mDNS is best effort: when its setup fails the host starts anyway, says so once in the audit, and syncs by typed address.
+    #[test]
+    fn mdns_is_used_only_when_enabled_local_and_asked_for() {
+        let svc = Some("muya-notes".to_string());
+        let cfg = |enabled, network, lan_discovery| SyncConfig { enabled, network, lan_discovery, ..SyncConfig::default() };
+        let local = Some(Network::Local);
+        assert_eq!(lan_service(&svc, &cfg(true, local, true)), svc);
+        assert_eq!(lan_service(&svc, &cfg(true, local, false)), None, "default: off");
+        assert_eq!(lan_service(&svc, &cfg(true, Some(Network::Any), true)), None, "Any network never announces");
+        assert_eq!(lan_service(&svc, &cfg(true, None, true)), None);
+        assert_eq!(lan_service(&svc, &cfg(false, local, true)), None, "sync off");
+        assert_eq!(lan_service(&None, &cfg(true, local, true)), None, "harness without a service name");
+    }
+
     #[test]
     fn a_failing_lan_discovery_setup_does_not_stop_sync() {
         let (a, b) = (dev_with("alpha", Some("x".repeat(80))), dev("beta"));

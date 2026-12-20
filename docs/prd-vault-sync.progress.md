@@ -466,15 +466,18 @@ Fill in on two real Macs (A and B), both on the same build, both paired over the
 
 | # | Step | Exact action | Expected | Result |
 |---|---|---|---|---|
-| 1 | Same Wi-Fi, no address typed | Both Macs on one Wi-Fi, network `Local`, sync on, each adds the other with no address (UI: switch the device on) | Both show the other connected (`Direct`) within about 15 s; a note created on A reaches B | |
-| 2 | macOS Local Network prompt | First time sync is switched on after a fresh install: watch for "would like to find devices on local networks"; then System Settings > Privacy & Security > Local Network | TN3179 says a launchd daemon is allowed without a prompt. Record whether a prompt appeared, and for which name (muyad or Muya) | |
-| 3 | Prompt answered "Don't Allow" (only if row 2 showed a prompt) | Deny; switch sync off and on | Record: does discovery silently find nothing (device stays Offline with "No addressing information")? Does a typed address still connect? | |
+| 1 | Same Wi-Fi, no address typed | Both Macs on one Wi-Fi, network `Local`, **`lan_discovery: true` on both (default is off)**, sync on, each adds the other with no address (UI: switch the device on) | Both show the other connected (`Direct`) within about 15 s; a note created on A reaches B | |
+| 2 | macOS Local Network prompt | First time sync is switched on **with `lan_discovery: true`** after a fresh install (with the default off nothing should prompt; record that too): watch for "would like to find devices on local networks"; then System Settings > Privacy & Security > Local Network | TN3179 says a launchd daemon is allowed without a prompt. Record whether a prompt appeared, and for which name (muyad or Muya) | |
+| 3 | Prompt answered "Don't Allow" (only if row 2 showed a prompt) | Deny; switch sync off and on (`lan_discovery` stays true) | Record: does discovery silently find nothing (device stays Offline with "No addressing information")? Does a typed address still connect? | |
 | 4 | Different networks, `Any` | A on home Wi-Fi, B on a phone hotspot, both `Any`, devices added | Connected; record `Direct` or relayed and the time from "switch on" to connected | |
 | 5 | Sleep and wake | Close A's lid 2 minutes with B awake, edit a note on B, open A | A reconnects and takes the note; record the time from wake | |
 | 6 | Wi-Fi change mid-sync | Start a sync of a folder of many notes, switch A to another Wi-Fi or turn Wi-Fi off and on | Sync resumes without duplicates or conflict copies; record the time | |
 | 7 | Obsidian open on both sides | Obsidian open on A and B with the same note shown; replace the note on A | B shows the new text without a conflict copy; B's unsaved edit (if any) is kept as a conflict copy | |
-| 8 | Strangers on the LAN | With Wi-Fi shared with other devices running the same build and sync off | No connection and no data; the device does not appear in the group | |
+| 8 | Strangers on the LAN | With Wi-Fi shared with other devices running the same build, once with sync off and once with sync on and `lan_discovery` off | No connection and no data; the device does not appear in the group | |
 | 9 | Sync off | Switch sync off on A | `lsof -nP -a -p <muyad pid> -i UDP` shows no socket | |
+| 10 | Discovery off by default | Sync on, `Local`, `lan_discovery` unset | `lsof -nP -a -p <muyad pid> -i UDP` shows no `:5353`; status says `lan_discovery: false`, `lan_discovery_running: false`; a typed address still connects | |
+| 11 | Discovery switched off at runtime | Row 1 running, then `lan_discovery: false` | The `:5353` socket closes; the typed-address connection comes back | |
+| 12 | Filter on a real LAN | Row 1 on a network that hands out only global IPv6 (if one is at hand) | Discovery finds nothing (global addresses are dropped); a typed address connects | |
 
 ## P2 Task 11 results (2026-12-20, code half; hardware half is open)
 
@@ -560,3 +563,34 @@ The host-level non-member test has a positive control (the member in the same wi
 | `licence-check` | 548 components, 0 copyleft, 0 unknown |
 
 Not verified: macOS Local Network prompt, a LAN without multicast (the fallback is tested with a failing service name, not with a real multicast-less network), a router or VLAN boundary.
+
+## P2 Task 11 — discovery opt-in and address filter (2026-12-20)
+
+**Fix A: LAN discovery is an opt-in, default off.** `SyncConfig.lan_discovery` (`#[serde(default)]`, false); `lan_service()` in `sync_host.rs` returns the mDNS service name only when `enabled && network == Local && lan_discovery`; a change while running rebuilds the endpoint (`fresh` in `set_config`); `notes_sync.set_config` takes `lan_discovery` (bool); `notes_sync.status` reports `lan_discovery` and `lan_discovery_running`. `NetOptions::new` no longer sets mDNS. PRD 6.8 / AC12: the OPEN question is closed (opt-in, with the reason).
+
+**Fix B: mDNS addresses are filtered.** `iroh::address_lookup::AddressLookup` is a public trait, so a wrapper was possible: `LanOnly<T>` / `LanOnlyBuilder<B>` in `sync_net.rs` forward `publish` untouched and filter what `resolve` yields; an item with no address left is dropped. `learnable()` / `private()` moved to `sync_net.rs` (`pub(crate)`) and `PeerBook` imports them. New direct dependency `n0-future = "0.3.2"` (the version already locked; `Cargo.lock` gains one line, the muyad entry). Consequence (PRD): discovery finds peers only on private IPv4, CGNAT or IPv6 ULA; a LAN with only global IPv6 needs a typed address. Remaining risk: another *private* address announced for a member's key.
+
+**Red evidence**
+
+| Test | Red |
+|---|---|
+| `lan_discovery_is_off_by_default_and_a_file_without_the_field_loads_off` (muya-core) | before the field existed: E0609 no field `lan_discovery` (compile error, not a behaviour failure) |
+| `mdns_is_used_only_when_enabled_local_and_asked_for` | `lan_service` reverted to "Local implies on": `default: off` left `Some("muya-notes")`, right `None` |
+| e2e `disabling_sync_closes_the_endpoint` (no `:5353` by default) | same revert: the daemon held `UDP *:5353` (IPv4 and IPv6) |
+| e2e `lan_discovery_switch_opens_and_closes_the_mdns_socket` | same revert: status said `lan_discovery:false, lan_discovery_running:true` |
+| `the_lookup_wrapper_keeps_only_private_learnable_addresses`, `an_item_with_only_bad_addresses_is_dropped` | negative control, `lan_addr` forced to `true`: all ten addresses came out; the bad-only item was kept. Restored, `cmp` identical |
+| `lan_discovery_is_a_known_bool_field_and_off_by_default` (rpc) | not run red on its own (the field was added to the handler in the same step as the test run) |
+| "`Network::Any` + `lan_discovery: true` -> no mDNS" | unit-level only (`lan_service`), no endpoint is built: an `Any` endpoint would contact n0's servers |
+
+**Existing tests changed:** mDNS e2e (`devices_with_no_address_typed_find_each_other_over_mdns`) uses `enable_lan`; host tests' `enable` sets `lan_discovery: true` (inert where the harness `Env.mdns` is `None`); the net-level mDNS nodes bind every interface (loopback would now be filtered) and `multicast_interface()` also needs a private IPv4 address on that interface. "Connect by typed address still works with the default config" is covered by every e2e test (`join` types loopback addresses and all run with discovery off).
+
+**Found on the way:** while moving the mDNS net nodes to an unpinned bind, `members_find_each_other_over_mdns_with_no_address` and the non-member test failed 3 times in a row (the item arrived, the dial answered nothing in 4 s), even with the filter forced open; then 0 failures in 12 runs of the same code. Cause not found; watch it.
+
+| Check | Result |
+|---|---|
+| `cargo test -p muyad --lib sync_` x10 | 0 failed of 10 (57 passed each) |
+| `--test vault_sync` | 22 passed (21 + the switch test; mDNS e2e ran, not skipped) |
+| `--test notes_sync_rpc` | 7 passed |
+| `cargo test -p muya-core --lib vault_sync` | 147 passed |
+| `cargo build -p muyad` | ok |
+| `licence-check` | 548 components, 0 copyleft, 0 unknown |
