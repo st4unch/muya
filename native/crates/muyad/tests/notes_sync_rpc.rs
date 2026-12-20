@@ -46,6 +46,7 @@ fn fixture() -> Fixture {
         emit: Arc::new(|| {}),
         timing: Timing::default(),
         bind: Some("127.0.0.1:0".parse().unwrap()),
+        mdns: None,
     })
     .unwrap();
     let m = muyad::Muyad::offline(&std::env::temp_dir().join(format!("mns-{}.sock", std::process::id())), "test");

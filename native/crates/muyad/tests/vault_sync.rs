@@ -336,9 +336,35 @@ impl Node {
         format!("127.0.0.1:{}", first.rsplit(':').next().unwrap())
     }
 
+    /// True when this daemon reported LAN discovery off (its mDNS setup failed and it fell back to typed addresses).
+    fn lan_discovery_off(&self) -> bool {
+        let dir = self.home.join(".claude/muya-audit");
+        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains("notes_sync.lan_discovery")))
+    }
+
     fn udp_sockets(&self) -> Vec<String> {
         let out = Command::new("/usr/sbin/lsof").args(["-nP", "-a", "-p", &self.pid().to_string(), "-i", "UDP"]).output().unwrap();
         String::from_utf8_lossy(&out.stdout).lines().skip(1).map(str::to_string).collect()
+    }
+}
+
+/// An IPv4 interface that is up, running and multicast-capable; mDNS tests skip without one.
+fn multicast_interface() -> bool {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `list` with a linked list that is read here and freed once.
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return false;
+        }
+        let (mut found, mut cur) = (false, list);
+        while !cur.is_null() {
+            let i = &*cur;
+            let want = (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_MULTICAST) as u32;
+            found |= !i.ifa_addr.is_null() && i.ifa_addr.read().sa_family as i32 == libc::AF_INET && i.ifa_flags & want == want;
+            cur = i.ifa_next;
+        }
+        libc::freeifaddrs(list);
+        found
     }
 }
 
@@ -826,9 +852,37 @@ fn first_sync_of_two_full_vaults_deletes_nothing() {
 fn disabling_sync_closes_the_endpoint() {
     let (mut a, b) = duo();
     assert!(!a.udp_sockets().is_empty() && !b.udp_sockets().is_empty());
+    if multicast_interface() && !a.lan_discovery_off() {
+        assert!(a.udp_sockets().iter().any(|l| l.contains(":5353")), "Local mode listens for mDNS: {:?}", a.udp_sockets());
+    } else {
+        eprintln!("mDNS socket assertion skipped: no multicast interface, or the daemon reported discovery off");
+    }
     a.set_config(json!({ "enabled": false }));
     until("a has no UDP socket", 30, || a.udp_sockets().is_empty());
     assert!(!b.udp_sockets().is_empty(), "the other daemon is not affected");
+}
+
+/// Local mode, no address typed on either side: the two daemons find each other over mDNS and sync.
+#[test]
+fn devices_with_no_address_typed_find_each_other_over_mdns() {
+    if !multicast_interface() {
+        eprintln!("SKIPPED devices_with_no_address_typed_find_each_other_over_mdns: no multicast-capable interface");
+        return;
+    }
+    let (mut a, mut b) = (Node::start("mac-a"), Node::start("mac-b"));
+    pair(&mut a, &mut b);
+    enable(&mut a, json!("Realtime"));
+    enable(&mut b, json!("Realtime"));
+    if a.lan_discovery_off() || b.lan_discovery_off() {
+        eprintln!("SKIPPED devices_with_no_address_typed_find_each_other_over_mdns: mDNS could not start here (the daemon reported discovery off)");
+        return;
+    }
+    let (sa, sb) = (a.spki.clone(), b.spki.clone());
+    a.set_device(&sb, true, &[]);
+    b.set_device(&sa, true, &[]);
+    until("connected with no address typed", 60, || a.device(&b)["connection"] == json!("Direct") && b.device(&a)["connection"] == json!("Direct"));
+    a.put("lan.md", "found by name");
+    until("note on b", 30, || b.has("lan.md", "found by name"));
 }
 
 /// Three devices, one edit: all converge, and the counters stop growing (no notice loops around the triangle).

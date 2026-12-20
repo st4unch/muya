@@ -116,6 +116,8 @@ pub struct Env {
     pub timing: Timing,
     /// Fixed local bind address (tests pin loopback); `None` = the system picks.
     pub bind: Option<SocketAddr>,
+    /// mDNS service name for Local mode (`None` = no LAN discovery). Unit-test harnesses use `None` to stay off the shared multicast group.
+    pub mdns: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -400,6 +402,7 @@ impl SyncHost {
             emit,
             timing: Timing::default(),
             bind: None,
+            mdns: Some(crate::sync_net::MDNS_SERVICE.to_string()),
         })
     }
 
@@ -1297,7 +1300,12 @@ impl Actor {
         });
         let mut opts = NetOptions::new(network);
         opts.bind = self.env.bind;
+        opts.mdns = self.env.mdns.clone();
+        let wanted_lan = opts.mdns.is_some() && network == Network::Local;
         let net = Arc::new(SyncNet::bind(&seed, opts, members, Arc::new(inbound)).await?);
+        if wanted_lan && !net.lan_discovery() {
+            audit_line(&self.env, "lan_discovery", "failed", json!({ "reason": "mdns_unavailable" }));
+        }
         let rest = async {
             let local = Arc::new(Local::new(root.clone(), SyncState { dir: self.env.sync_dir.clone() }, Limits::default(), cfg.vault_id.clone(), net.local_addrs(), self.env.timing.scan_ttl));
             let watcher = if cfg.mode == Mode::Realtime { Some(self.watch(&root)?) } else { None };
@@ -1625,6 +1633,11 @@ mod tests {
     }
 
     fn dev(label: &str) -> Dev {
+        dev_with(label, None)
+    }
+
+    /// `mdns`: the service name for LAN discovery; the other tests keep it off.
+    fn dev_with(label: &str, mdns: Option<String>) -> Dev {
         let seed: [u8; 32] = rand::random();
         let key = *SecretKey::from_bytes(&seed).public().as_bytes();
         let (vault, state, audit) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1643,6 +1656,7 @@ mod tests {
             }),
             timing: Timing { debounce: Duration::from_millis(100), tick: Duration::from_millis(200), rescan: Duration::from_secs(1800), scan_ttl: Duration::ZERO },
             bind: Some("127.0.0.1:0".parse().unwrap()),
+            mdns,
         };
         let host = SyncHost::start(env).unwrap();
         let spki: String = key.iter().map(|b| format!("{b:02x}")).collect();
@@ -1728,16 +1742,46 @@ mod tests {
 
     /// A bare endpoint that only `allow` may talk to.
     async fn raw_node(allow: Vec<[u8; 32]>, handler: Arc<dyn Handler>) -> (SyncNet, [u8; 32], Vec<String>) {
+        raw_node_on(allow, handler, None).await
+    }
+
+    /// `mdns`: announce and look up on the LAN under this service name.
+    async fn raw_node_on(allow: Vec<[u8; 32]>, handler: Arc<dyn Handler>, mdns: Option<String>) -> (SyncNet, [u8; 32], Vec<String>) {
         let seed: [u8; 32] = rand::random();
         let members: Members = Arc::new(move || {
             let now = allow.clone();
             Box::pin(async move { now })
         });
-        let opts = NetOptions { network: Network::Local, bind: Some("127.0.0.1:0".parse().unwrap()), idle: Duration::from_secs(60) };
+        let opts = NetOptions { network: Network::Local, bind: Some("127.0.0.1:0".parse().unwrap()), idle: Duration::from_secs(60), mdns };
         let net = SyncNet::bind(&seed, opts, members, handler).await.unwrap();
         net.serve();
         let addrs = net.local_addrs();
         (net, *SecretKey::from_bytes(&seed).public().as_bytes(), addrs)
+    }
+
+    /// The production LAN discovery setting.
+    fn lan() -> Option<String> {
+        Some(crate::sync_net::MDNS_SERVICE.to_string())
+    }
+
+    /// Answers every request with `Ok` and counts them.
+    struct Answer(Arc<AtomicUsize>);
+
+    impl Handler for Answer {
+        fn handle<'a>(&'a self, _peer: String, _req: Request, stream: &'a mut BiStream) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let _ = write_response(stream, &Resp::Ok).await;
+            })
+        }
+    }
+
+    /// Why an mDNS host test cannot say anything here (printed by the caller), or `None`.
+    fn lan_skip(d: &Dev) -> Option<&'static str> {
+        if !crate::sync_net::multicast_interface() {
+            return Some("no multicast-capable interface");
+        }
+        audit_of(d).contains("\"tool\":\"notes_sync.lan_discovery\"").then_some("mDNS could not start here (the host reported discovery off)")
     }
 
     /// `a` knows `x` as a group member at `x`'s address.
@@ -1804,17 +1848,18 @@ mod tests {
 
     #[test]
     fn a_panicking_job_does_not_wedge_the_queue() {
-        let d = dev("alpha");
+        // Not about discovery, but run as shipped when the machine can: the later dial then waits on the LAN lookup.
+        let d = dev_with("alpha", crate::sync_net::multicast_interface().then(lan).flatten());
         enable(&d, Mode::Manual);
         let peer = add_member_plain(&d, "x");
         d.dir.panic_in_jobs.store(true, Ordering::SeqCst);
         d.host.sync_now().unwrap();
-        wait("the failure shows", 10, || d.host.status().devices.iter().find(|x| x.spki_hash == peer).is_some_and(|x| x.last_error.is_some()));
+        wait("the failure shows", 30, || d.host.status().devices.iter().find(|x| x.spki_hash == peer).is_some_and(|x| x.last_error.is_some()));
         assert_eq!(d.host.status().state, HostState::Idle, "the job is not still 'running'");
         d.dir.panic_in_jobs.store(false, Ordering::SeqCst);
-        let rounds = d.host.status().stats.rounds;
         d.host.sync_now().unwrap();
-        wait("the next job runs", 10, || d.host.status().stats.rounds > rounds || d.host.status().devices.iter().all(|x| x.last_error.as_deref() != Some("the sync job crashed")));
+        // The next job dials a member with no address: it ends with the bounded lookup wait, not the crashed marker.
+        wait("the next job runs", 30, || d.host.status().devices.iter().any(|x| x.last_error.as_deref().is_some_and(|e| e != "the sync job crashed")));
     }
 
     fn add_member_plain(d: &Dev, label: &str) -> String {
@@ -2008,7 +2053,7 @@ mod tests {
             let d = d2.clone();
             Box::pin(async move { d.members().await.into_iter().map(|m| m.pub_key).collect() })
         });
-        let opts = NetOptions { network: Network::Local, bind: Some("127.0.0.1:0".parse().unwrap()), idle: Duration::from_secs(60) };
+        let opts = NetOptions { network: Network::Local, bind: Some("127.0.0.1:0".parse().unwrap()), idle: Duration::from_secs(60), mdns: None };
         let net = Arc::new(tokio_block(SyncNet::bind(&seed, opts, members, Arc::new(NullHandler))).unwrap());
         tokio_block(async { net.serve() });
         let env = Arc::new(Env {
@@ -2019,6 +2064,7 @@ mod tests {
             emit: Arc::new(|| {}),
             timing: Timing::default(),
             bind: None,
+            mdns: None,
         });
         let local = Arc::new(Local::new(vault.path().to_path_buf(), SyncState { dir: state.path().to_path_buf() }, Limits::default(), "v".into(), vec![], Duration::ZERO));
         let ctx = Ctx { env, net, local, book: Arc::new(Mutex::new(book)), group: Arc::default(), me: hex(&a_key), counters: Arc::default(), backoff: Arc::default(), lan_only: true };
@@ -2027,6 +2073,72 @@ mod tests {
         wait("the reachable member hears about it", 4, || changed.load(Ordering::SeqCst) == 1);
         assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
         drop((b_net, blackhole));
+    }
+
+    /// Production setting (LAN discovery on): a member with no address that never answers fails after the bounded
+    /// wait, and a reachable member queued behind it is served right after, not after the crate's 10 s.
+    #[test]
+    fn with_lan_discovery_on_an_unreachable_member_does_not_hold_a_reachable_one() {
+        let d = dev_with("alpha", lan());
+        enable(&d, Mode::Manual);
+        if let Some(why) = lan_skip(&d) {
+            eprintln!("SKIPPED with_lan_discovery_on_an_unreachable_member_does_not_hold_a_reachable_one: {why}");
+            return;
+        }
+        // The ghost is listed first, so its round runs first.
+        let ghost = add_member_plain(&d, "ghost");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (bee_net, bee_key, bee_addrs) = tokio_block(raw_node(vec![d.key], Arc::new(Answer(hits.clone()))));
+        add_member(&d, "bee", bee_key, bee_addrs);
+        let started = Instant::now();
+        d.host.sync_now().unwrap();
+        wait("the reachable member is asked", 25, || hits.load(Ordering::SeqCst) >= 1);
+        let bee_after = started.elapsed();
+        wait("the ghost's failure shows", 25, || d.host.status().devices.iter().find(|x| x.spki_hash == ghost).is_some_and(|x| x.last_error.is_some()));
+        eprintln!("MEASURED host: ghost failed after {:?}, the reachable member was asked after {bee_after:?}", started.elapsed());
+        assert!(bee_after < Duration::from_secs(8), "the reachable member waited {bee_after:?} behind the ghost");
+        let err = d.host.status().devices.iter().find(|x| x.spki_hash == ghost).unwrap().last_error.clone().unwrap();
+        assert!(err.contains("no answer on the local network"), "{err}");
+        assert!(audit_of(&d).contains("\"reason\":\"unreachable\""), "the failure takes the unreachable path, which sets the backoff");
+        drop(bee_net);
+    }
+
+    /// Dials start only for group members (`Ctx::dial` is fed from the directory): a device that announces itself on
+    /// the LAN and would accept us is never contacted, while a member in the same window is.
+    #[test]
+    fn a_non_member_on_the_lan_is_never_dialed() {
+        let d = dev_with("alpha", lan());
+        enable(&d, Mode::Manual);
+        if let Some(why) = lan_skip(&d) {
+            eprintln!("SKIPPED a_non_member_on_the_lan_is_never_dialed: {why}");
+            return;
+        }
+        let stranger_hits = Arc::new(AtomicUsize::new(0));
+        let (stranger, stranger_key, _) = tokio_block(raw_node_on(vec![d.key], Arc::new(Answer(stranger_hits.clone())), Some(crate::sync_net::MDNS_SERVICE.into())));
+        let bee_hits = Arc::new(AtomicUsize::new(0));
+        let (bee_net, bee_key, bee_addrs) = tokio_block(raw_node(vec![d.key], Arc::new(Answer(bee_hits.clone()))));
+        add_member(&d, "bee", bee_key, bee_addrs);
+        d.host.sync_now().unwrap();
+        wait("the member is dialed", 15, || bee_hits.load(Ordering::SeqCst) >= 1);
+        // Give discovery time to have seen the stranger; the host must still not have dialed it.
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(stranger_hits.load(Ordering::SeqCst), 0, "the stranger was contacted");
+        assert!(stranger.peer(&d.key).is_none(), "the stranger holds no connection from us");
+        let _ = stranger_key;
+        drop((stranger, bee_net));
+    }
+
+    /// mDNS is best effort: when its setup fails the host starts anyway, says so once in the audit, and syncs by typed address.
+    #[test]
+    fn a_failing_lan_discovery_setup_does_not_stop_sync() {
+        let (a, b) = (dev_with("alpha", Some("x".repeat(80))), dev("beta"));
+        enable(&a, Mode::Manual);
+        enable(&b, Mode::Manual);
+        link(&a, &b);
+        assert_eq!(audit_of(&a).matches("notes_sync.lan_discovery").count(), 1, "{}", audit_of(&a));
+        put(&b, "n.md", "typed address");
+        a.host.sync_now().unwrap();
+        wait("a has the note", 15, || has(&a, "n.md", "typed address"));
     }
 
     #[test]

@@ -459,3 +459,104 @@ Both edits were genuine and about 30 ms apart; the claim processed last wins by 
 
 Fix: the test now waits until B's claim is confirmed and A reports B as active before A edits (`sync_host.rs`, that test). Not hiding a bug: it waits on the precondition the scenario states ("A takes over from an active B"). The earlier backoff workarounds were not the cause.
 Evidence: `sync_` x30 = 0 failures (46 passed each); `--test vault_sync` 20, `--test notes_sync_rpc` 6, `muya-core --lib vault_sync` 146, all green.
+
+## P2 Task 11 — real hardware checklist
+
+Fill in on two real Macs (A and B), both on the same build, both paired over the bridge. **How to drive `notes_sync.*` today:** there is no way yet. `muyactl` only has `status`, `sessions`, `doctor` and `secret`, and `notes_sync.*` is an operator RPC on the daemon's frame socket that muyad accepts only from the app (role `App`, started through LaunchServices); the only client is the Rust harness in `native/crates/muyad/tests/vault_sync.rs`. So rows marked UI can only be run once the P3 panel exists; until then this table waits for P3. "Local" and "Any" are the `network` value of `notes_sync.set_config`; "no address typed" means `notes_sync.set_device` with `addrs: []`.
+
+| # | Step | Exact action | Expected | Result |
+|---|---|---|---|---|
+| 1 | Same Wi-Fi, no address typed | Both Macs on one Wi-Fi, network `Local`, sync on, each adds the other with no address (UI: switch the device on) | Both show the other connected (`Direct`) within about 15 s; a note created on A reaches B | |
+| 2 | macOS Local Network prompt | First time sync is switched on after a fresh install: watch for "would like to find devices on local networks"; then System Settings > Privacy & Security > Local Network | TN3179 says a launchd daemon is allowed without a prompt. Record whether a prompt appeared, and for which name (muyad or Muya) | |
+| 3 | Prompt answered "Don't Allow" (only if row 2 showed a prompt) | Deny; switch sync off and on | Record: does discovery silently find nothing (device stays Offline with "No addressing information")? Does a typed address still connect? | |
+| 4 | Different networks, `Any` | A on home Wi-Fi, B on a phone hotspot, both `Any`, devices added | Connected; record `Direct` or relayed and the time from "switch on" to connected | |
+| 5 | Sleep and wake | Close A's lid 2 minutes with B awake, edit a note on B, open A | A reconnects and takes the note; record the time from wake | |
+| 6 | Wi-Fi change mid-sync | Start a sync of a folder of many notes, switch A to another Wi-Fi or turn Wi-Fi off and on | Sync resumes without duplicates or conflict copies; record the time | |
+| 7 | Obsidian open on both sides | Obsidian open on A and B with the same note shown; replace the note on A | B shows the new text without a conflict copy; B's unsaved edit (if any) is kept as a conflict copy | |
+| 8 | Strangers on the LAN | With Wi-Fi shared with other devices running the same build and sync off | No connection and no data; the device does not appear in the group | |
+| 9 | Sync off | Switch sync off on A | `lsof -nP -a -p <muyad pid> -i UDP` shows no socket | |
+
+## P2 Task 11 results (2026-12-20, code half; hardware half is open)
+
+**Research**
+
+| Question | Finding |
+|---|---|
+| Crate | `iroh-mdns-address-lookup` 0.6.1 (crates.io, 2026-10-20; 0.6.0 and older also depend on `iroh ^1.0.0`, `default-features = false`). Built on `swarm-discovery` 0.6.6. Resolves to iroh 1.7.0 already in the lock, no second iroh |
+| API (read in source) | `Endpoint::builder(..).address_lookup(MdnsAddressLookup::builder().service_name(..))`; `advertise(bool)`, `discovery_cadence`, `addr_filter`. iroh calls `resolve(endpoint_id)` when it dials by id with no or too few addresses |
+| Broadcast | UDP multicast 5353 (224.0.0.251 and ff02::fb), TTL 16, loopback delivery on. Announced: instance `<endpoint id, base32>._muya-notes._udp.local`, SRV/A/AAAA with every local IP and the UDP port, TXT only if a relay URL or user data exists (neither in Local mode). No host name. Queries: PTR for the service name. Recorded in PRD 6.8 |
+| Passive only? | No useful form. `advertise(false)` stops announcing but the socket and queries remain, and the other Mac then has nothing to find. Both sides must announce |
+| Licences | New components: `iroh-mdns-address-lookup` (MIT OR Apache-2.0), `swarm-discovery` (Apache-2.0), `acto` (Apache-2.0 OR MIT), `hickory-proto` 0.26.4 (MIT OR Apache-2.0), `smol_str` 0.1.24, `critical-section` (MIT OR Apache-2.0). `licence-check`: 542 -> 548 components, 0 copyleft, 0 unknown |
+| Advisories | `osv-scanner scan source -L Cargo.lock` (it queries the OSV API with package names and versions; no file uploaded): 3 advisories, all on crates already in the lock before (chrono, curve25519-dalek, fxhash); none on a new crate |
+| macOS prompt | Apple TN3179: macOS allows local network access automatically for any daemon started by launchd, any root program, and command-line tools run from Terminal or SSH; other programs are blocked until the user grants it, and macOS attributes a helper to its responsible app. muyad runs as a launchd service, so no prompt is expected. **Not tested** (cannot be from here); checklist rows 2 and 3 |
+
+**Built**
+
+- `native/crates/muyad/Cargo.toml` dependency; `sync_net.rs`: `NetOptions.mdns`, set for `Network::Local` only; `MdnsAddressLookup` registered on the builder in `SyncNet::bind` (Local and `mdns` only; `Any` is unchanged). `sync_host.rs`: a pinned `bind` (unit-test harness) turns mDNS off.
+- Where mDNS addresses enter: inside iroh's own address book, not `PeerBook`. So `learnable()`/`private()` do **not** apply to them, and a LAN host can announce a member's id with any address (loopback, another host). Accepted because (1) the only effect is that iroh sends QUIC packets to that address while dialing a member key, (2) the connection needs the pinned key on the far side, so a wrong host fails the handshake, (3) dials are only ever started for members by the host (`Ctx::dial`), never for a discovered id, (4) a non-member that finds us is refused at the handshake. The remaining cost is a few UDP datagrams to an address a LAN neighbour chose, and a delayed dial if it floods wrong addresses; typed and learned addresses are tried alongside.
+- `status`: no change; `connection: Direct` already tells a LAN link from a relay.
+
+**Tests (red first)**
+
+| Test | Red seen |
+|---|---|
+| `members_find_each_other_over_mdns_with_no_address` (`connect(key, &[])`) | yes, before wiring: "No addressing information available" |
+| `an_mdns_device_that_is_not_a_member_is_refused_and_never_dialed` | negative control: handshake hook forced to accept -> red ("must close the connection at the handshake"); restored, `cmp` identical. It passed vacuously before wiring (nothing could connect), so the control is the evidence |
+| e2e `devices_with_no_address_typed_find_each_other_over_mdns` and the new `:5353` assertion in `disabling_sync_closes_the_endpoint` | yes: with mDNS forced off both red (60 s timeout; no 5353 socket); restored |
+
+Reliability: the two unit tests 10 of 10. mDNS between two endpoints of one host works (multicast loopback is on), so no `#[ignore]`.
+
+**Found on the way:** with mDNS on in the host unit tests `a_panicking_job_does_not_wedge_the_queue` failed 2 of 12 runs; with a pinned bind turning mDNS off, 0 of 12 and 0 of 10 below.
+
+**Numbers (final tree)**
+
+| Check | Result |
+|---|---|
+| `cargo test -p muyad --lib sync_` x10 | 10 of 10 green, 49 passed each (was 46; the 2 new mDNS tests plus one earlier test not counted in the previous total), 0 failures |
+| `--test vault_sync` | 21 passed (20 + 1 new) |
+| `--test notes_sync_rpc` | 6 passed |
+| `cargo test -p muya-core --lib vault_sync` | 146 passed (unchanged; run before the last `sync_host.rs` edit, which is in muyad only) |
+| `cargo build -p muyad` | ok |
+| `licence-check` | 542 -> 548 components, 0 copyleft, 0 unknown |
+| release `muyad` | 46,267,088 -> 47,955,376 bytes (+1.69 MB, +3.6%); the "before" file was the release binary already on disk (built before this task) |
+
+Open: checklist above (real hardware), macOS prompt behaviour, mDNS across a real router or VLAN (multicast often does not cross them; falls back to typed or learned addresses).
+
+## P2 Task 11 review fixes (2026-12-20)
+
+| # | Item | Result |
+|---|---|---|
+| 1 | mDNS failure must not stop sync | Fixed. `SyncNet::bind` builds the endpoint with mDNS, and on failure builds it again without; `SyncNet::lan_discovery()` says which. The host writes one `notes_sync.lan_discovery` audit line (outcome `failed`, reason `mdns_unavailable`). No `status` field: the audit line and the accessor were the cheaper places |
+| 2 | 10 s lookup delay | Verified, bounded. Crate `MIN_LOOKUP_DURATION` = 10 s; measured `connect` to an unanswering id with no address: **10.00 s** (error "No addressing information available"). Now bounded to `LOOKUP_WAIT` = 4 s, measured **4.00 s**, error "no answer on the local network", which takes the existing `Unreachable` path and its backoff. Jobs are serial, so a reachable member queued behind such a member waits those 4 s once (measured 4.03 s at host level; was 10.04 s): bounded, not removed. Tick-driven rounds skip a member in backoff; only an explicit `sync_now` retries it at once |
+| 3 | Production path untested at host level | Fixed. `opts.mdns &= bind.is_none()` is gone: `Env.mdns: Option<String>` (production `Some("muya-notes")`, unit harnesses `None`, one comment says why). New host tests with mDNS on: `with_lan_discovery_on_an_unreachable_member_does_not_hold_a_reachable_one`, `a_non_member_on_the_lan_is_never_dialed`, `a_failing_lan_discovery_setup_does_not_stop_sync`. `a_panicking_job_does_not_wedge_the_queue` now waits for `last_error` to leave the crashed marker, 30 s deadline, and runs with mDNS on when the machine has a multicast interface |
+| 4 | Tests without multicast | Fixed. mDNS tests skip with a printed `SKIPPED <test>: <reason>` when there is no up multicast IPv4 interface (`getifaddrs`) or discovery reports off (net level: `lan_discovery()`; e2e: the audit line). The non-member net test now asserts the handshake refusal reason ("not in group") and zero served requests, and was renamed `a_device_found_over_mdns_that_is_not_a_member_is_refused_at_the_handshake`; "never dialed" is proven at host level. `:5353` assertion in `disabling_sync_closes_the_endpoint` is conditional the same way |
+| 5 | PRD 6.8 privacy text | Done (a)-(d); the separate-opt-in-switch question is marked OPEN for the operator, nothing implemented |
+| 6 | AC12 / 6.8 wording | Reworded. **Path taken: accepted residual risk.** iroh 1.7 has no hook for looked-up addresses: `AddrFilter` / the crate's `addr_filter` filter what we publish; `AddressLookup::resolve` could be wrapped, but filtering its stream needs the `Stream` trait, i.e. `n0-future` as a direct dependency (rule: no new dependencies) |
+| 7 | Import order | Done |
+
+**Red evidence**
+
+| Test | Red |
+|---|---|
+| `a_failing_mdns_setup_leaves_a_working_endpoint_without_discovery` (80-char service name, a real swarm-discovery failure) | before the fallback: `bind` returned "iroh endpoint: Failed to create an address lookup service" |
+| `a_member_that_never_answers_is_given_up_on_quickly` | before the bound: 10.002 s against the 6 s limit |
+| host `with_lan_discovery_on_an_unreachable_member_does_not_hold_a_reachable_one` | with `LOOKUP_WAIT` set to 15 s (the crate's 10 s then ends the dial): "the reachable member waited 10.036 s behind the ghost"; restored |
+| `a_device_found_over_mdns_that_is_not_a_member_...` negative control | handshake hook forced to accept: "a must close the connection at the handshake: Elapsed"; restored, `cmp` identical |
+| host `a_failing_lan_discovery_setup_does_not_stop_sync` | not run red on its own (no `git stash`): the same failing `bind` was red at net level, and `enable` would have failed on `start` |
+
+The host-level non-member test has a positive control (the member in the same window is dialed) but no negative control of its own.
+
+**Found on the way:** a 4 s bound can end before a busy LAN answered (10 parallel mDNS tests on one multicast group: 1 failure in 10 runs, "no answer on the local network"). The net tests dial through `connect_by_lan` (up to 3 attempts; discovery runs on in the background). In the product the backoff is the retry. `tests/notes_sync_rpc.rs` needed `mdns: None` for the new `Env` field (outside the listed scope; compile only).
+
+**Numbers**
+
+| Check | Result |
+|---|---|
+| `cargo test -p muyad --lib sync_` x10 | 0 failed of 10 (54 passed each). An earlier run of the same tree before `connect_by_lan` failed 1 of 10 (see above) |
+| `--test vault_sync` | 21 passed (mDNS e2e ran, not skipped) |
+| `--test notes_sync_rpc` | 6 passed |
+| `cargo test -p muya-core --lib vault_sync` | 146 passed |
+| `cargo build -p muyad` | ok |
+| `licence-check` | 548 components, 0 copyleft, 0 unknown |
+
+Not verified: macOS Local Network prompt, a LAN without multicast (the fallback is tested with a failing service name, not with a real multicast-less network), a router or VLAN boundary.

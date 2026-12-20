@@ -3,6 +3,7 @@
 
 use iroh::endpoint::{presets, AfterHandshakeOutcome, Connection, EndpointHooks, IdleTimeout, QuicTransportConfig, RecvStream, RelayMode, SendStream, VarInt};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh_mdns_address_lookup::MdnsAddressLookup;
 use muya_core::vault_sync::config::Network;
 use muya_core::vault_sync::serve::{read_request_timed, OpenStream};
 use muya_core::vault_sync::transport::TransportError;
@@ -36,6 +37,11 @@ pub const MAX_HANDSHAKES: usize = 16;
 const PROBE: Duration = Duration::from_secs(2);
 /// A connection that lost the duplicate rule keeps serving, unoffered, so a request already on it still finishes.
 const SPARE_GRACE: Duration = Duration::from_secs(10);
+/// How long a dial with no address waits for the LAN to answer. mDNS finds a live peer in about a second; the
+/// crate itself waits 10 s before it gives up on an id that never answers.
+const LOOKUP_WAIT: Duration = Duration::from_secs(4);
+/// mDNS service label, `_muya-notes._udp.local`.
+pub(crate) const MDNS_SERVICE: &str = "muya-notes";
 const NOT_IN_GROUP: &[u8] = b"not in group";
 
 pub struct NetOptions {
@@ -43,11 +49,13 @@ pub struct NetOptions {
     /// `None` = every interface, a port chosen by the system. Tests pin loopback.
     pub bind: Option<SocketAddr>,
     pub idle: Duration,
+    /// mDNS service label to announce and look up on the local network; `None` = off. Only `Network::Local` uses it.
+    pub mdns: Option<String>,
 }
 
 impl NetOptions {
     pub fn new(network: Network) -> Self {
-        NetOptions { network, bind: None, idle: IDLE }
+        NetOptions { network, bind: None, idle: IDLE, mdns: (network == Network::Local).then(|| MDNS_SERVICE.to_string()) }
     }
 }
 
@@ -111,6 +119,7 @@ pub struct SyncNet {
     handler: Arc<dyn Handler>,
     accept: Mutex<Option<tokio::task::JoinHandle<()>>>,
     handshakes: Arc<Semaphore>,
+    lan_discovery: bool,
 }
 
 pub fn hex(key: &[u8; 32]) -> String {
@@ -125,29 +134,45 @@ impl SyncNet {
     /// Binds the endpoint; nothing is accepted until `serve`, so the handler can be ready first.
     pub async fn bind(seed: &[u8; 32], opts: NetOptions, members: Members, handler: Arc<dyn Handler>) -> Result<SyncNet, String> {
         let idle = IdleTimeout::try_from(opts.idle).map_err(|e| format!("idle timeout: {e}"))?;
-        // Peers open request streams only; a cap keeps one member from holding the serve pool with idle streams.
-        let transport = QuicTransportConfig::builder()
-            .max_idle_timeout(Some(idle))
-            .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS))
-            .max_concurrent_uni_streams(VarInt::from_u32(0))
-            .build();
-        let mut b = match opts.network {
-            // Minimal has no address lookup and Disabled no relay: nothing outside this network is contacted (AC12).
-            Network::Local => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
-            Network::Any => Endpoint::builder(presets::N0),
+        let mdns = opts.mdns.as_deref().filter(|_| opts.network == Network::Local);
+        let make = |mdns: Option<&str>| -> Result<iroh::endpoint::Builder, String> {
+            // Peers open request streams only; a cap keeps one member from holding the serve pool with idle streams.
+            let transport = QuicTransportConfig::builder()
+                .max_idle_timeout(Some(idle))
+                .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS))
+                .max_concurrent_uni_streams(VarInt::from_u32(0))
+                .build();
+            let mut b = match opts.network {
+                // Minimal has no address lookup and Disabled no relay: nothing outside this network is contacted (AC12).
+                Network::Local => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
+                Network::Any => Endpoint::builder(presets::N0),
+            };
+            if let Some(name) = mdns {
+                // A private service name keeps us out of other iroh apps' lookups. Addresses found this way only ever
+                // reach a key we dial by id; the handshake allow-list still decides who is served.
+                b = b.address_lookup(MdnsAddressLookup::builder().service_name(name));
+            }
+            if let Some(addr) = opts.bind {
+                b = b.clear_ip_transports().bind_addr(addr).map_err(|e| format!("bind address: {e}"))?;
+            }
+            Ok(b.secret_key(SecretKey::from_bytes(seed)).alpns(vec![ALPN.to_vec()]).transport_config(transport).hooks(Allow(members.clone(), handler.clone())))
         };
-        if let Some(addr) = opts.bind {
-            b = b.clear_ip_transports().bind_addr(addr).map_err(|e| format!("bind address: {e}"))?;
-        }
-        let ep = b
-            .secret_key(SecretKey::from_bytes(seed))
-            .alpns(vec![ALPN.to_vec()])
-            .transport_config(transport)
-            .hooks(Allow(members.clone(), handler.clone()))
-            .bind()
-            .await
-            .map_err(|e| format!("iroh endpoint: {e}"))?;
-        Ok(SyncNet { ep, conns: Default::default(), members, handler, accept: Mutex::new(None), handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)) })
+        // mDNS is best effort: a LAN without multicast still syncs by typed and learned addresses.
+        let first = match mdns {
+            Some(name) => make(Some(name))?.bind().await.ok(),
+            None => None,
+        };
+        let lan_discovery = first.is_some();
+        let ep = match first {
+            Some(ep) => ep,
+            None => make(None)?.bind().await.map_err(|e| format!("iroh endpoint: {e}"))?,
+        };
+        Ok(SyncNet { ep, conns: Default::default(), members, handler, accept: Mutex::new(None), handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)), lan_discovery })
+    }
+
+    /// Whether this endpoint announces and looks up peers on the local network.
+    pub fn lan_discovery(&self) -> bool {
+        self.lan_discovery
     }
 
     /// Starts accepting connections.
@@ -168,9 +193,12 @@ impl SyncNet {
         for a in addrs.iter().take(MAX_ADDRS).filter_map(|a| a.parse::<SocketAddr>().ok()) {
             addr = addr.with_ip_addr(a);
         }
-        let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.ep.connect(addr, ALPN))
+        // With no address the only source is the LAN, and the crate would wait 10 s for an id that never answers.
+        let by_lan = self.lan_discovery && addr.ip_addrs().next().is_none();
+        let wait = if by_lan { LOOKUP_WAIT } else { CONNECT_TIMEOUT };
+        let conn = tokio::time::timeout(wait, self.ep.connect(addr, ALPN))
             .await
-            .map_err(|_| "connect timed out".to_string())?
+            .map_err(|_| if by_lan { "no answer on the local network" } else { "connect timed out" }.to_string())?
             .map_err(|e| format!("connect: {e}"))?;
         // Decided here, before the caller sees the connection: a loser of a mutual dial hands back the winner.
         let local = *self.ep.id().as_bytes();
@@ -369,6 +397,27 @@ impl OpenStream for PeerConn {
     }
 }
 
+/// An IPv4 interface that is up, running and multicast-capable: without one no mDNS test can say anything, so those tests skip.
+#[cfg(test)]
+pub(crate) fn multicast_interface() -> bool {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `list` with a linked list that is read here and freed once.
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return false;
+        }
+        let (mut found, mut cur) = (false, list);
+        while !cur.is_null() {
+            let i = &*cur;
+            let want = (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_MULTICAST) as u32;
+            found |= !i.ifa_addr.is_null() && i.ifa_addr.read().sa_family as i32 == libc::AF_INET && i.ifa_flags & want == want;
+            cur = i.ifa_next;
+        }
+        libc::freeifaddrs(list);
+        found
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,25 +461,35 @@ mod tests {
             Node::with_handler(idle, |allowed| allowed, Arc::new(Count { hits: hits.clone(), peer: peer.clone() }), hits, peer).await
         }
 
+        /// A node that announces itself and looks peers up on the local network.
+        async fn with_mdns() -> Node {
+            Node::with_mdns_service(MDNS_SERVICE).await
+        }
+
+        async fn with_mdns_service(service: &str) -> Node {
+            let (hits, peer) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(String::new())));
+            Node::build(rand::random(), IDLE, Some(service.to_string()), |allowed| allowed, Arc::new(Count { hits: hits.clone(), peer: peer.clone() }), hits, peer).await
+        }
+
         /// A node with a chosen identity: a restarted daemon of the same Mac.
         async fn with_seed(seed: [u8; 32]) -> Node {
             let (hits, peer) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(String::new())));
-            Node::build(seed, IDLE, |allowed| allowed, Arc::new(Count { hits: hits.clone(), peer: peer.clone() }), hits, peer).await
+            Node::build(seed, IDLE, None, |allowed| allowed, Arc::new(Count { hits: hits.clone(), peer: peer.clone() }), hits, peer).await
         }
 
         /// `wrap` may put a gate in front of the members oracle.
         async fn with_handler(idle: Duration, wrap: impl FnOnce(Members) -> Members, handler: Arc<dyn Handler>, hits: Arc<AtomicUsize>, peer: Arc<Mutex<String>>) -> Node {
-            Node::build(rand::random(), idle, wrap, handler, hits, peer).await
+            Node::build(rand::random(), idle, None, wrap, handler, hits, peer).await
         }
 
-        async fn build(seed: [u8; 32], idle: Duration, wrap: impl FnOnce(Members) -> Members, handler: Arc<dyn Handler>, hits: Arc<AtomicUsize>, peer: Arc<Mutex<String>>) -> Node {
+        async fn build(seed: [u8; 32], idle: Duration, mdns: Option<String>, wrap: impl FnOnce(Members) -> Members, handler: Arc<dyn Handler>, hits: Arc<AtomicUsize>, peer: Arc<Mutex<String>>) -> Node {
             let allowed: Arc<Mutex<Vec<[u8; 32]>>> = Default::default();
             let oracle = allowed.clone();
             let members: Members = wrap(Arc::new(move || {
                 let now = oracle.lock().unwrap().clone();
                 Box::pin(async move { now })
             }));
-            let opts = NetOptions { network: Network::Local, bind: Some("127.0.0.1:0".parse().unwrap()), idle };
+            let opts = NetOptions { network: Network::Local, bind: Some("127.0.0.1:0".parse().unwrap()), idle, mdns };
             let net = SyncNet::bind(&seed, opts, members, handler).await.unwrap();
             net.serve();
             Node { key: *SecretKey::from_bytes(&seed).public().as_bytes(), net, allowed, hits, peer }
@@ -491,6 +550,101 @@ mod tests {
         assert!(hello(&mut conn, hello_req()).await.is_err(), "the next request on the open connection must fail");
         assert_eq!(b.hits.load(Ordering::SeqCst), 1, "the handler never saw it");
         assert!(a.net.peer(&b.key).is_none(), "the dead connection is not offered again");
+    }
+
+    /// `Some(reason)` when an mDNS test cannot say anything on this machine; the caller prints it and returns.
+    fn mdns_skip(nodes: &[&Node]) -> Option<&'static str> {
+        if !multicast_interface() {
+            return Some("no multicast-capable interface");
+        }
+        nodes.iter().any(|n| !n.net.lan_discovery()).then_some("mDNS could not start here (discovery is off)")
+    }
+
+    /// Dials by key alone. One bounded attempt can end before a busy LAN answered (tests share the multicast group
+    /// at once); discovery goes on in the background, so the next attempt finds what the last one heard.
+    async fn connect_by_lan(from: &Node, key: [u8; 32]) -> Result<PeerConn, String> {
+        let mut last = String::new();
+        for _ in 0..3 {
+            match from.net.connect(key, &[]).await {
+                Err(e) if e.contains("no answer on the local network") => last = e,
+                other => return other,
+            }
+        }
+        Err(last)
+    }
+
+    /// Two endpoints of one machine, no address given: the second finds the first over mDNS.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn members_find_each_other_over_mdns_with_no_address() {
+        let (a, b) = (Node::with_mdns().await, Node::with_mdns().await);
+        if let Some(why) = mdns_skip(&[&a, &b]) {
+            eprintln!("SKIPPED members_find_each_other_over_mdns_with_no_address: {why}");
+            return;
+        }
+        a.allow(&b);
+        b.allow(&a);
+        let mut conn = connect_by_lan(&a, b.key).await.expect("mDNS must supply b's address");
+        let resp = hello(&mut conn, hello_req()).await.unwrap();
+        assert!(matches!(resp, Response::Hello { proto: PROTO, .. }), "{resp:?}");
+        assert_eq!(*b.peer.lock().unwrap(), hex(&a.key));
+    }
+
+    /// Being found is not being trusted: a device that finds us over mDNS and dials is refused at the handshake and gets nothing.
+    /// ("We never dial a non-member" is proven where dials originate, in `sync_host::tests`.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_found_over_mdns_that_is_not_a_member_is_refused_at_the_handshake() {
+        let (a, stranger) = (Node::with_mdns().await, Node::with_mdns().await);
+        if let Some(why) = mdns_skip(&[&a, &stranger]) {
+            eprintln!("SKIPPED a_device_found_over_mdns_that_is_not_a_member_is_refused_at_the_handshake: {why}");
+            return;
+        }
+        // Only the stranger lists `a`; `a` does not list the stranger.
+        stranger.allow(&a);
+        let why = match connect_by_lan(&stranger, a.key).await {
+            // The dial itself must have found `a` by key alone: any other failure is not the refusal.
+            Err(e) => {
+                assert!(e.contains("not in group"), "the dial failed, but not at the handshake refusal: {e}");
+                e
+            }
+            Ok(conn) => {
+                let closed = tokio::time::timeout(Duration::from_secs(3), conn.conn.closed()).await;
+                closed.expect("a must close the connection at the handshake").to_string()
+            }
+        };
+        assert!(why.contains("not in group"), "{why}");
+        assert_eq!(a.hits.load(Ordering::SeqCst), 0, "a served no request to the stranger");
+        assert!(a.net.peer(&stranger.key).is_none() && stranger.net.peer(&a.key).is_none());
+    }
+
+    /// An mDNS setup that fails (here: a service name that is not a valid DNS label) must not stop the endpoint.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_mdns_setup_leaves_a_working_endpoint_without_discovery() {
+        let bad = "x".repeat(80);
+        let (a, b) = (Node::with_mdns_service(&bad).await, Node::new().await);
+        assert!(!a.net.lan_discovery(), "discovery is reported off");
+        a.allow(&b);
+        b.allow(&a);
+        let mut conn = a.net.connect(b.key, &b.addrs()).await.expect("a typed address still works");
+        let resp = hello(&mut conn, hello_req()).await.unwrap();
+        assert!(matches!(resp, Response::Hello { proto: PROTO, .. }), "{resp:?}");
+    }
+
+    /// With mDNS on, a member nobody answers for must not hold `connect` for the crate's 10 s lookup window.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_that_never_answers_is_given_up_on_quickly() {
+        let a = Node::with_mdns().await;
+        if let Some(why) = mdns_skip(&[&a]) {
+            eprintln!("SKIPPED a_member_that_never_answers_is_given_up_on_quickly: {why}");
+            return;
+        }
+        let ghost = *SecretKey::from_bytes(&rand::random()).public().as_bytes();
+        a.allowed.lock().unwrap().push(ghost);
+        let started = std::time::Instant::now();
+        let res = a.net.connect(ghost, &[]).await;
+        let took = started.elapsed();
+        eprintln!("MEASURED connect to an unanswering member with no address, mDNS on: {took:?} ({res:?})", res = res.as_ref().err());
+        assert!(res.is_err());
+        assert!(took < LOOKUP_WAIT + Duration::from_secs(2), "{took:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

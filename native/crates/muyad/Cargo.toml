@@ -20,6 +20,7 @@ muya-switchover = { path = "../muya-switchover" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "io-util"] }
 # Notes vault sync transport (PRD vault-sync D3): the ring provider only, no relay server, no portmapper, no metrics.
 iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
+iroh-mdns-address-lookup = "0.6.1"
 # Session UUIDs (PRD update-keeps-sessions §2.1: the in-tree rand 0.9, no uuid crate).
 rand = "0.9"
 zeroize = "1"
