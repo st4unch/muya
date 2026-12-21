@@ -11,7 +11,7 @@ use muya_core::gateway::audit;
 use muya_core::vault_sync::config::{vault_sync_dir, Mode, Network, SyncConfig, VaultBinding};
 use muya_core::vault_sync::group::{begin_claim, finish_claim, is_active, GroupState};
 use muya_core::vault_sync::manifest::Manifest;
-use muya_core::vault_sync::serve::{hello, send_changed, send_claim, serve_request, Local, Served, StreamTransport, SCAN_TTL};
+use muya_core::vault_sync::serve::{hello, send_changed, send_claim, send_pull_now, serve_request, Local, Served, StreamTransport, SCAN_TTL};
 use muya_core::vault_sync::watch::{watch, VaultWatch};
 use muya_core::vault_sync::wire::{write_response, Request, Response, PROTO};
 use chrono::Utc;
@@ -168,6 +168,7 @@ pub struct Stats {
     pub claims_sent: u64,
     pub changed_sent: u64,
     pub changed_received: u64,
+    pub pull_now_received: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -477,8 +478,8 @@ enum Job {
     Round { spki: String, allow_mass: Option<usize> },
     /// Pull from every member, then claim the active role; `announce` also tells them to pull from us.
     Claim { announce: bool },
-    /// Tell members to pull from us.
-    Notify,
+    /// Tell members to pull from us. `pull_now` is Sync now: it asks whatever their mode, backoff included.
+    Notify { pull_now: bool },
 }
 
 impl Job {
@@ -486,7 +487,7 @@ impl Job {
     fn crashed(&self) -> Done {
         let rounds = match self {
             Job::Round { spki, .. } => vec![(spki.clone(), RoundOut::Failed("the sync job crashed".into()))],
-            Job::Claim { .. } | Job::Notify => Vec::new(),
+            Job::Claim { .. } | Job::Notify { .. } => Vec::new(),
         };
         Done { rounds, wrote: Vec::new(), claimed: false }
     }
@@ -547,6 +548,7 @@ struct Counters {
     claims_sent: AtomicU64,
     changed_sent: AtomicU64,
     changed_received: AtomicU64,
+    pull_now_received: AtomicU64,
 }
 
 fn manifest_fp(m: &Manifest) -> Fingerprint {
@@ -598,6 +600,7 @@ impl Limiter {
 struct Inbox {
     woken: AtomicBool,
     changed: Mutex<HashSet<String>>,
+    pulls: Mutex<HashSet<String>>,
 }
 
 impl Inbox {
@@ -612,14 +615,20 @@ impl Inbox {
         self.wake(tx);
     }
 
+    fn peer_pull_now(&self, spki: &str, tx: &UnboundedSender<Cmd>) {
+        self.pulls.lock().unwrap_or_else(|e| e.into_inner()).insert(spki.to_string());
+        self.wake(tx);
+    }
+
     fn touched(&self, tx: &UnboundedSender<Cmd>) {
         self.wake(tx);
     }
 
     /// Re-arms the wake-up first, so a change that arrives while the actor works is not lost.
-    fn take_changed(&self) -> HashSet<String> {
+    fn take(&self) -> (HashSet<String>, HashSet<String>) {
         self.woken.store(false, Ordering::SeqCst);
-        std::mem::take(&mut *self.changed.lock().unwrap_or_else(|e| e.into_inner()))
+        let changed = std::mem::take(&mut *self.changed.lock().unwrap_or_else(|e| e.into_inner()));
+        (changed, std::mem::take(&mut *self.pulls.lock().unwrap_or_else(|e| e.into_inner())))
     }
 }
 
@@ -749,15 +758,15 @@ impl Ctx {
         out
     }
 
-    async fn notify(&self) {
-        // A member that just failed to answer is tried again by the tick, not by every edit.
-        let waiting = self.waiting();
+    async fn notify(&self, pull_now: bool) {
+        // A member that just failed to answer is tried again by the tick, not by every edit; Sync now asks anyway.
+        let waiting = if pull_now { HashSet::new() } else { self.waiting() };
         let members: Vec<SyncMember> = self.env.directory.members().await.into_iter().filter(|m| !waiting.contains(&m.spki_hash)).collect();
         let sent = self
-            .fan_out(members, |ctx, m| {
+            .fan_out(members, move |ctx, m| {
                 Box::pin(async move {
                     let mut conn = ctx.dial(&m).await.ok()?;
-                    send_changed(&mut conn).await.ok()
+                    if pull_now { send_pull_now(&mut conn).await.ok() } else { send_changed(&mut conn).await.ok() }
                 })
             })
             .await;
@@ -797,7 +806,7 @@ impl Ctx {
         self.counters.claims_sent.fetch_add(1, Ordering::SeqCst);
         audit_line(&self.env, "claim", "ok", json!({ "epoch": epoch, "reachable": reachable.len(), "members": members.len(), "confirmed": confirmed }));
         if announce {
-            self.notify().await;
+            self.notify(false).await;
         }
         Done { rounds, wrote, claimed: true }
     }
@@ -809,8 +818,8 @@ impl Ctx {
                 Done { rounds: vec![(spki, out)], wrote, claimed: false }
             }
             Job::Claim { announce } => self.claim(announce).await,
-            Job::Notify => {
-                self.notify().await;
+            Job::Notify { pull_now } => {
+                self.notify(pull_now).await;
                 Done { rounds: Vec::new(), wrote: Vec::new(), claimed: false }
             }
         }
@@ -876,6 +885,10 @@ impl Handler for Inbound {
             if matches!(req, Request::Changed) {
                 self.counters.changed_received.fetch_add(1, Ordering::SeqCst);
                 self.inbox.peer_changed(&spki, &self.tx);
+            }
+            if matches!(req, Request::PullNow) {
+                self.counters.pull_now_received.fetch_add(1, Ordering::SeqCst);
+                self.inbox.peer_pull_now(&spki, &self.tx);
             }
             let served = serve_request(local, &self.group, &self.me, &peer, req, stream).await;
             if let Ok(Served::Claim) = served {
@@ -1044,8 +1057,12 @@ impl Actor {
                 }
             }
             Cmd::Wake => {
-                for spki in self.inbox.take_changed() {
+                let (changed, pulls) = self.inbox.take();
+                for spki in changed {
                     self.peer_changed(spki);
+                }
+                for spki in pulls {
+                    self.pull_now(&spki);
                 }
             }
             Cmd::Done(done) => self.on_done(done).await,
@@ -1058,11 +1075,22 @@ impl Actor {
     /// Realtime devices pull on `changed`; the other modes sync when their own schedule says so.
     fn peer_changed(&mut self, spki: String) {
         if self.run.is_some() && self.cfg.mode == Mode::Realtime {
-            if self.current == Some(Job::Round { spki: spki.clone(), allow_mass: None }) {
-                self.again.insert(spki);
-            } else {
-                self.enqueue(Job::Round { spki, allow_mass: None });
-            }
+            self.pull(spki);
+        }
+    }
+
+    /// The peer's Sync now: any mode pulls; a refused peer or a held mass delete stays as the tick leaves it.
+    fn pull_now(&mut self, spki: &str) {
+        if self.run.is_some() && self.peers.get(spki).is_none_or(|p| p.refused.is_none() && p.needs_confirm.is_none()) {
+            self.pull(spki.to_string());
+        }
+    }
+
+    fn pull(&mut self, spki: String) {
+        if self.current == Some(Job::Round { spki: spki.clone(), allow_mass: None }) {
+            self.again.insert(spki);
+        } else {
+            self.enqueue(Job::Round { spki, allow_mass: None });
         }
     }
 
@@ -1080,8 +1108,9 @@ impl Actor {
                     return;
                 }
             }
-            Job::Notify => {
-                if self.queue.iter().any(|j| matches!(j, Job::Notify)) {
+            Job::Notify { pull_now } => {
+                if let Some(Job::Notify { pull_now: queued }) = self.queue.iter_mut().find(|j| matches!(j, Job::Notify { .. })) {
+                    *queued |= *pull_now;
                     return;
                 }
             }
@@ -1158,7 +1187,7 @@ impl Actor {
         // member's next round adopts the new base, or its own next edit would look like a concurrent one.
         // It ends there, since a round that only adopts a base changes nothing and sends no notice.
         if changed_local && self.cfg.mode == Mode::Realtime && !done.claimed {
-            self.enqueue(Job::Notify);
+            self.enqueue(Job::Notify { pull_now: false });
         }
         if self.local_pending && self.queue.is_empty() {
             self.local_pending = false;
@@ -1177,7 +1206,7 @@ impl Actor {
         }
         self.known = Some(fp);
         let active = is_active(&self.group.lock().unwrap_or_else(|e| e.into_inner()), &self.me);
-        self.enqueue(if active { Job::Notify } else { Job::Claim { announce: true } });
+        self.enqueue(if active { Job::Notify { pull_now: false } } else { Job::Claim { announce: true } });
     }
 
     async fn on_tick(&mut self) {
@@ -1452,6 +1481,7 @@ impl Actor {
                 self.enqueue(Job::Round { spki: m.spki_hash, allow_mass: None });
             }
         }
+        self.enqueue(Job::Notify { pull_now: true });
         Ok(())
     }
 
@@ -1545,6 +1575,7 @@ impl Actor {
                 claims_sent: self.counters.claims_sent.load(Ordering::SeqCst),
                 changed_sent: self.counters.changed_sent.load(Ordering::SeqCst),
                 changed_received: self.counters.changed_received.load(Ordering::SeqCst),
+                pull_now_received: self.counters.pull_now_received.load(Ordering::SeqCst),
             },
         }
     }
@@ -1806,6 +1837,8 @@ mod tests {
         b.host.sync_now().unwrap();
         wait("b has all twenty", 15, || (0..20).all(|i| has(&b, &format!("n{i}.md"), &format!("note {i}"))));
         wait("idle", 10, || b.host.status().state == HostState::Idle);
+        // B's Sync now made A pull too; A deletes only what that round has shown it B holds.
+        wait("a has pulled from b", 15, || a.host.status().stats.rounds >= 1 && a.host.status().state == HostState::Idle);
         for i in 5..20 {
             std::fs::remove_file(a.vault.path().join(format!("n{i}.md"))).unwrap();
         }
@@ -1959,7 +1992,17 @@ mod tests {
             queued += 1;
         }
         assert!(queued <= 1, "{queued} commands queued");
-        assert_eq!(inbox.take_changed().len(), 3, "but the actor still learns who changed");
+        assert_eq!(inbox.take().0.len(), 3, "but the actor still learns who changed");
+    }
+
+    #[test]
+    fn a_pull_request_is_kept_apart_from_a_change_notice() {
+        let (tx, _rx) = unbounded_channel();
+        let inbox = Inbox::default();
+        inbox.peer_pull_now("p1", &tx);
+        inbox.peer_changed("p2", &tx);
+        let (changed, pulls) = inbox.take();
+        assert_eq!((changed.into_iter().collect::<Vec<_>>(), pulls.into_iter().collect::<Vec<_>>()), (vec!["p2".to_string()], vec!["p1".to_string()]));
     }
 
     #[test]
@@ -2031,6 +2074,138 @@ mod tests {
         assert!(text.contains(&format!("\"peer\":\"{}\"", short(&hex(&skey)))) && !text.contains(&hex(&skey)), "{text}");
     }
 
+    /// Counts the two kinds of notice and answers both.
+    struct Notices {
+        changed: Arc<AtomicUsize>,
+        pulled: Arc<AtomicUsize>,
+    }
+
+    impl Handler for Notices {
+        fn handle<'a>(&'a self, _peer: String, req: Request, stream: &'a mut BiStream) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                match req {
+                    Request::Changed => self.changed.fetch_add(1, Ordering::SeqCst),
+                    Request::PullNow => self.pulled.fetch_add(1, Ordering::SeqCst),
+                    _ => 0,
+                };
+                let _ = write_response(stream, &Resp::Ok).await;
+            })
+        }
+    }
+
+    /// A `Ctx` over a bound endpoint with identity `seed`, whose group is `members` (spki, key, addresses).
+    fn test_ctx(dirs: &[TempDir; 3], seed: [u8; 32], members: Vec<(String, [u8; 32], Vec<String>)>) -> Ctx {
+        let [state, audit, vault] = dirs;
+        std::fs::create_dir_all(vault.path().join(".obsidian")).unwrap();
+        let a_key = *SecretKey::from_bytes(&seed).public().as_bytes();
+        let mut book = PeerBook::load(state.path());
+        let mut peers = Vec::new();
+        for (spki, key, addrs) in members {
+            book.set_addrs(&spki, addrs);
+            peers.push((spki, "peer".to_string(), key, true));
+        }
+        let dir = Arc::new(FakeDir { seed, peers: Mutex::new(peers), ..FakeDir::empty() });
+        let d2 = dir.clone();
+        let list: Members = Arc::new(move || {
+            let d = d2.clone();
+            Box::pin(async move { d.members().await.into_iter().map(|m| m.pub_key).collect() })
+        });
+        let opts = NetOptions { network: Network::Local, bind: Some("127.0.0.1:0".parse().unwrap()), idle: Duration::from_secs(60), mdns: None };
+        let net = Arc::new(tokio_block(SyncNet::bind(&seed, opts, list, Arc::new(NullHandler))).unwrap());
+        tokio_block(async { net.serve() });
+        let env = Arc::new(Env {
+            sync_dir: state.path().to_path_buf(),
+            audit_dir: audit.path().to_path_buf(),
+            directory: dir,
+            vault_path: Arc::new(|| None),
+            emit: Arc::new(|| {}),
+            timing: Timing::default(),
+            bind: None,
+            mdns: None,
+        });
+        let local = Arc::new(Local::new(vault.path().to_path_buf(), SyncState { dir: state.path().to_path_buf() }, Limits::default(), "v".into(), vec![], Duration::ZERO));
+        Ctx { env, net, local, book: Arc::new(Mutex::new(book)), group: Arc::default(), me: hex(&a_key), counters: Arc::default(), backoff: Arc::default(), lan_only: true }
+    }
+
+    fn temp_dirs() -> [TempDir; 3] {
+        [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()]
+    }
+
+    /// An actor that has not been started; `running` gives it a (never used) endpoint, as an enabled host has.
+    fn test_actor(dirs: &[TempDir; 3], mode: Mode, running: bool) -> Actor {
+        let ctx = test_ctx(dirs, rand::random(), Vec::new());
+        let cfg = SyncConfig { enabled: running, mode, ..SyncConfig::default() };
+        let (tx, _rx) = unbounded_channel();
+        let shared = Arc::new(Mutex::new(Shared { status: blank_status(&cfg), config: cfg.clone() }));
+        let mut actor = Actor::new(ctx.env.clone(), tx, shared, cfg);
+        if running {
+            actor.run = Some(Running { ctx, watcher: None });
+        }
+        actor
+    }
+
+    fn round(spki: &str) -> Job {
+        Job::Round { spki: spki.into(), allow_mass: None }
+    }
+
+    #[test]
+    fn a_pull_request_enqueues_one_round_in_every_mode() {
+        for mode in [Mode::Realtime, Mode::Interval(5), Mode::Manual] {
+            let dirs = temp_dirs();
+            let mut a = test_actor(&dirs, mode, true);
+            a.pull_now("p1");
+            a.pull_now("p1");
+            assert_eq!(a.queue, VecDeque::from([round("p1")]), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_pull_request_to_a_host_that_is_off_enqueues_nothing() {
+        let dirs = temp_dirs();
+        let mut a = test_actor(&dirs, Mode::Manual, false);
+        a.pull_now("p1");
+        assert!(a.queue.is_empty());
+    }
+
+    #[test]
+    fn a_pull_request_skips_a_refused_peer_and_a_held_mass_delete() {
+        let dirs = temp_dirs();
+        let mut a = test_actor(&dirs, Mode::Manual, true);
+        a.peers.entry("r".into()).or_default().refused = Some("vault".into());
+        a.peers.entry("h".into()).or_default().needs_confirm = Some(9);
+        a.pull_now("r");
+        a.pull_now("h");
+        assert!(a.queue.is_empty(), "{:?}", a.queue);
+    }
+
+    #[test]
+    fn a_queued_notice_becomes_a_pull_request_when_sync_now_asks() {
+        let dirs = temp_dirs();
+        let mut a = test_actor(&dirs, Mode::Manual, true);
+        a.enqueue(Job::Notify { pull_now: false });
+        a.enqueue(Job::Notify { pull_now: true });
+        a.enqueue(Job::Notify { pull_now: false });
+        assert_eq!(a.queue, VecDeque::from([Job::Notify { pull_now: true }]));
+    }
+
+    #[test]
+    fn sync_now_reaches_a_member_in_backoff_and_an_edit_does_not() {
+        let dirs = temp_dirs();
+        let (changed, pulled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let seed: [u8; 32] = rand::random();
+        let a_key = *SecretKey::from_bytes(&seed).public().as_bytes();
+        let (b_net, b_key, b_addrs) = tokio_block(raw_node(vec![a_key], Arc::new(Notices { changed: changed.clone(), pulled: pulled.clone() })));
+        let bee = hex(&b_key);
+        let ctx = test_ctx(&dirs, seed, vec![(bee.clone(), b_key, b_addrs)]);
+        ctx.backoff.lock().unwrap().insert(bee, Instant::now() + Duration::from_secs(600));
+        let c = ctx.clone();
+        tokio_block(async move { c.notify(false).await });
+        assert_eq!((changed.load(Ordering::SeqCst), pulled.load(Ordering::SeqCst)), (0, 0), "an edit leaves a member in backoff alone");
+        tokio_block(async move { ctx.notify(true).await });
+        assert_eq!((changed.load(Ordering::SeqCst), pulled.load(Ordering::SeqCst)), (0, 1), "Sync now asks it with a pull request");
+        drop(b_net);
+    }
+
     #[test]
     fn one_unreachable_member_does_not_delay_notifying_another() {
         let state = tempfile::tempdir().unwrap();
@@ -2070,7 +2245,7 @@ mod tests {
         let local = Arc::new(Local::new(vault.path().to_path_buf(), SyncState { dir: state.path().to_path_buf() }, Limits::default(), "v".into(), vec![], Duration::ZERO));
         let ctx = Ctx { env, net, local, book: Arc::new(Mutex::new(book)), group: Arc::default(), me: hex(&a_key), counters: Arc::default(), backoff: Arc::default(), lan_only: true };
         let started = Instant::now();
-        tokio_block(async { tokio::spawn(async move { ctx.notify().await }); });
+        tokio_block(async { tokio::spawn(async move { ctx.notify(false).await }); });
         wait("the reachable member hears about it", 4, || changed.load(Ordering::SeqCst) == 1);
         assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
         drop((b_net, blackhole));

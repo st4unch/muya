@@ -462,6 +462,33 @@ fn duo() -> (Node, Node) {
     (a, b)
 }
 
+/// Two paired daemons with sync on in `Manual` and joined, vaults empty.
+fn manual_duo() -> (Node, Node) {
+    let (mut a, mut b) = (Node::start("mac-a"), Node::start("mac-b"));
+    pair(&mut a, &mut b);
+    enable(&mut a, json!("Manual"));
+    enable(&mut b, json!("Manual"));
+    // A Manual device never dials on its own, so there is no connection to wait for.
+    let (addr_a, addr_b, sa, sb) = (a.loopback(), b.loopback(), a.spki.clone(), b.spki.clone());
+    a.set_device(&sb, true, &[addr_b]);
+    b.set_device(&sa, true, &[addr_a]);
+    (a, b)
+}
+
+/// Waits until `n`'s round counter has stopped moving for a few seconds.
+fn stay_settled_rounds(n: &mut Node) {
+    let mut last = n.stats()["rounds"].clone();
+    let mut since = Instant::now();
+    until("rounds settle", 30, || {
+        let now = n.stats()["rounds"].clone();
+        if now != last {
+            last = now;
+            since = Instant::now();
+        }
+        since.elapsed() > Duration::from_secs(3)
+    });
+}
+
 /// Waits until both sides are idle and their rounds and notices stopped growing.
 fn quiet(a: &mut Node, b: &mut Node) {
     let mut last = (Value::Null, Value::Null);
@@ -742,6 +769,85 @@ fn interval_mode_waits_and_sync_now_forces() {
     never("interval device pulled before its interval", 12, || b.get("second.md").is_some());
     b.rpc("notes_sync.sync_now", json!({})).unwrap();
     until("sync_now pulls it", 30, || b.has("second.md", "two"));
+}
+
+/// Two Manual devices stay apart on their own; `sync_now` on A alone also makes B pull from A.
+#[test]
+fn sync_now_on_a_manual_device_makes_a_manual_peer_pull() {
+    let (mut a, mut b) = manual_duo();
+    a.put("push.md", "from a");
+    never("a manual device pulled without being asked", 6, || b.get("push.md").is_some());
+    a.rpc("notes_sync.sync_now", json!({})).unwrap();
+    until("b pulled after a's sync now", 30, || b.has("push.md", "from a"));
+    assert_eq!(b.stats()["pull_now_received"], json!(1), "the pull request arrived once");
+}
+
+/// A `changed` notice is for Realtime devices only: a Manual one ignores it.
+#[test]
+fn changed_notice_does_not_move_a_manual_device() {
+    let (mut a, mut b) = (Node::start("mac-a"), Node::start("mac-b"));
+    pair(&mut a, &mut b);
+    enable(&mut a, json!("Realtime"));
+    enable(&mut b, json!("Manual"));
+    join(&mut a, &mut b);
+    a.put("notice.md", "x");
+    until("b got the notice", 20, || b.stats()["changed_received"].as_u64().unwrap_or(0) >= 1);
+    never("a manual device pulled on a notice", 8, || b.get("notice.md").is_some());
+    assert_eq!(b.stats()["pull_now_received"], json!(0), "a notice is not a pull request");
+}
+
+/// Negative control: B has taken A out of its group, so A's pull request gets nothing.
+#[test]
+fn pull_now_from_a_device_outside_the_group_is_refused() {
+    let (mut a, mut b) = manual_duo();
+    let a_spki = a.spki.clone();
+    b.set_device(&a_spki, false, &[]);
+    let rounds = b.stats()["rounds"].clone();
+    a.put("out.md", "no");
+    a.rpc("notes_sync.sync_now", json!({})).unwrap();
+    never("b pulled from a device it removed", 8, || b.get("out.md").is_some() || b.stats()["rounds"] != rounds);
+    assert_eq!(b.stats()["pull_now_received"], json!(0), "the request was turned away before it was counted");
+}
+
+/// Negative control: with sync off on B nothing is pulled, and A's `sync_now` still succeeds.
+#[test]
+fn pull_now_to_a_device_with_sync_off_does_nothing() {
+    let (mut a, mut b) = manual_duo();
+    b.set_config(json!({ "enabled": false }));
+    a.put("off.md", "no");
+    a.rpc("notes_sync.sync_now", json!({})).unwrap();
+    never("b pulled with sync off", 8, || b.get("off.md").is_some());
+    assert_eq!(b.stats()["pull_now_received"], json!(0));
+}
+
+/// Negative control: a held mass delete is not released, nor retried, by the peer's pull request.
+#[test]
+fn pull_now_does_not_release_a_held_mass_delete() {
+    let (mut a, mut b) = manual_duo();
+    for i in 0..10 {
+        a.put(&format!("m{i}.md"), format!("note {i}"));
+    }
+    a.rpc("notes_sync.sync_now", json!({})).unwrap();
+    until("ten on b", 30, || (0..10).all(|i| b.has(&format!("m{i}.md"), format!("note {i}"))));
+    // A only deletes what it knows B holds: it pulls once more to adopt the common base.
+    stay_settled_rounds(&mut b);
+    a.rpc("notes_sync.sync_now", json!({})).unwrap();
+    stay_settled_rounds(&mut a);
+    for i in 1..10 {
+        a.rm(&format!("m{i}.md"));
+    }
+    // A serves a cached scan for a moment, so B asks again until it sees the deletes.
+    until("b holds the deletes", 30, || {
+        b.rpc("notes_sync.sync_now", json!({})).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        b.device(&a)["needs_delete_confirm"] == json!(9)
+    });
+    stay_settled_rounds(&mut b);
+    let rounds = b.stats()["rounds"].clone();
+    a.rpc("notes_sync.sync_now", json!({})).unwrap();
+    until("the pull request reached b", 20, || b.stats()["pull_now_received"].as_u64().unwrap_or(0) >= 1);
+    never("a pull request released or re-ran the held round", 8, || (1..10).any(|i| b.get(&format!("m{i}.md")).is_none()) || b.stats()["rounds"] != rounds);
+    assert_eq!(b.device(&a)["needs_delete_confirm"], json!(9));
 }
 
 /// AC11: a local edit on the passive side claims; both statuses agree on who is active; the role moves with the next edit.

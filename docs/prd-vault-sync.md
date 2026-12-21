@@ -178,7 +178,7 @@ the union is kept and differing files go through D7/D8.
 |---|---|
 | Realtime | Watcher event, debounced 2 s → `changed` to connected peers |
 | Interval (5 / 10 / 25 / 60 min) | Timer in the sync host |
-| Manual | "Sync now" |
+| Manual | "Sync now": pulls from every group member and asks each to pull from this Mac, in any mode |
 
 In every mode a full rescan runs on connect and at least every 30 minutes, because file-system events can
 be missed.

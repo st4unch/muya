@@ -20,6 +20,8 @@ pub enum Request {
     Manifest,
     Get { path: RelPath, hash: String },
     Changed,
+    /// Pull from me now, whatever your mode is.
+    PullNow,
     Claim { epoch: u64 },
 }
 
@@ -160,6 +162,7 @@ mod tests {
             Request::Manifest,
             Request::Get { path: rp("notes/a b.md"), hash: hash('a') },
             Request::Changed,
+            Request::PullNow,
             Request::Claim { epoch: u64::MAX },
         ];
         let mut manifest = Manifest::default();

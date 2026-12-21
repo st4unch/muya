@@ -111,6 +111,7 @@ pub enum Served {
     Manifest,
     File,
     Changed,
+    PullNow,
     Claim,
     Refused,
 }
@@ -205,6 +206,10 @@ where
         Request::Changed => {
             write_response(stream, &Response::Ok).await?;
             Ok(Served::Changed)
+        }
+        Request::PullNow => {
+            write_response(stream, &Response::Ok).await?;
+            Ok(Served::PullNow)
         }
         Request::Claim { epoch } => {
             let reply = {
@@ -341,7 +346,15 @@ pub async fn hello<O: OpenStream>(o: &mut O, mine: Request) -> Result<Response, 
 }
 
 pub async fn send_changed<O: OpenStream>(o: &mut O) -> Result<(), TransportError> {
-    match exchange(o, &Request::Changed).await?.0 {
+    send_notice(o, &Request::Changed).await
+}
+
+pub async fn send_pull_now<O: OpenStream>(o: &mut O) -> Result<(), TransportError> {
+    send_notice(o, &Request::PullNow).await
+}
+
+async fn send_notice<O: OpenStream>(o: &mut O, req: &Request) -> Result<(), TransportError> {
+    match exchange(o, req).await?.0 {
         Response::Ok => Ok(()),
         Response::Refused(why) => Err(refused(&why)),
         _ => Err(unexpected()),

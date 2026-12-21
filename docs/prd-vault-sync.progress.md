@@ -486,7 +486,7 @@ field, Sync switch), **Conflicts**, **Sync now**, **Done**. "Typed address" = pa
 | 12 | Filter on a real LAN | Row 1 on a network that hands out only global IPv6 (if one is at hand) | Discovery finds nothing; a typed address connects | |
 | 13 | Active Mac | Work in Muya on A for a minute, then bring Muya to the front on B | B's status line says `active: this Mac`, A's names B, within about 20 s | |
 | 14 | Mass delete review | Sync off on B; delete most notes on A; Sync on on B | B's row for A shows `Waiting: n deletions need your review`; nothing is deleted until Review… is confirmed; the dialog names the same n | |
-| 15 | Manual mode | Mode = Manual on both; edit a note on A; press Sync now on A, then on B | Record on which press the note reaches B (on loopback only B's press delivered it) | |
+| 15 | Manual mode | Mode = Manual on both; edit a note on A; press Sync now on A only | The note reaches B without a press on B; without any press it does not arrive | |
 
 ## P2 Task 11 results (2026-12-20, code half; hardware half is open)
 
@@ -674,3 +674,28 @@ reported to the operator.
   refused; the status error can overwrite the daemon's sentence when write and reload both fail; row 10's
   6 s hold proves the watcher path, not the interval tick; `free_port_pair` can lose its port to another
   process.
+
+## Two-way "Sync now" (2026-12-21, operator decision)
+
+"Sync now" on a Mac pulls from every group member, as before, and now also asks each of them to pull from
+this Mac at once, whatever their mode. New wire request `PullNow`; `Changed` keeps its meaning (Realtime
+only). The receiver passes it through the same gates as `Changed` (group member, not blocked, vault not
+refused, sync on); it skips a refused peer and a peer whose mass delete waits for review. It bypasses the
+retry backoff, as a claim does. An older build drops the unknown request and is treated as unreachable.
+
+| Check | Result |
+|---|---|
+| `cargo test -p muyad --lib sync_` | 65 passed |
+| `cargo test -p muyad --test notes_sync_rpc` | 7 passed |
+| `cargo test -p muyad --test vault_sync` | 27 passed |
+| `cargo test -p muya-core --lib vault_sync` | 147 passed |
+| `confirm_deletes_is_bound_to_the_count_that_was_shown` x10 | 0 failed |
+| `bash app/verify-vault-sync.sh` (row 6: B in Manual gets A's note on A's Sync now) | 54 passed, 0 failed |
+
+Negative controls (agent's runs): the `needs_confirm` check removed -> the held mass-delete test fails; the
+`run.is_some()` guard removed -> the sync-off unit test fails; the receive counter removed -> the positive
+test fails. `confirm_deletes_is_bound_to_the_count_that_was_shown` became flaky (1 failure in my first run):
+B's Sync now makes A pull, and the test deleted on A before that round; it now waits for it.
+
+Not done: a rate limit for `PullNow` (a group member can make this Mac pull as often as it asks); a run
+against a real older build.

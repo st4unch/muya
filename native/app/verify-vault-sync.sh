@@ -156,11 +156,9 @@ wait_for "6 B mode Manual" "fieldB mode" "Manual" 10
 settle 2
 printf 'manual\n' > "$VAULT_A/manual.md"
 holds "6 manual.md stays off B for 6 s" "[ ! -e '$VAULT_B/manual.md' ]" 6
-# Rounds pull: Sync now on A pulls from B, so the note on A is fetched by B's own Sync now (plan row said A; A cannot pull its own note to B).
-dbgA notes-sync-now >/dev/null; sleep 3
-[ ! -e "$VAULT_B/manual.md" ] && echo "info: Sync now on A alone did not hand the note to B (pull-based rounds)" || echo "info: Sync now on A also delivered it to B"
-dbgB notes-sync-now >/dev/null
-wait_for "6 after Sync now on B it appears on B" "same '$VAULT_A/manual.md' '$VAULT_B/manual.md' && echo same" "same" 20
+# Sync now is two-way: A pulls and asks B to pull, and B does so although it is in Manual mode.
+dbgA notes-sync-now >/dev/null
+wait_for "6 after Sync now on A it appears on B" "same '$VAULT_A/manual.md' '$VAULT_B/manual.md' && echo same" "same" 20
 
 # ============================ row 7: conflict ==============================================================================
 row 7
