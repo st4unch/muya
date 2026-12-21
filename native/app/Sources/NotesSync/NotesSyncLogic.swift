@@ -105,6 +105,7 @@ struct SyncDevice: Equatable {
     var needsDeleteConfirm: Int?
     var lastReport: SyncReport?
     var lastError: String?
+    var addrs: [String]
 
     init?(json: Any) {
         guard let o = json as? [String: Any], let h = o["spki_hash"] as? String else { return nil }
@@ -115,6 +116,7 @@ struct SyncDevice: Equatable {
         needsDeleteConfirm = o["needs_delete_confirm"] as? Int
         lastReport = SyncReport(json: o["last_report"])
         lastError = o["last_error"] as? String
+        addrs = (o["addrs"] as? [String]) ?? []
     }
 
     /// What to call the device in the UI; a peer can send an empty or unprintable label.
@@ -170,7 +172,7 @@ enum NotesSyncText {
         case .idle where s.thisIsActive && !s.claimConfirmed: return "Active: this Mac (not confirmed, no device reachable) · \(when)"
         case .idle where s.thisIsActive: return "Up to date · active: this Mac · \(when)"
         case .idle: return "Up to date · active: \(s.active.map { clean($0) } ?? "none") · \(when)"
-        case let .other(t): return t
+        case let .other(t): return clean(t, max: 200)
         }
     }
 
@@ -187,10 +189,60 @@ enum NotesSyncText {
     /// Text that can come from the other Mac: no control or format characters (bidi overrides), one bounded line.
     static func clean(_ s: String, max: Int = 64) -> String {
         let kept = String(String.UnicodeScalarView(s.unicodeScalars.filter {
-            $0.properties.generalCategory != .control && $0.properties.generalCategory != .format
+            switch $0.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: return false
+            default: return true
+            }
         }))
         return kept.count > max ? kept.prefix(max - 1) + "…" : kept
     }
+
+    /// The dialog for a pending mass delete; the count in it is the one `confirm_deletes` must be sent.
+    static func deleteConfirm(_ d: SyncDevice) -> (title: String, message: String)? {
+        guard let n = d.needsDeleteConfirm else { return nil }
+        return ("Delete \(n) files from this Mac?",
+                "\(d.name) deleted \(n) files. Syncing will delete them here too. Each one is kept in the version history first.")
+    }
+
+    static func deleteConfirmButton(_ d: SyncDevice) -> String? { d.needsDeleteConfirm.map { "Delete \($0) files" } }
+    static func pendingLine(_ d: SyncDevice) -> String? { d.needsDeleteConfirm.map { "Waiting: \($0) deletions need your review" } }
+
+    // The daemon refuses to enable without a network, so the switch waits for one.
+    static func canToggleEnabled(_ s: SyncStatus) -> Bool { s.enabled || s.network != nil }
+    static func enabledHelper(_ s: SyncStatus, nowMs: Int) -> String { canToggleEnabled(s) ? statusLine(s, nowMs: nowMs) : "Choose a network first" }
+    static func lanDiscoveryEditable(_ s: SyncStatus) -> Bool { s.network == .local }
+
+    static func lanHelper(_ s: SyncStatus) -> String {
+        let base = "Announces this Mac's sync key and local addresses on every network it joins, including public Wi-Fi."
+        // The daemon runs discovery only while sync is on and the network is Local.
+        let expected = s.enabled && s.network == .local && s.lanDiscovery
+        return expected && !s.lanDiscoveryRunning ? base + " Not running: discovery could not start." : base
+    }
+
+    /// Leaving Local also switches discovery off, so coming back to Local never resumes announcements unasked.
+    static func networkChange(_ n: SyncNetwork) -> [String: Any] {
+        n == .any ? ["network": n.rawValue, "lan_discovery": false] : ["network": n.rawValue]
+    }
+
+    /// What an address commit sends, judged against the device as it is now; nil when the list did not change.
+    static func addrCommit(device: SyncDevice, field: String) -> (sync: Bool, addrs: [String])? {
+        let list = parseAddrs(field)
+        return list == device.addrs ? nil : (device.inGroup, list)
+    }
+
+    static func networkHelper(_ n: SyncNetwork?) -> String {
+        switch n {
+        case .any?: return "Works across networks. Your device id and relay address are published to the iroh project's discovery service; a relay can see IP addresses, timing and volume, never note content."
+        case .local?: return "Direct connections only. No relay, no discovery service."
+        case nil: return "Choose how this Mac finds your other Macs."
+        }
+    }
+
+    /// A mode this app has no entry for (a newer daemon) is listed first so the control shows it instead of changing it.
+    static func modeChoices(_ current: SyncMode) -> [SyncMode] { SyncMode.choices.contains(current) ? SyncMode.choices : [current] + SyncMode.choices }
+
+    static func conflictsLine(_ n: Int) -> String { "\(n) files kept as copies" }
+    static func conflictPaths(_ paths: [String]) -> [String] { paths.prefix(200).map { clean($0, max: 200) } }
 
     static func parseAddrs(_ field: String) -> [String] {
         field.components(separatedBy: CharacterSet(charactersIn: ",").union(.whitespacesAndNewlines)).filter { !$0.isEmpty }
@@ -241,5 +293,60 @@ final class NotesSyncService {
         rpc.call(method, params) { r in
             if case let .failure(e) = r { done(e) } else { done(nil) }
         }
+    }
+}
+
+/// At most one call per window, counted from the last allowed one.
+struct Throttle {
+    private let seconds: Double
+    private var last: Double?
+    init(seconds: Double) { self.seconds = seconds }
+    mutating func allow(now: Double) -> Bool {
+        if let last, now - last < seconds { return false }
+        last = now
+        return true
+    }
+}
+
+/// One write at a time: a write builds its parameters from the status that is current when it runs, i.e. after
+/// the previous write's reload landed, so a queued click never carries a stale view back to the daemon.
+@MainActor
+final class SyncWriteQueue {
+    /// Returns false when there is nothing to send for the current status.
+    typealias Write = (SyncStatus, @escaping @MainActor (RpcFailure?) -> Void) -> Bool
+    private let current: () -> SyncStatus?
+    private let reload: (@escaping @MainActor (Bool) -> Void) -> Void
+    private let result: (RpcFailure?) -> Void
+    private var pending: [Write] = []
+    private var busy = false
+    private var waiting: [() -> Void] = []
+
+    var isIdle: Bool { !busy && pending.isEmpty }
+
+    /// `reload` refreshes the status and tells whether it succeeded; a failure drops the queue.
+    init(current: @escaping () -> SyncStatus?, reload: @escaping (@escaping @MainActor (Bool) -> Void) -> Void, result: @escaping (RpcFailure?) -> Void) {
+        self.current = current; self.reload = reload; self.result = result
+    }
+
+    func enqueue(_ write: @escaping Write) { pending.append(write); pump() }
+
+    func whenIdle(_ f: @escaping () -> Void) { if isIdle { f() } else { waiting.append(f) } }
+
+    private func pump() {
+        while !busy, !pending.isEmpty {
+            guard let status = current() else { pending.removeAll(); break }
+            busy = true
+            let sent = pending.removeFirst()(status) { [weak self] failure in
+                guard let self else { return }
+                self.result(failure)
+                self.reload { ok in
+                    if !ok { self.pending.removeAll() }
+                    self.busy = false
+                    self.pump()
+                }
+            }
+            if !sent { busy = false }
+        }
+        if isIdle { let w = waiting; waiting = []; w.forEach { $0() } }
     }
 }

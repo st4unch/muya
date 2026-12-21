@@ -134,7 +134,10 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         vault.setAccessibilityLabel("Choose the Obsidian notes vault")
         sectionStarts.insert(blocks.count)
         blocks.append(ThemedText.label("Notes"))
-        blocks.append(ModalLayout.rowsBox([ModalLayout.settingRow(title: "Notes vault", helper: "The Obsidian vault that notes are read from.", control: vault)]))
+        let notesSync = ThemedButton("Notes vault sync…"); notesSync.onClick = { [weak self] in MainActor.assumeIsolated { self?.showNotesSync() } }
+        notesSync.setAccessibilityLabel("Sync the notes vault with your paired Macs")
+        blocks.append(ModalLayout.rowsBox([ModalLayout.settingRow(title: "Notes vault", helper: "The Obsidian vault that notes are read from.", control: vault),
+                                           ModalLayout.settingRow(title: "Notes vault sync", helper: "Keep the notes vault the same on your paired Macs.", control: notesSync)]))
         sectionStarts.insert(blocks.count)
         let folderStart = blocks.count
         blocks.append(contentsOf: MainActor.assumeIsolated { folderAccess.blocks() })   // Folder access sits above the Full Disk Access rows
@@ -529,6 +532,17 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         p.onClosed = { [weak self] in self?.vaultPanel = nil }
         vaultPanel = p
         p.present()
+    }
+
+    /// The "Notes vault sync" sheet; nil while closed.
+    private(set) var notesSyncPanel: NotesSyncPanel?
+
+    @MainActor func showNotesSync() {
+        guard notesSyncPanel == nil else { return }
+        let p = NotesSyncPanel(rpc: StoreSSHRpc(store: store), parent: window)
+        p.onClosed = { [weak self] in self?.notesSyncPanel = nil }
+        notesSyncPanel = p
+        p.show()
     }
 
     @objc func showLicences() {
