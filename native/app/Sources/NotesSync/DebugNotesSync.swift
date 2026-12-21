@@ -17,6 +17,8 @@ extension DebugServer {
         case "notes-sync-open":
             s.show(); s.showNotesSync()
             return s.notesSyncPanel == nil ? "error: panel did not open" : "ok"
+        // The delegate's activation path without taking the operator's keyboard focus.
+        case "notes-sync-activated": NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp); return "ok"
         case "notes-sync-close": return panel { $0.close(); return "ok" }
         case "notes-sync-snap": return panel { $0.snapshot }
         case "notes-sync-set":

@@ -195,25 +195,38 @@ be missed.
 
 ### 6.7 Surfaces
 
-- RPCs (new module `muyad/src/rpc_vault_sync.rs`): `notes_sync.status`, `.set_config`, `.devices`,
-  `.set_device`, `.sync_now`, `.conflicts`, `.backup_targets`, `.set_backup_target`, `.backup_now`.
+- RPCs (`muyad/src/rpc_notes_sync.rs`, operator only): `notes_sync.status`, `.set_config`, `.devices`,
+  `.set_device`, `.sync_now`, `.conflicts`, `.confirm_deletes`, `.app_active`. Backup RPCs
+  (`.backup_targets`, `.set_backup_target`, `.backup_now`) come with P4.
+- A status read that follows an acknowledged write shows that write (the panel builds its next write from it).
+- `DeviceStatus.addrs` lists only the addresses the operator typed for that device, never learned ones.
 - Host: `muyad` gains a sync host started next to `scheduler_host`; it does nothing and opens no socket
   while sync is off.
-- UI (Swift, in the existing Vault Source panel and Settings rows, built from the same parts as the rest of
-  Settings):
+- UI (Swift): a sheet of its own, opened from Settings > Notes > "Notes vault sync…", built from the same
+  parts as Settings. Every control applies at once and the panel then re-reads the status; it refreshes on
+  the `notes-sync-changed` event, never by polling. There is no pairing UI: the device list is the bridge's
+  paired peers.
 
 ```
-NOTES VAULT SYNC                                   [ On ]
-  Status      Up to date · active: this Mac · 2 min ago
-  Mode        [ Realtime ▾ ]        Network  [ Any network ▾ ]
-  Devices     MacBook Air    connected (direct)      [Sync ✓]
-  Conflicts   2 files kept as copies                 [Show]
-                                                [Sync now]
-BACKUP
-  /Volumes/Backup/notes     daily    last: today 09:00   [On]
-                                        [Add folder…] [Back up now]
+Notes vault sync
+  Sync notes vault                                   [ On ]
+    Up to date · active: this Mac · 2 min ago
+  Network             [ Any network | Local network only ]     (no default; On is locked until one is chosen)
+  Find devices on this network                       [ Off ]   (Local only)
+  Mode                                        [ Realtime ▾ ]
+  This Mac's name                             [ mac-a      ]
+  This Mac's addresses   192.0.2.7:58749, …           [Copy]
+DEVICES
+  MacBook Air   connected (direct)   [ address… ]    [Sync ✓]
+    Waiting: 9 deletions need your review          [Review…]
+  Conflicts     2 files kept as copies               [Show]
+                                          [Sync now] [Done]
 ```
 
+- A mass delete waits: "Review…" opens a confirmation that names the count, and only that count is sent
+  (`confirm_deletes`).
+- The app tells the daemon it became active (`app_active`, at most once per 20 s) so the Mac in use claims
+  the group.
 - No MCP tools in this PRD.
 
 ### 6.8 Security

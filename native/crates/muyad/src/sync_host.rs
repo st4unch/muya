@@ -1003,20 +1003,28 @@ impl Actor {
 
     async fn handle(&mut self, cmd: Cmd) {
         match cmd {
+            // Each reply goes out after the status is published: a status read that follows an acknowledged write must show it.
             Cmd::SetConfig(cfg, reply) => {
-                let _ = reply.send(self.set_config(cfg).await);
+                let r = self.set_config(cfg).await;
+                self.publish().await;
+                let _ = reply.send(r);
             }
             Cmd::SetDevice { spki, on, addrs, reply } => {
-                let _ = reply.send(self.set_device(&spki, on, addrs).await);
+                let r = self.set_device(&spki, on, addrs).await;
+                self.publish().await;
+                let _ = reply.send(r);
             }
             Cmd::SyncNow(reply) => {
-                let _ = reply.send(self.sync_now().await);
+                let r = self.sync_now().await;
+                self.publish().await;
+                let _ = reply.send(r);
             }
             Cmd::ConfirmDeletes(spki, count, reply) => {
                 let ok = self.peers.get(&spki).is_some_and(|p| p.needs_confirm.is_some());
                 if ok {
                     self.enqueue(Job::Round { spki, allow_mass: Some(count) });
                 }
+                self.publish().await;
                 let _ = reply.send(if ok { Ok(()) } else { Err("nothing to confirm for this device".into()) });
             }
             Cmd::AppActive => {
@@ -2419,6 +2427,23 @@ mod tests {
         d.host.set_device("peer1", true, Some(vec!["10.0.0.1:4000".into()])).unwrap();
         let peers: HashMap<String, PeerInfo> = serde_json::from_slice(&std::fs::read(d.state.path().join("peers.json")).unwrap()).unwrap();
         assert_eq!(peers["peer1"].addrs, vec!["10.0.0.1:4000".to_string()]);
+    }
+
+    #[test]
+    fn status_read_after_a_write_shows_the_write() {
+        let d = dev("alpha");
+        enable(&d, Mode::Manual);
+        d.dir.peers.lock().unwrap().push(("peer1".into(), "x".into(), [7; 32], false));
+        for i in 0..300 {
+            let on = i % 2 == 0;
+            d.host.set_device("peer1", on, None).unwrap();
+            assert_eq!(d.host.status().devices[0].in_group, on, "round {i}: the status read right after set_device is stale");
+        }
+        for i in 0..300 {
+            let label = format!("label-{i}");
+            d.host.set_config(SyncConfig { device_label: label.clone(), ..d.host.config() }).unwrap();
+            assert_eq!(d.host.status().device_label, label, "round {i}: the status read right after set_config is stale");
+        }
     }
 
     #[test]

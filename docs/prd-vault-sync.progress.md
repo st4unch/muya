@@ -20,7 +20,7 @@ Spec: `docs/prd-vault-sync.md`
 - [x] P0 Spike (2026-12-19, see P0 results)
 - [x] P1 Engine (2026-12-19, see P1 results)
 - [ ] P2 Transport and group
-- [ ] P3 UI
+- [x] P3 UI
 - [ ] P4 Backup
 - [ ] P5 Hardening
 
@@ -462,22 +462,31 @@ Evidence: `sync_` x30 = 0 failures (46 passed each); `--test vault_sync` 20, `--
 
 ## P2 Task 11 — real hardware checklist
 
-Fill in on two real Macs (A and B), both on the same build, both paired over the bridge. **How to drive `notes_sync.*` today:** there is no way yet. `muyactl` only has `status`, `sessions`, `doctor` and `secret`, and `notes_sync.*` is an operator RPC on the daemon's frame socket that muyad accepts only from the app (role `App`, started through LaunchServices); the only client is the Rust harness in `native/crates/muyad/tests/vault_sync.rs`. So rows marked UI can only be run once the P3 panel exists; until then this table waits for P3. "Local" and "Any" are the `network` value of `notes_sync.set_config`; "no address typed" means `notes_sync.set_device` with `addrs: []`.
+Fill in on two real Macs (A and B), both on the same build, both paired over the bridge (pairing has no UI in
+the notes panel; pair them the usual bridge way first). Everything below is done in **Settings > Notes >
+"Notes vault sync…"**. Controls, top to bottom: **Sync notes vault** (switch, status line under it),
+**Network** (Any network / Local network only), **Find devices on this network** (switch), **Mode**,
+**This Mac's name**, **This Mac's addresses** (+ Copy), then one row per paired device (status text, address
+field, Sync switch), **Conflicts**, **Sync now**, **Done**. "Typed address" = paste the other Mac's
+"This Mac's addresses" value into its device row and press Return.
 
-| # | Step | Exact action | Expected | Result |
+| # | Step | Exact action in the panel | Read | Result |
 |---|---|---|---|---|
-| 1 | Same Wi-Fi, no address typed | Both Macs on one Wi-Fi, network `Local`, **`lan_discovery: true` on both (default is off)**, sync on, each adds the other with no address (UI: switch the device on) | Both show the other connected (`Direct`) within about 15 s; a note created on A reaches B | |
-| 2 | macOS Local Network prompt | First time sync is switched on **with `lan_discovery: true`** after a fresh install (with the default off nothing should prompt; record that too): watch for "would like to find devices on local networks"; then System Settings > Privacy & Security > Local Network | TN3179 says a launchd daemon is allowed without a prompt. Record whether a prompt appeared, and for which name (muyad or Muya) | |
-| 3 | Prompt answered "Don't Allow" (only if row 2 showed a prompt) | Deny; switch sync off and on (`lan_discovery` stays true) | Record: does discovery silently find nothing (device stays Offline with "No addressing information")? Does a typed address still connect? | |
-| 4 | Different networks, `Any` | A on home Wi-Fi, B on a phone hotspot, both `Any`, devices added | Connected; record `Direct` or relayed and the time from "switch on" to connected | |
-| 5 | Sleep and wake | Close A's lid 2 minutes with B awake, edit a note on B, open A | A reconnects and takes the note; record the time from wake | |
-| 6 | Wi-Fi change mid-sync | Start a sync of a folder of many notes, switch A to another Wi-Fi or turn Wi-Fi off and on | Sync resumes without duplicates or conflict copies; record the time | |
-| 7 | Obsidian open on both sides | Obsidian open on A and B with the same note shown; replace the note on A | B shows the new text without a conflict copy; B's unsaved edit (if any) is kept as a conflict copy | |
-| 8 | Strangers on the LAN | With Wi-Fi shared with other devices running the same build, once with sync off and once with sync on and `lan_discovery` off | No connection and no data; the device does not appear in the group | |
-| 9 | Sync off | Switch sync off on A | `lsof -nP -a -p <muyad pid> -i UDP` shows no socket | |
-| 10 | Discovery off by default | Sync on, `Local`, `lan_discovery` unset | `lsof -nP -a -p <muyad pid> -i UDP` shows no `:5353`; status says `lan_discovery: false`, `lan_discovery_running: false`; a typed address still connects | |
-| 11 | Discovery switched off at runtime | Row 1 running, then `lan_discovery: false` | The `:5353` socket closes; the typed-address connection comes back | |
-| 12 | Filter on a real LAN | Row 1 on a network that hands out only global IPv6 (if one is at hand) | Discovery finds nothing (global addresses are dropped); a typed address connects | |
+| 1 | Same Wi-Fi, no address typed | Both Macs on one Wi-Fi. On both: Network = Local network only, **Find devices on this network = on**, Sync notes vault = on, the other Mac's row: Sync = on, address field empty | Both device rows say `connected (direct)` within about 15 s; a note created on A appears on B; the status line says `Up to date` | |
+| 2 | macOS Local Network prompt | Fresh install; first time "Find devices on this network" is switched on (with it off nothing should prompt; record that too) | Whether "would like to find devices on local networks" appeared, and for which name (muyad or Muya); System Settings > Privacy & Security > Local Network | |
+| 3 | Prompt answered "Don't Allow" (only if row 2 prompted) | Deny; Sync notes vault off, then on | Does the device row stay `offline`? Does a typed address still connect? | |
+| 4 | Different networks | A on home Wi-Fi, B on a phone hotspot. On both: Network = Any network, Sync on, device Sync on | Device rows: `connected (direct)` or `connected (relayed)`; time from switch-on to connected | |
+| 5 | Sleep and wake | Close A's lid 2 minutes with B awake, edit a note on B, open A | A's row for B returns to connected and the note arrives; time from wake | |
+| 6 | Wi-Fi change mid-sync | Copy a folder of many notes into A's vault, then switch A to another Wi-Fi or turn Wi-Fi off and on | Sync resumes; the Conflicts row does not appear; no duplicate files; time | |
+| 7 | Obsidian open on both sides | Obsidian open on A and B with the same note shown; replace the note on A | B shows the new text; an unsaved edit on B (if any) appears in Conflicts as a copy | |
+| 8 | Strangers on the LAN | Wi-Fi shared with other devices on the same build; once with Sync notes vault off, once with it on and "Find devices" off | No new device row, no connection, no data | |
+| 9 | Sync off | Sync notes vault = off on A | Status line `Off`; `lsof -nP -a -p <muyad pid> -i UDP` shows no socket | |
+| 10 | Discovery off by default | Sync on, Local network only, "Find devices" never touched | The switch is off; `lsof` shows no `:5353`; a typed address still connects | |
+| 11 | Discovery switched off at runtime | Row 1 running, then "Find devices on this network" = off, then type the address | `:5353` closes; the row goes offline, then connected again after the address is typed | |
+| 12 | Filter on a real LAN | Row 1 on a network that hands out only global IPv6 (if one is at hand) | Discovery finds nothing; a typed address connects | |
+| 13 | Active Mac | Work in Muya on A for a minute, then bring Muya to the front on B | B's status line says `active: this Mac`, A's names B, within about 20 s | |
+| 14 | Mass delete review | Sync off on B; delete most notes on A; Sync on on B | B's row for A shows `Waiting: n deletions need your review`; nothing is deleted until Review… is confirmed; the dialog names the same n | |
+| 15 | Manual mode | Mode = Manual on both; edit a note on A; press Sync now on A, then on B | Record on which press the note reaches B (on loopback only B's press delivered it) | |
 
 ## P2 Task 11 results (2026-12-20, code half; hardware half is open)
 
@@ -594,3 +603,74 @@ Not verified: macOS Local Network prompt, a LAN without multicast (the fallback 
 | `cargo test -p muya-core --lib vault_sync` | 147 passed |
 | `cargo build -p muyad` | ok |
 | `licence-check` | 548 components, 0 copyleft, 0 unknown |
+
+## P3 results — Swift panel (2026-12-21)
+
+Commits: plan, `DeviceStatus.addrs`, tasks 1-2 (types, text rules, service), tasks 3-5 (panel, device rows,
+delete review, app wiring), task 6 (this entry: `verify-vault-sync.sh`, the stale-status fix).
+
+| Check | Result |
+|---|---|
+| `bash app/build.sh` | 0 warnings, 0 errors |
+| `bash app/build.sh test` | 567 tests, 0 failures |
+| `cargo test -p muyad --lib sync_` | 59 passed |
+| `cargo test -p muyad --test notes_sync_rpc` | 7 passed |
+| `cargo test -p muyad --test vault_sync` | 22 passed |
+| `bash app/verify-vault-sync.sh` x3 in a row (final script) | 54 passed, 0 failed, each run |
+| Dark and light screenshots (`screencapture -l`, kept out of the repo: they show real interface addresses) | looked at, both fine |
+| Leftovers after the runs | no `muya-vs` / `muya-dev` process, no `/tmp/muya-vs.*` |
+
+`verify-vault-sync.sh` starts two dev stacks at once (own `TMPDIR`, `HOME`, sockets, bridge socket), pairs
+them over loopback with `rpc-json bridge.*`, and drives every sync action through the panel's `notes-sync-*`
+debug commands. `run-dev.sh` gained `MUYA_DEV_HOME_SEED` (copy a directory into the throwaway HOME before
+the daemons start); nothing changes when it is unset.
+
+### Product bug found by the script and fixed (daemon)
+
+`muyad` answered `set_config`, `set_device`, `sync_now` and `confirm_deletes` before it published the new
+status, so a status read right after an acknowledged write could be the old one. The panel builds its next
+write from that read: a device switched on and then given an address was silently switched off again, about
+one run in three. `Actor::handle` now publishes before it replies. Test first:
+`status_read_after_a_write_shows_the_write`. This is a daemon change inside P3, against the plan's rule;
+reported to the operator.
+
+### Negative controls (disabled -> red -> restored, file diffed identical)
+
+| Disabled | Result |
+|---|---|
+| `publish()` before the `set_device` reply | `status_read_after_a_write_shows_the_write` fails |
+| `confirmDeletes` call in the review dialog | row 8 fails (files stay, nothing in version history, Waiting stays) |
+| `notes-sync-changed` subscription in the panel | row 3 fails (rows stay offline), later rows follow |
+| `notesSync?.appActive()` in `applicationDidBecomeActive` | row 5 fails: the claim stays with A |
+
+### Script changes after the independent review
+
+- Pairing: an empty key now stops the run (an empty prefix made every later match pass).
+- Counts are compared exactly (`wait_eq`, `expect_eq`), not as substrings.
+- Row 5 first proved nothing: an edit on B claims the group by itself, so the row passed with the
+  `app_active` wiring removed. It now changes no file on B and only posts the activation.
+- Row 5 used `app-activate`, which brings the test app to the front. One run lost both panels there, most
+  likely to a keystroke of whoever was at the Mac (not proven). It now uses `notes-sync-activated`, which
+  posts `didBecomeActive` to the delegate without taking focus.
+- Row 6: A stays Realtime and B is Manual, so the hold is B ignoring A's change notice (with both Manual it
+  held for any reason).
+
+### Deviations from the plan
+
+- Row 6: "Sync now" on A does not hand A's note to B. A round only pulls, and a Manual device ignores a
+  peer's change notice, so the note arrives on B's own "Sync now". The script records this as an info line.
+  Whether "Sync now" should also ask the peers to pull is an open operator decision.
+- Row 10 re-enables the device first (row 9 had cut the pair), proves a file flows, then switches sync off.
+- `tasks/todo.md` does not exist in this repository; nothing was written there.
+
+### Not verified
+
+- Two real Macs: the checklist above is unfilled. Sleep and wake, Wi-Fi change, `Any network`, the macOS
+  Local Network prompt.
+- A real change of window focus by a person (the activation is posted).
+- The default device name taken from the host name (the script sets `mac-a` / `mac-b` at once).
+- `cargo test --workspace` against the base branch (AC15's second half).
+- Low findings left open: Esc drops queued writes; an address field is not normalised when its commit is
+  refused; the status error can overwrite the daemon's sentence when write and reload both fail; row 10's
+  6 s hold proves the watcher path, not the interval tick; `free_port_pair` can lose its port to another
+  process.
