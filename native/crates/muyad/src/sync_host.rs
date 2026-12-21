@@ -157,6 +157,8 @@ pub struct DeviceStatus {
     pub last_report: Option<ReportSummary>,
     /// Why the last attempt to reach or sync with this device failed (never note names or text).
     pub last_error: Option<String>,
+    /// Dial addresses the operator typed, in stored order; never the learned ones.
+    pub addrs: Vec<String>,
 }
 
 /// Counts only; they show what the host did without anyone reading the audit log.
@@ -1481,6 +1483,7 @@ impl Actor {
                 members.iter().find(|m| hex(&m.pub_key) == hex_key).and_then(|m| peers.iter().find(|p| p.spki_hash == m.spki_hash)).map(|p| p.label.clone()).or_else(|| Some(hex_key[..hex_key.len().min(8)].to_string()))
             }
         };
+        let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
         let devices = peers
             .iter()
             .map(|p| {
@@ -1500,9 +1503,11 @@ impl Actor {
                     needs_delete_confirm: rt.and_then(|r| r.needs_confirm),
                     last_report: rt.and_then(|r| r.last_report.clone()),
                     last_error: rt.and_then(|r| r.last_error.clone()),
+                    addrs: book.get(&p.spki_hash).addrs,
                 }
             })
             .collect();
+        drop(book);
         let conflicts = self
             .known
             .iter()
@@ -2414,6 +2419,19 @@ mod tests {
         d.host.set_device("peer1", true, Some(vec!["10.0.0.1:4000".into()])).unwrap();
         let peers: HashMap<String, PeerInfo> = serde_json::from_slice(&std::fs::read(d.state.path().join("peers.json")).unwrap()).unwrap();
         assert_eq!(peers["peer1"].addrs, vec!["10.0.0.1:4000".to_string()]);
+    }
+
+    #[test]
+    fn device_status_lists_the_operators_addresses_in_order() {
+        let d = dev("alpha");
+        enable(&d, Mode::Manual);
+        d.dir.peers.lock().unwrap().push(("peer1".into(), "x".into(), [7; 32], false));
+        d.dir.peers.lock().unwrap().push(("peer2".into(), "y".into(), [8; 32], false));
+        d.host.set_device("peer1", true, Some(vec!["10.0.0.2:7000".into(), "10.0.0.3:7001".into()])).unwrap();
+        let of = |s: &str| d.host.status().devices.into_iter().find(|x| x.spki_hash == s).map(|x| x.addrs);
+        wait("both devices listed", 10, || of("peer2").is_some() && of("peer1").is_some());
+        assert_eq!(of("peer1").unwrap(), vec!["10.0.0.2:7000".to_string(), "10.0.0.3:7001".to_string()]);
+        assert!(of("peer2").unwrap().is_empty(), "no operator address: nothing listed (learned ones never are)");
     }
 
     #[test]
