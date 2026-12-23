@@ -9,6 +9,7 @@
 #   run-dev.sh stop      kill the recorded PIDs, remove the temp dir
 #   MUYA_DEV_NO_APP=1 run-dev.sh start   daemons only (tests drive them directly)
 #   MUYAD_ARGS=--scheduler run-dev.sh start   extra muyad flags
+#   MUYA_DEV_HOME_SEED=<dir> run-dev.sh start   copy <dir> into the throwaway HOME first
 #   MUYA_APP_ARGS="-AppleKeyboardUIMode 3"   extra app arguments (here: Full Keyboard Access on)
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -46,6 +47,8 @@ start_daemons() {
   : > "$DEV/home/projects/api/main.rs"; : > "$DEV/home/projects/api/Cargo.toml"; : > "$DEV/home/projects/web/index.html"; : > "$DEV/home/notes/todo.md"
   # A short prompt without user or host name.
   printf "PROMPT='%%~ %%# '\nunsetopt BEEP PROMPT_SP\n" > "$DEV/home/.zshrc"
+  # MUYA_DEV_HOME_SEED=<dir>: its contents are copied into the throwaway HOME before the daemons start (config the daemon reads at startup).
+  [ -z "${MUYA_DEV_HOME_SEED:-}" ] || cp -R "$MUYA_DEV_HOME_SEED/." "$DEV/home/"
   export HOME=$DEV/home
   # opencode 2.x keeps one managed background service per machine on a fixed port. Under this throwaway HOME `opencode session list`
   # would meet the operator's own service there and wait ~20 s (agents.bins, the caller binding and the session list all call it):

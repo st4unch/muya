@@ -103,10 +103,19 @@ final class ResumeService: @unchecked Sendable {
         prefs.set("lastClaudeSessions", snap.map(\.json))
     }
 
-    func start() {
+    /// The user ended this conversation; an empty answer does not shorten the list (`remember`), so it is taken out here.
+    func forget(_ id: String) {
+        for (key, rows) in [("lastClaudeSessions", saved), ("lastCodexSessions", savedCodex), ("lastOpencodeSessions", savedOpencode)] where rows.contains(where: { $0.sessionId == id }) {
+            prefs.set(key, rows.filter { $0.sessionId != id }.map(\.json))
+        }
+    }
+
+    /// `tabs`: the open ones, nil while the daemon is not connected (an empty list would erase what was open).
+    func start(tabs: @escaping () -> [SessionModel]?) {
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
             guard let self, self.prefs.bool("resumeOnLaunch") else { return }
+            if let open = tabs() { self.rememberCodex(open); self.rememberOpencode(open) }
             self.agents.refresh { r in if case let .success(rows) = r { self.remember(rows) } }
         }
         timer?.tolerance = 60

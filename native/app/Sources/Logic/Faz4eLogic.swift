@@ -390,6 +390,19 @@ public enum ResumeLogic {
         return saved.filter { SessionsLogic.resumeCommand($0.sessionId) != nil && existingFolders($0.cwd) && seen.insert($0.sessionId).inserted }.prefix(maxResumed).map { $0 }
     }
 
+    /// Beside a durable restore: the saved conversations of tabs that come back blank, at most one per such tab. A blank tab
+    /// is a shell, or this agent without a conversation; a folder without one lost nothing (the Claude ran elsewhere).
+    public static func missing(saved: [ResumeEntry], kind: String, entries: [RegistryEntry], enabled: Bool, existingFolders: (String) -> Bool) -> [ResumeEntry] {
+        let owned = Set(entries.compactMap(\.agentSessionId))
+        var blank: [String: Int] = [:]
+        for e in entries where e.kind == "shell" || (e.kind == kind && e.agentSessionId == nil) { blank[e.cwd, default: 0] += 1 }
+        return plan(saved: saved.filter { !owned.contains($0.sessionId) }, enabled: enabled, liveTerminals: 0, existingFolders: existingFolders).filter {
+            guard let n = blank[$0.cwd], n > 0 else { return false }
+            blank[$0.cwd] = n - 1
+            return true
+        }
+    }
+
     /// The interactive sessions of an agents answer worth remembering for the next launch.
     public static func snapshot(from rows: [AgentRow]) -> [ResumeEntry] {
         rows.filter { $0.kind != "background" && $0.status != "stopped" && !$0.cwd.isEmpty }

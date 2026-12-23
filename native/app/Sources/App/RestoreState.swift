@@ -15,6 +15,9 @@ final class RestoreTracker {
     fileprivate var epoch = 0
     fileprivate var lastBegin = Date.distantPast
     fileprivate var waiters: [() -> Void] = []
+    // The registry as it was when a restore was first seen under way, and who wants to know when that restore is over.
+    var lost: [RegistryEntry]?
+    fileprivate var doneWaiters: [([RegistryEntry]) -> Void] = []
     fileprivate var annotateScheduled = false
     fileprivate var idLookupAt = Date.distantPast
     fileprivate var idRetryScheduled = false
@@ -51,6 +54,12 @@ extension Store {
 
     func whenRestoreKnown(_ body: @escaping () -> Void) {
         if restore.known { body() } else { restore.waiters.append(body) }
+    }
+
+    /// Runs `body` with the entries a restore found, once it has brought back what it can; at once without entries when
+    /// there is no restore. A paused restore waits for "Restore now".
+    func whenRestoreDone(_ body: @escaping ([RegistryEntry]) -> Void) {
+        if restore.lost == nil { body([]) } else { restore.doneWaiters.append(body) }
     }
 
     private func restoreKnown() {
@@ -97,6 +106,8 @@ extension Store {
         let restoring = st.pending > 0 || st.running || st.inFlight > 0
         if restoring || entries.contains(where: { e in e.state == "live" && !sessions.contains { $0.uuid == e.uuid } }) { syncWithDaemonList() }
         fillUUIDs(entries)
+        takeBackFacts(entries)
+        if st.pending > 0, restore.lost == nil, !st.disabled { restore.lost = entries.filter { $0.state != "exited" } }
         let live = Set(sessions.compactMap(\.uuid))
         let rows = RestoreLogic.placeholders(entries, liveUUIDs: live, restoring: restoring, home: home, names: placeholderNames)
         if case let .success(v) = registry { uiRegistryAnswer(v, restoring: restoring, placeholders: Set(rows.map(\.uuid))) }
@@ -105,6 +116,11 @@ extension Store {
         restore.status = st
         if changed { delegate?.storeDidChangeSessions(self) }
         restoreKnown()
+        if let lost = restore.lost, !restoring {
+            let w = restore.doneWaiters
+            (restore.doneWaiters, restore.lost) = ([], nil)
+            w.forEach { $0(lost) }
+        }
         if RestoreLogic.shouldBegin(st), Date().timeIntervalSince(restore.lastBegin) >= RestoreLogic.beginInterval {
             restore.lastBegin = Date()
             restore.begins += 1
@@ -179,15 +195,40 @@ extension Store {
         }
     }
 
-    // muyad overwrites every annotated field: a session this app did not start (a restored one) must keep its facts.
+    /// A restored tab, or one of an earlier run, continues with the facts it has, so a later change (a new conversation, the
+    /// agent's exit) is recorded without losing its mode. Already stored, so nothing is sent.
+    private func takeBackFacts(_ entries: [RegistryEntry]) {
+        for e in entries where e.state == "live" {
+            guard let s = sessions.first(where: { $0.uuid == e.uuid }), !s.factsAsked else { continue }
+            s.factsAsked = true
+            if s.agentLaunch == nil, let f = e.facts { s.agentLaunch = f; s.annotated = f; s.agentLive = AgentLiveness() }
+        }
+    }
+
+    /// `kind` is seen running conversation `id` in this tab, whoever started it. Not while the shell holds the terminal:
+    /// what was seen is then older than the agent's exit.
+    func noteAgentSeen(_ s: SessionModel, kind: String, id: String) {
+        guard s.exited == nil, s.factsAsked, let l = RestoreLogic.observed(s.agentLaunch, kind: kind, id: id) else { return }
+        guard let g = Self.ttyGroups(s.pid), !AgentLiveness.atPrompt(shellGroup: g.shell, foreground: g.foreground) else { return }
+        if s.agentLaunch?.kind != l.kind { s.agentLive = AgentLiveness() }
+        s.agentLaunch = l
+    }
+
+    // muyad overwrites every annotated field, so a pass works on full facts only: launched here, taken back or seen.
     private func annotatePass() {
         guard connected else { return }
+        for s in sessions {
+            if let k = s.screen?.agentKind, let id = s.screen?.agentSessionId { noteAgentSeen(s, kind: k, id: id) }
+        }
         let mine = sessions.filter { $0.exited == nil && $0.agentLaunch != nil }
         guard !mine.isEmpty else { return }
         // The facts would otherwise outlive the agent: a tab back at its shell prompt would restore as that agent.
         for s in mine where s.agentLaunch?.kind != "shell" {
             let g = Self.ttyGroups(s.pid)
-            if s.agentLive.step(shellGroup: g?.shell, foreground: g?.foreground, now: ProcessInfo.processInfo.systemUptime) { s.agentLaunch = .shell }
+            if s.agentLive.step(shellGroup: g?.shell, foreground: g?.foreground, now: ProcessInfo.processInfo.systemUptime) {
+                if let id = s.agentLaunch?.agentId { onConversationEnded?(id) }
+                s.agentLaunch = .shell
+            }
         }
         if mine.contains(where: { $0.uuid == nil }) {
             call("sessions.registry") { [weak self] r in
@@ -196,10 +237,6 @@ extension Store {
                 self.fillUUIDs(entries)
                 if self.sessions.filter({ $0.uuid == nil }).count < before { self.annotatePass() }
             }
-        }
-        // opencode names no session on a fresh start: muyad reads the id off the process (or the one new session of its folder).
-        for s in mine where s.agentLaunch?.kind == "opencode" && s.agentLaunch?.agentId == nil {
-            if let id = s.screen?.agentSessionId, RestoreLogic.safeId(id) { s.agentLaunch?.agentId = id }
         }
         for s in mine {
             guard let uuid = s.uuid, let want = s.agentLaunch else { continue }

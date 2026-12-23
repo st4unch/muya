@@ -421,7 +421,8 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
         sessionsPage.canSchedule = { terminalFor($0) != nil }
         sessionsPage.onSchedule = { [weak self] row in if let s = terminalFor(row) { self?.openSessionSchedule(s) } }
-        resume.start()
+        resume.start(tabs: { [weak self] in self.flatMap { $0.store.connected ? $0.store.sessions : nil } })
+        store.onConversationEnded = { [weak self] id in self?.resume.forget(id) }
         palette.onQueryChanged = { [weak self] q in self?.paletteQueryChanged(q) }
         spotlight.onResults = { [weak self] items in self?.palette.extra = items }
         palette.provider = { [weak self] in self?.paletteItems() ?? [] }
@@ -580,13 +581,23 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     private func resumeAtLaunch() {
-        let open = store.sessions.filter { $0.exited == nil }.count + store.restore.owned
-        let plan = ResumeLogic.plan(saved: resume.saved, enabled: store.prefs.bool("resumeOnLaunch"), liveTerminals: open,
-                                    existingFolders: { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0, isDirectory: &d) && d.boolValue })
-        let codexPlan = ResumeLogic.plan(saved: resume.savedCodex.filter { UUID(uuidString: $0.sessionId) != nil }, enabled: store.prefs.bool("resumeOnLaunch"), liveTerminals: open,
-                                         existingFolders: { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0, isDirectory: &d) && d.boolValue })
-        let opencodePlan = ResumeLogic.plan(saved: resume.savedOpencode.filter { RestoreLogic.safeId($0.sessionId) }, enabled: store.prefs.bool("resumeOnLaunch"), liveTerminals: open,
-                                            existingFolders: { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0, isDirectory: &d) && d.boolValue })
+        // Read now: the tabs a restore brings back are remembered over these lists while it runs.
+        let saved = resume.saved, codex = resume.savedCodex.filter { UUID(uuidString: $0.sessionId) != nil }, opencode = resume.savedOpencode.filter { RestoreLogic.safeId($0.sessionId) }
+        let on = store.prefs.bool("resumeOnLaunch")
+        let exists: (String) -> Bool = { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0, isDirectory: &d) && d.boolValue }
+        store.whenRestoreDone { [weak self] lost in
+            guard let self else { return }
+            let open = self.store.sessions.filter { $0.exited == nil }.count + self.store.restore.owned
+            // The restore brings back every conversation it knows; this fills only the tabs it could bring back blank.
+            let pick: ([ResumeEntry], String) -> [ResumeEntry] = { list, kind in
+                lost.isEmpty ? ResumeLogic.plan(saved: list, enabled: on, liveTerminals: open, existingFolders: exists)
+                    : ResumeLogic.missing(saved: list, kind: kind, entries: lost, enabled: on, existingFolders: exists)
+            }
+            self.resumeConversations(pick(saved, "claude"), codex: pick(codex, "codex"), opencode: pick(opencode, "opencode"))
+        }
+    }
+
+    private func resumeConversations(_ plan: [ResumeEntry], codex codexPlan: [ResumeEntry], opencode opencodePlan: [ResumeEntry]) {
         if !opencodePlan.isEmpty {
             store.call("agents.bins") { [weak self] result in
                 guard let self, case let .success(value) = result, let bin = (value as? [String: Any])?["opencode"] as? String else { return }

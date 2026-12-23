@@ -119,6 +119,42 @@ SHOT=${MUYA_SHOT_DIR:-$HERE/build}/menubar.png
 screencapture -x -R0,0,1800,44 "$SHOT" 2>/dev/null
 [ -s "$SHOT" ] && ok "menu bar screenshot: $SHOT" || bad "no menu bar screenshot"
 
+echo "== 6 after an update: the copy started with --switched-from=update keeps its icon (operator, 5.0.24)"
+# Copy A is still running from step 5. B is started as the updater does: hidden (.accessory) while A lives, then it takes over.
+rm -f "$WORK/b.pid" "$WORK/b-debug.sock"
+# The updater starts the new copy with `open -n <app> --args --switched-from=update` (muya-switchover sysplatform.rs), so
+# LaunchServices is the parent, not a shell: do the same.
+open -n --env HOME="$FAKE" --env MUYA_SOCKET="$WORK/muyad.sock" --env MUYA_DEBUG_SOCKET="$WORK/b-debug.sock" --env TMPDIR="$WORK" \
+  "$(dirname "$APP_BIN")/../.." --args --switched-from=update
+for _ in $(seq 100); do [ -S "$WORK/b-debug.sock" ] && break; sleep 0.1; done
+BPID=$(lsof -t "$WORK/b-debug.sock" 2>/dev/null | head -1)
+bdbg() { printf '%s\n' "$1" | nc -U -w 6 "$WORK/b-debug.sock"; }
+for _ in $(seq 100); do [ -S "$WORK/b-debug.sock" ] && [ -n "$(bdbg windowid 2>/dev/null)" ] && break; sleep 0.1; done
+for _ in 1 2 3; do echo "   B while A lives: $(bdbg menubar-truth)"; sleep 1; done
+kill -TERM "$APP" 2>/dev/null
+for _ in $(seq 40); do kill -0 "$APP" 2>/dev/null || break; sleep 0.2; done
+APP=
+TOOK=no
+for _ in $(seq 110); do [ "$(bdbg takeover-state 2>/dev/null)" = "regular 1" ] && { TOOK=yes; break; }; sleep 0.25; done
+check "B took over after A quit" "$TOOK" "yes"
+sleep 1.0
+echo "   B after takeover: $(bdbg menubar-truth)"
+check "keep-running is on again (step 4 turned it off)" "$(bdbg 'settings-set keepRunningInBackground on')" "ok"; sleep 0.6
+bdbg window-close >/dev/null; sleep 1.0
+check "B's window is hidden" "$(bdbg window-state | tr ' ' '\n' | sed -n 's/^visible=//p')" "no"
+check "B is still running" "$(kill -0 "$BPID" 2>/dev/null && echo yes || echo no)" "yes"
+TRUTH=$(bdbg menubar-truth)
+echo "   B after close: $TRUTH"
+tv() { echo "$TRUTH" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
+check "the icon was made again once, at the takeover" "$(tv builds)" "2"
+check "B's status item has a button" "$(tv button)" "yes"
+check "B's status item has a window" "$(tv window)" "yes"
+check "B's status item is visible" "$(tv isVisible)" "true"
+check "B's status item has the panda" "$(tv image)" "yes"
+check "B's status item has a real frame on screen" "$([ "$(tv frame | awk -F, '{print $3}')" -gt 0 ] 2>/dev/null && echo yes || echo no)" "yes"
+check "B's menu bar item reports shown" "$(bdbg menubar | tr ' ' '\n' | sed -n 's/^shown=//p')" "yes"
+kill_wait "$BPID"
+
 echo
 [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAILED"
 exit "$fails"

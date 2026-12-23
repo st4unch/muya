@@ -114,6 +114,13 @@ enum MockData {
             return [["spki_hash": "9062814d4252b0ce", "label": "Work MacBook", "last_addr": "10.0.0.2:9876", "paired_at": 1_700_000_000, "capability": "messaging", "paired_by": "agent"],
                     ["spki_hash": "c41e07aa93b15d20", "label": "Home Mac mini", "paired_at": 1_700_100_000, "capability": "research", "paired_by": "operator"]] as [[String: Any]]
         case "bridge.set_peer_capability", "bridge.revoke_peer": return NSNull()
+        case "notes_sync.status":   // enabled, Local, one device direct, one offline with a pending mass delete, two conflicts
+            return ["enabled": true, "mode": ["Interval": 10], "network": "Local", "lan_discovery": false, "lan_discovery_running": false, "device_label": "Studio Mac",
+                    "state": "Idle", "active": "Work MacBook", "this_is_active": false, "claim_confirmed": true, "last_sync_ms": NSNumber(value: now - 5 * 60_000),
+                    "devices": [["spki_hash": "9062814d4252b0ce", "label": "Work MacBook", "in_group": true, "connection": "Direct", "needs_delete_confirm": NSNull(), "last_report": NSNull(), "last_error": NSNull(), "addrs": ["10.0.0.2:7000"]],
+                                ["spki_hash": "c41e07aa93b15d20", "label": "Home Mac mini", "in_group": true, "connection": "Offline", "needs_delete_confirm": 12, "last_report": NSNull(), "last_error": "timeout", "addrs": [String]()]] as [[String: Any]],
+                    "conflicts": ["Projects/plan.md", "Daily/2024-05-01.md"], "local_addrs": ["10.0.0.5:7000", "192.168.1.20:7000"], "vault_path": NSNull()] as [String: Any]
+        case "notes_sync.set_config", "notes_sync.set_device", "notes_sync.sync_now", "notes_sync.confirm_deletes", "notes_sync.app_active": return NSNull()
         case "update_status", "beta_update_status": return ["installed": "5.0.0", "canSwitch": true, "kind": "release", "returnVersion": "4.1.22", "pending": ["version": "5.1.0"]] as [String: Any]
         case "return_classic_preflight": return ["live": 2, "agents": 1] as [String: Any]
         case "update_check": return ["installed": "5.0.0", "available": true, "version": "5.1.0"] as [String: Any]

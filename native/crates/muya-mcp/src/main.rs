@@ -1726,6 +1726,7 @@ fn main() {
         std::thread::spawn(move || run_channel_subscription(session_id));
     }
 
+    let (calls, workers) = call_workers();
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(l) => l,
@@ -1758,24 +1759,69 @@ fn main() {
             _ => continue,
         };
 
-        let started = std::time::Instant::now();
-        let handled = handle_method(method, &params);
-        let out = match &handled {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err((code, message)) => {
-                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
-            }
-        };
-        // Only a top-level call of a meta-tool is audited, and only after its reply is out.
-        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-        gateway::reply_then_record(
-            &mut stdout,
-            &out,
-            || if method == "tools/call" { gateway::audit_record(name, &args, &handled, started) } else { None },
-            audit::offer,
-        );
+        // A tool call may run for minutes (run_with_secrets, ssh_run, an approval wait): it goes to a worker so the
+        // next call does not wait behind it. Everything else (initialize, tools/list, ping) is answered in order here.
+        if method == "tools/call" {
+            let _ = calls.send((id, params));
+        } else {
+            answer(&mut stdout, id, method, &params);
+        }
     }
+    // stdin closed: let the calls already running finish and write their replies before the process exits.
+    drop(calls);
+    for worker in workers {
+        let _ = worker.join();
+    }
+}
+
+/// How many tool calls of one client run at the same time; more wait their turn.
+const CALL_WORKERS: usize = 8;
+
+type Call = (Value, Value);
+
+/// The tool-call workers. Each keeps its own per-thread state (reply format, catalog view, audit note), which is
+/// set up again for every call, so a call never sees another call's state.
+fn call_workers() -> (std::sync::mpsc::Sender<Call>, Vec<std::thread::JoinHandle<()>>) {
+    let (tx, rx) = std::sync::mpsc::channel::<Call>();
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    let workers = (0..CALL_WORKERS)
+        .map(|_| {
+            let rx = rx.clone();
+            std::thread::spawn(move || loop {
+                let next = match rx.lock() {
+                    Ok(rx) => rx.recv(),
+                    Err(_) => return,
+                };
+                let Ok((id, params)) = next else { return };
+                answer(&mut std::io::stdout(), id, "tools/call", &params);
+            })
+        })
+        .collect();
+    (tx, workers)
+}
+
+fn answer<W: Write>(out: &mut W, id: Value, method: &str, params: &Value) {
+    let started = std::time::Instant::now();
+    let handled = handle_method(method, params);
+    let reply = match &handled {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err((code, message)) => {
+            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+        }
+    };
+    // Only a top-level call of a meta-tool is audited, and only after its reply is out.
+    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    // Reply and audit record go out together, so a client that waits for each reply before its next call finds its
+    // records in call order. Queuing the record never blocks (`audit::offer` drops it when the queue is full).
+    static REPLY_THEN_RECORD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _order = REPLY_THEN_RECORD.lock();
+    gateway::reply_then_record(
+        out,
+        &reply,
+        || if method == "tools/call" { gateway::audit_record(name, &args, &handled, started) } else { None },
+        audit::offer,
+    );
 }
 
 fn write_line<W: Write>(out: &mut W, value: &Value) {

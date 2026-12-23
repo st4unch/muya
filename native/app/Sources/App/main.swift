@@ -94,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard SwitchTakeover.shouldTakeOver(otherInstances: others(), waited: Date().timeIntervalSince(started)) else { return }
             tm.invalidate()
             NSApp.setActivationPolicy(.regular)
+            self.menuBar?.rebuild() // the icon made during the overlap with the old copy is replaced by one made now
             self.controller?.showAfterTakeover()
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -128,7 +129,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { (controller?.confirmQuit() ?? true) ? .terminateNow : .terminateCancel }
 
-    func applicationDidBecomeActive(_ notification: Notification) { controller?.viewer.reconcileAll() }
+    private var notesSync: NotesSyncService?
+    private var activeThrottle = Throttle(seconds: 20)
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        controller?.viewer.reconcileAll()
+        // "Muya came to the front" claims the active role; the daemon ignores it while sync is off.
+        guard let store = controller?.store, store.connected, activeThrottle.allow(now: ProcessInfo.processInfo.systemUptime) else { return }
+        if notesSync == nil { notesSync = NotesSyncService(rpc: StoreSSHRpc(store: store)) }
+        notesSync?.appActive()
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         guard let c = controller else { return }

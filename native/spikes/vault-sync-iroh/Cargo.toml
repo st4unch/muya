@@ -1,0 +1,19 @@
+[package]
+name = "vault-sync-iroh-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Own workspace: the product Cargo.lock stays untouched.
+[workspace]
+
+[dependencies]
+muya-core = { path = "../../crates/muya-core" }
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process"] }
+rustls = "0.23"
+sha2 = "0.11.0"
+tempfile = "3"
+
+[profile.release]
+strip = "debuginfo"

@@ -19,6 +19,9 @@ pub const SCROLLBACK_BYTES: usize = 5_500_000;
 
 /// Longest a changed Claude screen waits before it is parsed again.
 const SCREEN_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+/// One more look this long after the output stopped: the process lists behind it are up to 2 s old, so an agent that drew
+/// its screen once and waits (or that just quit) would otherwise be judged by the list from before.
+const SCREEN_SETTLE: std::time::Duration = std::time::Duration::from_millis(2500);
 
 /// Somewhere to send frames for an attached app.
 pub type Sink = Arc<dyn Fn(&Frame) -> bool + Send + Sync>;
@@ -217,6 +220,7 @@ pub fn run(
     // keeps coming, and pushed to subscribers only when it changes.
     let mut screen_dirty = false;
     let mut codex_probe_until = None;
+    let mut settle_at: Option<std::time::Instant> = None;
     let mut screen_state = String::new();
     let mut last_parse = std::time::Instant::now() - SCREEN_EVERY;
     let mut last_subagents: Option<u32> = None;
@@ -226,6 +230,10 @@ pub fn run(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
         };
+        if settle_at.is_some_and(|at| std::time::Instant::now() >= at) {
+            settle_at = None;
+            screen_dirty = true;
+        }
         let probing_codex = codex_probe_until.is_some_and(|deadline| std::time::Instant::now() < deadline);
         if (screen_dirty || probing_codex) && last_parse.elapsed() >= SCREEN_EVERY {
             screen_dirty = false;
@@ -277,6 +285,7 @@ pub fn run(
                 term.vt_write(&data);
                 end_seq = seq + data.len() as u64;
                 screen_dirty = true;
+                settle_at = Some(std::time::Instant::now() + SCREEN_SETTLE);
                 if let Some(p) = persisting.as_mut() {
                     p.output(seq, &data, &term, end_seq);
                 }
@@ -295,6 +304,7 @@ pub fn run(
                 term.vt_write(&data);
                 end_seq = seq;
                 screen_dirty = true;
+                settle_at = Some(std::time::Instant::now() + SCREEN_SETTLE);
             }
             Cmd::Replayed { modes } => {
                 term.vt_write(modes.as_bytes());

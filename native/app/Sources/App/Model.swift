@@ -86,6 +86,8 @@ final class SessionModel {
     var uiKey: String
     var agentLaunch: AgentLaunch?
     var annotated: AgentLaunch?
+    /// The registry was asked what an earlier run recorded for this tab; until then nothing seen in it may replace that.
+    var factsAsked = false
     var agentLive = AgentLiveness()
 
     init(id: UInt64, pid: Int32, name: String, cwd: String, replica: Replica) {
@@ -557,8 +559,9 @@ final class Store: @unchecked Sendable {
                     self.autoAllow.renew("\(id)|\(sum.promptKey)", now: Date())
                 }
                 if s.screen?.agentKind == "codex", sum.agentKind == nil, s.kind == "codex" { s.kind = nil }
+                let newId = sum.agentSessionId != nil && sum.agentSessionId != s.screen?.agentSessionId
                 s.screen = sum
-                if s.agentLaunch?.kind == "opencode", s.agentLaunch?.agentId == nil, sum.agentSessionId != nil { self.annotateSoon() }
+                if newId { self.annotateSoon() }
                 self.delegate?.store(self, didUpdate: s)
                 self.evaluateAutoAllow()
             }
@@ -798,10 +801,13 @@ final class Store: @unchecked Sendable {
 
     /// P3: told when the user closes a session (⌘⇧T brings it back).
     var onUserClose: ((SessionModel) -> Void)?
+    /// A conversation the user ended (tab closed, agent quit): the resume list must not bring it back.
+    var onConversationEnded: ((String) -> Void)?
 
     func close(_ s: SessionModel) {
         userClosed.insert("\(s.id):\(s.pid)")
         onUserClose?(s)
+        if let id = s.agentLaunch?.agentId { onConversationEnded?(id) }
         connection?.send(.close(id: s.id))
         sessions.removeAll { $0 === s }
         publishSnapshot()

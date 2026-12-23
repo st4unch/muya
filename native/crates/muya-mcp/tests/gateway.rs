@@ -166,14 +166,35 @@ fn session_with_format(bin: &Path, dir: &Path, sock: &Path, requests: &[Value], 
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    // Tool calls run side by side, so replies come back in the order they finish. Each request is sent under its own
+    // id, the replies are put back in request order, and each gets the id its request was written with.
+    const TAG: u64 = 1_000_000;
     {
         let mut si = child.stdin.take().unwrap();
-        for r in requests {
+        for (n, r) in requests.iter().enumerate() {
+            let mut r = r.clone();
+            if r.get("id").is_some() {
+                r["id"] = json!(TAG + n as u64);
+            }
             writeln!(si, "{r}").unwrap();
         }
     }
     let out = child.wait_with_output().unwrap();
-    String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect()
+    let mut lines: Vec<(u64, String)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| {
+            let n = serde_json::from_str::<Value>(line).ok().and_then(|v| v["id"].as_u64()).filter(|id| *id >= TAG);
+            match n {
+                Some(id) => {
+                    let original = requests[(id - TAG) as usize]["id"].to_string();
+                    (id, line.replacen(&format!("\"id\":{id}"), &format!("\"id\":{original}"), 1))
+                }
+                None => (u64::MAX, line.to_string()),
+            }
+        })
+        .collect();
+    lines.sort_by_key(|(id, _)| *id);
+    lines.into_iter().map(|(_, line)| line).collect()
 }
 
 fn rpc(id: u64, method: &str, params: Value) -> Value {

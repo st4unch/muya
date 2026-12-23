@@ -9,12 +9,31 @@ final class MenuBarItem: NSObject {
     /// The menu, in order; "-" is the separator. The live menu is built from this, and `verify-menubar.sh` reads it back.
     static let titles = ["Open Muya", "Settings…", "-", "Quit Muya"]
 
-    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private var item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private weak var controller: MainController?
+    /// A stable name, so macOS keeps this item's place and visibility across launches (the default "Item-0" is shared with
+    /// whichever copy of the bundle created an item first).
+    static let autosaveName = "muya.menubar"
 
     init(controller: MainController) {
         self.controller = controller
         super.init()
+        configure()
+    }
+
+    /// An update starts the new copy hidden (.accessory) while the old copy of the same bundle still owns an icon. Once the
+    /// new copy has taken over — final activation policy, old copy gone — the icon is created afresh, so the item the user
+    /// sees is the one made in the state Muya really runs in. Exactly one item exists afterwards.
+    private(set) var builds = 1
+    func rebuild() {
+        builds += 1
+        NSStatusBar.system.removeStatusItem(item)
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        configure()
+    }
+
+    private func configure() {
+        item.autosaveName = MenuBarItem.autosaveName
         item.button?.image = MenuBarItem.icon()
         item.button?.image?.isTemplate = false // the panda is black and white on purpose; a template would flatten it to a blob
         if item.button?.image == nil { item.button?.title = AppInfo.name } // the bundle lost its icon: still reachable
@@ -52,6 +71,13 @@ final class MenuBarItem: NSObject {
     var describe: String {
         let shown = item.button?.window != nil && item.isVisible
         return "icon=\(item.button?.image == nil ? "none" : "panda") shown=\(shown ? "yes" : "no") items=\(MenuBarItem.titles.joined(separator: "|"))"
+    }
+    /// What AppKit itself reports for the item, to tell "never created" from "created but not on screen".
+    var truth: String {
+        let b = item.button, w = b?.window
+        let f = b.flatMap { btn in w?.convertToScreen(btn.convert(btn.bounds, to: nil)) } ?? .zero
+        let occluded = w.map { $0.occlusionState.contains(.visible) ? "visible" : "occluded" } ?? "nowindow"
+        return "item=yes isVisible=\(item.isVisible) button=\(b != nil ? "yes" : "no") window=\(w != nil ? "yes" : "no") windowVisible=\(w?.isVisible == true ? "yes" : "no") occlusion=\(occluded) frame=\(Int(f.origin.x)),\(Int(f.origin.y)),\(Int(f.width)),\(Int(f.height)) image=\(b?.image != nil ? "yes" : "no") builds=\(builds) policy=\(NSApp.activationPolicy().rawValue)"
     }
     func click(_ title: String) -> String {
         guard let it = item.menu?.items.first(where: { $0.title == title }), let action = it.action else { return "no such item: \(title)" }

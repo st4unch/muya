@@ -37,16 +37,18 @@ impl Runtime {
 
 // ---- pure parts ----------------------------------------------------------------------------------------------------
 
-/// The hook wins, then a failed handoff, then a boot after the teardown; anything else is a lost ptyd.
-pub fn classify(forced: Option<Cause>, handoff_failed: bool, boot_ms: Option<u64>, teardown_ms: Option<u64>) -> Cause {
+/// The hook wins, then a failed handoff, then another boot session than the one the registry was last linked in. Only a
+/// registry without that fact (an older build wrote it) is judged by the clock, which a power cut can leave wrong.
+pub fn classify(forced: Option<Cause>, handoff_failed: bool, rebooted: Option<bool>, boot_ms: Option<u64>, teardown_ms: Option<u64>) -> Cause {
     if let Some(c) = forced {
         return c;
     }
     if handoff_failed {
         return Cause::HandoffFailed;
     }
-    match (boot_ms, teardown_ms) {
-        (Some(b), Some(t)) if b > t => Cause::Reboot,
+    match (rebooted, boot_ms, teardown_ms) {
+        (Some(true), ..) => Cause::Reboot,
+        (None, Some(b), Some(t)) if b > t => Cause::Reboot,
         _ => Cause::PtydLost,
     }
 }
@@ -165,6 +167,15 @@ pub fn boot_time_ms() -> Option<u64> {
     (rc == 0 && tv.tv_sec > 0).then(|| tv.tv_sec as u64 * 1000 + tv.tv_usec as u64 / 1000)
 }
 
+/// Names this boot; macOS makes a new one at every start of the machine.
+pub fn boot_session() -> Option<String> {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    let rc = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+    let s = std::str::from_utf8(buf.get(..len)?).ok()?.trim_end_matches('\0');
+    (rc == 0 && !s.is_empty()).then(|| s.to_owned())
+}
+
 // ---- the engine ----------------------------------------------------------------------------------------------------
 
 enum Outcome {
@@ -206,7 +217,7 @@ impl Muyad {
         let handoff_failed = self.phase() == Phase::Handoff
             || self.handoff_failed_at_start.swap(false, Ordering::SeqCst)
             || teardown.zip(latch.as_ref()).is_some_and(|(t, l)| l.handoff_failed_since(t.saturating_sub(HANDOFF_CAUSE_WINDOW_MS)));
-        let cause = classify(self.hook_restore_cause(), handoff_failed, boot_time_ms(), teardown);
+        let cause = classify(self.hook_restore_cause(), handoff_failed, rec.rebooted, boot_time_ms(), teardown);
         let mut suspend = false;
         if counts_as_death(!rec.lost_live.is_empty(), end, cause) {
             match latch.map(|l| l.record_death(registry_now())) {
@@ -540,12 +551,15 @@ mod tests {
     #[test]
     fn restore_cause_classification() {
         let t = Some(1_000);
-        assert_eq!(classify(None, false, Some(2_000), t), Cause::Reboot, "boot after the teardown");
-        assert_eq!(classify(None, false, Some(500), t), Cause::PtydLost, "daemons stopped and started without a boot");
-        assert_eq!(classify(None, false, Some(2_000), None), Cause::PtydLost, "no reference point");
-        assert_eq!(classify(None, false, None, t), Cause::PtydLost, "boot time unreadable");
-        assert_eq!(classify(None, true, Some(2_000), t), Cause::HandoffFailed);
-        assert_eq!(classify(Some(Cause::Reboot), true, Some(500), t), Cause::Reboot, "AC61 hook");
+        assert_eq!(classify(None, false, None, Some(2_000), t), Cause::Reboot, "boot after the teardown");
+        assert_eq!(classify(None, false, None, Some(500), t), Cause::PtydLost, "daemons stopped and started without a boot");
+        assert_eq!(classify(None, false, None, Some(2_000), None), Cause::PtydLost, "no reference point");
+        assert_eq!(classify(None, false, None, None, t), Cause::PtydLost, "boot time unreadable");
+        assert_eq!(classify(None, true, None, Some(2_000), t), Cause::HandoffFailed);
+        assert_eq!(classify(Some(Cause::Reboot), true, None, Some(500), t), Cause::Reboot, "AC61 hook");
+        assert_eq!(classify(None, false, Some(true), Some(500), t), Cause::Reboot, "another boot session: the clock does not matter");
+        assert_eq!(classify(None, false, Some(true), None, None), Cause::Reboot);
+        assert_eq!(classify(None, false, Some(false), Some(2_000), t), Cause::PtydLost, "same boot session, clock moved");
         assert!(boot_time_ms().is_some_and(|b| b < registry_now()), "kern.boottime is readable and in the past");
     }
 

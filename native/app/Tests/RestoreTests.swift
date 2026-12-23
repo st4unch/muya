@@ -156,6 +156,41 @@ func runRestoreTests() {
         check(f?["permission_mode"] as? String == "default" && f?["resume_argv"] == nil, "codex default")
         check(RestoreLogic.annotateParams(uuid: "u", launch: AgentLaunch(kind: "other", mode: nil, agentId: nil)) == nil, "an unknown kind is never annotated")
     }
+    test("restore: what a tab is seen running becomes its facts, the mode is never raised") {
+        func see(_ c: AgentLaunch?, _ kind: String, _ id: String) -> AgentLaunch? { RestoreLogic.observed(c, kind: kind, id: id) }
+        func l(_ k: String, _ m: String?, _ id: String?) -> AgentLaunch { AgentLaunch(kind: k, mode: m, agentId: id) }
+        check(see(nil, "claude", "c-1") == l("claude", nil, "c-1") && see(.shell, "claude", "c-1") == l("claude", nil, "c-1"), "typed by hand: no mode flag")
+        check(see(nil, "codex", "t-1") == l("codex", "default", "t-1") && see(nil, "opencode", "s-1") == l("opencode", "default", "s-1"), "typed by hand: the agent's own defaults")
+        let oc = RestoreLogic.annotateParams(uuid: "u", launch: see(nil, "opencode", "s-1")!)
+        check(oc?["permission_mode"] as? String == "default", "never opencode's --auto")
+        check(see(l("claude", "plan", "c-1"), "claude", "c-2") == l("claude", "plan", "c-2"), "/resume or /clear in the tab: the new conversation, the same mode")
+        check(see(l("claude", "plan", "c-1"), "claude", "c-1") == nil, "nothing new")
+        check(see(l("claude", "plan", "c-1"), "codex", "t-1") == nil && see(l("codex", "default", nil), "claude", "c-1") == nil, "another agent inside an agent's tab is its tool")
+        check(see(l("codex", "readOnly", nil), "codex", "t-1") == l("codex", "readOnly", "t-1"), "a fresh Codex learns its thread")
+        check(see(l("codex", "readOnly", "01a3"), "codex", "01a2") == nil && see(l("codex", "readOnly", "01a2"), "codex", "01a3")?.agentId == "01a3", "thread ids grow with time: a restarted daemon that knows only the first one takes nothing back")
+        check(see(l("opencode", "plan", "s-1"), "opencode", "s-2") == nil && see(l("opencode", "plan", nil), "opencode", "s-2")?.agentId == "s-2", "opencode: first id only")
+        check(see(nil, "claude", "--x") == nil && see(nil, "other", "c") == nil, "unsafe id, unknown kind")
+    }
+    test("restore: a tab of an earlier run takes its facts back only when muyad verified them") {
+        let rows = RegistryEntry.parseList(["sessions": [
+            ["uuid": "a", "state": "live", "kind": "claude", "agent_session_id": "c-1", "permission_mode": "bypass", "verified": true],
+            ["uuid": "b", "state": "live", "kind": "claude", "agent_session_id": "c-2"],
+            ["uuid": "c", "state": "live", "kind": "shell"]]])!
+        check(rows.map(\.facts) == [AgentLaunch(kind: "claude", mode: "bypass", agentId: "c-1"), nil, nil], "verified only: \(rows.map(\.facts))")
+    }
+    test("resume on launch: conversations whose tab came back blank, one per blank tab") {
+        func e(_ u: String, _ cwd: String, _ kind: String = "shell", _ id: String? = nil) -> RegistryEntry { RegistryEntry(uuid: u, cwd: cwd, kind: kind, agentSessionId: id, state: "pending_restore") }
+        func r(_ id: String, _ cwd: String) -> ResumeEntry { ResumeEntry(sessionId: id, cwd: cwd, name: id) }
+        func miss(_ saved: [ResumeEntry], _ es: [RegistryEntry], _ kind: String = "claude", on: Bool = true) -> [String] {
+            ResumeLogic.missing(saved: saved, kind: kind, entries: es, enabled: on, existingFolders: { $0 != "/gone" }).map(\.sessionId)
+        }
+        let tabs = [e("1", "/w"), e("2", "/w"), e("3", "/a", "claude", "c-own"), e("4", "/x", "codex")]
+        check(miss([r("c-1", "/w"), r("c-2", "/w"), r("c-3", "/w")], tabs) == ["c-1", "c-2"], "no more than there are blank tabs")
+        check(miss([r("c-own", "/a"), r("c-own", "/w")], tabs).isEmpty, "a conversation the restore resumes is never run twice")
+        check(miss([r("c-1", "/elsewhere"), r("c-2", "/a")], tabs).isEmpty, "a Claude of another terminal app, or of a tab that kept its own")
+        check(miss([r("t-1", "/x")], tabs, "codex") == ["t-1"] && miss([r("c-1", "/x")], tabs).isEmpty, "a Codex tab without an id is blank for Codex only")
+        check(miss([r("c-1", "/w")], tabs, on: false).isEmpty && miss([r("c-1", "/gone")], [e("1", "/gone")]).isEmpty && miss([r("b'; rm", "/w")], tabs).isEmpty, "off, folder gone, unsafe id")
+    }
     test("restore: the session uuid survives the wire") {
         let f = Frame.control(.sessions([SessionInfo(id: 2, pid: 5, cols: 80, rows: 24, endSeq: 0, exited: nil, cwd: "/w", uuid: "0f8e2f3a-1b2c-4d5e-8f90-a1b2c3d4e5f6")]))
         var dec = FrameDecoder(); dec.push(f.encoded())

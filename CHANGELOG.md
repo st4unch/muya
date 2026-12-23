@@ -4,7 +4,28 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [5.0.25] - 2026-12-23
+
+### Added
+
+- **Notes sync between two Macs.** Two Macs running Muya keep the same notes vault (notes and attachments) in step,
+  directly with each other and without a server. Add a paired device to the sync group, then choose Realtime, every
+  few minutes, or Manual; "Sync now" works in every mode. Edits made on both sides are kept as copies instead of being
+  overwritten, and a large delete coming from the other Mac waits until you review it. Finding the other Mac on the
+  local network is off until you turn it on. Contributed by Furkan Sayım.
+
+### Fixed
+
+- **Agents' Muya tool calls no longer wait for each other.** A long `run_with_secrets` or `ssh_run` held up every
+  other Muya call from the same agent until it finished. Up to eight calls now run at the same time.
+
+- **After a restart of your Mac, every tab comes back with the conversation it was showing.** Some came back as an empty
+  shell or with an older conversation. Muya now also records which conversation a Codex tab runs, follows you when you
+  change the conversation inside a tab, and recognises a Claude, Codex or opencode you started by typing its name. If it
+  cannot tell for sure which Codex conversation belongs to a tab, the tab opens as a shell instead of guessing.
+- **An agent that starts and then waits quietly is recognised.** Its tab could stay marked as a plain terminal.
+- **The menu bar icon is there again after an update.** The new copy now creates its icon once it has taken over from the old one, instead of during the few seconds when both were running, and gives it a fixed name so macOS keeps its place.
+- **Sandboxed MCP servers started with uvx, npx or bunx work again.** They failed with "Could not create temporary file ... Operation not permitted". Muya now gives each of these tools its own private folder for downloads and caches, so nothing the sandbox runs can change the tools you use yourself. The error message also now says to turn the sandbox off for the server when it needs to write elsewhere (Sandbox paths are read-only).
 
 ## [5.0.24] - 2026-12-17
 
@@ -485,7 +506,7 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Removed
 - **Side-by-side install of classic and Native.** There is now one Muya. Use Return to Muya Classic to go back.
 
-## [Unreleased]
+## [5.0.25] - 2026-12-23
 
 ## [4.1.22] - 2026-11-16
 

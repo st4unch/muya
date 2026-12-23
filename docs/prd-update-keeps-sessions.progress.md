@@ -91,3 +91,19 @@ Created by Claude · Classification: INTERNAL
 **Delivered:** P1.1–P1.8 — in-place ptyd handoff (SETEXEC, shm blob, probe/verify, cdhash ledger, latch), idle replacement, park/unpark, input hold, takeover policy `keep`, restart-dialog keep wording.
 **Fix loop (retry 1):** D26 stale muyad never self-hands-off; D27 upgrade.begin serialized behind a running handoff and the installer exit parks; D28 input hold released only on a new `instance` + linked ptyd; D29 AC7 discriminated by ptyd image; D30 1.3 path keeps-wording accepted.
 **Evidence:** verify-update-keeps-sessions.sh 126 PASS / 0 FAIL (fix agent); independent rerun 111 PASS with the only FAIL the unset MUYA_OLD_BIN_DIR, then `from-5.0.12` alone 17 PASS; muyad-restart 20/20; verify-stale-service 63 PASS; verify-update-takeover 10 PASS; Swift 420 tests 0 failures; cargo failures only the baseline set. Negative controls in docs/prd-verify/step-output-phase-1.md Retry 3–4. Operator processes untouched.
+
+### after release — agent identity (5.0.25, 2026-12-19)
+
+A power cut brought 10 of 10 tabs back, several without their conversation. Decisions, replacing the Codex half of D22:
+
+| What | Decision | Why |
+|---|---|---|
+| Codex id | muyad matches the rollout files to the running TUIs (folder + start time, each file judged once when first seen); no match when two could own it | The shared app-server daemon writes every rollout, so a tab's process shows no id; a wrong conversation is worse than a shell |
+| M2 (a child `codex resume <other id>`) | Only the foreground, top-level Codex of a tab names it | Keeps the protection while a fresh thread and `/new` are recorded |
+| Changed or hand-typed agents | The app records what it sees running; mode unknown = the agent's own defaults, for opencode the explicit `default` | A missing opencode mode means `--auto` |
+| Restored tabs | `sessions.registry` carries `verified` and `permission_mode` only for facts whose MAC verifies; the app continues from them | The app's next annotate signs them, so a planted mode must not pass through |
+| Remembered list | Used beside a durable restore only for tabs that come back blank, same folder, once per tab; a conversation the user ended leaves the list | Never runs a conversation twice or opens one from another terminal app |
+| Reboot | Told by `kern.bootsessionuuid`, the clock only for older registries | The real reboot was classified `ptyd_lost` (why the clock rule failed there is not known) |
+
+Known limits: two Codex tabs of one folder where `/new` is typed keep their earlier id; `/resume` inside Codex is not seen; `codex -C <dir>` is not matched.
+**Evidence:** `verify-durable-restore.sh` scenario `agent-identity` green, 9 FAIL on the previous code.

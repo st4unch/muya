@@ -695,39 +695,135 @@ async fn a_uv_server_starts_under_the_sandbox() {
     assert!(got.is_ok(), "{:?}", got.err().map(|e| e.message));
 }
 
+/// Live proof, needs the network and the runners: a package server fetched and run under the sandbox with an
+/// empty home directory. `cargo test -p muya-core --lib gateway::downstream::tests::live -- --ignored --nocapture`
+async fn live_package_server(name: &str, command: &str, args: Value, expect_in_private: &str) {
+    if !Path::new("/usr/bin/sandbox-exec").is_file() || (Path::new(command).is_absolute() && !Path::new(command).is_file()) {
+        eprintln!("SKIP: needs /usr/bin/sandbox-exec and {command}");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let (home, state) = (root.join("home"), root.join("state"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let gateway = Gateway::open(&state, &home).unwrap();
+    let def: Definition = serde_json::from_value(json!({
+        "name": name, "kind": "stdio", "command": command, "args": args,
+        "sandbox": {"enabled": true, "paths": []}
+    })).unwrap();
+    gateway.put(def.clone(), Some(&def.fingerprint().unwrap())).unwrap();
+    let got = gateway.discover(name, &Closed).await;
+    got.unwrap_or_else(|e| panic!("{}", e.message));
+    let count = gateway.list()["servers"][0]["toolCount"].as_u64().unwrap();
+    eprintln!("LIVE {name}: initialize + tools/list ok, {count} tools");
+    assert!(count > 0);
+    assert!(state.join("sandbox-runtimes").join(expect_in_private).exists(), "the runner used Muya's private folder");
+    let leftovers: Vec<_> = fs::read_dir(&home).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != ".claude").collect();
+    assert!(leftovers.is_empty(), "the real home was written to: {leftovers:?}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_uvx_server_starts_under_the_sandbox() {
+    live_package_server("uvx-time", "/opt/homebrew/bin/uvx", json!(["mcp-server-time"]), "uv/tools").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_npx_server_starts_under_the_sandbox() {
+    live_package_server("npx-memory", "/opt/homebrew/bin/npx", json!(["-y", "@modelcontextprotocol/server-memory"]), "npm/cache").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_bunx_server_starts_under_the_sandbox() {
+    live_package_server("bunx-memory", "bunx", json!(["@modelcontextprotocol/server-memory"]), "bun/cache").await;
+}
+
 fn names(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
 
 #[test]
-fn runtime_table_grants_only_what_each_runner_needs() {
-    use super::process::{runtime_grants, Grant};
+fn runtime_table_gives_each_runner_private_writable_folders() {
+    use super::process::{runtime_setup, Grant, Runtime};
     let home = Path::new("/h");
-    let g = |name: &str| runtime_grants(home, &names(&[name]), &[]);
+    let private = Path::new("/p/sandbox-runtimes");
+    let g = |name: &str, env: &[(&str, &str)]| -> Runtime {
+        let env: Vec<_> = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        runtime_setup(home, private, Path::new("/p/state/work/srv"), &names(&[name]), &env)
+    };
     let paths = |grants: &[Grant], write: bool| -> Vec<String> {
         grants.iter().filter(|x| x.write == write).map(|x| x.path.to_string_lossy().into_owned()).collect()
     };
+    let var = |r: &Runtime, key: &str| r.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
     for runner in ["uv", "uvx"] {
-        assert_eq!(paths(&g(runner), true), ["/h/.cache/uv"]);
-        assert!(paths(&g(runner), false).contains(&"/h/.local/share/uv".to_string()));
+        let r = g(runner, &[]);
+        assert_eq!(
+            paths(&r.grants, true),
+            ["/p/sandbox-runtimes/uv/cache", "/p/sandbox-runtimes/uv/tools", "/p/sandbox-runtimes/uv/bin", "/p/sandbox-runtimes/uv/python"]
+        );
+        for (key, dir) in [("UV_CACHE_DIR", "cache"), ("UV_TOOL_DIR", "tools"), ("UV_TOOL_BIN_DIR", "bin"), ("UV_PYTHON_INSTALL_DIR", "python")] {
+            assert_eq!(var(&r, key).as_deref(), Some(&*format!("/p/sandbox-runtimes/uv/{dir}")));
+        }
+        let read = paths(&r.grants, false);
+        for p in ["/h/.cache/uv", "/h/.local/share/uv", "/h/.local/bin"] {
+            assert!(read.contains(&p.to_string()), "{p} must stay readable");
+        }
     }
-    assert_eq!(paths(&g("npx"), true), ["/h/.npm"]);
-    assert!(paths(&g("node"), false).contains(&"/h/.nvm".to_string()));
-    assert_eq!(paths(&g("bunx"), true), ["/h/.bun/install/cache"]);
-    assert_eq!(paths(&g("pipx"), true), Vec::<String>::new());
-    assert!(g("python3").is_empty() && g("/bin/cat").is_empty() && g("cat").is_empty());
-    // A cache the operator placed is honoured; a relative one is ignored.
-    let set = |v: &str| runtime_grants(home, &names(&["uv"]), &[("UV_CACHE_DIR".into(), v.into())]);
-    assert_eq!(paths(&set("/elsewhere/uvc"), true), ["/elsewhere/uvc"]);
-    assert_eq!(paths(&set("relative"), true), ["/h/.cache/uv"]);
-    // Nothing under the home directory is ever granted whole.
-    assert!(["uv", "npx", "bunx", "pipx"].iter().all(|r| g(r).iter().all(|x| x.path != home)));
+    let npx = g("npx", &[]);
+    assert_eq!(paths(&npx.grants, true), ["/p/sandbox-runtimes/npm/cache"]);
+    assert_eq!(var(&npx, "npm_config_cache").as_deref(), Some("/p/sandbox-runtimes/npm/cache"));
+    assert!(paths(&g("node", &[]).grants, false).contains(&"/h/.nvm".to_string()));
+    let bun = g("bunx", &[]);
+    assert_eq!(paths(&bun.grants, true), ["/p/sandbox-runtimes/bun/cache"]);
+    // Only bun needs the folders above its working directory, and only to look at them.
+    let above = |r: &Runtime| r.grants.iter().filter(|x| x.exact).map(|x| x.path.to_string_lossy().into_owned()).collect::<Vec<_>>();
+    assert_eq!(above(&bun), ["/p/state/work", "/p/state", "/p"]);
+    assert!(above(&g("uv", &[])).is_empty() && above(&g("npx", &[])).is_empty());
+    assert_eq!(var(&bun, "BUN_INSTALL_CACHE_DIR").as_deref(), Some("/p/sandbox-runtimes/bun/cache"));
+    assert!(paths(&g("pipx", &[]).grants, true).is_empty());
+    assert!(g("python3", &[]).grants.is_empty() && g("/bin/cat", &[]).env.is_empty());
+    // The operator's real folders are never writable, and nothing under home is granted whole.
+    for r in ["uv", "npx", "bunx", "pipx"] {
+        assert!(g(r, &[]).grants.iter().all(|x| x.path != home && !(x.write && x.path.starts_with(home))));
+    }
+    // Several names for one runtime (command and what it resolves to) do not repeat grants.
+    let twice = runtime_setup(home, private, Path::new("/p/state/work/srv"), &names(&["uvx", "uv"]), &[]);
+    assert_eq!(twice, g("uv", &[]));
+    // A folder the operator chose wins: no override of the variable, and that folder is writable.
+    let own = g("uv", &[("UV_CACHE_DIR", "/elsewhere/uvc")]);
+    assert!(var(&own, "UV_CACHE_DIR").is_none());
+    assert!(paths(&own.grants, true).contains(&"/elsewhere/uvc".to_string()));
+    assert!(var(&own, "UV_TOOL_DIR").is_some());
+    // A relative one grants nothing and is still not overridden.
+    let rel = g("uv", &[("UV_CACHE_DIR", "relative")]);
+    assert!(var(&rel, "UV_CACHE_DIR").is_none() && !paths(&rel.grants, true).iter().any(|p| p.contains("relative")));
+}
+
+#[test]
+fn the_init_hint_depends_on_whether_a_write_or_a_read_failed() {
+    use super::process::init_failure;
+    let home = Path::new("/home/someone");
+    let write = init_failure(
+        "uvx",
+        "error: Could not create temporary file | Caused by: Operation not permitted (os error 1) at path \"/home/someone/.local/share/uv/tools/.tmpX\"",
+        home,
+    );
+    assert!(write.contains("blocks it from writing") && write.contains("turn the sandbox off"), "{write}");
+    assert!(!write.contains("add it under Sandbox paths"), "{write}");
+    assert!(!write.contains("/home/someone") && write.contains("~/.local/share/uv"), "{write}");
+    let read = init_failure("node", "Error: EPERM: operation not permitted, scandir '/x'", home);
+    assert!(read.contains("add it under Sandbox paths"), "{read}");
+    let plain = init_failure("srv", "", home);
+    assert!(plain.contains("add it under Sandbox paths") && !plain.contains("Last output"));
 }
 
 /// A runtime folder never reopens a credential folder: the deny rules come after the grants.
 #[test]
 fn a_runtime_grant_cannot_reach_a_credential_folder() {
-    use super::process::{profile_for_test, runtime_grants};
+    use super::process::{profile_for_test, runtime_setup};
     let temp = tempfile::tempdir().unwrap();
     let home = fs::canonicalize(temp.path()).unwrap();
     let work = home.join("work");
@@ -735,7 +831,7 @@ fn a_runtime_grant_cannot_reach_a_credential_folder() {
     let secret_dir = home.join(".ssh/cache");
     fs::create_dir_all(&secret_dir).unwrap();
     fs::write(secret_dir.join("key"), "TOPSECRET").unwrap();
-    let grants = runtime_grants(&home, &names(&["uv"]), &[("UV_CACHE_DIR".into(), secret_dir.to_string_lossy().into())]);
+    let grants = runtime_setup(&home, &home.join("private"), &work, &names(&["uv"]), &[("UV_CACHE_DIR".into(), secret_dir.to_string_lossy().into())]).grants;
     let profile = profile_for_test(&home, &work, Path::new("/bin/cat"), &grants);
     let grant_at = profile.find(&*secret_dir.to_string_lossy()).expect("grant is in the profile");
     let deny_at = profile.rfind(&*format!("(deny file-read* file-write* (subpath {}", json!(home.join(".ssh").to_string_lossy()))).expect("deny is in the profile");

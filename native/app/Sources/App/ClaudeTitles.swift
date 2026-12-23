@@ -27,6 +27,9 @@ extension Store {
             for s in live where self.sessions.contains(where: { $0 === s }) {
                 if let r = ClaudeTitleLogic.row(forShell: s.pid, in: list, isDescendant: MainController.isDescendant) { found.append((s, r)) }
             }
+            // Also the one poll that notices a Claude typed by hand and a conversation changed inside the tab (/resume, /clear).
+            for (s, r) in found { self.noteAgentSeen(s, kind: "claude", id: r.sessionId) }
+            if !found.isEmpty { self.annotateSoon() }
             guard !found.isEmpty else { self.titlePoll.busy = false; return }
             self.call("sessions.titles", ["ids": found.map(\.1.sessionId)]) { [weak self] r in
                 guard let self else { return }

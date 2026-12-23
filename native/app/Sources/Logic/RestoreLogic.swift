@@ -39,6 +39,9 @@ public struct RegistryEntry: Equatable, Sendable {
     public var kind: String
     public var agentSessionId: String?
     public var state: String
+    public var mode: String?
+    /// muyad checked the signature of these facts: only then do they carry a mode, and only then may the app sign them again.
+    public var verified = false
 
     public init(uuid: String, id: UInt64? = nil, pid: Int32? = nil, cwd: String, kind: String = "shell", agentSessionId: String? = nil, state: String) {
         self.uuid = uuid; self.id = id; self.pid = pid; self.cwd = cwd; self.kind = kind; self.agentSessionId = agentSessionId; self.state = state
@@ -50,8 +53,18 @@ public struct RegistryEntry: Equatable, Sendable {
             guard let uuid = r["uuid"] as? String, let state = r["state"] as? String else { return nil }
             return RegistryEntry(uuid: uuid, id: (r["id"] as? NSNumber)?.uint64Value, pid: (r["pid"] as? NSNumber)?.int32Value, cwd: (r["cwd"] as? String) ?? "",
                                  kind: (r["kind"] as? String) ?? "shell", agentSessionId: r["agent_session_id"] as? String, state: state)
+                .checked(mode: r["permission_mode"] as? String, verified: (r["verified"] as? Bool) ?? false)
         }
     }
+
+    private func checked(mode: String?, verified: Bool) -> RegistryEntry {
+        var e = self
+        (e.mode, e.verified) = (verified ? mode : nil, verified)
+        return e
+    }
+
+    /// What an earlier run of the app recorded for this tab.
+    public var facts: AgentLaunch? { verified && kind != "shell" ? AgentLaunch(kind: kind, mode: mode, agentId: agentSessionId) : nil }
 
     /// The uuid of the one entry in the session's state (live, or exited once it has exited) with this ptyd id and pid; nil
     /// when none or several match (a stale entry of another ptyd process can repeat both), so the caller asks again later.
@@ -203,6 +216,20 @@ public enum RestoreLogic {
     public static func listCount(live: Int, placeholders: Int) -> Int { live + placeholders }
 
     // MARK: Annotation
+
+    /// The facts of a tab in which `kind` is seen running conversation `id`; nil = nothing changes. The mode of an agent
+    /// typed by hand is not known, so it restores with the agent's own defaults (for opencode a missing mode means `--auto`).
+    public static func observed(_ now: AgentLaunch?, kind: String, id: String) -> AgentLaunch? {
+        guard ["claude", "codex", "opencode"].contains(kind), safeId(id) else { return nil }
+        guard var l = now, l.kind != "shell" else { return AgentLaunch(kind: kind, mode: kind == "claude" ? nil : "default", agentId: id) }
+        guard l.kind == kind, l.agentId != id else { return nil }
+        if let old = l.agentId {
+            // muyad keeps no history: after its restart it can name only the first of a Codex tab's threads (ids grow with time).
+            if kind == "opencode" || (kind == "codex" && id < old) { return nil }
+        }
+        l.agentId = id
+        return l
+    }
 
     static let claudeModes = ["manual", "acceptEdits", "plan", "auto"]
     static let claudeBypassFlag = "--dangerously-skip-permissions"

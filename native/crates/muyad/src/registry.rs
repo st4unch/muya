@@ -129,6 +129,9 @@ struct Doc {
     schema: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     teardown_at: Option<u64>,
+    /// The boot session ([`crate::restore::boot_session`]) of the last link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_session: Option<String>,
     #[serde(default)]
     sessions: Vec<Entry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -360,6 +363,8 @@ pub struct Reconciled {
     /// Exited before the grace window: not restored, dropped after the restore pass.
     pub not_restored: Vec<String>,
     pub teardown: Option<(u64, TeardownSource)>,
+    /// The machine was restarted since the last link; `None` when the registry does not say which boot that was.
+    pub rebooted: Option<bool>,
 }
 
 /// A session ptyd listed without a uuid (a ptyd below 1.4, or one spawned by an older muyad): P3.5 adoption input.
@@ -799,6 +804,10 @@ impl Registry {
         let here = inner.ptyd;
         let mut out = Reconciled { teardown, ..Default::default() };
         let doc = &mut inner.doc;
+        if let Some(boot) = crate::restore::boot_session() {
+            out.rebooted = doc.boot_session.as_ref().map(|b| *b != boot);
+            doc.boot_session = Some(boot);
+        }
         for h in held {
             match doc.sessions.iter_mut().find(|e| e.uuid == h.uuid) {
                 Some(e) => {
@@ -1247,6 +1256,20 @@ mod tests {
         assert!(v.get("teardown_at").is_none());
         r.drop_entries(&rec.not_restored);
         assert!(r.get(A).is_none());
+    }
+
+    #[test]
+    fn registry_knows_a_reboot_by_the_boot_session() {
+        let d = dir();
+        let r = Registry::load(d.path());
+        r.on_spawn(A, 1, 101, "/w");
+        assert_eq!(r.reconcile(&[held(A, 1)], None).rebooted, None, "an older build's registry does not say");
+        drop(r);
+        assert_eq!(Registry::load(d.path()).reconcile(&[], None).rebooted, Some(false), "daemons restarted in one boot");
+        let path = d.path().join(REGISTRY_FILE);
+        let text = std::fs::read_to_string(&path).unwrap().replace(&crate::restore::boot_session().unwrap(), "0-another-boot");
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(Registry::load(d.path()).reconcile(&[], None).rebooted, Some(true));
     }
 
     #[test]

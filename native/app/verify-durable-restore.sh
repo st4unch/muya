@@ -9,7 +9,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 NATIVE=$(cd .. && pwd)
 BIN=${MUYA_BIN_DIR:-$NATIVE/target/debug}
 APP=${MUYA_APP_BIN:-$PWD/build/MuyaNative.app/Contents/MacOS/MuyaNative}
-RUN=${SCENARIOS:-unit annotate-facts ptyd-crash opencode-restore singular at-rest app-closes-mid-restore second-app-completes control-durable-off reboot failed-handoff crash-after-exec shutdown-order no-key suspension reboot-optout muyad-dies-mid-restore}
+RUN=${SCENARIOS:-unit annotate-facts agent-identity ptyd-crash opencode-restore singular at-rest app-closes-mid-restore second-app-completes control-durable-off reboot failed-handoff crash-after-exec shutdown-order no-key suspension reboot-optout muyad-dies-mid-restore}
 [ -x "$BIN/muyad" ] && [ -x "$BIN/muya-ptyd" ] && [ -x "$APP" ] || { echo "build first: (cd native && cargo build -p muyad -p muya-ptyd --features test-hooks) && native/app/build.sh"; exit 1; }
 . "$PWD/lib-hooks-daemons.sh"; ensure_hooks_daemons "$BIN" "$NATIVE" || exit 1
 fails=0; skips=0; passes=0; ALLW=""; W=""; ORIG_HOME=$HOME
@@ -341,16 +341,102 @@ EOS
   check "M1 the agent exited: registry kind:id" "$(regfield "$u" kind):$(regfield "$u" agent_session_id)" "shell:-"
   check "M1 the tab lives on (not exited)" "$(dbg sessions | awk -F'\t' -v i="$o" '$1 == i {print ($4 ~ /xited/) ? "exited" : "live"}')" "live"
   check "M1 the other agent tab keeps its facts" "$(ann "$p")" "claude/plan/-|claude/plan/-"
-  # M2: a fresh Codex whose tab later runs `codex resume <other id>` (same tty session, what muyad's screen reports) keeps no id.
+  # M2: a fresh Codex whose tab also runs `codex resume <other id>` as a child (same tty session) is never given that id.
   printf '#include <stdio.h>\n#include <unistd.h>\nint main(int c, char **v) { if (c == 1 && fork() == 0) { execl(v[0], "codex", "resume", "55f00000-0000-4000-8000-0000000000aa", (char *)0); _exit(1); }\n for (int i = 0; i < 600; i++) { printf("OpenAI Codex fake %%d\\n", i); fflush(stdout); sleep(1); } return 0; }\n' > "$W/codex.c"
   cc -o "$W/bin/codex" "$W/codex.c" || bad "M2 setup: cc failed"
   dbg "restore-open-codex $W/home/w1 $W/bin/codex" >/dev/null; sleep 1; local x; x=$(newest)
   wait_ann "$x" "codex/default/-|codex/default/-" || true
-  sleepuntil 20 '[ "$(dbg restore-annotations | awk -F"\t" -v i="$x" "\$1 == i {print \$5}")" = 55f00000-0000-4000-8000-0000000000aa ]'
-  check "M2 precondition: muyad reports the other id for this tab" "$(dbg restore-annotations | awk -F'\t' -v i="$x" '$1 == i {print $5}')" "55f00000-0000-4000-8000-0000000000aa"
+  sleepuntil 20 'ps -axo command= | grep -q "^codex resume 55f00000-0000-4000-8000-0000000000aa"'
+  check "M2 precondition: the other Codex runs in this tab" "$(ps -axo command= | grep -c "^codex resume 55f00000-0000-4000-8000-0000000000aa")" "1"
   sleep 4
+  check "M2 muyad does not take the child's id for the tab's" "$(dbg restore-annotations | awk -F'\t' -v i="$x" '$1 == i {print $5}')" "-"
   check "M2 a Codex id seen in the tab is never annotated (app)" "$(ann "$x")" "codex/default/-|codex/default/-"
   check "M2 registry kind:id" "$(regfield "$(uuid_of "$x")" kind):$(regfield "$(uuid_of "$x")" agent_session_id)" "codex:-"
+  down
+}
+
+# ---- agent-identity: every tab comes back with the conversation it was showing when the power went -----------------------------------------
+# agents_json <pid:id:cwd>...: what the fake `claude agents --json` answers from now on.
+agents_json() { python3 -I -c 'import json,sys; print(json.dumps([dict(zip(("pid","sessionId","cwd"), (int(a.split(":")[0]), *a.split(":")[1:])), status="idle", kind="interactive") for a in sys.argv[1:]]))' "$@" > "$W/agents.tmp"; mv "$W/agents.tmp" "$W/agents.json"; }
+scenario_agent_identity() {
+  echo "== agent-identity: a fresh Codex, a changed conversation, a Claude typed by hand, a tab without facts; then everything is killed -9 and 'boots' again"
+  new_stack agent-identity agent-identity
+  cat > "$W/bin/claude" <<EOS
+#!/bin/sh
+case "\$1" in --version) echo "9.9.9 (fake)"; exit 0 ;; agents) cat "$W/agents.json" 2>/dev/null || echo "[]"; exit 0 ;; esac
+echo "\$\$ \$(basename "\$PWD") \$*" >> "$W/claude-argv.log"
+exec sleep 100000
+EOS
+  # The TUI under its real process name. A fresh one makes its conversation file with the first message, as Codex does.
+  cat > "$W/codex.c" <<'EOS'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+int main(int c, char **v) {
+  char p[2048], cwd[1024]; struct timeval t; gettimeofday(&t, 0); unsigned long long ms = t.tv_sec * 1000ULL + t.tv_usec / 1000;
+  if (c > 1 && !strcmp(v[1], "--version")) { puts("codex-cli 9.9.9"); return 0; }
+  // Muya picks the first codex that answers this; a refusal would make it run the machine's real one.
+  if (c > 2 && !strcmp(v[1], "app-server") && !strcmp(v[2], "--help")) return 0;
+  if (c > 1 && strcmp(v[1], "resume")) return 1;
+  FILE *f = fopen(LOG, "a"); for (int i = 1; i < c; i++) fprintf(f, "%s ", v[i]); fprintf(f, "\n"); fclose(f);
+  puts("OpenAI Codex fake"); fflush(stdout);
+  if (c == 1) {
+    sleep(3); getcwd(cwd, sizeof cwd);
+    char id[64]; snprintf(id, sizeof id, "%08llx-%04llx-7000-8000-00000000c0de", ms >> 16, ms & 0xffff);
+    strcpy(p, getenv("HOME")); const char *d[] = {"/.codex", "/sessions", "/2026", "/12", "/19"};
+    for (int i = 0; i < 5; i++) { strcat(p, d[i]); mkdir(p, 0700); }
+    sprintf(p + strlen(p), "/rollout-2026-12-19T00-00-00-%s.jsonl", id);
+    f = fopen(p, "w"); fprintf(f, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"%s\",\"cwd\":\"%s\",\"originator\":\"codex-tui\"}}\n", id, cwd); fclose(f);
+  }
+  for (;;) { printf("."); fflush(stdout); sleep(1); }
+}
+EOS
+  cc -DLOG="\"$W/codex-argv.log\"" -o "$W/bin/codex" "$W/codex.c" || bad "setup: cc failed"
+  mkdir -p "$W/home/w4" "$W/home/w5"
+  local x b h k ux ub uh pb ph cid
+  x=$(dbg "restore-open-codex $W/home/w1 codex" | awk '{print $2}')
+  b=$(dbg "restore-open $W/home/w2 claude --resume conv-old --permission-mode plan" | awk '{print $2}')
+  h=$(new_session "$W/home/w3"); k=$(new_session "$W/home/w4"); sleep 1
+  typecmd "$h" claude; wait_log "$W/claude-argv.log" " w3 " 50; wait_log "$W/claude-argv.log" " w2 " 50
+  pb=$(awk '$2 == "w2" {print $1}' "$W/claude-argv.log"); ph=$(awk '$2 == "w3" {print $1}' "$W/claude-argv.log")
+  agents_json "$pb:conv-new:$W/home/w2" "$ph:conv-hand:$W/home/w3"
+  ux=$(uuid_of "$x"); ub=$(uuid_of "$b"); uh=$(uuid_of "$h")
+  for _ in $(seq 20); do dbg "ac-claude-titles" >/dev/null; sleep 2
+    [ "$(regfield "$ub" agent_session_id)" = conv-new ] && [ "$(regfield "$uh" agent_session_id)" = conv-hand ] && [ "$(regfield "$ux" agent_session_id)" != - ] && break; done
+  cid=$(ls "$W/home/.codex/sessions/2026/12/19" | sed 's/.*00-00-00-\(.*\)\.jsonl/\1/')
+  check "a fresh Codex: its thread is recorded" "$(regfield "$ux" kind):$(regfield "$ux" agent_session_id)" "codex:$cid"
+  check "the conversation changed in the tab: the new one is recorded, the mode stays" "$(ann "$b")" "claude/plan/conv-new|claude/plan/conv-new"
+  check "a Claude typed by hand is recorded, without a mode" "$(ann "$h")" "claude/-/conv-hand|claude/-/conv-hand"
+  check "a plain shell stays one" "$(ann "$k")" "-|-"
+  settle 4; OLDP=$(spids)
+  # The power goes: nothing gets to say goodbye. w4 lost its facts (an older build never had them); w5 has no tab here.
+  stop_jobs; kill -9 $(app_pids) $(muyad_pid) $(ptyd_pid) 2>/dev/null; sleepuntil 20 '[ -z "$(app_pids)$(muyad_pid)$(ptyd_pid)" ]'
+  python3 -I - "$W/session-registry.json" "$W/home/Library/Application Support/MuyaNative/prefs.json" "$W/home" <<'PY'
+import json, sys
+reg, prefs, home = sys.argv[1:]
+d = json.load(open(reg)); d["boot_session"] = "00000000-ANOTHER-BOOT"; json.dump(d, open(reg, "w"))
+try: p = json.load(open(prefs))
+except Exception: p = {}
+p["resumeOnLaunch"] = True
+p["lastClaudeSessions"] = [{"sessionId": i, "cwd": home + c, "name": i} for i, c in (("conv-new", "/w2"), ("conv-hand", "/w3"), ("conv-blank", "/w4"), ("conv-elsewhere", "/w5"))]
+json.dump(p, open(prefs, "w"))
+PY
+  : > "$W/claude-argv.log"; : > "$W/codex-argv.log"; echo "[]" > "$W/agents.json"
+  start_jobs; for _ in $(seq 100); do [ -S "$W/muyad.sock" ] && [ -n "$(muyad_pid)" ] && break; sleep 0.1; done
+  app_start; wait_conn 150 || bad "app not connected after the restart"
+  wait_log "$W/claude-argv.log" "conv-blank" 150; wait_log "$W/codex-argv.log" resume 50; sleep 4
+  check "Codex resumed its conversation" "$(sed 's/ *$//' "$W/codex-argv.log")" "resume $cid"
+  check "the tab resumed the conversation it was showing" "$(awk '$2 == "w2" {$1 = ""; print}' "$W/claude-argv.log")" " w2 --resume conv-new --permission-mode plan"
+  check "the hand-typed Claude resumed with Claude's own defaults" "$(awk '$2 == "w3" {$1 = ""; print}' "$W/claude-argv.log")" " w3 --resume conv-hand"
+  check "the blank tab's conversation came from the remembered list, once" "$(grep -c -- '--resume .\{0,1\}conv-blank' "$W/claude-argv.log"):$(grep -c conv-elsewhere "$W/claude-argv.log"):$(argv_total)" "1:0:3"
+  check "known as a reboot, not counted as a crash" "$(rstat cause):$(deaths)" "reboot:0"
+  # A restored tab goes on being followed, in the mode it was started with.
+  pb=$(awk '$2 == "w2" {print $1}' "$W/claude-argv.log"); agents_json "$pb:conv-third:$W/home/w2"
+  for _ in $(seq 15); do dbg "ac-claude-titles" >/dev/null; sleep 2; [ "$(regfield "$ub" agent_session_id)" = conv-third ] && break; done
+  check "a restored tab is followed too" "$(ann "$(id_of_uuid "$ub")")" "claude/plan/conv-third|claude/plan/conv-third"
   down
 }
 
@@ -635,7 +721,7 @@ for sc in $RUN; do
     app-closes-mid-restore) fn=scenario_app_closes ;; second-app-completes) fn=scenario_second_app ;; control-durable-off) fn=scenario_control_off ;;
     reboot) fn=scenario_reboot ;; failed-handoff) fn=scenario_failed_handoff ;; crash-after-exec) fn=scenario_crash_after_exec ;;
     shutdown-order) fn=scenario_shutdown_order ;; no-key) fn=scenario_no_key ;; suspension) fn=scenario_suspension ;;
-    reboot-optout) fn=scenario_reboot_optout ;; muyad-dies-mid-restore) fn=scenario_muyad_dies ;; annotate-facts) fn=scenario_annotate_facts ;;
+    reboot-optout) fn=scenario_reboot_optout ;; muyad-dies-mid-restore) fn=scenario_muyad_dies ;; annotate-facts) fn=scenario_annotate_facts ;; agent-identity) fn=scenario_agent_identity ;;
     *) bad "unknown scenario $sc"; continue ;;
   esac
   [ "${UKS_KEYCHAIN_QUERY:-0}" = 1 ] && kc0=$(kc)

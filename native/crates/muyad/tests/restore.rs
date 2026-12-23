@@ -281,6 +281,10 @@ fn restore_planted_or_edited_resume_facts_restore_a_shell() {
     let mut all = vec![planted, edited, moved, honest];
     all.sort();
     assert_eq!(live, all, "each comes back, the unauthenticated ones as shells");
+    // The app signs again what it reads here, so only facts that verify carry a mode.
+    let wire = m.registry_wire();
+    let modes: Vec<(&str, Option<&str>)> = wire["sessions"].as_array().unwrap().iter().filter(|s| s["verified"] == true || !s["permission_mode"].is_null()).map(|s| (s["agent_session_id"].as_str().unwrap(), s["permission_mode"].as_str())).collect();
+    assert_eq!(modes, vec![("rs-mac-ok", Some("bypass"))], "{wire}");
     wait_until("the signed conversation resumed", Duration::from_secs(15), || resumed("rs-mac-ok") == 1);
     std::thread::sleep(Duration::from_millis(800));
     for conv in ["rs-mac-plant", "rs-mac-edit", "rs-mac-moved"] {

@@ -398,6 +398,8 @@ extension DebugServer {
         // Which screen the user is looking at, and what it holds.
         case "menubar":
             return (NSApp.delegate as? AppDelegate)?.menuBar?.describe ?? "no menu bar item"
+        case "menubar-truth":
+            return (NSApp.delegate as? AppDelegate)?.menuBar?.truth ?? "item=no"
         case "menubar-click":
             return (NSApp.delegate as? AppDelegate)?.menuBar?.click(arg) ?? "no menu bar item"
         case "window-close": // the red close button, through windowShouldClose
@@ -429,6 +431,7 @@ extension DebugServer {
             if let r = runInventory(cmd, arg) { return r }
             if let r = runGroups(cmd, arg) { return r }
             if let r = runFolderAccess(cmd, arg) { return r }
+            if let r = runNotesSync(cmd, arg) { return r }
             return runFaz4(cmd, arg) ?? runQueue(cmd, arg) ?? runP6(cmd, arg) ?? runP3(cmd, arg) ?? runSplit(cmd, arg) ?? runP4(cmd, arg) ?? runP7(cmd, arg) ?? runP12(cmd, arg) ?? runAC1921(cmd, arg) ?? runUiFixes(cmd, arg)
         }
     }

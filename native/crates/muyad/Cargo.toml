@@ -17,10 +17,17 @@ muya-core = { path = "../muya-core" }
 muya-peer = { path = "../muya-peer" }
 muya-proto = { path = "../muya-proto" }
 muya-switchover = { path = "../muya-switchover" }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "io-util"] }
+# Notes vault sync transport (PRD vault-sync D3): the ring provider only, no relay server, no portmapper, no metrics.
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
+iroh-mdns-address-lookup = "0.6.1"
+# The lookup wrapper filters a stream; the version iroh already pulls in (Cargo.lock).
+n0-future = "0.3.2"
 # Session UUIDs (PRD update-keeps-sessions §2.1: the in-tree rand 0.9, no uuid crate).
 rand = "0.9"
 zeroize = "1"
+# The engine takes a `DateTime<Utc>`; same version and features as muya-core.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [features]
 # Test-only (native/scripts/e2e-self-update.sh): local manifest URL, test minisign key and download prefix
@@ -32,6 +39,7 @@ test-hooks = ["muya-core/test-hooks"]
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "test-util"] }
 muyad = { path = ".", features = ["test-hooks"] }
 
 [[bin]]

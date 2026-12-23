@@ -21,9 +21,12 @@ pub mod rpc_bridge;
 pub mod rpc_git;
 pub mod rpc_resources;
 pub mod rpc_term_history;
+pub mod rpc_notes_sync;
 pub mod rpc_vault_notes;
 pub mod vault_idle;
 pub mod scheduler_host;
+pub mod sync_host;
+pub mod sync_net;
 pub mod scrollback_host;
 pub mod ssh_connect;
 pub mod switchover_host;
@@ -1900,7 +1903,19 @@ impl Muyad {
         let link = self.established_gen.load(Ordering::SeqCst);
         let linked = self.is_linked() && self.phase() == Phase::Normal && link != 0 && self.adopted_gen.load(Ordering::SeqCst) == link;
         match self.registry() {
-            Some(r) => r.wire_with(linked, unadopted),
+            Some(r) => {
+                let mut wire = r.wire_with(linked, unadopted);
+                // The app carries a restored tab's mode into its next annotate, which signs it: a mode written to the file by
+                // anything else must not get a signature that way.
+                let hub = self.scrollback_hub();
+                for e in r.entries().iter().filter(|e| e.kind != registry::Kind::Shell && restore::facts_authentic(hub.as_deref(), e)) {
+                    if let Some(row) = wire["sessions"].as_array_mut().and_then(|s| s.iter_mut().find(|s| s["uuid"] == *e.uuid)) {
+                        row["verified"] = true.into();
+                        row["permission_mode"] = e.permission_mode.clone().into();
+                    }
+                }
+                wire
+            }
             None => serde_json::json!({ "schema": registry::SCHEMA, "sessions": [], "unreadable": true, "stale": false, "ptyd_linked": false, "unadopted": unadopted }),
         }
     }

@@ -276,46 +276,86 @@ fn path_rule(name: &str, path: &Path) -> String {
 pub(super) struct Grant {
     pub(super) path: PathBuf,
     pub(super) write: bool,
+    /// Only this folder itself, not what is below it.
+    pub(super) exact: bool,
 }
 
-/// The extra folders the known package runners need, so `uv run`, `uvx`, `npx` or `bunx` start inside the
-/// sandbox. `names` are the program names to look at (the command, what it resolves to, and the first
-/// argument of a wrapper). A cache location the operator set through the server's own variables wins over the
-/// default. Only absolute paths count. The caller keeps the credential deny rules after these grants.
-pub(super) fn runtime_grants(home: &Path, names: &[String], env: &[(String, String)]) -> Vec<Grant> {
-    let var = |key: &str| {
-        env.iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| PathBuf::from(v))
-            .filter(|p| p.is_absolute())
+/// What a sandboxed package runner gets: folders to open, and the variables that point the runner at them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Runtime {
+    pub(super) grants: Vec<Grant>,
+    /// Variables to set on the child; the server's own configuration is never overridden.
+    pub(super) env: Vec<(String, String)>,
+}
+
+/// The folders and variables the known package runners need, so `uv run`, `uvx`, `npx` or `bunx` start
+/// inside the sandbox. `names` are the program names to look at (the command, what it resolves to, and the
+/// first argument of a wrapper). `private` is a folder Muya owns: the runner's caches, installed tools and
+/// downloaded interpreters live in `private/<runtime>/`, the only place it may write, so sandboxed code can
+/// never change what the operator runs outside the sandbox. The operator's own installs stay readable. A
+/// location the operator set through the server's own variables wins, and only absolute paths count. The
+/// caller keeps the credential deny rules after these grants. `work` is the server's working folder.
+pub(super) fn runtime_setup(home: &Path, private: &Path, work: &Path, names: &[String], env: &[(String, String)]) -> Runtime {
+    let read = |rel: &str| Grant { path: home.join(rel), write: false, exact: false };
+    let mut out = Runtime::default();
+    // Point `key` at `private/<runtime>/<dir>` and open it for writing, unless the operator chose a folder.
+    let own = |out: &mut Runtime, key: &str, runtime: &str, dir: &str| {
+        if let Some((_, v)) = env.iter().find(|(k, _)| k == key) {
+            if Path::new(v).is_absolute() {
+                out.grants.push(Grant { path: PathBuf::from(v), write: true, exact: false });
+            }
+            return;
+        }
+        let path = private.join(runtime).join(dir);
+        out.env.push((key.into(), path.to_string_lossy().into_owned()));
+        out.grants.push(Grant { path, write: true, exact: false });
     };
-    let read = |rel: &str| Grant { path: home.join(rel), write: false };
-    let write = |path: PathBuf| Grant { path, write: true };
-    let mut grants = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for name in names {
         match name.as_str() {
-            "uv" | "uvx" => grants.extend([
-                write(var("UV_CACHE_DIR").unwrap_or_else(|| home.join(".cache/uv"))),
-                read(".local/share/uv"),
-                read(".local/bin"),
-                read(".config/uv"),
-            ]),
-            "npm" | "npx" | "node" | "pnpm" | "pnpx" | "corepack" => grants.extend([
-                write(var("npm_config_cache").unwrap_or_else(|| home.join(".npm"))),
-                read(".nvm"),
-                read(".volta"),
-                read(".fnm"),
-                read(".local/share/fnm"),
-            ]),
-            "bun" | "bunx" => grants.extend([
-                write(var("BUN_INSTALL_CACHE_DIR").unwrap_or_else(|| home.join(".bun/install/cache"))),
-                read(".bun"),
-            ]),
-            "pipx" => grants.extend([read(".local/pipx"), read(".local/share/pipx")]),
+            "uv" | "uvx" if seen.insert("uv") => {
+                for (key, dir) in [
+                    ("UV_CACHE_DIR", "cache"),
+                    ("UV_TOOL_DIR", "tools"),
+                    ("UV_TOOL_BIN_DIR", "bin"),
+                    ("UV_PYTHON_INSTALL_DIR", "python"),
+                ] {
+                    own(&mut out, key, "uv", dir);
+                }
+                out.grants.extend([
+                    read(".cache/uv"),
+                    read(".local/share/uv"),
+                    read(".local/bin"),
+                    read(".config/uv"),
+                ]);
+            }
+            "npm" | "npx" | "node" | "pnpm" | "pnpx" | "corepack" if seen.insert("npm") => {
+                own(&mut out, "npm_config_cache", "npm", "cache");
+                out.grants.extend([
+                    read(".nvm"),
+                    read(".volta"),
+                    read(".fnm"),
+                    read(".local/share/fnm"),
+                ]);
+            }
+            "bun" | "bunx" if seen.insert("bun") => {
+                own(&mut out, "BUN_INSTALL_CACHE_DIR", "bun", "cache");
+                out.grants.push(read(".bun"));
+                // Bun reads every folder on the way up from its working directory at startup and refuses to
+                // run without it. Listing those folders is all this opens, not what is in them.
+                out.grants.extend(work.ancestors().skip(1).filter(|p| *p != Path::new("/")).map(|p| Grant {
+                    path: p.to_path_buf(),
+                    write: false,
+                    exact: true,
+                }));
+            }
+            "pipx" if seen.insert("pipx") => {
+                out.grants.extend([read(".local/pipx"), read(".local/share/pipx")]);
+            }
             _ => {}
         }
     }
-    grants
+    out
 }
 
 /// Program names to match against the runtime table.
@@ -347,7 +387,7 @@ fn profile(
         "(version 1)(deny default)(allow process*)(allow sysctl-read)(allow mach-lookup)\
          (allow network*)(allow file-read-metadata)\
          (allow file-read* (literal \"/\")(subpath \"/System\")(subpath \"/usr\")(subpath \"/bin\")(subpath \"/sbin\")(subpath \"/opt/homebrew\")\
-          (subpath \"/Library/Apple\")(subpath \"/private/etc\")(subpath \"/private/var/db/dyld\")(literal \"/dev/null\"){rule})\
+          (subpath \"/Library/Apple\")(subpath \"/private/etc\")(subpath \"/private/var/db/dyld\")(subpath \"/private/var/db/timezone\")(literal \"/dev/null\"){rule})\
          (allow file-write* {rule}(literal \"/dev/null\"))"
     );
     let executable = fs::canonicalize(executable)
@@ -371,7 +411,8 @@ fn profile(
             continue;
         };
         let operation = if grant.write { "file*" } else { "file-read*" };
-        profile.push_str(&format!("(allow {operation} {})", path_rule("subpath", &path)));
+        let kind = if grant.exact { "literal" } else { "subpath" };
+        profile.push_str(&format!("(allow {operation} {})", path_rule(kind, &path)));
     }
     for relative in [
         ".ssh",
@@ -404,11 +445,26 @@ fn profile(
     Ok(profile)
 }
 
-fn init_failure(command: &str, last: &str) -> String {
-    let mut message = format!(
-        "Could not initialize {command}. It may need a folder the sandbox blocks: add it under Sandbox paths or turn the sandbox off for this server."
-    );
+/// What to tell the operator when the server never answered `initialize`. A refused write cannot be fixed
+/// by Sandbox paths (they are read-only), so that case points at turning the sandbox off instead.
+pub(super) fn init_failure(command: &str, last: &str, home: &Path) -> String {
+    let lower = last.to_ascii_lowercase();
+    let denied = lower.contains("operation not permitted") || lower.contains("eperm") || lower.contains("permission denied");
+    let reads = ["read ", "reading", "readdir", "scandir", "stat ", "no such file"]
+        .iter()
+        .any(|w| lower.contains(w));
+    let mut message = if denied && !reads {
+        format!(
+            "Could not initialize {command}. The sandbox blocks it from writing there. Sandbox paths are read-only, so turn the sandbox off for this server if it must write outside its own folders."
+        )
+    } else {
+        format!(
+            "Could not initialize {command}. It may need a folder the sandbox blocks: add it under Sandbox paths or turn the sandbox off for this server."
+        )
+    };
     if !last.is_empty() {
+        let home = home.to_string_lossy();
+        let last = if home.len() > 1 { last.replace(&*home, "~") } else { last.to_string() };
         message.push_str(&format!(" Last output: {last}"));
     }
     message
@@ -595,14 +651,19 @@ impl Gateway {
         let (executable, path) = executable(command, &self.home)
             .await
             .ok_or_else(|| Failure::unavailable(format!("Could not find {command}.")))?;
-        let grants = runtime_grants(
+        let configured: Vec<_> = injected.iter().map(|(k, v)| (k.clone(), v.to_string())).collect();
+        let mut runtime = runtime_setup(
             &self.home,
+            &self.dir.join("sandbox-runtimes"),
+            &work,
             &runtime_names(command, &executable, args),
-            &injected
-                .iter()
-                .map(|(k, v)| (k.clone(), v.to_string()))
-                .collect::<Vec<_>>(),
+            &configured,
         );
+        if !definition.sandbox.enabled {
+            // Outside the sandbox the runner uses its normal folders.
+            runtime = Runtime::default();
+        }
+        let grants = runtime.grants;
         for grant in grants.iter().filter(|g| g.write) {
             // A first run has no cache yet, and the sandboxed child may not create its parent.
             let _ = fs::create_dir_all(&grant.path);
@@ -638,6 +699,7 @@ impl Gateway {
             .env("HOME", &self.home)
             .env("LANG", "en_US.UTF-8")
             .env("TMPDIR", &work)
+            .envs(runtime.env.iter().map(|(k, v)| (k, v.as_str())))
             .envs(injected.iter().map(|(key, value)| (key, value.as_str())))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -686,7 +748,7 @@ impl Gateway {
                     Some(tail) => stderr_summary(&tail.finish().await, &redactions),
                     None => String::new(),
                 };
-                return Err(Failure::unavailable(init_failure(command, &last)));
+                return Err(Failure::unavailable(init_failure(command, &last, &self.home)));
             }
         };
         let tools = tools(service.peer(), record, &redactions).await?;
