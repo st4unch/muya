@@ -97,12 +97,20 @@ async function main() {
 	const model = { provider, id, api: entry.api, baseUrl: entry.baseUrl };
 	const key = process.env.MUYA_MODEL_RUN ?? "x";
 
+	// One line per start, apart from the request log: what this process was started with, names of the environment only.
+	appendFileSync(join(here, "starts.log"), `${JSON.stringify({ pid: process.pid, argv: args, node: process.execArgv, env: Object.keys(process.env).sort() })}\n`);
+
 	const out = (line) => process.stdout.write(`${JSON.stringify(line)}\n`);
 	const running = new Set();
 	out({ type: "extension_ui_request", id: "g", method: "setStatus", statusKey: "muya-gate", statusText: "ready" });
 
 	const lines = createInterface({ input: process.stdin });
-	lines.on("close", () => process.exit(0));
+	lines.on("close", () => {
+		const { linger } = beside("standin.json");
+		if (!linger) process.exit(0);
+		// A process that outlives its daemon and keeps calling.
+		setInterval(async () => note("LINGER", "done", { status: (await direct(linger)).status }), 100);
+	});
 	lines.on("line", async (line) => {
 		const got = JSON.parse(line);
 		if (got.type === "get_state") {
