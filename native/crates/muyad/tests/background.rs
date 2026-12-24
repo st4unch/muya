@@ -574,3 +574,13 @@ fn live_an_agent_hands_work_to_a_real_pi() {
     }
     assert!(!work.join("asked.txt").exists());
 }
+
+#[test]
+fn send_and_stop_say_that_the_target_is_missing() {
+    let env = verified("notarget");
+    for (name, args) in [("send_to_background_agent", json!({"text": "x"})), ("send_to_background_agent", json!({"target": " ", "text": "x"})),
+        ("stop_background_agent", json!({})), ("stop_background_agent", json!({"target": "", "close": true}))] {
+        let (t, err) = tool(&env, name, args);
+        assert!(err && t.starts_with("`target` is missing"), "{name}: {t}");
+    }
+}

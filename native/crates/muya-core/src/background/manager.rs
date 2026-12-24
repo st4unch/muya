@@ -739,7 +739,12 @@ impl Manager {
                 return Err("UNVERIFIED_CALLER: only an agent in a Muya tab can use background agents.".into());
             }
             let (who, target) = (Who::Agent(caller), v["target"].as_str().unwrap_or_default());
-            match v["op"].as_str().unwrap_or_default() {
+            let op = v["op"].as_str().unwrap_or_default();
+            // Without this an agent is looked for that is called "", which points the caller the wrong way.
+            if matches!(op, "send_to_background_agent" | "stop_background_agent") && target.trim().is_empty() {
+                return Err("`target` is missing: give the name or id of the background agent.".into());
+            }
+            match op {
                 "start_background_agent" => {
                     let q: StartReq = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
                     Ok(json!({"agent": self.start(who, q)?}))
