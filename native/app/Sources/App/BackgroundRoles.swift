@@ -7,6 +7,7 @@ final class BackgroundRoleRow: NSView {
     let role: BackgroundRole
     let start = ModalButton("Start"), edit = ModalButton("Edit")
     private let line = ThemedText.plainHelper("")
+    func show(_ config: AgentConfig?) { line.stringValue = role.line { AgentConfigLogic.roleModel($0, config) }; line.toolTip = line.stringValue }
     var text: String { "\(role.name)|\(line.stringValue)" }
 
     init(_ r: BackgroundRole, onStart: @escaping () -> Void, onEdit: @escaping () -> Void) {
@@ -33,6 +34,10 @@ final class BackgroundRoleForm: NSObject {
     let panel: EditorPanel
     let engine = ThemedSegmented(options: ["Automatic", "Claude", "Pi"])
     let claudeModel: NSTextField, piModel = Kit.field("Pi's default model, or provider/model", label: "Model on Pi")
+    /// Fills the field above; free text stays possible.
+    let piPick = ThemedSelect(["Choose a model…"])
+    private var piPickIDs: [String] = [""]
+    private var chatModels: [String] = []
     let text = DialogTextView()
     let save = ModalButton("Save", style: .primary, height: 32), reset = ModalButton("Back to default", height: 32)
     let error = ThemedText.plainHelper("")
@@ -61,11 +66,30 @@ final class BackgroundRoleForm: NSObject {
         let frame = ModalFrame.make(title: panel.title, footerLeft: reset, footerRight: [cancel, save], width: 540, height: min(672, max(420, room)))
         frame.add(frame.group("Runs with", engine, helper: engineHelp))
         frame.add(frame.group("Model on Claude", FieldBox(claudeModel)))
-        frame.add(frame.group("Model on Pi", FieldBox(piModel)))
+        piPick.setAccessibilityLabel("Choose a model for Pi")
+        piPick.onChange = { [weak self] i in self?.pickedModel(i) }
+        frame.add(frame.group("Model on Pi", BackgroundAskParts.fill([FieldBox(piModel), piPick], spacing: 8)))
         frame.add(frame.group("Instructions", BackgroundAskParts.textArea(text, label: "Instructions", height: 220), helper: ThemedText.plainHelper("What this agent is told before every task.")))
         frame.add(error)
         panel.contentView = frame.root
         showEngine()
+        fillChoices()
+        center.store.call("background.pi.models") { [weak self] r in
+            if case let .success(v) = r { self?.chatModels = BackgroundAgentsLogic.piModels(v); self?.fillChoices() }
+        }
+    }
+
+    func fillChoices() {
+        let custom = AgentConfigLogic.choices(center.config, piInstalled: true)
+        let all = [("", "Choose a model…", false)] + chatModels.map { ($0, $0, false) } + custom.map { ($0.id, $0.label, $0.unavailable != nil) }
+        piPickIDs = all.map(\.0)
+        piPick.titles = all.map(\.1)
+        piPick.disabled = Set(all.indices.filter { all[$0].2 })
+        piPick.selected = 0
+    }
+    private func pickedModel(_ i: Int) {
+        if i > 0, piPickIDs.indices.contains(i) { piModel.stringValue = piPickIDs[i] }
+        piPick.selected = 0
     }
 
     private func showEngine() { engineHelp.stringValue = engine.selected == 0 ? role.automatic : "Always this one." }

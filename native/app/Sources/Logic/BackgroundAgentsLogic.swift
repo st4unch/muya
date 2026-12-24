@@ -109,8 +109,8 @@ public struct BackgroundAgent: Equatable, Sendable {
     }
     /// The problem to show, or nil.
     public var problem: String? {
-        if signedOut && engine == "pi" { return "Pi is not signed in. Sign in with ChatGPT under Connections, then send a message here." }
-        if signedOut { return "Claude is not signed in. Sign in under Connections, then send a message here." }
+        if signedOut && engine == "pi" { return "Pi is not signed in. Sign in with ChatGPT under Agents › Configuration, then send a message here." }
+        if signedOut { return "Claude is not signed in. Sign in under Agents › Configuration, then send a message here." }
         return (error?.isEmpty ?? true) ? nil : error
     }
     public var body: String {
@@ -156,13 +156,15 @@ public struct BackgroundRole: Equatable, Sendable {
     }
     public static func parse(_ reply: Any) -> [BackgroundRole] { ((reply as? [String: Any])?["roles"] as? [[String: Any]] ?? []).compactMap(BackgroundRole.init(json:)) }
 
-    private func label(_ e: String) -> String { e == "pi" ? "Pi" + (piModel.isEmpty ? "" : " · \(piModel)") : "Claude · " + (claudeModel.isEmpty ? claudeDefault : claudeModel) }
+    private func label(_ e: String, _ pi: (String) -> String) -> String { e == "pi" ? "Pi" + (piModel.isEmpty ? "" : " · \(pi(piModel))") : "Claude · " + (claudeModel.isEmpty ? claudeDefault : claudeModel) }
     public var automatic: String {
         let n = engines.map { $0 == "pi" ? "Pi" : "Claude" }
         return n.count < 2 ? "" : "\(n[0]), or \(n[1]) when \(n[0]) is not ready or its plan is almost used up."
     }
-    public var line: String {
-        let runs = engine.isEmpty ? engines.map(label).joined(separator: ", else ") : label(engine)
+    public var line: String { line { $0 } }
+    /// `pi` names a saved Pi model for the reader: a custom one is stored by an id.
+    public func line(_ pi: (String) -> String) -> String {
+        let runs = engine.isEmpty ? engines.map { label($0, pi) }.joined(separator: ", else ") : label(engine, pi)
         let used = started == 0 ? "Not used yet" : "Used \(started) time\(started == 1 ? "" : "s")" + (failed > 0 ? ", \(failed) failed" : "")
         return "\(runs)  ·  \(used)" + (changed ? "  ·  changed by you" : "")
     }

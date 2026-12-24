@@ -17,6 +17,14 @@ final class BackgroundAgentsPage: PageView {
     let claudeStep = ModalButton("Sign in to Claude", style: .primary)
     private(set) var claudeNext: BackgroundAgentsLogic.Step?
     let piRow = BackgroundPiRow()
+    let viewSwitch = ThemedSegmented(options: ["Agents", "Configuration"])
+    private(set) var configView: AgentConfigView!
+    private let agentsView = NSStackView()
+    private let hint = ThemedText.plainHelper(""), hintLink = ModalButton("Open Configuration")
+    private var hintRow = NSStackView()
+    private var connectionWords: (status: String, helper: String, tone: BackgroundAgentsLogic.Connection.Tone) = ("Checking…", "Asking Claude Code about its sign-in.", .unknown)
+    private var newButton = ModalButton("")
+    var hintText: String { hintRow.isHidden ? "" : hint.stringValue }
     private let emptyBox = ThemedBox(.card)
     private(set) var cards: [BackgroundAgentCard] = []
     private let rolesHost = NSView()
@@ -36,6 +44,7 @@ final class BackgroundAgentsPage: PageView {
         useOwnHeading()
         build()
         NotificationCenter.default.addObserver(self, selector: #selector(changed), name: BackgroundCenter.changed, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(configChanged), name: BackgroundCenter.configChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(piMoved), name: BackgroundCenter.piChanged, object: nil)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -45,6 +54,10 @@ final class BackgroundAgentsPage: PageView {
         title.font = ThemeFont.sans(18, .semibold); title.textColor = Theme.dynamic(.text)
         let new = ModalButton("New background agent", style: .primary, icon: .plus, height: 32, label: "Start a background agent")
         new.onClick = { [weak self] in self?.openForm() }
+        newButton = new
+        viewSwitch.selected = 0
+        viewSwitch.setAccessibilityLabel("Agents or Configuration")
+        viewSwitch.onChange = { [weak self] i in self?.showView(i) }
         let head = Kit.hstack([GlyphView(.theme(.agentsRail), size: 20), title, BackgroundAskParts.spacer(), new], spacing: 10)
         let intro = ThemedText.plainHelper("Agents that work in the background, without a terminal. You or another agent can start one. They work without asking, unless you choose otherwise.")
 
@@ -57,7 +70,6 @@ final class BackgroundAgentsPage: PageView {
         claudeStep.setContentHuggingPriority(.required, for: .horizontal); claudeStep.setContentCompressionResistancePriority(.required, for: .horizontal)
         claudeStep.isHidden = true; claudeStep.onClick = { [weak self] in self?.runClaudeStep() }
         let row = Kit.hstack([texts, recheck, claudeStep], spacing: 16); row.distribution = .fill; row.setCustomSpacing(8, after: recheck)
-        let connection = ModalLayout.rowsBox([row, piRow], inset: NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14))
         piRow.onAction = { [weak self] in self?.pi($0) }
 
         message.textColor = Theme.dynamic(.dangerText); message.isHidden = true
@@ -72,15 +84,29 @@ final class BackgroundAgentsPage: PageView {
         emptyBox.isHidden = true
         cardsHost.orientation = .vertical; cardsHost.spacing = 10; cardsHost.alignment = .leading
 
-        board.orientation = .vertical; board.spacing = 10; board.alignment = .leading
-        let connections = ThemedText.label("Connections")
+        configView = AgentConfigView(store: store, claude: row, pi: piRow)
+        hintLink.onClick = { [weak self] in self?.showView(1) }
+        hint.textColor = Theme.dynamic(.warningText); hint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        hintLink.setContentHuggingPriority(.required, for: .horizontal); hintLink.setContentCompressionResistancePriority(.required, for: .horizontal)
+        hintRow = Kit.hstack([hint, hintLink], spacing: 12); hintRow.distribution = .fill
+        hintRow.isHidden = true
+
+        for s in [board, agentsView] { s.orientation = .vertical; s.spacing = 10; s.alignment = .leading }
         let ready = ThemedText.label("Ready-made agents")
-        for v in [head, intro, connections, connection, summary, message, emptyBox, cardsHost, ready, rolesHost] as [NSView] {
-            v.translatesAutoresizingMaskIntoConstraints = false
-            board.addArrangedSubview(v)
-            v.widthAnchor.constraint(equalTo: board.widthAnchor).isActive = true
+        func fill(_ stack: NSStackView, _ views: [NSView]) {
+            for v in views {
+                v.translatesAutoresizingMaskIntoConstraints = false
+                stack.addArrangedSubview(v)
+                v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
         }
-        board.setCustomSpacing(4, after: head); board.setCustomSpacing(18, after: intro); board.setCustomSpacing(20, after: connection); board.setCustomSpacing(20, after: emptyBox); board.setCustomSpacing(20, after: cardsHost)
+        fill(agentsView, [hintRow, intro, summary, message, emptyBox, cardsHost, ready, rolesHost])
+        agentsView.setCustomSpacing(18, after: hintRow); agentsView.setCustomSpacing(18, after: intro); agentsView.setCustomSpacing(20, after: emptyBox); agentsView.setCustomSpacing(20, after: cardsHost)
+        let switchRow = Kit.hstack([viewSwitch, BackgroundAskParts.spacer()], spacing: 0)
+        viewSwitch.setContentHuggingPriority(.required, for: .horizontal)
+        fill(board, [head, switchRow, agentsView, configView])
+        board.setCustomSpacing(12, after: head); board.setCustomSpacing(16, after: switchRow)
+        configView.isHidden = true
         let doc = ModalDocView(); doc.translatesAutoresizingMaskIntoConstraints = false
         Kit.pin(board, in: doc, insets: NSEdgeInsets(top: 24, left: 24, bottom: 24, right: 24))
         let scroll = Kit.scroll(doc, label: "Background agents"); scroll.scrollerStyle = .overlay
@@ -88,7 +114,21 @@ final class BackgroundAgentsPage: PageView {
         doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
     }
 
-    override func didShow() { shown = true; center.load(); checkConnections(); refresh() }
+    override func didShow() { shown = true; center.load(); checkConnections(); center.loadConfig(); refresh() }
+
+    func showView(_ i: Int) {
+        viewSwitch.selected = i
+        agentsView.isHidden = i != 0; configView.isHidden = i == 0; newButton.isHidden = i != 0
+        if i == 1 { configView.show() }
+    }
+
+    @objc private func configChanged() {
+        configView.show()
+        showClaude()
+        roleRows.forEach { $0.show(center.config) }
+        cards.forEach { $0.relabel() }
+        tellForm()
+    }
     override func didHide() { shown = false }
     @objc private func changed() { if shown { refresh() } }
 
@@ -98,7 +138,7 @@ final class BackgroundAgentsPage: PageView {
             switch r {
             case let .success(v):
                 let before = self?.piRow.state?.row.tone
-                self?.piRow.show(BackgroundAgentsLogic.pi(v)); self?.tellForm()
+                self?.piRow.show(BackgroundAgentsLogic.pi(v)); self?.tellForm(); self?.showHint()
                 if before != self?.piRow.state?.row.tone { self?.loadUsage() }   // signed in or out
             case let .failure(e): self?.piRow.show(.init(row: .init(status: "Unknown", helper: describe(e), tone: .unknown), problem: nil, actions: [], link: nil))
             }
@@ -111,7 +151,23 @@ final class BackgroundAgentsPage: PageView {
         }
     }
 
-    private func tellForm() { form?.learned(piReady: piRow.state?.row.tone == .good, usage: usage) }
+    private func tellForm() { form?.learned(piReady: piRow.state?.row.tone == .good, piInstalled: piInstalled, config: center.config, usage: usage) }
+    private var piInstalled: Bool { piRow.state.map { $0.row.status != "Not installed" && $0.row.status != "Installing" } ?? false }
+
+    /// The Claude row says what a run would find: a sign-in from the user's settings counts only with the switch.
+    private func showClaude() {
+        let w = AgentConfigLogic.claudeFromSettings(center.config).map { (status: $0.status, helper: $0.helper, tone: $0.tone == .good ? BackgroundAgentsLogic.Connection.Tone.good : .bad) } ?? connectionWords
+        claudeHelper.stringValue = w.helper; claudeTone = w.tone; showClaudeUsage()
+        claudeStep.isHidden = claudeNext == nil || w.tone == .good
+        BackgroundAgentCard.paint(claudePill, w.status, w.tone == .good ? .good : w.tone == .bad ? .bad : .quiet)
+        showHint()
+    }
+
+    private func showHint() {
+        let text = AgentConfigLogic.engineHint(claudeBad: claudeTone == .bad, pi: piRow.state, config: center.config, roles: roles, agents: center.agents)
+        hint.stringValue = text ?? ""
+        hintRow.isHidden = text == nil
+    }
     private func loadUsage() {
         store.call("background.usage") { [weak self] r in
             guard let self else { return }
@@ -141,9 +197,9 @@ final class BackgroundAgentsPage: PageView {
             case let .success(v): c = BackgroundAgentsLogic.claude(v)
             case let .failure(e): c = .init(status: "Unknown", helper: describe(e), tone: .unknown)
             }
-            self.claudeHelper.stringValue = c.helper; self.claudeTone = c.tone; self.showClaudeUsage()
-            self.claudeNext = c.step; self.claudeStep.title = c.step?.title ?? ""; self.claudeStep.isHidden = c.step == nil
-            BackgroundAgentCard.paint(self.claudePill, c.status, c.tone == .good ? .good : c.tone == .bad ? .bad : .quiet)
+            self.connectionWords = (c.status, c.helper, c.tone)
+            self.claudeNext = c.step; self.claudeStep.title = c.step?.title ?? ""
+            self.showClaude()
         }
     }
 
@@ -155,6 +211,9 @@ final class BackgroundAgentsPage: PageView {
         message.stringValue = center.problem.map { "Could not read the agents: \($0)" } ?? ""
         message.isHidden = center.problem == nil
         loadRoles()
+        showHint()
+        // A card of a custom model is named after its provider.
+        if center.config == nil && agents.contains(where: { $0.model.hasPrefix("muya-") }) { center.loadConfig() }
         emptyBox.isHidden = !agents.isEmpty || center.problem != nil || !center.loaded
         let line = BackgroundAgentsLogic.summary(agents)
         summary.attributedStringValue = ThemedText.label("Agents" + (line.isEmpty ? "" : "  ·  " + line)).attributedStringValue
@@ -182,6 +241,7 @@ final class BackgroundAgentsPage: PageView {
             let next = BackgroundRole.parse(v)
             guard next != self.roles else { return }
             self.roles = next
+            defer { self.roleRows.forEach { $0.show(self.center.config) }; self.showHint() }
             self.roleRows = next.map { r in BackgroundRoleRow(r, onStart: { [weak self] in self?.openForm(role: r.id) }, onEdit: { [weak self] in self?.edit(r) }) }
             self.rolesHost.subviews.forEach { $0.removeFromSuperview() }
             Kit.pin(ModalLayout.rowsBox(self.roleRows, inset: NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)), in: self.rolesHost)
@@ -199,10 +259,11 @@ final class BackgroundAgentsPage: PageView {
 
     func openForm(role: String = "") {
         guard form == nil, roleForm == nil, let window else { return }
-        let f = BackgroundAgentForm(center: center, roles: roles, tools: toolGroups, role: role, piReady: piRow.state?.row.tone == .good, usage: usage, folder: store.selected?.cwd ?? "", room: window.contentLayoutRect.height)
+        let f = BackgroundAgentForm(center: center, roles: roles, tools: toolGroups, role: role, piReady: piRow.state?.row.tone == .good, piInstalled: piInstalled, config: center.config, usage: usage, folder: store.selected?.cwd ?? "", room: window.contentLayoutRect.height)
         f.onDone = { [weak self] in self?.form = nil }
         form = f
         f.present(on: window)
+        center.loadConfig()
     }
 }
 
@@ -256,6 +317,8 @@ final class BackgroundAgentCard: NSView, NSTextFieldDelegate {
     required init?(coder: NSCoder) { fatalError() }
 
     func update(_ a: BackgroundAgent) { if a != agent { agent = a; show() } else { showPlace() } }
+    func relabel() { engine.stringValue = AgentConfigLogic.engineLabel(agent, center.config); engine.toolTip = engine.stringValue }
+    var engineText: String { engine.stringValue }
 
     static func paint(_ pill: ThemedPill, _ text: String, _ tone: Tone) {
         let (fg, bg): (Theme.Token, Theme.Token) = switch tone {
@@ -279,7 +342,7 @@ final class BackgroundAgentCard: NSView, NSTextFieldDelegate {
 
     private func show() {
         let a = agent, open = isUnfolded
-        name.stringValue = a.name; engine.stringValue = a.engineLabel
+        name.stringValue = a.name; relabel()
         let tone: Tone = a.problem != nil ? .bad : a.state == .idle ? .good : a.state == .closed ? .quiet : .busy
         Self.paint(pill, a.stateLabel, tone)
         showPlace()
@@ -406,8 +469,14 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
     private var usage: [String: BackgroundAgentsLogic.PlanUsage]
     var lowPlanText: String { lowPlan.isHidden ? "" : lowPlan.stringValue }
     private lazy var claudeModel = FieldBox(model)
-    private var piReady: Bool
+    private var piReady: Bool, piInstalled: Bool
+    private var config: AgentConfig?
     private var askedModels = false
+    private var chatModels: [String] = []
+    /// What each entry of the model list stands for; "" = the default.
+    private var piModelIDs = [""]
+    private let rulesNote = BackgroundAskParts.text(AgentConfigLogic.rulesRefusal, ThemeFont.sans(12), .warningText)
+    var rulesNoteText: String { rulesNote.isHidden ? "" : rulesNote.stringValue }
     private let toolGroups: [BackgroundToolGroup], toolHelp = ThemedText.plainHelper("")
     let toolButtons: [DayToggle]
     var pickedTools: [String] { toolButtons.filter { $0.state == .on }.map { toolGroups[$0.tag].id } }
@@ -427,8 +496,8 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
     private var scrim: ModalScrim?
     private var busy = false
 
-    init(center: BackgroundCenter, roles: [BackgroundRole], tools: [BackgroundToolGroup], role: String, piReady: Bool, usage: [String: BackgroundAgentsLogic.PlanUsage], folder path: String, room: CGFloat) {
-        self.center = center; self.piReady = piReady; self.usage = usage; self.roles = roles; toolGroups = tools
+    init(center: BackgroundCenter, roles: [BackgroundRole], tools: [BackgroundToolGroup], role: String, piReady: Bool, piInstalled: Bool, config: AgentConfig?, usage: [String: BackgroundAgentsLogic.PlanUsage], folder path: String, room: CGFloat) {
+        self.center = center; self.piReady = piReady; self.piInstalled = piInstalled; self.config = config; self.usage = usage; self.roles = roles; toolGroups = tools
         toolButtons = tools.enumerated().map { DayToggle($1.name, tag: $0, width: 160) }
         roleSelect = ThemedSelect(["None"] + roles.map(\.name), selected: (roles.firstIndex { $0.id == role } ?? -1) + 1)
         panel = EditorPanel(contentRect: NSRect(x: 0, y: 0, width: 540, height: 560), styleMask: [.titled], backing: .buffered, defer: false)
@@ -463,8 +532,11 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
             let grid = NSStackView(views: rows); grid.orientation = .vertical; grid.alignment = .leading; grid.spacing = 8
             frame.add(frame.group("Muya tools it may use", grid, helper: toolHelp))
         }
-        frame.add(ModalLayout.rowsBox([ModalLayout.settingRow(title: "Use this project's rules", helper: "Loads the folder's CLAUDE.md. For Claude also its project settings, including tools it already allows and its hooks.", control: rules)]))
+        frame.add(ModalLayout.rowsBox([BackgroundAskParts.fill([ModalLayout.settingRow(title: "Use this project's rules", helper: "Loads the folder's CLAUDE.md. For Claude also its project settings, including tools it already allows and its hooks.", control: rules), rulesNote], spacing: 6)]))
+        rules.onChange = { [weak self] _ in self?.showRulesNote() }
+        piModel.onChange = { [weak self] _ in self?.showEngine() }
         panel.contentView = frame.root
+        fillModels()
         showRole()
     }
 
@@ -484,25 +556,47 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
     private var wantedPermission = "auto"
     private func pickedPermission() { wantedPermission = choices[permission.selected].id; showPermission() }
     /// Answers that came after the form was opened.
-    func learned(piReady: Bool, usage: [String: BackgroundAgentsLogic.PlanUsage]) { self.piReady = piReady; self.usage = usage; showEngine() }
+    func learned(piReady: Bool, piInstalled: Bool, config: AgentConfig?, usage: [String: BackgroundAgentsLogic.PlanUsage]) {
+        self.piReady = piReady; self.piInstalled = piInstalled; self.config = config; self.usage = usage; fillModels(); showEngine()
+    }
+
+    /// The ChatGPT models, then the custom ones by provider name; one that cannot start says why and cannot be chosen.
+    private func fillModels() {
+        let was = piModelIDs.indices.contains(piModel.selected) ? piModelIDs[piModel.selected] : ""
+        let custom = AgentConfigLogic.choices(config, piInstalled: piInstalled)
+        let fallback = config?.customDefault == true ? "Default model (\(AgentConfigLogic.modelLabel(config!.piDefaultModel, config) ?? ""))" : Self.piDefault
+        piModelIDs = [""] + chatModels + custom.map(\.id)
+        piModel.titles = [fallback] + chatModels + custom.map(\.label)
+        piModel.disabled = Set(custom.enumerated().filter { $0.element.unavailable != nil }.map { 1 + chatModels.count + $0.offset })
+        piModel.selected = max(0, piModelIDs.firstIndex(of: was) ?? 0)
+    }
+    /// Whether the chosen Pi model is a custom one, by name or through the default.
+    private var customModel: Bool {
+        let id = piModelIDs.indices.contains(piModel.selected) ? piModelIDs[piModel.selected] : ""
+        return id.hasPrefix("muya-") || (id.isEmpty && config?.customDefault == true)
+    }
+    private func showRulesNote() { rulesNote.isHidden = !(config?.claude.useUserSignIn == true && !isPi && rules.isOn) }
     private func showPermission() { askHelp.stringValue = choices[permission.selected].helper }
 
     func showEngine() {
         claudeModel.isHidden = isPi; piModel.isHidden = !isPi
         modelGroup.isHidden = engineID.isEmpty; permissionGroup.isHidden = role?.readsOnly == true
-        engineHelp.stringValue = engineID.isEmpty ? role?.automatic ?? "" : !isPi ? "Claude Code with the sign-in it already has." : piReady ? "Pi with OpenAI models, on your ChatGPT plan." : "Pi is not ready yet. Set it up under Connections on this page first."
+        engineHelp.stringValue = engineID.isEmpty ? role?.automatic ?? "" : !isPi ? "Claude Code with the sign-in it already has."
+            : customModel ? (piInstalled ? "Pi with a model of your own provider." : "Pi is not installed yet. Install it under Agents › Configuration first.")
+            : piReady ? "Pi with OpenAI models, on your ChatGPT plan." : "Pi is not ready yet. Set it up under Agents › Configuration first."
         if permission.titles != choices.map(\.title) {
             permission.titles = choices.map(\.title)
             permission.selected = choices.firstIndex { $0.id == wantedPermission } ?? 0
         }
         showPermission()
-        let plan = usage[isPi ? "chatgpt" : "claude"], low = !engineID.isEmpty && plan?.isLow == true && (!isPi || piReady)
+        let plan = usage[isPi ? "chatgpt" : "claude"], low = !engineID.isEmpty && plan?.isLow == true && (!isPi || piReady && !customModel)
+        showRulesNote()
         lowPlan.stringValue = low ? "This plan is almost used up, so the agent may stop before it is done. \(plan!.text)" : ""; lowPlan.isHidden = !low
         guard isPi, piReady, !askedModels else { return }
         askedModels = true
         center.store.call("background.pi.models") { [weak self] r in
             guard let self, case let .success(v) = r else { return }   // the default still works
-            self.piModel.titles = [Self.piDefault] + BackgroundAgentsLogic.piModels(v); self.piModel.selected = 0
+            self.chatModels = BackgroundAgentsLogic.piModels(v); self.fillModels(); self.piModel.selected = 0
         }
     }
 
@@ -531,7 +625,7 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
         busy = true; start.isEnabled = false; start.title = "Starting…"; report(nil)
         let cwd = (folder.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
         center.act("start", ["name": name.stringValue, "task": task.string, "cwd": cwd, "engine": engineID, "role": role?.id ?? "",
-                             "model": engineID.isEmpty ? "" : !isPi ? model.stringValue : piModel.selected == 0 ? "" : piModel.titleOfSelectedItem ?? "", "projectRules": rules.isOn, "tools": pickedTools, "permission": choices[permission.selected].id]) { [weak self] why in
+                             "model": engineID.isEmpty ? "" : !isPi ? model.stringValue : piModelIDs.indices.contains(piModel.selected) ? piModelIDs[piModel.selected] : "", "projectRules": rules.isOn, "tools": pickedTools, "permission": choices[permission.selected].id]) { [weak self] why in
             guard let self else { return }
             self.busy = false; self.start.isEnabled = true; self.start.title = "Start"
             if let why { self.report(why) } else { self.close() }

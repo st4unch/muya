@@ -47,6 +47,8 @@ public final class ThemedSelect: NSControl {
     public var onChange: ((Int) -> Void)?
     /// Inside a bordered field box: no border or fill of its own, one down chevron (a plain <select> of today's forms).
     public var plain = false { didSet { needsDisplay = true } }
+    /// Entries that are listed, with their reason, and cannot be chosen.
+    public var disabled: Set<Int> = []
     public var titleOfSelectedItem: String? { titles.indices.contains(selected) ? titles[selected] : nil }
     public init(_ titles: [String], selected: Int = 0) {
         self.titles = titles; self.selected = selected
@@ -68,7 +70,10 @@ public final class ThemedSelect: NSControl {
         let a: [NSAttributedString.Key: Any] = [.font: textFont, .foregroundColor: Theme.dynamic(.text)]
         let t = titles.indices.contains(selected) ? titles[selected] : ""
         let sz = (t as NSString).size(withAttributes: a)
-        (t as NSString).draw(at: NSPoint(x: plain ? 0 : 11, y: (bounds.height - sz.height) / 2), withAttributes: a)
+        // A long name ends with an ellipsis before the chevrons instead of running under them.
+        let cut = NSMutableParagraphStyle(); cut.lineBreakMode = .byTruncatingTail
+        let x0: CGFloat = plain ? 0 : 11
+        (t as NSString).draw(in: NSRect(x: x0, y: (bounds.height - sz.height) / 2, width: max(0, bounds.width - x0 - (plain ? 16 : 28)), height: sz.height), withAttributes: a.merging([.paragraphStyle: cut]) { $1 })
         let c = Theme.dynamic(.textMuted); c.setStroke()
         let x = plain ? bounds.width - 6 : bounds.width - 15, y = bounds.midY
         if plain {
@@ -85,9 +90,10 @@ public final class ThemedSelect: NSControl {
     }
     public override func mouseDown(with event: NSEvent) {
         let menu = NSMenu()
+        menu.autoenablesItems = false
         for (i, t) in titles.enumerated() {
             let item = NSMenuItem(title: t, action: #selector(pick(_:)), keyEquivalent: "")
-            item.target = self; item.tag = i; item.state = i == selected ? .on : .off
+            item.target = self; item.tag = i; item.state = i == selected ? .on : .off; item.isEnabled = !disabled.contains(i)
             menu.addItem(item)
         }
         menu.popUp(positioning: menu.item(at: selected), at: NSPoint(x: 0, y: bounds.height + 2), in: self)

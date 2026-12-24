@@ -8,6 +8,8 @@ final class BackgroundCenter {
     static let changed = Notification.Name("MuyaBackgroundAgentsChanged")
     /// Installing Pi or signing it in moved on.
     nonisolated static let piChanged = Notification.Name("MuyaBackgroundPiChanged")
+    /// The configuration of model providers was read again, or a test moved on.
+    nonisolated static let configChanged = Notification.Name("MuyaAgentConfigChanged"), testMoved = Notification.Name("MuyaProviderTestMoved")
     unowned let store: Store
     private(set) var agents: [BackgroundAgent] = []
     /// Why the list could not be read, or nil.
@@ -16,11 +18,25 @@ final class BackgroundCenter {
     private var revision = 0
     private var coalesce: Timer?
     private var told: Set<String> = []
+    /// `background.config.get` of the last time; kept while it is read again or cannot be read.
+    private(set) var config: AgentConfig?
+    private(set) var configProblem: String?
+    private var configRevision = 0
+    private var configWanted = false
+    /// The one test that runs or ran last, and who asked for it (a provider id, or "form").
+    private(set) var test: ProviderTestRun?
+    private(set) var testOwner = ""
+    private var early: [[String: Any]] = []
+    private var starting = 0
 
     nonisolated init(store: Store) {
         self.store = store
         NotificationCenter.default.addObserver(forName: Store.eventNotification, object: store, queue: .main) { [weak self] n in
             if n.userInfo?["name"] as? String == "background-pi-changed" { NotificationCenter.default.post(name: BackgroundCenter.piChanged, object: nil) }
+            if n.userInfo?["name"] as? String == "background-config-changed" { MainActor.assumeIsolated { self?.configMoved() } }
+            if n.userInfo?["name"] as? String == "background-config-test", let raw = n.userInfo?["payload"] as? String {
+                MainActor.assumeIsolated { self?.testEvent(raw) }
+            }
             guard n.userInfo?["name"] as? String == "background-changed" else { return }
             MainActor.assumeIsolated { self?.soon() }
         }
@@ -60,6 +76,75 @@ final class BackgroundCenter {
         for a in asks where !told.contains("\(a.agentID)/\(a.id)") { store.notifier.backgroundAsk(a) }
         told = open
         NotificationCenter.default.post(name: Self.changed, object: self)
+    }
+
+    // MARK: Model providers (docs/prd-agent-model-providers.md)
+
+    private func configMoved() { if configWanted { loadConfig() } }
+
+    /// Asking also starts Claude Code once, so it runs when something shows the answer, never on a timer.
+    func loadConfig(_ then: (() -> Void)? = nil) {
+        configWanted = true
+        configRevision += 1
+        let request = configRevision
+        store.call("background.config.get") { [weak self] r in
+            guard let self else { return }
+            defer { then?() }
+            guard self.configRevision == request else { return }
+            switch r {
+            case let .success(v): if let c = AgentConfig(reply: v) { self.config = c; self.configProblem = nil } else { self.configProblem = "The answer could not be read." }
+            case let .failure(e): self.configProblem = ConfigFailure(describe(e)).sentence
+            }
+            NotificationCenter.default.post(name: Self.configChanged, object: self)
+        }
+    }
+
+    /// One `background.config.*` call; the list is read again afterwards.
+    func configure(_ method: String, _ params: [String: Any], reload: Bool = true, _ done: @escaping @MainActor (Any?, ConfigFailure?) -> Void) {
+        store.call("background.config." + method, params) { [weak self] r in
+            switch r {
+            case let .success(v): done(v, nil)
+            case let .failure(e): done(nil, ConfigFailure(describe(e)))
+            }
+            if reload { self?.loadConfig() }
+        }
+    }
+
+    /// Starts a test; `refused` when the daemon did not take it.
+    func startTest(_ owner: String, _ params: [String: Any], refused: @escaping @MainActor (ConfigFailure) -> Void) {
+        starting += 1; early = []
+        test = ProviderTestRun(testId: ""); testOwner = owner
+        NotificationCenter.default.post(name: Self.testMoved, object: self)
+        let turn = starting
+        store.call("background.config.test", params) { [weak self] r in
+            guard let self, turn == self.starting else { return }
+            switch r {
+            case let .success(v):
+                var run = ProviderTestRun(testId: (v as? [String: Any])?["testId"] as? String ?? "")
+                self.early.forEach { run.apply($0) }
+                self.test = run
+            case let .failure(e): self.test = nil; refused(ConfigFailure(describe(e)))
+            }
+            self.early = []
+            NotificationCenter.default.post(name: Self.testMoved, object: self)
+        }
+    }
+    func cancelTest() {
+        guard let id = test?.testId, test?.done == false else { return }
+        store.call("background.config.testCancel", ["testId": id]) { _ in }
+    }
+    func forgetTest(_ owner: String) {
+        guard testOwner == owner else { return }
+        cancelTest(); test = nil; testOwner = ""; starting += 1
+        NotificationCenter.default.post(name: Self.testMoved, object: self)
+    }
+    private func testEvent(_ raw: String) {
+        guard let e = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any], var run = test else { return }
+        // Events can arrive before the answer that names the test.
+        if run.testId.isEmpty { early.append(e); return }
+        guard run.apply(e) else { return }
+        test = run
+        NotificationCenter.default.post(name: Self.testMoved, object: self)
     }
 
     /// One operator action; `done` gets the reason when it failed.
