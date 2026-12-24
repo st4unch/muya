@@ -3,9 +3,9 @@
 
 - Date: 2026-12-24
 - Type: mini-PRD
-- Scope gate: mini-PRD applies — no new technology, table, dependency or access rule. `jev-prd-check.py size`: mini-prd (p=0.80).
+- Scope gate: mini-PRD applies — no new technology, table or dependency, and no right of any caller changes. `jev-prd-check.py size`: mini-prd (p=0.80).
 - Base: 5.0.27 (`081c730`)
-- Review: pending
+- Review: round 1 on 5.0.27: 52/100, 4 P0 and 3 P0 (two reviewers, `fable`); all adopted in this version
 
 ## 0. Intent Lock (the only operator input — closed)
 
@@ -28,74 +28,91 @@ and for a Claude without the flag the message is lost without a trace, and an ag
 2026-12-24 with an opencode owner: its agent was done, and it heard nothing.
 
 ## 2. Scope
-- In: one delivery behind `background::tell` for agents and crew runs: channel first, else a line typed into the owner's tab; holding it back; `waiting` as a third reason; the argument `notify` on `start_background_agent`; tool text and skill text.
+- In: one delivery behind `background::tell` for agents and crew runs, with three ways (D1); the reasons `waiting` and `interrupted`; the argument `notify` on `start_background_agent`; a ready-state reader per program; tool text and skill text.
 - Out: everything in the Intent Lock's out-of-scope row; any new surface in the app.
 
+Terms used below
+- **Owner tab:** the tab of the session that started the agent or run. Stored at the start: the tab's uuid, the program (Claude, Codex, opencode), the pid and start time of its process, and the program's conversation id if Muya knows it.
+- **Same owner:** the tab uuid is equal, and either the process is the same one or the known conversation id is equal. If both conversation ids are known and differ, it is not the same owner. A tab number is never enough. For Claude the conversation id is the session id.
+- **Ready:** the program's input box is positively seen and empty, no dialog is seen, the program is not busy, and the key flag of AC-5 is clear. What cannot be recognised is not ready.
+
 ## 3. Acceptance Criteria (binary)
-- [ ] AC-1: Without any argument, an owner tab that is free gets exactly one submitted line within 3 s after the agent's state becomes `idle`, `failed` or `waiting`. The texts are `finished`, `failed` and `needs the operator`.
-- [ ] AC-2: With `notify: false` nothing is typed in any tab. No notice ever goes to a tab other than that of the session that started the agent, also when several tabs have the same name, folder or program.
-- [ ] AC-3: The line holds only fixed text and the agent's name. In the name every character except ASCII letters, digits, space, `.`, `_` and `-` is replaced by `_`, and it is cut at 64 characters. A reply, an error or a task text of the agent never appears in it.
-- [ ] AC-4: While the owner's tab shows a permission prompt or another question, nothing is typed. When the prompt is gone the line comes once, within 3 s.
-- [ ] AC-5: While the operator has unsent input in that tab, nothing is typed. Unsent input: a printable key or a paste arrived from an app after the last Enter, Ctrl-C or Ctrl-U in that tab. In addition 2 s must have passed since the last key of the operator.
-- [ ] AC-6: The line is typed only if, right before typing, the tab still runs the same agent program in the same owner session. If the program ended and a shell is there, nothing is typed; the notice waits and comes when the same session runs in a tab again (for example after a resume).
-- [ ] AC-7: If the owner has read the ended state with `read_background_agents` (also through `waitSeconds`), sent the agent a new message, or stopped it before the line was typed, the notice is dropped.
-- [ ] AC-8: Several agents of one owner that end while the line is held back give one line that names at most 5 of them and the number of the others.
-- [ ] AC-9: A second turn after `send_to_background_agent` gives a new notice when it ends. A state that is reported twice gives one.
-- [ ] AC-10: A held notice has no time limit. It survives a restart of `muyad` (the record keeps that a notice is due, without any text) and comes within 5 s after the restart if the tab is free. It ends only through AC-7 or when the agent's record is removed.
-- [ ] AC-11: A background agent cannot get or cause a notice for another tab: the target is only the verified owner of the record. `notify` changes no right of any caller. An agent handed on through `send_to_background_agent` keeps its owner.
-- [ ] AC-12: The answer of `start_background_agent` says whether a notice will come (`notify: true|false`). If the owner cannot be typed to, it is `false` with a reason, and the agent starts all the same.
-- [ ] AC-13: Claude (without a channel), Codex and opencode owners each pass AC-1 and AC-4 in a test through a real `muyad` with a stand-in program in a real terminal.
-- [ ] AC-15: A Claude owner with a live channel gets the notice through the channel as in 5.0.27, and nothing is typed. If the channel is gone when the notice is sent, the notice is typed under the same rules. It never comes both ways.
-- [ ] AC-16: The end of a crew run, or a question of one, that 5.0.27 announces with `tell`, reaches Codex and opencode owners in the same way. Members of a crew give no notice of their own, as in 5.0.27.
-- [ ] AC-17: Nothing is typed while the tab's agent is being restarted by the session refresh of 5.0.27; the notice comes after it.
-- [ ] AC-14: `start_background_agent`, `read_background_agents` and the skill text name `notify` and `waitSeconds`, and say not to poll.
+- [ ] AC-1: The owner gets one notice when its agent becomes `idle` (`finished`), `failed`, or `waiting` (`needs the operator`), and when a restart of `muyad` closed it in the middle (`was interrupted by a restart of Muya`). In a ready tab the line is submitted within 3 s.
+- [ ] AC-2: With `notify: false` there is no notice. No notice ever reaches a session that is not the same owner, also when tabs share name, folder, program or number, after a cold start of `muya-ptyd`, and after a new conversation with a known id was started in the tab.
+- [ ] AC-3: The notice holds only fixed text, the id, and the cleaned name: every character except letters and digits of any script, space, `.`, `_` and `-` becomes `_`; control, bidi and invisible characters never pass; at most 64 characters. A reply, an error or a task text of the agent never appears in it. The channel text of 5.0.27 follows the same rule.
+- [ ] AC-4: Nothing is typed unless the tab is ready. Tests use recorded or rebuilt screens of each program for: the empty box, a draft in the box, a busy turn, a permission question, a plan approval, a question dialog, a picker or menu, a pager or editor on top. Only the first is ready.
+- [ ] AC-5: The key flag of a tab is set by any typed text, paste, arrow-up or Tab that comes from an app, and by text that another agent types without Enter. It is cleared by an Enter without modifiers or by Ctrl-C. After a restart of `muyad` it starts as set, until the box is seen empty. In addition 2 s must have passed since the last key of the operator.
+- [ ] AC-6: Right before typing, under the lock of the tab, it is checked again that it is the same owner and ready. If the program ended and a shell is there, nothing is typed, and the notice waits for the same owner (for example a resume).
+- [ ] AC-7: A due notice ends when the owner got the ended state through `read_background_agents` or `read_crew_run` naming it, sent the agent a new message, or stopped it. A wait with `waitSeconds` counts only if its answer reached the caller.
+- [ ] AC-8: Notices of one owner that are due together become one line with at most 5 names and the number of the others. At most one line is typed per owner in 30 s; what comes in between is merged.
+- [ ] AC-9: A later turn gives a new notice when it ends. A state reported twice gives one. `waiting` gives at most one notice per turn.
+- [ ] AC-10: A due notice has no time limit and survives a restart of `muyad` with its reason. It ends only through delivery, AC-7, or the removal of the record.
+- [ ] AC-11: While a notice is due, the next answer of any Muya tool to the same owner carries the same text once, as a separate text part before the tool's own answer; the notice then counts as delivered. Tools whose answer is read by a program and not by a model are left out. The caller is the verified one; a background agent never gets it.
+- [ ] AC-12: The answer of `start_background_agent` has `notify: true|false`, and a reason if it is `false` although it was wanted (no Muya tab runs the caller). The agent starts all the same.
+- [ ] AC-13: AC-1, AC-4 and AC-6 pass for a Claude without a channel, for Codex and for opencode through a real `muyad`, with stand-in programs in real terminals that draw the recorded screens.
+- [ ] AC-14: A typed notice counts as delivered when the box is seen empty again, or the program busy, after Enter. If not, Enter is pressed once more, only if the box still holds exactly this line. If that fails, the line is not typed again; the notice stays due for AC-11 and the log says `unconfirmed`. Refused input during a handoff counts as not typed.
+- [ ] AC-15: A Claude owner with a live channel gets the notice through the channel, and nothing is typed. If the push is refused, the other ways apply. It never comes twice.
+- [ ] AC-16: The end and the question of a crew run that 5.0.27 announces reach Codex and opencode owners in the same way. Members of a crew give no notice.
+- [ ] AC-17: Nothing is typed while the tab is being restarted by the session refresh, or while input is held for a handoff.
+- [ ] AC-18: With a notice held for an hour, `muyad` starts no process for it: neither `claude agents` nor opencode's listing.
+- [ ] AC-19: The texts of `start_background_agent`, `read_background_agents` and the skills name `notify`, say that a message comes, and say not to poll.
+
+Exact texts: `[Muya] Background agent "<name>" (<id>) finished. Read it with read_background_agents.` with `failed`, `needs the operator` or `was interrupted by a restart of Muya` in the place of `finished`; `[Muya] Crew run <id> of "<crew>" is done. Read it with read_crew_run.` or `… needs an answer. …`; merged: `[Muya] "<a>", "<b>" and <n> more have stopped or need attention. Read them with read_background_agents or read_crew_run.`
 
 ## 4. Protection List (do not touch)
 - `send_to_session`, `send_terminal`, `broadcast` and `compact_session`: arguments, texts, idempotency.
 - Who may use the background agent and crew tools, and the owner stored in a record.
-- The rules of 5.0.27 for when there is no message: the owner waits for the end right now (`awaited`), the turn was stopped (`halted`), the agent is a crew member (`seat`).
-- The bytes that the operator types: they are looked at in passing, never changed, delayed, stored or logged.
+- The rules of 5.0.27 for when there is no message: the owner waits for the end right now (`awaited`), the turn was stopped (`halted`), the agent is a crew member (`seat`). Exception: AC-7, last sentence.
+- The bytes that the operator types: they are looked at in passing, never changed, delayed, stored or logged. The same for the content of the input box.
+- The answers of tools: AC-11 adds a part, it changes none.
 - The first 45 tools of the catalog golden file, byte for byte.
-- `background-agents.json`, except for two optional fields per record (`notify`, `noticeDue`) with defaults, so that an older version still reads it.
+- `background-agents.json` and `crew-runs.json`, except optional fields with defaults: `notify`, `noticeDue` (the reason), `ownerTab` (the values under "Owner tab"). An older version still reads both files.
+- The session refresh of 5.0.27 and its reader of Claude's input box, which may be shared but not changed in behaviour.
 
 ## 5. Integration / Harmony (do not leave blank)
 - Auth: the owner is the verified session of the caller, found through the process ancestry of the peer, native/crates/muya-core/src/broker.rs:477; a background agent has no right to start one, native/crates/muya-core/src/background/manager.rs:693.
 - Service/Table: the end is found in the manager and handed to `tell`, native/crates/muya-core/src/background/manager.rs:299; crews do the same, native/crates/muya-core/src/background/crew_run.rs:554. The record is native/crates/muya-core/src/background/manager.rs:43.
 - Convention: channel first, then the terminal, as `deliver_chat` does for chat messages, native/crates/muya-core/src/broker.rs:3497. Tab kind, session and open prompt come from `Muyad::terminals`, native/crates/muyad/src/terminals.rs:19; typing with a pause before Enter from `type_text`, native/crates/muyad/src/terminals.rs:85; a tab in a refresh is refused by `not_refreshing`, native/crates/muyad/src/refresh.rs:103.
-- Operator's input: keys of the app arrive as `Frame::Input` at native/crates/muyad/src/lib.rs:1042; what Muya types itself goes through `send_input` directly, native/crates/muyad/src/lib.rs:622, so the two can be told apart.
-- Risk of breakage: typing at the wrong moment. Prevented by AC-4 to AC-6 and AC-17, checked again right before typing, under one lock per tab so that two notices cannot mix.
+- Operator's input: typed text of the app arrives as `Frame::Input` at native/crates/muyad/src/lib.rs:1041; Enter, Ctrl chords, arrows and pastes arrive as `Control::Key` and `Control::Paste` at native/crates/muyad/src/lib.rs:1120. Both are observed. Mouse messages and what Muya types itself are not input of the operator.
+- Ready state: Claude's box is read in native/crates/muyad/src/refresh.rs:74; the screen state per program comes from native/crates/muyad/src/actor.rs:250. Codex has no reader for questions and neither Codex nor opencode one for the box: they are new.
+- Seam: `Manager` and `Crews` get a callback `notice(…)` beside `changed`, wired in `muyad`, which holds and types. `background::tell` becomes its first way.
+- Risk of breakage: typing at the wrong moment. Prevented by AC-4 to AC-6, AC-14 and AC-17, checked again right before typing, under the lock of the tab, taken by everything in `muyad` that types text and Enter.
 
 ## 6. Decisions (with agent attribution)
 
 | # | Decision | Why | Decided by |
 |---|---|---|---|
-| D1 | On by default, `notify: false` turns it off | The operator: the session that opened the agent must get the message. An option that agents forget would not give that. An owner that waits with `waitSeconds` has read the result and gets no line (AC-7) | drafter, from the Intent Lock |
-| D2 | Fixed text without the reply | A background agent reads untrusted material; its words typed into another agent's prompt would act as instructions | drafter |
-| D3 | One worker thread in `muyad` looks at held notices every second, only while there are any | A chain of events for "prompt gone" does not exist for all three programs; an idle daemon does nothing | drafter |
-| D4 | Unsent input is derived from the kind of keys, kept as one flag and one time per tab | The screen of three programs cannot be read reliably for a draft; the bytes themselves are never kept | drafter |
-| D7 | The channel stays the first way for Claude | It needs no typing and cannot meet a prompt or a draft; 5.0.27 ships it | drafter |
-| D5 | Rejected: an event only to the app | The owner is an agent, not the operator, and the app may be closed | drafter |
-| D6 | Rejected: a blocking tool call until the end | Exists as `waitSeconds`, limited by the tool time limits of the clients | drafter |
+| D1 | Three ways: Claude's channel; a typed line in a ready tab; the next answer of a Muya tool | The channel cannot meet a prompt or a draft. Typing wakes an idle owner. The tool answer reaches a busy one at once and needs no typing | drafter, after both reviews |
+| D2 | On by default, `notify: false` turns it off | The operator: the session that opened the agent must get the message | Intent Lock |
+| D3 | Fixed text without the reply | A background agent reads untrusted material; its words in another agent's prompt would act as instructions | drafter |
+| D4 | Ready must be seen; everything else holds the line | A list of known dialogs is never complete, and a wrong line can answer one | reviewers |
+| D5 | The box is read, and keys are only a second sign | Keys alone miss history, restored drafts and an Enter that does not submit | reviewers |
+| D6 | Held notices are looked at when the tab's screen or keys change, with a fallback every 30 s, from cached state only | `Muyad::terminals` starts processes on each call | reviewers |
+| D7 | Rejected: an event only to the app | The owner is an agent, and the app may be closed | drafter |
+| D8 | Rejected: a blocking tool call until the end | Exists as `waitSeconds`; the clients limit the time of a call | drafter |
+| D9 | Rejected for now: hooks of Claude and Codex | They run on tool use or at the end of a turn, so they do not wake an idle session; Muya's hook needs the operator's consent. The tool answer gives the same for a busy one | drafter |
+| D10 | Rejected for now: app-server of Codex, server of opencode | Muya starts both so that each stays in its own tab (5.0.27), without a shared server that could reach the open conversation | drafter |
 
 ## 7. 10-Year Operation (short but not empty)
 
 | Topic | This feature's answer |
 |---|---|
-| Dependency lifespan / EOL | No new dependency. Prompt detection of the three programs is the existing one; when a program changes its screen, the same place needs the same repair as today |
-| Schema / data evolution | Two optional fields in the record. Records of older versions have no `notify`: they get no notice for a turn that ended before the update |
+| Dependency lifespan / EOL | No new dependency. The three ready-state readers depend on what the programs draw, and will break when they redraw. They then fail to "not ready": no wrong line, the notice comes with the next tool answer, and the log names the program and `not recognised` |
+| Schema / data evolution | Optional fields in two files, ignored by older versions. Records of older versions give no notice |
 | Key / cert rotation | No new secret |
-| Backward compatibility | Callers need no change. New for them: one line in the tab when an agent ends |
-| Handover / runbook | `muyad`'s log says for each notice: agent id, tab id, and typed, held (reason) or ended (reason). No text of the operator or an agent |
+| Backward compatibility | Callers need no change. New for them: a line in the tab, or a text part before a tool answer |
+| Handover / runbook | `muyad`'s log says for each notice: agent or run id, tab id, way, and delivered, held (reason), unconfirmed or ended (reason). No text of the operator or an agent. New screens of a program are added as test files |
 
 ## 8. Assumption Register
 
 | # | Assumption | Why it's the most defensible choice | What would falsify it | Risk |
 |---|---|---|---|---|
-| AS1 | A busy program in the owner's tab takes a submitted line as its next message | Claude Code queues it, and `send_to_session` relies on it already | A program that drops it or stops its work: then hold the line until the tab is not busy | The notice is lost; `read_background_agents` still works |
-| AS2 | A draft that the operator leaves unsent for hours may hold the notice for hours | Mixing with a draft is the worse error | The operator reports late notices | Late notice; it comes after the next Enter, Ctrl-C or Ctrl-U |
-| AS3 | The time between the last check and the typed Enter (about 0.2 s) can still see a new prompt | It cannot be closed from outside the program; the text comes first as a paste, and Enter is not sent if a prompt appeared after the paste | A prompt answered by a notice | One wrong answer to a prompt; the text itself holds no key such as a lone `y` or `1` |
-
-| AS4 | After `/clear` a Claude tab holds another session, which gets no notice for agents of the old one | The new session has no right to read those agents either, and does not know the task | Operators expect it in the same tab | The agent's end shows on the Agents page only |
+| AS1 | A channel push that is accepted reaches Claude | 5.0.27 relies on it; there is no acknowledgement | An owner with a live channel that never hears | One lost notice, logged with its way; `read_background_agents` still works |
+| AS2 | A draft left for hours may hold the line for hours | Mixing with a draft is the worse error, and AC-11 still delivers | The operator reports late notices | Late notice |
+| AS3 | Between the last check and Enter (about 0.2 s) a dialog can still appear | It cannot be closed from outside. The text goes in as a paste, and Enter is sent only if the box is then seen with this line | A dialog answered by a notice | One wrong answer; the text holds no lone `y` or `1` |
+| AS4 | After `/clear` a Claude tab holds another session, which gets no typed line for agents of the old one | It has no right to read them either. Whether the channel still reaches it is measured by a test and written down | Operators expect it | The end shows on the Agents page only |
+| AS5 | A resumed Claude keeps its session id | The refresh of 5.0.27 relies on it | A resume with a new id | The notice waits; the Agents page shows the end |
+| AS6 | In Codex and opencode a new conversation in the same process, with an id Muya does not know, counts as the same owner | It has the same rights in Muya today, and holding the line for ever would break the locked intent | A program that hides its id for good while users switch often | A line about an agent of the conversation before, in the same tab |
 
 ## 9. Open Questions
-1. Does Codex take a submitted line while it works? — Owner: `prd-run-impl` — Status: open; default: hold the line until its turn is over.
+1. How do the empty box, dialogs and busy turns of the installed Codex and opencode look? — Owner: `prd-run-impl` — Status: open; default: what is not recognised is not ready.
