@@ -66,7 +66,9 @@ fn until(what: &str, within: Duration, mut ok: impl FnMut() -> bool) {
     }
 }
 
-const SOON: Duration = Duration::from_secs(12);
+/// When what should come counts as missing. The first agent of a new muyad starts several programs that macOS checks first, and with many
+/// tests at once that alone took 12 s.
+const SOON: Duration = Duration::from_secs(45);
 
 fn script(path: &Path, body: &str) {
     std::fs::write(path, body).unwrap();
@@ -296,6 +298,9 @@ impl Tab<'_> {
     }
 
     fn screen(&self) -> String {
+        if self.id == 0 {
+            return "it runs in no tab".into();
+        }
         let mut a = self.env.app();
         a.send(Control::Attach { id: self.id });
         let mut b = [0u8; 65536];
