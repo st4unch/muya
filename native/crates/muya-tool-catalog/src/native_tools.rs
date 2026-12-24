@@ -67,7 +67,7 @@ pub fn native_tools_json() -> Value {
             },
             {
                 "name": "start_background_agent",
-                "description": "Hand a task to a new agent that runs in the background: no terminal tab opens. It starts lean (only file and shell tools, none of your MCP servers, skills or settings), so put everything it needs in `task` and attach the Muya tools the task needs with `tools`. It works without asking: claude with permission checks off, pi with a shell that writes only in `cwd` and has no network, where a command that needs more asks. Questions go to the operator; you cannot answer them. Read the result with read_background_agents, then close it. For an agent the user wants to watch in a tab, use open_session.",
+                "description": "Hand a task to a new agent that runs in the background: no terminal tab opens. It starts lean (only file and shell tools, none of your MCP servers, skills or settings), so put everything it needs in `task` and attach the Muya tools the task needs with `tools`. It works without asking: claude with permission checks off, pi with a shell that writes only in `cwd` and has no network, where a command that needs more asks. Questions go to the operator; you cannot answer them. A one-line message comes into this session when it finishes, fails or needs the operator (`notify`), so do not poll: go on or end your turn, then read the result with read_background_agents and close it. For an agent the user wants to watch in a tab, use open_session.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -78,7 +78,8 @@ pub fn native_tools_json() -> Value {
                         "engine": { "type": "string", "enum": ["claude", "pi"], "description": "Default: the role's choice, else claude. claude uses the operator's Claude Code sign-in. pi uses OpenAI models through the operator's ChatGPT plan; the operator sets it up once on Muya's Agents page." },
                         "model": { "type": "string", "description": "claude: e.g. sonnet, opus, haiku. pi: provider/model, e.g. openai/gpt-6.2-sol. Default: the engine's own default." },
                         "projectRules": { "type": "boolean", "description": "Also load that folder's CLAUDE.md (pi: AGENTS.md and CLAUDE.md) and, for claude, its project settings. Default false." },
-                        "tools": { "type": "array", "items": { "type": "string" }, "description": "Muya tools to attach. Groups: ssh, secrets (used by name, the values stay hidden), mcp (the servers connected to Muya), skills (find and load installed skills), sessions, operations, schedules, bridge, misc; all; or single tool names such as ssh_run. Each costs it tokens, so attach what the task needs. They run outside its sandbox. planner and recheck get only the ones that read. More can be attached later with send_to_background_agent." }
+                        "tools": { "type": "array", "items": { "type": "string" }, "description": "Muya tools to attach. Groups: ssh, secrets (used by name, the values stay hidden), mcp (the servers connected to Muya), skills (find and load installed skills), sessions, operations, schedules, bridge, misc; all; or single tool names such as ssh_run. Each costs it tokens, so attach what the task needs. They run outside its sandbox. planner and recheck get only the ones that read. More can be attached later with send_to_background_agent." },
+                        "notify": { "type": "boolean", "description": "Send this session one line when it stops or needs the operator. Default true. The answer says `notify: false` with the reason when this session is in no tab of Muya; look with read_background_agents then." }
                     },
                     "required": ["name", "task", "cwd"],
                     "additionalProperties": false
@@ -86,7 +87,7 @@ pub fn native_tools_json() -> Value {
             },
             {
                 "name": "read_background_agents",
-                "description": "The background agents you started: state (starting, working, waiting = the operator must answer a permission question, idle = finished its turn, closed, failed), last reply and error. Give `target` for one agent, and `waitSeconds` to wait until it stops working.",
+                "description": "The background agents you started: state (starting, working, waiting = the operator must answer a permission question, idle = finished its turn, closed, failed), last reply and error. A message tells you when one stops (`notify` of start_background_agent), so do not poll. Give `target` for one agent, and `waitSeconds` to wait until it stops working.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
