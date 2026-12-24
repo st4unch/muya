@@ -72,8 +72,11 @@ was walked for all 108 combinations in v0.4: each had a row.
 | 2026-12-24 | `background/model_proxy.rs`, `background/pi/model_fetch.js` | Smallest socket listener and Pi's way to it | AC-61, part of AC-5 |
 | 2026-12-24 | `muyad`: `model_provider_fixture.rs`, `tests/fixtures/pi_standin.mjs`, `tests/common/model_rig.rs`, `tests/model_providers*.rs` | Test rig of §11.1 | AC-61 |
 | 2026-12-24 | `background/model_proxy.rs`, `gateway/downstream/remote.rs` (address and header rules shared), `muyad/tests/model_providers*.rs` | The finished proxy | AC-5 to AC-12, AC-14, AC-15, AC-55, proxy part of AC-1 and AC-56 |
+| 2026-12-24 | `background/providers.rs`, `credstore.rs`, `gateway/audit.rs`, `muyad`: `rpc.rs`, `rpc_agents.rs`, `main.rs`, `tests/model_providers_rpc.rs`, `tests/fixtures/config-rpc/` | Records, vault map, app RPC, lock behaviour, audit | AC-3, AC-16, AC-17, AC-19, AC-56, AC-57, AC-71; without a real agent start: AC-1, AC-4, AC-54, AC-64, AC-69 |
 
 ## Decisions
+- Independent security review of the proxy (slice B): 0 Critical, 0 High, 1 Medium, 2 Low. Repaired at the start of slice D.
+- Slice C: an edit forgets the held key of a provider; with the vault locked it is taken again at the next unlock.
 - Slice B: not strictly held: "at most 256 KiB waits per request". The connection buffer is 64 KiB, but one read piece of the HTTP client (up to
   about 400 KiB, no setting) can wait beside it. AC-10 passes: 1.2 MB of 50 MiB left the provider, memory grew by 2.9 MB.
 - Slice B: loopback addresses never go through an HTTP proxy. A refused metadata or reserved address answers `unreachable`.
