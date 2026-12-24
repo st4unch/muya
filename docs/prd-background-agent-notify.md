@@ -5,7 +5,7 @@
 - Type: mini-PRD
 - Scope gate: mini-PRD applies — no new technology, table or dependency, and no right of any caller changes. `jev-prd-check.py size`: mini-prd (p=0.80).
 - Base: 5.0.27 (`081c730`)
-- Review: round 1: 52/100, 7 P0 from two reviewers; round 2: 80/100, 1 P0 and no P0. All adopted in this version
+- Review: APPROVE, 90/100, 0 P0 — 3 rounds · `fable` subagents · session model: Opus 5.6
 
 ## 0. Intent Lock (the only operator input — closed)
 
@@ -50,12 +50,12 @@ Terms used below
 - [ ] AC-11: While a notice is due, the broker adds a field `notice` to its reply to a request that carries `notices: 1` (sent by sidecars of this version) and whose verified caller is the same owner by the terms above, not by the caller string alone. The sidecar puts it as the first text part of the `tools/call` result, as its last step after `text_output` and the gateway have finished. Each notice is attached once, when the broker's write succeeded. It ends the notice only through AC-7; if the owner has not read the state within 60 s, the typed line stays due. Left out: requests of `client_hook.rs`, `subscribe`, the app and `muyactl`, and every request of a background agent. A reply without the field is byte for byte as in 5.0.27.
 - [ ] AC-12: The answer of `start_background_agent` has `notify: true|false`. It is `false` with a reason if no Muya tab runs the caller; AC-11 then does not apply either. The agent starts all the same. Crew runs always notify; `run_crew` gets no argument.
 - [ ] AC-13: AC-1, AC-4 and AC-6 pass for a Claude without a channel, for Codex and for opencode through a real `muyad`, with stand-in programs in real terminals that draw the recorded screens and are recognised as the real ones are (a `claude` that lists its own pid in `claude agents`; executables named `codex` and `opencode`).
-- [ ] AC-14: A typed notice counts as delivered when, within 2 s after Enter, the box is seen empty or the program busy. If not, Enter is pressed once more, only if the box still holds exactly this line, compared without line breaks and spaces. If that fails or Enter was not sent, Muya removes its own text if the box holds nothing else; otherwise it leaves it and does not take it for a draft of the operator. The line is not typed again; the notice stays due for AC-11 and AC-20, and the log says `unconfirmed`. Refused input during a handoff counts as not typed.
-- [ ] AC-15: A Claude owner with a live channel gets the notice through the channel, and nothing is typed. If the push is refused, the other ways apply. It never comes twice.
+- [ ] AC-14: A typed notice counts as delivered when, within 2 s after Enter, the box is seen empty or the program busy. If not, Enter is pressed once more, only if the box still holds exactly this line, compared without line breaks and spaces. If that fails or Enter was not sent, Muya removes its own text only when the box is seen and holds exactly this line: one Backspace per character, then the box must be seen empty. If the box is not seen or holds anything else, no key is sent. Text left there keeps the tab not ready but does not set the key flag. The line is not typed again; the notice stays due for AC-11 and AC-20, and the log says `unconfirmed`. Refused input during a handoff counts as not typed.
+- [ ] AC-15: A Claude owner with a live channel gets the notice through the channel, and nothing is typed. If the push is refused, the other ways apply. It never comes twice through the channel or the typed line; a tool answer before it is allowed (AC-11).
 - [ ] AC-16: The end and the question of a crew run that 5.0.27 announces reach Codex and opencode owners in the same way. Members of a crew give no notice.
 - [ ] AC-17: Nothing is typed while the tab is being restarted by the session refresh, or while input is held for a handoff.
-- [ ] AC-18: With a notice held, `muyad` starts no process for it: a test counts 0 starts over 100 screen changes and 3 fallback looks. One exception: right before typing into a Claude tab, one `claude agents` call confirms the session id.
-- [ ] AC-20: A notice that is due for more than 10 minutes raises one notification to the operator through the existing notifier (native/crates/muyad/src/prompt_watch.rs:27), with the cleaned name of the agent and of the owner tab. It stays due.
+- [ ] AC-18: With a notice held, `muyad` starts no process for it: a test counts 0 starts over 100 screen changes and 3 fallback looks. Two exceptions: right before typing into a Claude tab, one `claude agents` call confirms the session id; and the one notification of AC-20.
+- [ ] AC-20: A notice that is due for more than 10 minutes raises one notification to the operator through the existing notifier (native/crates/muyad/src/prompt_watch.rs:27), with the cleaned name of the agent and of the owner tab. It stays due. The 10 minutes count from the stored time, also across a restart of `muyad`; the notification comes once per notice.
 - [ ] AC-19: The texts of `start_background_agent`, `read_background_agents` and the skills name `notify`, say that a message comes, and say not to poll.
 
 Exact texts: `[Muya] Background agent "<name>" (<id>) finished. Read it with read_background_agents.` with `failed`, `needs the operator` or `was interrupted by a restart of Muya` in the place of `finished`; `[Muya] Crew run <id> of "<crew>" is done. Read it with read_crew_run.` or `… needs an answer. …`; merged: `[Muya] "<a>", "<b>" and <n> more have stopped or need attention. Read them with read_background_agents or read_crew_run.`
@@ -67,7 +67,7 @@ Exact texts: `[Muya] Background agent "<name>" (<id>) finished. Read it with rea
 - The bytes that the operator types: they are looked at in passing, never changed, delayed, stored or logged. The same for the content of the input box.
 - The answers of tools: AC-11 adds a part, it changes none.
 - The first 45 tools of the catalog golden file, byte for byte.
-- `background-agents.json` and `crew-runs.json`, except optional fields with defaults: `notify`, `noticeDue` (the reason), `ownerTab` (the values under "Owner tab"). An older version still reads both files.
+- `background-agents.json` and `crew-runs.json`, except optional fields with defaults: `notify`, `noticeDue` (the reason, the time it became due, and whether the operator was notified), `ownerTab` (the values under "Owner tab"). An older version still reads both files.
 - The session refresh of 5.0.27 and its reader of Claude's input box, which may be shared but not changed in behaviour.
 
 ## 5. Integration / Harmony (do not leave blank)
