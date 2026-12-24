@@ -6,11 +6,12 @@ tier_acknowledged: config
 max_retries_per_phase: 4
 phases:
   phase-1:
-    status: in_progress
+    status: done
     checkpoint: "4945026"
     retries: 0
   phase-2:
-    status: pending
+    status: in_progress
+    checkpoint: "b2dc0a8"
     retries: 0
   phase-3:
     status: pending
@@ -28,7 +29,7 @@ Confirmation of round 4: APPROVE, 96/100, 0 P0, 0 P1, 1 P2 (adopted as AC-71). T
 Phase 1 engine (AC-1 to AC-24, AC-49 to AC-57, AC-60 to AC-62, AC-64, AC-65, AC-69 to AC-71), Phase 2 Configuration area (AC-25 to AC-36,
 AC-58, AC-59, AC-63, AC-66 to AC-68), Phase 3 import (AC-37 to AC-40), Phase 4 proposals (AC-41 to AC-46). Retired: 47, 48.
 
-Next: Phase 1, starting with the test rig and AC-61. The operator approved the start on 2026-12-24.
+Phase 1 is done (2026-12-24). Next: Phase 2, engine side first (test, model list, Claude switch), then the page. Approved by the operator.
 
 ## Entry condition for Phase 1
 The separate file-tool containment fix has landed on this branch, with its tests. Commit: `4945026`.
@@ -77,6 +78,8 @@ was walked for all 108 combinations in v0.4: each had a row.
 | 2026-12-24 | `background/`: `manager.rs`, `pi.rs`, `pi_setup.rs`, `worker.rs`, `roles.rs`, `sandbox.rs`; `muyad`: `main.rs`, `tests/model_providers_{choose,run,real}.rs`, `tests/common/model_daemon.rs`; `app/verify-model-providers.sh` | Runs with a custom model, start rules, environment, folder rule, headless check | the rest of Phase 1 |
 
 ## Decisions
+- Second independent security review (`4945026..eb3cdf0`): 0 Critical, 0 High, 0 Medium, 4 Low. The three repairs of the first review hold. The four
+  are repaired at the start of Phase 2.
 - The 9 failures of the workspace run: `handoff_link…`, `stable_copy…`, `ac24b…`, `mass_delete…` fail at the base too. Under load only, 5/5 alone:
   two of `background_claude`, `finds_capable_cli…`, `burst_fires_once`. `a_device_found_over_mdns…` passes 3 of 5 alone; not compared with the
   base, but no sync file differs from it.
