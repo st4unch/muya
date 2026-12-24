@@ -25,6 +25,7 @@ if [ "$1" = agents ]; then echo '[]'; exit 0; fi
 settings=; prev=
 for a in "$@"; do [ "$prev" = --settings ] && settings=$a; prev=$a; done
 case "$*" in *"auth status"*)
+  [ -n "$settings" ] && echo "$settings" >> "$HOME/status-files"
   if [ -n "$settings" ] && grep -q apiKeyHelper "$settings"; then echo '{"loggedIn":true}'; else echo '{"loggedIn":false}'; fi; exit 0;;
 esac
 printf '%s\n' "$@" > "$HOME/run-args"
@@ -166,6 +167,17 @@ fn a_settings_file_left_by_a_killed_daemon_is_removed_at_start() {
     assert!(file.exists());
     d.restart();
     assert!(!file.exists() && settings_files(&d).is_empty());
+}
+
+#[test]
+fn the_file_of_the_second_status_look_is_in_the_folder_that_is_emptied_at_start() {
+    let d = stand_in();
+    user_settings(&d, example());
+    assert_eq!(d.config("get", json!({})).unwrap()["claude"]["source"], "userSettings");
+    let used = read(&d, "status-files");
+    let folder = d.state().join("claude-settings");
+    assert!(!used.is_empty() && used.lines().all(|f| Path::new(f).parent() == Some(folder.as_path())), "{used}");
+    assert!(settings_files(&d).is_empty(), "gone with the look");
 }
 
 /// The installed `claude`, and nothing that would let it leave this Mac.

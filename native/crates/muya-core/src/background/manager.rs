@@ -236,6 +236,7 @@ impl Manager {
         // Settings files that a killed daemon left behind.
         if cfg.state_dir.is_absolute() {
             let _ = std::fs::remove_dir_all(cfg.state_dir.join(SIGN_IN_FILES));
+            super::claude::set_settings_dir(cfg.state_dir.join(SIGN_IN_FILES));
         }
         let mut records: Vec<Record> = match std::fs::read(&cfg.file) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {

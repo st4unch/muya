@@ -15,7 +15,7 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub use super::worker::Worker;
@@ -89,11 +89,20 @@ pub fn connection_with(user_sign_in: bool) -> Value {
     v
 }
 
+/// Where the settings files go; emptied at every start of `muyad`, so that a killed one leaves nothing behind for good.
+static SETTINGS_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub(super) fn set_settings_dir(dir: PathBuf) {
+    let _ = SETTINGS_DIR.set(dir);
+}
+
 fn second_look(bin: &str, env: Vec<(String, String)>, first: &mut Value, limit: Duration) {
     let Some(sign) = user_sign_in(&env) else { return };
     // Private (0600) and gone when this returns.
     let file = sign.helper.as_ref().and_then(|helper| {
-        let mut file = tempfile::Builder::new().prefix("muya-claude-").suffix(".json").tempfile().ok()?;
+        let dir = SETTINGS_DIR.get()?;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).ok()?;
+        let mut file = tempfile::Builder::new().prefix("status-").suffix(".json").tempfile_in(dir).ok()?;
         file.write_all(json!({ "apiKeyHelper": helper }).to_string().as_bytes()).ok()?;
         Some(file)
     });
