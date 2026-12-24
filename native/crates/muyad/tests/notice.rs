@@ -698,24 +698,39 @@ fn a_crew_run_tells_its_question_and_its_end() {
     });
 }
 
-/// AC-18: holding a notice starts no process.
+/// AC-18. muyad starts programs of its own when an agent is started and when a screen moves, so two that do the same are compared,
+/// and only one of them has a notice to hold.
 #[test]
 fn a_held_notice_starts_no_process() {
-    let env = Env::new("still", &[("LOOK", 700)]);
-    let t = env.tab("claude", "s", "");
-    t.do_it(json!({"show": "claude/rebuilt-permission"}));
-    let id = t.hands_over("a", "hello");
-    t.state(&id, "idle");
-    std::thread::sleep(Duration::from_millis(1500));
-    let starts = || std::fs::read_to_string(env.home.join("stand-in/starts.log")).unwrap_or_default().lines().count();
-    let children = || String::from_utf8(Command::new("/usr/bin/pgrep").args(["-P", &env.muyad.as_ref().unwrap().id().to_string()]).output().unwrap().stdout).unwrap();
-    let (before, kids) = (starts(), children());
-    t.do_it(json!({"moves": 100}));
-    std::thread::sleep(Duration::from_millis(4200));
-    assert_eq!((starts(), children()), (before, kids));
-    t.do_it(json!({"show": null}));
-    assert_eq!(t.next("submit"), line("a", &id, "finished"));
-    assert_eq!(starts() - before, 1, "one question to Claude before typing");
+    let run = |notify: bool| {
+        let env = Env::new(if notify { "still" } else { "none" }, &[("LOOK", 700)]);
+        let t = env.tab("claude", "s", "");
+        t.do_it(json!({"show": "claude/rebuilt-permission"}));
+        let starts = || std::fs::read_to_string(env.home.join("stand-in/starts.log")).unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>();
+        std::thread::sleep(Duration::from_secs(12));
+        let before = starts().len();
+        let r = t.call("start_background_agent", json!({"name": "a", "task": "hello", "cwd": env.home.join("work"), "notify": notify}));
+        assert_eq!(r["isError"], false, "{r}");
+        std::thread::sleep(Duration::from_secs(6));
+        t.do_it(json!({"moves": 100}));
+        std::thread::sleep(Duration::from_millis(4200));
+        let mut all = starts()[before..].to_vec();
+        let held = all.len();
+        assert_eq!(env.log().contains("held: "), notify, "{}", env.log());
+        if notify {
+            t.do_it(json!({"show": null}));
+            assert!(t.next("submit").to_string().contains("[Muya] Background agent"));
+            assert_eq!(starts()[before + held..], [r#"["claude","agents"]"#], "one question to Claude before typing");
+        }
+        all.sort();
+        all
+    };
+    let (with, without) = std::thread::scope(|s| {
+        let (a, b) = (s.spawn(|| run(true)), s.spawn(|| run(false)));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(!without.is_empty());
+    assert_eq!(with, without);
 }
 
 /// AC-20, also across a restart of muyad
