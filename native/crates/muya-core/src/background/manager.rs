@@ -799,6 +799,9 @@ impl Manager {
                     q.owner_tab = tab.clone();
                     let notify = q.notify != Some(false) && tab.is_some();
                     let mut out = json!({"agent": self.start(who, q)?, "notify": notify});
+                    if notify && tab.as_ref().is_some_and(OwnerTab::outside) {
+                        out["way"] = json!("channel");
+                    }
                     if tab.is_none() {
                         out["notifyReason"] = json!("No Muya tab runs this session, so nothing can be sent to it. Read the result with read_background_agents.");
                     }

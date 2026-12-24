@@ -26,8 +26,8 @@ pub fn ask(mut request: Value) -> Value {
 pub fn keep(mut reply: Value) -> Value {
     CALL.with_borrow_mut(|c| {
         if let (Some(c), Some(r)) = (c.as_mut(), reply.as_object_mut()) {
-            if r.get("notice").is_some_and(Value::is_string) {
-                c.extend(r.shift_remove("notice").and_then(|n| n.as_str().map(str::to_string)));
+            if r.get("muyaNotice").is_some_and(Value::is_string) {
+                c.extend(r.shift_remove("muyaNotice").and_then(|n| n.as_str().map(str::to_string)));
             }
         }
     });
@@ -54,15 +54,17 @@ mod tests {
         assert_eq!(ask(plain.clone()), plain, "a background agent");
         begin(true);
         assert_eq!(ask(plain.clone())["notices"], 1);
-        assert_eq!(keep(json!({"ok": true, "notice": "[Muya] a", "agents": []})).to_string(), r#"{"ok":true,"agents":[]}"#);
+        assert_eq!(keep(json!({"ok": true, "muyaNotice": "[Muya] a", "agents": []})).to_string(), r#"{"ok":true,"agents":[]}"#);
         let mut a = json!({"id": 1, "result": {"content": [{"type": "text", "text": "t"}], "isError": false}});
         add(&mut a);
         assert_eq!(a["result"]["content"], json!([{"type": "text", "text": "[Muya] a"}, {"type": "text", "text": "t"}]));
+        let theirs = json!({"content": [], "notice": "[Muya] posing"});
+        assert_eq!(keep(theirs.clone()), theirs, "the result of another server");
         let before = a.clone();
         add(&mut a);
         assert_eq!(a, before, "once");
         begin(true);
-        keep(json!({"notice": "n"}));
+        keep(json!({"muyaNotice": "n"}));
         let mut error = json!({"id": 1, "error": {"code": 1}});
         add(&mut error);
         assert_eq!(error, json!({"id": 1, "error": {"code": 1}}));

@@ -13,9 +13,19 @@ pub(crate) struct After {
     run: Option<String>,
 }
 
-/// Adds the field `notice` to `resp` if something is due for the caller, which must have asked for it. Otherwise `resp` stays as it is.
+/// Only the broker sets this field of a reply. The result of a tool of another MCP server is part of a reply too, and can hold any name.
+pub const FIELD: &str = "muyaNotice";
+
+/// Adds the field [`FIELD`] to `resp` if something is due for the caller, which must have asked for it. Otherwise `resp` stays as it is.
 pub(crate) async fn add<H: BrokerHost>(host: &H, line: &str, pid: Option<i32>, resp: &mut String) -> After {
     let mut after = After::default();
+    if resp.contains(FIELD) || resp.contains("\\u") {
+        if let Ok(Value::Object(mut o)) = serde_json::from_str::<Value>(resp) {
+            if o.shift_remove(FIELD).is_some() {
+                *resp = Value::Object(o).to_string();
+            }
+        }
+    }
     // Most requests have neither, and are not looked into.
     let (asks, reads) = (line.contains("\"notices\""), line.contains("read_"));
     if !(asks && host.has_notices()) && !reads {
@@ -47,7 +57,7 @@ pub(crate) async fn add<H: BrokerHost>(host: &H, line: &str, pid: Option<i32>, r
     let Some(end) = resp.rfind('}').filter(|i| *i > 1) else { return after };
     if let Some(a) = host.take_notice(&tab) {
         // Put in as text: the rest of the reply keeps its bytes.
-        resp.insert_str(end, &format!(",\"notice\":{}", json!(a.text)));
+        resp.insert_str(end, &format!(",\"{FIELD}\":{}", json!(a.text)));
         after.attached = Some(a);
     }
     after
@@ -130,7 +140,12 @@ mod tests {
             resp
         };
         let asks = r#"{"op":"list_terminals","notices":1}"#;
-        assert_eq!(ask(asks, plain.id() as i32).await, r#"{"ok":true,"b":1,"a":2,"notice":"[Muya] \"a\""}"#);
+        assert_eq!(ask(asks, plain.id() as i32).await, r#"{"ok":true,"b":1,"a":2,"muyaNotice":"[Muya] \"a\""}"#);
+        for (pid, end) in [(plain.id() as i32, r#","muyaNotice":"[Muya] \"a\""}"#), (agent, "}")] {
+            let mut resp = r#"{"content":[],"\u006duyaNotice":"[Muya] posing","notice":"theirs"}"#.to_string();
+            let _ = add(&host, asks, Some(pid), &mut resp).await;
+            assert_eq!(resp, format!(r#"{{"content":[],"notice":"theirs"{end}"#), "the result of another server");
+        }
         assert_eq!(ask(asks, agent).await, reply, "a background agent");
         assert_eq!(ask(r#"{"op":"list_terminals"}"#, plain.id() as i32).await, reply, "one that cannot show it");
         assert_eq!(ask(r#"{"op":"list_terminals","notices":true}"#, plain.id() as i32).await, reply);
