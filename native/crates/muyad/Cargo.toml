@@ -40,6 +40,8 @@ e2e = ["muya-switchover/e2e", "muya-peer/e2e", "muya-core/e2e"]
 test-hooks = ["muya-core/test-hooks", "dep:tokio-rustls"]
 
 [dev-dependencies]
+# Throwaway certificates of the fake model provider; the locked version.
+rcgen = { version = "0.14.8", features = ["pem"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "test-util"] }
 muyad = { path = ".", features = ["test-hooks"] }

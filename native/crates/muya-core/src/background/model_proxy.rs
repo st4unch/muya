@@ -850,11 +850,14 @@ fn unreachable(name: &str) -> String {
 fn failed(name: &str, error: &gateway_http::Error) -> Refusal {
     let mut at: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(e) = at {
-        let tls = e.downcast_ref::<rustls::Error>().or_else(|| e.downcast_ref::<Error>()?.get_ref()?.downcast_ref());
-        if matches!(tls, Some(rustls::Error::InvalidCertificate(_))) {
+        if matches!(e.downcast_ref(), Some(rustls::Error::InvalidCertificate(_))) {
             return Refusal(502, "tls", format!("The certificate of {name} is not trusted on this Mac."));
         }
-        at = e.source();
+        // An `io::Error` does not name what it wraps as its source.
+        at = match e.downcast_ref::<Error>().and_then(Error::get_ref) {
+            Some(inner) => Some(inner),
+            None => e.source(),
+        };
     }
     Refusal(502, "unreachable", unreachable(name))
 }
