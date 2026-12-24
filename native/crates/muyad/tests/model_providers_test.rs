@@ -377,6 +377,31 @@ fn ac28_nothing_is_asked_before_a_test_or_the_model_list() {
 }
 
 #[test]
+fn the_line_per_proxied_request_is_off_until_switched_on_and_stays_on_after_a_restart() {
+    let mut r = plain();
+    let mut steps = Vec::new();
+    for _ in 0..3 {
+        steps.extend(passing(None).as_array().unwrap().iter().cloned());
+    }
+    let fake = Provider::start(r.d.dir.path(), "model", Some(json!(steps)));
+    let log = r.d.home().join(".claude/muya-debug.log");
+    let lines = || String::from_utf8_lossy(&bytes(&log)).lines().filter(|l| l.contains("[model] ")).map(str::to_string).collect::<Vec<_>>();
+    r.test(draft(&url(&fake), json!({})));
+    assert!(lines().is_empty());
+    r.d.rpc("debug_log.set", json!({"enabled": true, "path": ""})).unwrap();
+    r.test(draft(&url(&fake), json!({})));
+    let before = lines().len();
+    assert!(before > 0);
+    r.d.restart();
+    r.events = listen(&r.d);
+    r.test(draft(&url(&fake), json!({})));
+    let all = lines();
+    assert!(all.len() > before, "{all:?}");
+    // Run, provider, status class, code, bytes and time: never an address or a model.
+    assert!(all.iter().all(|l| l.contains("run=provider-test provider=muya-test-") && l.contains(" status=2xx ") && !l.contains("127.0.0.1") && !l.contains(MODEL)), "{all:?}");
+}
+
+#[test]
 #[ignore = "needs MUYA_TEST_PI, an installed Pi 1.11.0"]
 fn ac58_check_4_with_the_real_pi_writes_the_file_from_its_sandbox() {
     let app = std::env::var("MUYA_TEST_PI").expect("MUYA_TEST_PI");
