@@ -2,6 +2,8 @@
 //! are throwaway; the provider is a listener of this process on loopback; this process is the one a grant is bound to.
 
 use super::*;
+/// As the refusal says.
+const CHANGE_EVERY_TEST: std::time::Duration = std::time::Duration::from_secs(10);
 use crate::background::model_proxy::Seams;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -993,4 +995,41 @@ fn a_queued_deletion_is_done_at_once_while_the_vault_is_open() {
     assert!(f.view(&id).is_null());
     assert!(credstore::model_secret(&f.vault, &id).unwrap().is_none(), "the entry stayed until an unlock");
     assert!(!std::fs::read_to_string(f.file()).unwrap().contains("keysToDelete"));
+}
+
+#[test]
+fn a_repeated_proposal_changes_nothing_and_a_changed_one_waits_ten_seconds() {
+    let f = fx();
+    let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = told.clone();
+    let _ = std::fs::remove_file(f.state().join("model.sock"));
+    let providers = Providers::open(Config {
+        state_dir: f.state(),
+        audit_dir: f.dir.path().join("audit"),
+        vault: f.vault.clone(),
+        proxy: f.providers.proxy().clone(),
+        shell: Box::new(ShellProxy::default),
+        login: Box::new(Vec::new),
+        claude: Box::new(|| json!({"signedIn": false})),
+        changed: Box::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }),
+    });
+    let draft = |note: &str| json!({"name": "Example proxy", "api": "openai-completions", "url": "https://models.example.test/v1", "models": [{"id": "example-model"}], "note": note});
+    let propose = |note: &str, session: &str| providers.propose(&draft(note), session, "docs tab");
+    let state = || (f.disk(), f.audit(), told.load(std::sync::atomic::Ordering::SeqCst));
+    let id = propose("first", "sess-A").unwrap().id;
+    let before = state();
+    let again = propose("first", "sess-A").unwrap();
+    assert!(again.id == id && !again.news);
+    assert_eq!(state(), before, "the same proposal again changed something");
+
+    assert!(propose("second", "sess-A").unwrap().news);
+    let before = state();
+    let refused = propose("third", "sess-A").unwrap_err();
+    assert!(refused.starts_with("LIMIT: ") && refused.contains("every 10 seconds"), "{refused}");
+    assert_eq!(state(), before);
+    assert!(!propose("second", "sess-A").unwrap().news, "the same again is no change");
+    providers.lock().skew = CHANGE_EVERY_TEST;
+    assert!(propose("third", "sess-A").unwrap().news);
 }

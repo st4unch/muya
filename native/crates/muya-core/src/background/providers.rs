@@ -18,6 +18,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 use zeroize::Zeroizing;
 
 #[path = "providers_agent.rs"]
@@ -320,6 +323,11 @@ struct Inner {
     held: HashMap<String, ModelSecret>,
     /// Tests of a draft that use a stored key: the temporary id and whose key it is, so that what ends one ends both.
     borrowed: HashMap<String, String>,
+    /// When each session last changed a waiting proposal (`propose`).
+    changed_proposals: HashMap<String, Instant>,
+    /// Lets a test move that clock.
+    #[cfg(test)]
+    skew: Duration,
 }
 
 pub struct Providers {
@@ -703,7 +711,7 @@ impl Providers {
                 }
             }
         };
-        let providers = Arc::new(Self { cfg, file, runs: OnceLock::new(), inner: Mutex::new(Inner { saved, read_only, held: HashMap::new(), borrowed: HashMap::new() }) });
+        let providers = Arc::new(Self { cfg, file, runs: OnceLock::new(), inner: Mutex::new(Inner { saved, read_only, held: HashMap::new(), borrowed: HashMap::new(), changed_proposals: HashMap::new(), #[cfg(test)] skew: Duration::ZERO }) });
         {
             let mut g = providers.lock();
             // Written at once: a second start must still know that the default is lost.

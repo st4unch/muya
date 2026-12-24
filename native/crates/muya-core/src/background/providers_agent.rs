@@ -2,10 +2,13 @@
 //! waits for the operator, and list what there is. A child of `providers`, so it shares the store's lock and file.
 
 use super::*;
+use std::time::Duration;
 
 pub const MAX_WAITING: usize = 8;
 pub const MAX_WAITING_PER_SESSION: usize = 3;
 const MAX_NOTE: usize = 200;
+/// The least time between two changes of a waiting proposal by one session.
+const CHANGE_EVERY: Duration = Duration::from_secs(10);
 
 const ARGS: [&str; 7] = ["name", "api", "url", "models", "auth", "headerNames", "note"];
 /// Argument names under which a secret would arrive.
@@ -22,7 +25,7 @@ pub struct Proposed {
     pub id: String,
     pub name: String,
     pub session: String,
-    /// New, or other than what waited before: worth telling the operator.
+    /// New, or other than what waited before: worth telling the operator. False: nothing was changed.
     pub news: bool,
 }
 
@@ -178,13 +181,30 @@ impl Providers {
                 }
             }
         }
-        let news = !replaced.as_ref().is_some_and(|old| same_as(old, &new));
+        // The same again changes nothing: no new `rev`, audit line or event.
+        if let Some(old) = replaced.as_ref().filter(|old| same_as(old, &new)) {
+            let label = old.proposed_by.as_ref().map(|b| b.session.clone()).unwrap_or_default();
+            return Ok(Proposed { id: old.id.clone(), name: old.name.clone(), session: label, news: false });
+        }
+        #[allow(unused_mut)]
+        let mut now = Instant::now();
+        #[cfg(test)]
+        {
+            now += g.skew;
+        }
+        if replaced.is_some() && g.changed_proposals.get(session).is_some_and(|at| now.duration_since(*at) < CHANGE_EVERY) {
+            return Err(fail("LIMIT", "A waiting proposal can be changed once every 10 seconds. Wait a moment and send it again."));
+        }
         let mut next = g.saved.clone();
         match next.providers.iter_mut().find(|p| p.id == new.id) {
             Some(slot) => *slot = new.clone(),
             None => next.providers.push(new.clone()),
         }
         self.commit(&mut g, next)?;
+        if replaced.is_some() {
+            g.changed_proposals.retain(|_, at| now.duration_since(*at) < CHANGE_EVERY);
+            g.changed_proposals.insert(session.into(), now);
+        }
         let mut fields = vec!["name", "api", "baseUrl", "auth", "headerNames", "models"];
         if new.proposed_by.as_ref().is_some_and(|b| !b.note.is_empty()) {
             fields.push("note");
@@ -193,7 +213,7 @@ impl Providers {
         drop(g);
         self.done();
         let label = new.proposed_by.map(|b| b.session).unwrap_or_default();
-        Ok(Proposed { id: new.id, name: new.name, session: label, news })
+        Ok(Proposed { id: new.id, name: new.name, session: label, news: true })
     }
 
     /// `model_provider_list`: model names and states, no address and nothing about a key beyond the state.
