@@ -56,9 +56,10 @@ eval "$(bash scripts/ghostty-env.sh)"
 ## Git remote and pushing
 
 - `origin` is reached over SSH through a host alias in the operator's `~/.ssh/config`; agents can fetch.
-- An agent's `git push` to it is refused by the company security plugin's push allowlist (personal
-  remote), not by missing credentials. The operator pushes with `! git push …` in the session, or
-  declares `/gf-scope personal` for this repo once — only the human may declare a scope.
+- An agent's `git push` to it passes the company security plugin only after the operator has typed `/gf-scope personal` for
+  this repo; only the human may declare a scope. Run the push as a command of its own, or the plugin cannot see where it goes.
+- `bash scripts/push-branch.sh [--check|--yes] [<branch>]` checks a branch (identity, home folder paths, keys, no force),
+  pushes it and proves that it arrived. In an agent session it only checks and names the push command.
 - Releases are cut on the operator's other Mac, which only sees what has been pushed.
 
 ## UI and design (L65, enforced)
