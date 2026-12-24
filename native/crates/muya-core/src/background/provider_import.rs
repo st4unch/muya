@@ -293,7 +293,8 @@ fn usable_env_name(n: &str) -> bool {
         && n.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         && (n.len() < 20 || n.contains('_'))
         && !["MUYA_", "PI_"].iter().any(|p| n.starts_with(p))
-        && !KEY_STARTS.iter().any(|p| n.starts_with(&p.to_ascii_uppercase()))
+        // HF_TOKEN is a name; a key start with digits after it is taken for a key.
+        && !KEY_STARTS.iter().any(|p| n.starts_with(p) || n.strip_prefix(&p.to_ascii_uppercase()).is_some_and(|r| r.bytes().any(|b| b.is_ascii_digit())))
 }
 
 /// The stored form of an address, without the query parameters that carry a credential.
