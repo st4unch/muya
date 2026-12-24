@@ -24,6 +24,10 @@ final class BackgroundAgentsPage: PageView {
     private(set) var roleRows: [BackgroundRoleRow] = []
     private(set) var roleForm: BackgroundRoleForm?
     private(set) var form: BackgroundAgentForm?
+    private let crewsHost = NSView(), runsHost = NSStackView(), runsLabel = ThemedText.label("Crews at work")
+    private(set) var crewRows: [CrewRow] = [], runCards: [CrewRunCard] = []
+    private(set) var crewForm: CrewForm?
+    let newCrew = ModalButton("New crew", icon: .plus)
     private var shown = false
     var claudeStatus: String { "\(claudePill.text)|\(claudeHelper.stringValue)" }
     var messageText: String { message.isHidden ? "" : message.stringValue }
@@ -73,12 +77,17 @@ final class BackgroundAgentsPage: PageView {
         board.orientation = .vertical; board.spacing = 10; board.alignment = .leading
         let connections = ThemedText.label("Connections")
         let ready = ThemedText.label("Ready-made agents")
-        for v in [head, intro, connections, connection, summary, message, emptyBox, cardsHost, ready, rolesHost] as [NSView] {
+        newCrew.onClick = { [weak self] in self?.openCrew(.write(changing: nil)) }
+        let crewsHead = Kit.hstack([ThemedText.label("Crews"), BackgroundAskParts.spacer(), newCrew], spacing: 8)
+        let crewsHelp = ThemedText.plainHelper("A crew takes a goal and works through it step by step until it is checked and done. Claude, Codex and OpenCode in your terminals can write and start crews too.")
+        runsHost.orientation = .vertical; runsHost.spacing = 10; runsHost.alignment = .leading
+        for v in [head, intro, connections, connection, runsLabel, runsHost, crewsHead, crewsHelp, crewsHost, summary, message, emptyBox, cardsHost, ready, rolesHost] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             board.addArrangedSubview(v)
             v.widthAnchor.constraint(equalTo: board.widthAnchor).isActive = true
         }
         board.setCustomSpacing(4, after: head); board.setCustomSpacing(18, after: intro); board.setCustomSpacing(20, after: connection); board.setCustomSpacing(20, after: emptyBox); board.setCustomSpacing(20, after: cardsHost)
+        board.setCustomSpacing(20, after: runsHost); board.setCustomSpacing(4, after: crewsHead); board.setCustomSpacing(20, after: crewsHost)
         let doc = ModalDocView(); doc.translatesAutoresizingMaskIntoConstraints = false
         Kit.pin(board, in: doc, insets: NSEdgeInsets(top: 24, left: 24, bottom: 24, right: 24))
         let scroll = Kit.scroll(doc, label: "Background agents"); scroll.scrollerStyle = .overlay
@@ -144,7 +153,8 @@ final class BackgroundAgentsPage: PageView {
 
     /// Cards are kept and updated in place: a message that is being typed survives every change.
     private func refresh() {
-        let agents = BackgroundAgentsLogic.ordered(center.agents)
+        refreshCrews()
+        let agents = BackgroundAgentsLogic.ordered(CrewsLogic.shown(center.agents))
         // A card that moves loses the cursor in it, so nothing moves while a message is being typed.
         let typing = cards.contains { $0.field.currentEditor() != nil }
         message.stringValue = center.problem.map { "Could not read the agents: \($0)" } ?? ""
@@ -169,6 +179,41 @@ final class BackgroundAgentsPage: PageView {
         for (i, c) in cards.enumerated() where cardsHost.arrangedSubviews[i] !== c { cardsHost.insertArrangedSubview(c, at: i) }
     }
 
+    private func refreshCrews() {
+        let runs = center.runs, ids = runs.map(\.id)
+        for c in runCards where !ids.contains(c.run.id) { runsHost.removeArrangedSubview(c); c.removeFromSuperview() }
+        runCards.removeAll { !ids.contains($0.run.id) }
+        for (i, r) in runs.enumerated() {   // newest first, and that order never changes
+            if let c = runCards.first(where: { $0.run.id == r.id }) { c.update(r); continue }
+            let c = CrewRunCard(r, center: center)
+            c.translatesAutoresizingMaskIntoConstraints = false
+            runCards.insert(c, at: min(i, runCards.count)); runsHost.insertArrangedSubview(c, at: min(i, runsHost.arrangedSubviews.count))
+            c.widthAnchor.constraint(equalTo: runsHost.widthAnchor).isActive = true
+        }
+        runsLabel.isHidden = runs.isEmpty; runsHost.isHidden = runs.isEmpty
+        guard center.crews != crewRows.map(\.crew) else { return }
+        crewRows = center.crews.map { c in
+            CrewRow(c, onStart: { [weak self] in self?.openCrew(.start(c)) }, onChange: { [weak self] in self?.openCrew(.write(changing: c)) }, onDelete: { [weak self] in self?.delete(c) })
+        }
+        crewsHost.subviews.forEach { $0.removeFromSuperview() }
+        if !crewRows.isEmpty { Kit.pin(ModalLayout.rowsBox(crewRows, inset: NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)), in: crewsHost) }
+    }
+    func openCrew(_ kind: CrewForm.Kind) {
+        guard form == nil, roleForm == nil, crewForm == nil, let window else { return }
+        let f = CrewForm(kind, center: center, folder: store.selected?.cwd ?? "", room: window.contentLayoutRect.height)
+        f.onDone = { [weak self] in self?.crewForm = nil }
+        crewForm = f; f.present(on: window)
+    }
+    private func delete(_ c: Crew) {
+        guard let window else { return }
+        let a = NSAlert(); a.messageText = "Delete the crew \(c.name)?"; a.informativeText = "This cannot be undone. Its runs stay in the list."
+        a.addButton(withTitle: "Delete").hasDestructiveAction = true; a.addButton(withTitle: "Cancel")
+        a.beginSheetModal(for: window) { [weak self] r in
+            guard r == .alertFirstButtonReturn else { return }
+            self?.center.act("crew.delete", ["name": c.name]) { why in if let why { self?.message.stringValue = why; self?.message.isHidden = false } }
+        }
+    }
+
     private func loadRoles(then: (() -> Void)? = nil) {
         store.call("background.roles") { [weak self] r in
             defer { then?() }
@@ -183,7 +228,7 @@ final class BackgroundAgentsPage: PageView {
         }
     }
     private func edit(_ r: BackgroundRole) {
-        guard form == nil, roleForm == nil, let window else { return }
+        guard form == nil, roleForm == nil, crewForm == nil, let window else { return }
         let f = BackgroundRoleForm(r, center: center, room: window.contentLayoutRect.height)
         f.onDone = { [weak self] in self?.roleForm = nil; self?.loadRoles() }
         roleForm = f; f.present(on: window)
@@ -193,7 +238,7 @@ final class BackgroundAgentsPage: PageView {
     func openFormWhenReady() { if roles.isEmpty { loadRoles { [weak self] in self?.openForm() } } else { openForm() } }
 
     func openForm(role: String = "") {
-        guard form == nil, roleForm == nil, let window else { return }
+        guard form == nil, roleForm == nil, crewForm == nil, let window else { return }
         let f = BackgroundAgentForm(center: center, roles: roles, tools: toolGroups, role: role, piReady: piRow.state?.row.tone == .good, usage: usage, folder: store.selected?.cwd ?? "", room: window.contentLayoutRect.height)
         f.onDone = { [weak self] in self?.form = nil }
         form = f

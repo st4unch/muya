@@ -4,6 +4,39 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.27] - 2026-12-24
+
+### Added
+
+- **Crews: teams of background agents that finish a job by themselves.** Give a crew a goal and a folder on the Agents page.
+  Muya keeps a todo, lets members that do not need each other work at the same time, and runs items that name the same files one after another.
+  An item is done only with evidence, a check at the end sends back what is not right, and after a set number of tries
+  the run stops and asks you. If your plan runs out, the crew waits and goes on later. Your Mac does not go to sleep by itself while a crew works.
+- **Three crews are ready:** Developer (plan, code, review, test), Daily jobs (plan, do, check) and Video (brief, script,
+  pictures, titles, check).
+- **Describe a crew in your own words** under "New crew", and Claude writes it. Or ask Claude, Codex or OpenCode in a
+  terminal: "make me a crew that ...". Each of them can also start a crew, or only some of its steps, and read the result.
+- **Claude, Codex and OpenCode know about Muya's agents by themselves.** Ask for work in the background or by a team, and they can
+  hand it to Muya with one new tool, `muya_agent`, instead of only using their own subagents. Muya also gives them its guides, so no plugin is needed.
+- **Open sessions can move to the new version.** Muya keeps sessions running for days, so Claude, Codex or OpenCode could stay old after they
+  updated themselves. Such a tab now shows "Update": one click restarts its agent in the same tab, with the same conversation. For Claude you can
+  also choose "When idle". Nothing restarts by itself, and Muya asks first.
+- **Claude is told when the work is over.** A Claude session that Muya started can go on with something else and gets a message
+  when its background agent or crew has finished or needs an answer.
+
+### Changed
+
+- **The compact tool list no longer shows `bridge_send`,** which only helps with a second Mac. Agents still find it with search,
+  and still answer messages from another Mac.
+
+### Fixed
+
+- **Codex tabs could not use Muya's tools** (crews, messages to other sessions, the vault) with newer Codex versions: "needs a
+  verified Muya session". Muya now starts Codex so that it stays in its own tab. Reopen Codex tabs that are already open.
+- **An old Claude could be started after a restart of your Mac.** If more than one Claude is installed, Muya now uses the newest one that works
+  everywhere: for restored tabs, for new ones and for "Create with Claude". It also finds a Claude, Codex or OpenCode that is set up only in `.zshrc`.
+- **Resume on the Sessions page** now starts Codex and OpenCode with your permission setting, like everywhere else in Muya.
+
 ## [5.0.26] - 2026-12-24
 
 ### Added

@@ -89,14 +89,21 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     /// A background agent asks for permission and nobody is looking at Muya: it would wait without end. A click opens the Agents page.
     func backgroundAsk(_ ask: BackgroundAsk) {
+        background("Background agent needs permission", "\(ask.agentName) wants to use \(ask.tool).", agent: ask.agentID, id: "background-\(ask.agentID)-\(ask.id)")
+    }
+    /// A crew is finished, or cannot go on alone.
+    func crewNews(_ r: CrewRun) {
+        background(r.state == .done ? "\(r.crew) is done" : "\(r.crew) needs you", r.state == .done ? String(r.goal.prefix(120)) : r.note, agent: "", id: "crew-\(r.id)")
+    }
+    private func background(_ title: String, _ body: String, agent: String, id: String) {
         guard !disabled, !NSApp.isActive || !NSApp.windows.contains(where: { $0.isVisible && !$0.isMiniaturized }) else { return }
-        let index = posted.count, body = "\(ask.agentName) wants to use \(ask.tool)."
-        posted.append((0, "Background agent needs permission", body, "pending"))
+        let index = posted.count
+        posted.append((0, title, body, "pending"))
         guard let center else { posted[index].outcome = "no-bundle"; return }
         let add: @Sendable () -> Void = {
             let c = UNMutableNotificationContent()
-            c.title = "Background agent needs permission"; c.body = body; c.userInfo = ["background": ask.agentID]; c.threadIdentifier = "muya-background"
-            center.add(UNNotificationRequest(identifier: "background-\(ask.agentID)-\(ask.id)", content: c, trigger: nil))
+            c.title = title; c.body = body; c.userInfo = ["background": agent]; c.threadIdentifier = "muya-background"
+            center.add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
         }
         let mayAsk = mayAskForPermission
         center.getNotificationSettings { settings in

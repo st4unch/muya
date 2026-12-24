@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 
 /// `mcp_add_server`, `mcp_update_server`, `mcp_list_servers`, `mcp_remove_server`, `list_terminals`, the four
-/// background agent tools and the three for installed skills and agents.
+/// background agent and crew tools and the three for installed skills and agents.
 pub fn native_tools_json() -> Value {
     json!({
         "tools": [
@@ -124,6 +124,84 @@ pub fn native_tools_json() -> Value {
                 }
             },
             {
+                "name": "list_crews",
+                "description": "The crews of this Muya: teams of background agents that finish one kind of work without anyone watching (planner, workers, checker and so on, with steps in order). Give `name` for the whole definition of one. Give `guide: true` before you write or change a crew: it explains the format.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "One crew, complete." },
+                        "guide": { "type": "boolean", "description": "Only the explanation of the format." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "save_crew",
+                "description": "Add a crew, or change one you saved in this session: a crew of the user or of another session keeps its place, so take a new name. Use it when the user asks for a team for a kind of work (\"make me a crew that ...\"). Read list_crews(guide: true) first. Muya checks the definition and says what is wrong with it. ",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "crew": { "type": "object", "description": "The definition: name, description, members, steps, limits." }
+                    },
+                    "required": ["crew"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "run_crew",
+                "description": "Give a crew a goal in a folder. It works through its todo by itself, with a check at the end and a limit on tries, and changes files there without asking. Do not change that folder yourself meanwhile. With `only` just those steps run, so you can use one part of a crew. Follow it with read_crew_run.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "The crew." },
+                        "goal": { "type": "string", "description": "What should be true at the end, with the context: the crew sees nothing of your conversation. No secrets." },
+                        "cwd": { "type": "string", "description": "Full path of the existing folder it works in." },
+                        "only": { "type": "array", "items": { "type": "string" }, "description": "Ids of steps. The others are left out, and nothing waits for them." },
+                        "projectRules": { "type": "boolean", "description": "Also load that folder's CLAUDE.md or AGENTS.md. Default false." }
+                    },
+                    "required": ["name", "goal", "cwd"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "read_crew_run",
+                "description": "The runs you started, or one of them with its todo: who did what, the results, and what is open. States: running, waiting (a plan is used up; it goes on by itself), needsYou (a question or a failed item: see continue_crew_run), done, stopped.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "run": { "type": "string", "description": "Id of the run. Without it: all of yours." },
+                        "waitSeconds": { "type": "integer", "description": "With `run`: wait up to this long (0-50) while it is running." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "continue_crew_run",
+                "description": "Answer a question of a run, or let a failed or stopped run go on with new tries. Answer only what you know; otherwise ask the user first. Do not repeat it for the same failure without saying something new.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "run": { "type": "string", "description": "Id of the run." },
+                        "item": { "type": "string", "description": "Id of the item you answer. Default: all that wait." },
+                        "text": { "type": "string", "description": "The answer, or what to do differently." }
+                    },
+                    "required": ["run"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "stop_crew_run",
+                "description": "Stop a run you started. Its agents are closed; what they changed stays. continue_crew_run can take it up again.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "run": { "type": "string", "description": "Id of the run." }
+                    },
+                    "required": ["run"],
+                    "additionalProperties": false
+                }
+            },
+            {
                 "name": "search_resources",
                 "description": "Find installed local agents, skills, hooks and plugins in Muya Resources by name, purpose or event. Omit query to list. Optionally narrow by kind and provider. Use the returned ID with read_resource to read a skill's SKILL.md or inspect the selected resource.",
                 "inputSchema": {
@@ -131,7 +209,7 @@ pub fn native_tools_json() -> Value {
                     "properties": {
                         "query": { "type": "string", "maxLength": 256, "description": "Words from the resource name or description. Omit to list." },
                         "kind": { "type": "string", "enum": ["agent", "skill", "hook", "plugin"] },
-                        "provider": { "type": "string", "enum": ["claude", "codex", "opencode"] },
+                        "provider": { "type": "string", "enum": ["claude", "codex", "opencode", "muya"], "description": "muya: the guides Muya brings itself." },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 15 },
                         "offset": { "type": "integer", "minimum": 0, "description": "Use nextOffset from the previous page with the same query and filters." }
                     },
@@ -161,6 +239,26 @@ pub fn native_tools_json() -> Value {
                         "skill_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 5 }
                     },
                     "required": ["skill_ids"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "muya_agent",
+                "description": "Give work to an agent or a crew of Muya. Think of it whenever you are about to start a subagent. Prefer it when the work is long, should go on after this session ends, should run on another engine (Claude or Pi), must be planned, done and checked without anyone watching, or when the user asks for a crew, a team or background work. Use your own subagent, or no agent, for short lookups and small jobs. With `crew` a team works through the task with a check at the end; otherwise one agent does it. Both see only `task` and the folder, and change files there without asking. The answer names the tool that reads the result. Guide: read_resource(id: \"muya:skill:muya-agents\").",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task": { "type": "string", "description": "The whole task with its context, the paths and the result you expect. No secrets." },
+                        "cwd": { "type": "string", "description": "Full path of the existing folder it works in." },
+                        "crew": { "type": "string", "description": "A team instead of one agent: Developer (plan, code, review, test), Daily jobs (plan, do, check), Video, or another one from list_crews. Not together with role, engine, model, tools or name." },
+                        "role": { "type": "string", "enum": ["planner", "worker", "verifier", "recheck"], "description": "One ready-made agent: planner (plan only), worker (does the task), verifier (tests a result against its task), recheck (independent look for mistakes)." },
+                        "name": { "type": "string", "description": "Short name for the agent. Default: made from the role." },
+                        "engine": { "type": "string", "enum": ["claude", "pi"], "description": "Default: the role's choice, else claude." },
+                        "model": { "type": "string", "description": "As in start_background_agent." },
+                        "tools": { "type": "array", "items": { "type": "string" }, "description": "Muya tools to attach, as in start_background_agent: groups such as ssh, secrets, mcp, skills, or single names." },
+                        "projectRules": { "type": "boolean", "description": "Also load that folder's CLAUDE.md or AGENTS.md. Default false." }
+                    },
+                    "required": ["task", "cwd"],
                     "additionalProperties": false
                 }
             }

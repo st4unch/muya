@@ -72,10 +72,10 @@ func runRestoreTests() {
     }
     test("restore: the Codex mode of a command") {
         for m in NewAgentCommand.codexModes {
-            let l = RestoreLogic.codexLaunch(NewAgentCommand.codexBase(path: "/x/codex", mode: m.value, subcommand: "resume") + " 'id-1'")
+            let l = RestoreLogic.codexLaunch(NewAgentCommand.codexBase(path: "/x/codex", mode: m.value, subcommand: "resume", noDaemon: true) + " 'id-1'")
             check(l == AgentLaunch(kind: "codex", mode: m.value, agentId: "id-1"), "\(m.value): \(String(describing: l))")
         }
-        check(RestoreLogic.codexLaunch(NewAgentCommand.codexBase(path: "/x/codex", subcommand: "fork") + " 'id-1'")?.agentId == nil, "a fork's argument is its source")
+        check(RestoreLogic.codexLaunch(NewAgentCommand.codexBase(path: "/x/codex", subcommand: "fork", noDaemon: true) + " 'id-1'")?.agentId == nil, "a fork's argument is its source")
     }
     // H1: the mode and id come from the builder's inputs; a prompt, a --name or a quoted span never names them.
     test("restore: a prompt cannot name the mode or the resume id (H1)") {

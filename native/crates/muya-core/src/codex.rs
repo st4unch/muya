@@ -57,6 +57,34 @@ pub fn usable() -> Option<&'static str> {
     .as_deref()
 }
 
+/// Can the installed Codex run its terminal UI without the shared background server (`--no-daemon`)? Newer versions otherwise
+/// start the MCP servers inside that server, which is no descendant of the Muya tab, so Muya cannot tell which tab a tool call
+/// comes from and refuses it. Asked of the binary itself and kept while its file is unchanged; an older Codex answers false.
+pub fn no_daemon() -> bool {
+    type Answer = Option<((std::time::SystemTime, u64), bool)>;
+    static CAP: Mutex<Answer> = Mutex::new(None);
+    let Some(bin) = usable() else { return false };
+    let mut slot = CAP.lock().unwrap_or_else(|e| e.into_inner());
+    let stamp = crate::opencode::binary_stamp(bin);
+    if let (Some((st, ans)), Some(now)) = (*slot, stamp) {
+        if st == now {
+            return ans;
+        }
+    }
+    let Ok(out) = crate::opencode::output_capped(command(bin).arg("--help"), crate::opencode::CLI_TIMEOUT) else { return false };
+    let ans = help_lists_no_daemon(&String::from_utf8_lossy(&out.stdout));
+    if let (true, Some(st)) = (out.status.success(), stamp) {
+        *slot = Some((st, ans));
+    }
+    ans
+}
+
+pub const NO_DAEMON_FLAG: &str = "--no-daemon";
+
+fn help_lists_no_daemon(help: &str) -> bool {
+    crate::opencode::help_lists(help, NO_DAEMON_FLAG)
+}
+
 pub fn request(method: &str, params: Value) -> Result<Value, String> {
     let bin = usable().ok_or("Codex CLI was not found.")?;
     let mut child = command(bin)
@@ -563,6 +591,12 @@ mod thread_tests {
         assert_eq!(parse_rollout_header(&line("").replace("codex-tui", "codex_exec"), 7), None);
         assert_eq!(parse_rollout_header(&line("").replace(&id, "../../x"), 7), None);
         assert_eq!(parse_rollout_header("{", 7), None);
+    }
+
+    #[test]
+    fn a_codex_without_the_no_daemon_flag_is_told_apart() {
+        assert!(help_lists_no_daemon("Options:\n      --no-daemon\n          Run without the shared background server"));
+        assert!(!help_lists_no_daemon("Options:\n      --no-daemon-log\n      --no-alt-screen"));
     }
 
     #[test]

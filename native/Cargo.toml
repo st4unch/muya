@@ -2,6 +2,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# A Claude Code that works in crates/ may leave this folder there.
+exclude = ["crates/.claude"]
 
 [workspace.package]
 edition = "2024"

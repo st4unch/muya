@@ -4,7 +4,7 @@
 //! Every message carries a uuid and `--replay-user-messages` echoes it when Claude reads it, so a
 //! `result` that arrives while a message is still unread does not make the worker look finished.
 
-use super::worker::{cut, instructions, uuid, Core, Engine, Launch, Protocol, MAX_REPLY};
+use super::worker::{cut, cut_middle, instructions, uuid, Core, Engine, Launch, Protocol, MAX_REPLY};
 use super::manager::Wanted;
 use super::roles::Files;
 use super::{Ask, Permission, State, Tokens};
@@ -202,7 +202,7 @@ impl Protocol for StreamJson {
                 core.snap.tokens = self.past;
                 core.snap.asks.clear();
                 if let Some(text) = v["result"].as_str() {
-                    core.snap.last_reply = cut(text, MAX_REPLY);
+                    core.snap.last_reply = cut_middle(text, MAX_REPLY);
                 }
                 let stopped = std::mem::take(&mut self.stopped);
                 core.snap.error = match v["subtype"].as_str().unwrap_or_default() {

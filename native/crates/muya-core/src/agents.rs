@@ -178,7 +178,7 @@ fn claude_version_of(bin: &str) -> Option<(u64, u64, u64)> {
 /// the Sessions tab went empty. Probing the capability, not the path, is what
 /// prevents silently binding to a too-old CLI.
 fn supports_agents_json(bin: &str) -> bool {
-    let Ok(out) = Command::new(bin).args(["agents", "--json"]).output() else {
+    let Ok(out) = Command::new(bin).args(["agents", "--json"]).stdin(std::process::Stdio::null()).output() else {
         return false;
     };
     out.status.success() && serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok()
@@ -200,6 +200,11 @@ fn claude_via_login_shell() -> Option<String> {
 /// actually configured — that is what makes resolution work on OTHER people's
 /// machines, which is the whole point (Golden Rule §9).
 pub fn bin_via_login_shell(name: &str) -> Option<String> {
+    // What a terminal tab would run: .zshrc is where most version managers set PATH, and only an interactive shell reads it.
+    let typed = crate::schedules::login_env().get("PATH").and_then(|p| std::env::split_paths(p).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|f| f.is_file()));
+    if let Some(p) = typed {
+        return Some(p.to_string_lossy().into_owned());
+    }
     let shell = std::env::var("SHELL")
         .ok()
         .filter(|s| !s.trim().is_empty())?;
@@ -465,7 +470,7 @@ fn disambiguate_names(sessions: &mut [AgentSession]) {
 const CHANNELS_MIN_VERSION: (u64, u64, u64) = (2, 1, 234);
 
 /// `"2.1.292 (Claude Code)"` → `(2, 1, 292)`.
-fn parse_cli_version(out: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_cli_version(out: &str) -> Option<(u64, u64, u64)> {
     let v = out.split_whitespace().next()?;
     let mut it = v.split('.').map(|p| p.parse::<u64>().ok());
     Some((it.next()??, it.next()??, it.next()??))
@@ -571,6 +576,15 @@ fn fetch_agent_sessions(include_all: Option<bool>) -> Result<Vec<AgentSession>, 
     disambiguate_names(&mut sessions);
     sort_newest_first(&mut sessions);
     Ok(sessions)
+}
+
+/// What Claude itself says about each running conversation, by process: "idle", "busy", ... in its own words. Empty when it cannot be asked.
+pub fn claude_statuses() -> std::collections::HashMap<i32, String> {
+    let ask = || -> Option<Vec<RawAgent>> {
+        let out = crate::opencode::output_capped(Command::new(claude_usable()?).args(["agents", "--json"]), crate::opencode::CLI_TIMEOUT).ok()?;
+        serde_json::from_slice(&out.stdout).ok()
+    };
+    ask().unwrap_or_default().into_iter().filter_map(|a| Some((a.pid?.try_into().ok()?, a.state.or(a.status)?.to_lowercase()))).collect()
 }
 
 fn fetch_claude_sessions(include_all: Option<bool>) -> Result<Vec<AgentSession>, String> {

@@ -93,7 +93,7 @@ def verify(directory, bin_dir):
             sidecar = start("muya-ssh-mcp")
             rpc("initialize", {"protocolVersion": "2025-11-25"})
             names = [tool["name"] for tool in rpc("tools/list", {})["tools"]]
-            check(len(names) == 61 and {"search_resources", "read_resource", "load_resources"} <= set(names), "61 full tools include resource discovery")
+            check(len(names) == 67 and {"search_resources", "read_resource", "load_resources"} <= set(names), "67 full tools include resource discovery")
 
             deadline = time.monotonic() + 15
             while True:

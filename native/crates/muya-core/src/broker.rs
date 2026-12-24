@@ -102,6 +102,8 @@ pub trait BrokerHost: Send + Sync + 'static {
     fn agent_ssh(&self) -> &crate::agent_ssh::AgentSshStore;
     /// The agents that run without a terminal; None = this host has none.
     fn background(&self) -> Option<&Arc<crate::background::manager::Manager>> { None }
+    /// The crews that work with them.
+    fn crews(&self) -> Option<&Arc<crate::background::crew_run::Crews>> { None }
 
     /// Deliver an event to the UI (`ssh-broker-open`, `muya://deliver-message`, ...).
     fn emit(&self, event: &str, payload: serde_json::Value) -> Result<(), String>;
@@ -1295,7 +1297,8 @@ const RUN_OUTPUT_CAP: usize = 256 * 1024;
 pub fn unverified_caller_error(what: &str) -> String {
     format!(
         "{what} needs a verified Muya session: this caller is not running inside a Muya agent tab (Claude, Codex or opencode). \
-         If this is opencode, it is running through its shared service; reopen this tab from Muya (Muya starts opencode with --standalone)."
+         If this is opencode, it is running through its shared service; reopen this tab from Muya (Muya starts opencode with --standalone). \
+         The same goes for a Codex tab that uses the shared Codex server (Muya starts Codex with --no-daemon)."
     )
 }
 
@@ -1624,7 +1627,7 @@ async fn handle_resource_load<H: BrokerHost>(host: &H, req: BrokerReq, pid: Opti
     };
     let args = req.resource_args.unwrap_or(Value::Null);
     let load = req.op == "load_resources";
-    let snapshot = load.then(|| host.resource_snapshot());
+    let snapshot = load.then(|| resources(host, agent));
     let result = tokio::task::spawn_blocking(move || {
         let caller = Caller::bind(session, owner, &cwd, agent)?;
         match snapshot {
@@ -1644,6 +1647,14 @@ async fn handle_resource_load<H: BrokerHost>(host: &H, req: BrokerReq, pid: Opti
         Ok(Err(e)) => fail(e),
         Err(_) => fail(error("RESOURCE_NOT_FOUND", "Resource lookup failed.")),
     }
+}
+
+/// What is installed, with Muya's own guides.
+fn resources<H: BrokerHost>(host: &H, guest: bool) -> Result<Arc<crate::inventory::model::Snapshot>, String> {
+    use crate::inventory::own;
+    let found = host.resource_snapshot()?;
+    // Without a place for the guides, what is installed is still found.
+    Ok(own::folder().and_then(|f| own::added(&found, &f, guest)).map(Arc::new).unwrap_or(found))
 }
 
 /// Handle one broker request line → one JSON response string (no trailing NL).
@@ -1677,7 +1688,7 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
         return handle_resource_load(host, req, pid, guest).await;
     }
     if req.op == "skills_mcp" {
-        let snapshot = match host.resource_snapshot() {
+        let snapshot = match resources(host, guest.is_some()) {
             Ok(snapshot) => snapshot,
             Err(error) => return err_resp(error),
         };
@@ -1700,7 +1711,7 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
         };
     }
     if matches!(req.op.as_str(), "search_resources" | "read_resource") {
-        let snapshot = match host.resource_snapshot() {
+        let snapshot = match resources(host, guest.is_some()) {
             Ok(snapshot) => snapshot,
             Err(error) => return err_resp(error),
         };
@@ -1777,6 +1788,17 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
         })
         .await;
         return match resp {
+            Ok(v) => redact_resp(host, v.to_string()),
+            Err(e) => err_resp(e.to_string()),
+        };
+    }
+
+    if crate::background::crew_run::OPS.contains(&req.op.as_str()) {
+        let Some(c) = host.crews().cloned() else {
+            return err_resp("crews are not available here");
+        };
+        let (line, caller) = (line.to_string(), req.caller.clone());
+        return match tokio::task::spawn_blocking(move || c.agent_op(&line, &caller, pid)).await {
             Ok(v) => redact_resp(host, v.to_string()),
             Err(e) => err_resp(e.to_string()),
         };
@@ -5392,6 +5414,7 @@ mod tests {
 
     #[test]
     fn channel_cannot_be_hijacked_by_another_live_process() {
+        let _serial = IDENTITY_TESTS.blocking_lock();
         let (tx1, _rx1) = tokio::sync::mpsc::unbounded_channel::<String>();
         let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel::<String>();
         let me = std::process::id() as i32;
@@ -7500,6 +7523,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_shell_tab_the_agent_opened_can_be_closed_by_it_and_survives_a_restart() {
+        let _serial = IDENTITY_TESTS.lock().await;
         let opener = "sess-d-opener";
         let h = term_host(vec![]);
         let v = call(&h, json!({"op":"open_terminal","name":"d-own-shell","sessionId":opener}));

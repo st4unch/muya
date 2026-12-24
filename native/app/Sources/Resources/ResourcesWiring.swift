@@ -16,11 +16,11 @@ enum ResourcesPageFactory {
                 c.store.openShell(cwd: c.store.home, name: name, typing: command, launch: launch)
             }
             page.openCodex = { [unowned c] name, prompt in
-                c.store.call("agents.codex_bin") { [weak c] result in
-                    guard let c, case let .success(value) = result, let bin = value as? String else { return }
+                c.store.codexCLI { [weak c] bin in
+                    guard let c, let bin else { return }
                     c.showPage(nil)
                     let mode = c.store.prefs.string("codexPermissionMode")
-                    let base = NewAgentCommand.codexBase(path: bin, mode: mode)
+                    let base = NewAgentCommand.codexBase(path: bin, mode: mode, noDaemon: c.store.codexNoDaemon)
                     c.store.openShell(cwd: c.store.home, name: name, typing: "\(base) -- \(NewAgentCommand.singleQuote(prompt))", agent: "codex", launch: .codex(mode: mode))
                 }
             }
@@ -34,6 +34,7 @@ enum ResourcesPageFactory {
                 }
             }
             page.permissionMode = { [unowned c] in c.store.permissionMode }
+            page.claudeProgram = { [unowned c] in c.store.claudeProgram }
             page.report = { [unowned c] text in
                 // Today's page shows an alert; a sheet-less line in the log keeps the debug runs unblocked.
                 if ProcessInfo.processInfo.environment["MUYA_DEBUG_SOCKET"] != nil { print("resources: \(text)"); return }

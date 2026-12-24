@@ -45,6 +45,7 @@ struct Inner {
     ssh_tabs: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     /// The agents without a terminal; the Rpc serves the same ones.
     background: Option<Arc<muya_core::background::manager::Manager>>,
+    crews: Option<Arc<muya_core::background::crew_run::Crews>>,
 }
 
 /// How often the idle reaper looks (classic `lib.rs`: every 5 minutes; sessions go after `IDLE_TIMEOUT`, 30 minutes).
@@ -69,7 +70,7 @@ impl MuyadBrokerHost {
     /// `schedules`: the daemon's timers (`--scheduler`) or a store-only client.
     pub fn new(muyad: Arc<Muyad>, schedules: ScheduleState) -> Self {
         let delivery_keys = DeliveryKeys::in_claude_dir(&muya_core::schedules::claude_dir());
-        Self(Arc::new(Inner { muyad, broker: BrokerState::default(), agent_ssh: AgentSshStore::default(), schedules, delivery_keys, bridge: None, vault: Arc::new(CredStore::default()), cyberark: Arc::default(), ssh_tabs: Default::default(), background: None }))
+        Self(Arc::new(Inner { muyad, broker: BrokerState::default(), agent_ssh: AgentSshStore::default(), schedules, delivery_keys, bridge: None, vault: Arc::new(CredStore::default()), cyberark: Arc::default(), ssh_tabs: Default::default(), background: None, crews: None }))
     }
 
     /// Agent SSH sessions (`ssh_session_open`) have no other garbage collector: one the agent never closes (crash, context
@@ -92,9 +93,9 @@ impl MuyadBrokerHost {
     }
 
     /// Serve the background agent tools from `background` (call before `spawn`).
-    pub fn with_background(self, background: Option<Arc<muya_core::background::manager::Manager>>) -> Self {
+    pub fn with_background(self, background: Option<Arc<muya_core::background::manager::Manager>>, crews: Option<Arc<muya_core::background::crew_run::Crews>>) -> Self {
         let inner = Arc::try_unwrap(self.0).unwrap_or_else(|_| unreachable!("with_background is called before the host is shared"));
-        Self(Arc::new(Inner { background, ..inner }))
+        Self(Arc::new(Inner { background, crews, ..inner }))
     }
 
     /// Serve the `bridge_*` agent tools from `bridge` (call before `spawn`).
@@ -152,6 +153,10 @@ impl BrokerHost for MuyadBrokerHost {
         self.0.background.as_ref()
     }
 
+    fn crews(&self) -> Option<&Arc<muya_core::background::crew_run::Crews>> {
+        self.0.crews.as_ref()
+    }
+
     fn emit(&self, event: &str, payload: Value) -> Result<(), String> {
         match event {
             // The agent's `ssh_open` / `ssh_send`: the daemon owns the terminal, so it opens it (with the password
@@ -179,6 +184,7 @@ impl BrokerHost for MuyadBrokerHost {
                 let session = payload["sessionId"].as_str().unwrap_or_default();
                 let text = payload["text"].as_str().unwrap_or_default();
                 let id = self.0.ssh_tabs.lock().unwrap().get(session).copied().ok_or("no such ssh tab")?;
+                self.0.muyad.not_refreshing(id)?;
                 self.0.muyad.type_raw(id, text)
             }
             _ => self.0.muyad.emit_event(event, &payload),
@@ -258,6 +264,7 @@ impl BrokerHost for MuyadBrokerHost {
     }
 
     fn terminal_type(&self, id: u64, text: &str, enter: bool, agent: bool) -> Result<(), String> {
+        self.0.muyad.not_refreshing(id)?;
         self.0.muyad.type_text(id, text, enter, agent)
     }
 
@@ -278,6 +285,7 @@ impl BrokerHost for MuyadBrokerHost {
     }
 
     fn terminal_raw(&self, id: u64, text: &str) -> Result<(), String> {
+        self.0.muyad.not_refreshing(id)?;
         self.0.muyad.type_raw(id, text)
     }
 

@@ -21,7 +21,7 @@ pub const GROUPS: [(&str, &str); 9] = [
 const MCP: [&str; 4] = ["mcp_list_servers", "search_tools", "describe_tool", "run_tool"];
 
 fn known() -> impl Iterator<Item = &'static ToolMeta> {
-    MUYA_TOOL_META.iter().chain(&NATIVE_TOOL_META).filter(|m| !super::manager::OPS.contains(&m.name))
+    MUYA_TOOL_META.iter().chain(&NATIVE_TOOL_META).filter(|m| m.name != "muya_agent" && !super::manager::OPS.contains(&m.name) && !super::crew_run::OPS.contains(&m.name))
 }
 
 fn group(id: &str) -> Vec<&'static str> {
@@ -129,6 +129,9 @@ impl Guest {
             return Ok(());
         }
         let tool = tool_of(op);
+        if super::crew_run::OPS.contains(&tool) {
+            return Err("FORBIDDEN: a background agent cannot use crews.".into());
+        }
         if super::manager::OPS.contains(&tool) {
             return Err("FORBIDDEN: a background agent cannot use background agents.".into());
         }

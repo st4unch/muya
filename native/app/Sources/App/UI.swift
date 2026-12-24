@@ -624,10 +624,10 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
             }
         }
         if !codexPlan.isEmpty {
-            store.call("agents.codex_bin") { [weak self] result in
-                guard let self, case let .success(value) = result, let bin = value as? String else { return }
+            store.codexCLI { [weak self] bin in
+                guard let self, let bin else { return }
                 let mode = self.store.prefs.string("codexPermissionMode")
-                let base = NewAgentCommand.codexBase(path: bin, mode: mode, subcommand: "resume")
+                let base = NewAgentCommand.codexBase(path: bin, mode: mode, subcommand: "resume", noDaemon: self.store.codexNoDaemon)
                 for e in codexPlan {
                     self.store.openShell(cwd: e.cwd, name: "↻ \(e.name)", typing: "\(base) \(NewAgentCommand.singleQuote(e.sessionId))", agent: "codex", launch: .codex(mode: mode, resume: e.sessionId))
                     self.resumedAtLaunch.append(e.name)

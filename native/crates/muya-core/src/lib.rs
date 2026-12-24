@@ -33,6 +33,7 @@ pub mod local_guard;
 pub mod login_item;
 pub mod metrics;
 pub mod migrate;
+pub mod cli_version;
 pub mod codex;
 pub mod opencode;
 pub mod pm;

@@ -157,12 +157,12 @@ public enum SplitLogic {
     public static func isSafeSessionId(_ id: String) -> Bool {
         !id.isEmpty && id.unicodeScalars.allSatisfy { ("A" ... "Z").contains($0) || ("a" ... "z").contains($0) || ("0" ... "9").contains($0) || $0 == "." || $0 == "_" || $0 == "-" }
     }
-    public static func cloneSpec(name: String, agent: String?, sessionId: String?, sessionCwd: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default", claude: String = "claude", opencodeStandalone: Bool = false, opencodePath: String? = nil) -> SplitClone {
+    public static func cloneSpec(name: String, agent: String?, sessionId: String?, sessionCwd: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default", claude: String = "claude", opencodeStandalone: Bool = false, opencodePath: String? = nil, codexNoDaemon: Bool = false) -> SplitClone {
         guard let agent else { return SplitClone(name: name, command: nil, forked: false) }
         if agent == "codex" {
-            let bin = NewAgentCommand.codexBase(path: codexPath, mode: codexMode)
+            let bin = NewAgentCommand.codexBase(path: codexPath, mode: codexMode, noDaemon: codexNoDaemon)
             guard let id = sessionId, UUID(uuidString: id) != nil else { return SplitClone(name: name, command: bin, forked: false, launch: .codex(mode: codexMode)) }
-            let cmd = "\(NewAgentCommand.codexBase(path: codexPath, mode: codexMode, subcommand: "fork")) \(OpenAgentSession.quote(id))"
+            let cmd = "\(NewAgentCommand.codexBase(path: codexPath, mode: codexMode, subcommand: "fork", noDaemon: codexNoDaemon)) \(OpenAgentSession.quote(id))"
             return SplitClone(name: "\(name) (fork)", command: cmd, forked: true, launch: .codex(mode: codexMode))
         }
         if agent == "claude", let id = sessionId, isSafeSessionId(id) {
@@ -208,9 +208,9 @@ public struct OpenAgentSession: Equatable, Sendable {
     }
 
     /// The shell command of the new session. `openerName`: the opener's tab name, when known.
-    public func command(openerName: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default", claude: String = "claude", opencodeStandalone: Bool = false, opencodePath: String? = nil) -> String {
+    public func command(openerName: String?, mode: String? = nil, codexPath: String? = nil, codexMode: String = "default", claude: String = "claude", opencodeStandalone: Bool = false, opencodePath: String? = nil, codexNoDaemon: Bool = false) -> String {
         if agent == "codex" {
-            let bin = NewAgentCommand.codexBase(path: codexPath, mode: codexMode)
+            let bin = NewAgentCommand.codexBase(path: codexPath, mode: codexMode, noDaemon: codexNoDaemon)
             let prompt = (initialMessage ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return prompt.isEmpty ? bin : "\(bin) -- \(Self.quote(prompt))"
         }

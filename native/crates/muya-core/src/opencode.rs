@@ -174,7 +174,11 @@ pub fn opencode_usable() -> Option<String> {
 /// Does this `opencode --help` text list the `--standalone` flag (opencode 2.x: "Run with a private server instead of the
 /// background service")? Whole-word match on the flag, so a longer name such as `--standalone-foo` does not count.
 pub fn help_lists_standalone(help: &str) -> bool {
-    help.split(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == '[' || c == ']').any(|w| w == "--standalone")
+    help_lists(help, STANDALONE_FLAG)
+}
+
+pub(crate) fn help_lists(help: &str, flag: &str) -> bool {
+    help.split(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == '[' || c == ']').any(|w| w == flag)
 }
 
 /// Arguments of the session-list call; `--standalone` (a private in-process server) when the binary supports it.
@@ -199,7 +203,7 @@ fn standalone_uncached(bin: &str) -> bool {
 }
 
 /// What identifies one installed build of the binary: a `brew upgrade` swaps the file, so the answer is asked again.
-fn binary_stamp(bin: &str) -> Option<(std::time::SystemTime, u64)> {
+pub(crate) fn binary_stamp(bin: &str) -> Option<(std::time::SystemTime, u64)> {
     let m = std::fs::metadata(bin).ok()?;
     Some((m.modified().ok()?, m.len()))
 }

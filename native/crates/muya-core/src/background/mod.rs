@@ -1,6 +1,8 @@
 //! Background agents: workers that run without a terminal and stay reachable while they work
 //! (docs/prd-background-agents.md). One adapter per engine; this file holds what they share.
 pub mod claude;
+pub mod crew;
+pub mod crew_run;
 pub(crate) mod lineage;
 pub mod manager;
 pub mod pi;
@@ -12,7 +14,43 @@ pub mod usage;
 pub mod worker;
 
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 use serde_json::Value;
+
+/// Tells the session that started something that it is over. Only a Claude session that listens can be told; the others read it.
+fn tell(owner: &str, kind: &str, name: &str, text: &str) {
+    crate::broker::push_channel(owner, &serde_json::json!({"content": text, "meta": {"kind": kind, "from": name}}));
+}
+
+/// Whose end a caller waits for right now, by id: that caller gets the answer and needs no message.
+#[derive(Default)]
+struct Awaited(Mutex<Vec<String>>);
+
+impl Awaited {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.list().iter().any(|i| i == id)
+    }
+
+    fn wait(&self, id: &str) -> Waiter<'_> {
+        self.list().push(id.into());
+        Waiter(self, id.into())
+    }
+}
+
+struct Waiter<'a>(&'a Awaited, String);
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        let mut l = self.0.list();
+        if let Some(i) = l.iter().position(|i| *i == self.1) {
+            l.remove(i);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
