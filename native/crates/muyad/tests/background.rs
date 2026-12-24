@@ -419,6 +419,9 @@ fn an_agent_cannot_slip_out_of_its_limits_and_can_be_answered() {
 fn the_real_pi_uses_an_attached_tool() {
     let (pi, port) = (std::env::var("MUYA_TEST_PI").unwrap(), std::env::var("MUYA_TEST_AI").unwrap());
     let env = verified("pitools");
+    // The daemon's PATH has no node of a version manager; it looks for one at each Pi start.
+    let node = muya_core::background::pi_setup::node_in(std::env::split_paths(&std::env::var_os("PATH").unwrap())).expect("Node.js 22.19 or newer on the PATH");
+    std::os::unix::fs::symlink(node, env.home.join("bin/node")).unwrap();
     let home = env.dir.join("state/pi");
     std::fs::create_dir_all(home.join("agent")).unwrap();
     std::fs::create_dir_all(env.dir.join("work")).unwrap();
