@@ -34,6 +34,8 @@ pub struct Rpc {
     background: Option<std::sync::Arc<muya_core::background::manager::Manager>>,
     /// Installing Pi and signing it in (`background.pi.*`).
     pi: Option<std::sync::Arc<muya_core::background::pi_setup::PiSetup>>,
+    /// Custom model providers (`background.config.*`).
+    providers: Option<std::sync::Arc<muya_core::background::providers::Providers>>,
     muyad: Weak<Muyad>,
     /// The password store, shared with the MCP broker (`MuyadBrokerHost`). Same file and format as classic Muya
     /// (`~/.claude/muya-ssh-vault.enc`, `muya_core::credstore`): a classic user's vault opens here unchanged.
@@ -367,9 +369,59 @@ impl Rpc {
         self
     }
 
+    pub fn with_providers(mut self, providers: std::sync::Arc<muya_core::background::providers::Providers>) -> Self {
+        self.providers = Some(providers);
+        self
+    }
+
+    /// `background.config.*` (docs/prd-agent-model-providers.md §7.1); the caller was checked to be the app.
+    fn config_call(&self, method: &str, params: &str) -> Result<Value, String> {
+        use muya_core::background::providers::{DefaultReq, IdReq, SaveReq};
+        // Parsed straight into the typed request, so that a key is never held in a value tree. serde's own text is not
+        // shown: it quotes what it could not read.
+        fn read<T: serde::de::DeserializeOwned + Default>(params: &str) -> Result<T, String> {
+            if params.trim().is_empty() {
+                return Ok(T::default());
+            }
+            serde_json::from_str(params).map_err(|_| "BAD_FIELD: \"params\" holds a field that is unknown or has the wrong type.".to_string())
+        }
+        let p = self.providers.as_ref().ok_or("model providers are not available here")?;
+        let empty = |()| json!({});
+        match method {
+            "background.config.get" => Ok(p.get(self.background.as_ref().map(|m| m.roles().builtin_pi_models()).unwrap_or_default())),
+            "background.config.save" => p.save(read::<SaveReq>(params)?),
+            "background.config.approve" => p.approve(read::<SaveReq>(params)?),
+            "background.config.remove" => {
+                let q: IdReq = read(params)?;
+                p.remove(&q.id, q.close_agents).map(empty)
+            }
+            "background.config.enable" => {
+                let q: IdReq = read(params)?;
+                p.enable(&q.id, q.on).map(empty)
+            }
+            "background.config.setDefault" => p.set_default(&read::<DefaultReq>(params)?.model).map(empty),
+            "background.config.place" => p.place(&read::<IdReq>(params)?.id),
+            "background.config.reject" => p.reject(&read::<IdReq>(params)?.id).map(empty),
+            "background.config.endAccess" => {
+                // Locked first, so that nothing takes a new copy of a key in between.
+                if credstore::is_unlocked(&self.vault) {
+                    rpc_agents::vault_lock(self.muyad.upgrade(), &self.vault, self.providers.as_deref())?;
+                }
+                p.end_access();
+                Ok(json!({}))
+            }
+            #[cfg(feature = "test-hooks")]
+            "background.config.testStatus" => Ok(json!({ "grants": p.proxy().status().grants, "heldKeys": p.held_keys() })),
+            other => Err(format!("unknown method {other}")),
+        }
+    }
+
     /// `background.*`: the app is the operator, so it reaches every agent and answers permission questions.
     fn background_call(&self, method: &str, params: &str) -> Result<Value, String> {
         use muya_core::background::manager::{StartReq, Who::Operator};
+        if method.starts_with("background.config.") {
+            return self.config_call(method, params);
+        }
         let m = self.background.as_ref().ok_or("background agents are not available here")?;
         let pi = self.pi.as_ref().ok_or("Pi is not available here")?;
         let v: Value = serde_json::from_str(params).unwrap_or(Value::Null);
@@ -408,7 +460,7 @@ impl Rpc {
     }
 
     pub fn new(schedules: schedules::ScheduleState) -> Self {
-        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None, background: None, pi: None }
+        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None, background: None, pi: None, providers: None }
     }
 
     /// Lets the git/plan methods see the folders of the sessions this daemon spawned.
@@ -491,6 +543,9 @@ impl Rpc {
             if let Some(gateway) = app.gateway() {
                 gateway.vault_unlocked();
             }
+        }
+        if let Some(providers) = &self.providers {
+            providers.unlocked();
         }
         Ok(json!({ "unlocked": true, "touchId": touch }))
     }
@@ -994,7 +1049,7 @@ impl Rpc {
                     Err(e) => Err(e),
                 }
             }
-            "vault.lock" => rpc_agents::vault_lock(self.muyad.upgrade(), &self.vault),
+            "vault.lock" => rpc_agents::vault_lock(self.muyad.upgrade(), &self.vault, self.providers.as_deref()),
             // The status line of a session this daemon spawned (`statusline.get` takes the capture token).
             "statusline.session" => {
                 let p: SidParams = parse(params)?;
@@ -1030,6 +1085,9 @@ impl Rpc {
                     return Err("A password store already exists — unlock it with its master password.".into());
                 }
                 run_async(credstore::credstore_init(master.to_string(), &self.vault))?;
+                if let Some(providers) = &self.providers {
+                    providers.unlocked();
+                }
                 self.idle.touch();
                 Ok(Value::Null)
             }

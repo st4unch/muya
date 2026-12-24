@@ -1,0 +1,4 @@
+{"provider": {"name": "Example proxy", "api": "openai-completions", "baseUrl": "https://models.example.test/v1",
+  "auth": "bearer", "headerNames": ["x-team"], "network": "auto", "plainHttp": false, "enabled": true,
+  "models": [{"id": "example-model"}], "compat": {}, "envNames": [], "source": "manual"},
+ "key": "dummy-key", "headers": {"x-team": "dummy-team"}, "keepWhileLocked": false}

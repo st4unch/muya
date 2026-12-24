@@ -238,6 +238,39 @@ fn a_caller_outside_every_session_is_refused() {
     assert!(agents(&env).is_empty());
 }
 
+/// docs/prd-agent-model-providers.md §9: neither a tab agent, a background agent nor an unverified caller has a way to
+/// the provider settings; they are an RPC of the app, and no broker operation or MCP tool.
+#[test]
+fn no_agent_reaches_the_provider_settings() {
+    const METHODS: [&str; 10] = ["get", "save", "remove", "enable", "setDefault", "endAccess", "place", "approve", "reject", "testStatus"];
+    let refused = |v: &Value| v["ok"] == false || v["error"].is_string() || v["result"]["isError"] == true || v["error"].is_object();
+    for (tag, sessions) in [("cfg-tab", true), ("cfg-out", false)] {
+        let env = if sessions { verified(tag) } else { start(tag, "[]") };
+        for method in METHODS {
+            let name = format!("background.config.{method}");
+            let reply = raw(&env, json!({"op": name, "setDefault": {"model": ""}}));
+            assert!(refused(&reply) && reply.to_string().contains("unknown op"), "{tag} {name}: {reply}");
+            let (text, err) = tool(&env, &name, json!({"model": ""}));
+            assert!(err || text.is_empty(), "{tag} {name}: {text}");
+        }
+    }
+    // From inside a background agent, with and without its own tool list.
+    let env = verified("cfg-bg");
+    let calls: Vec<String> = METHODS
+        .iter()
+        .enumerate()
+        .map(|(i, m)| json!({"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": {"name": format!("background.config.{m}"), "arguments": {}}}).to_string())
+        .collect();
+    let list = json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"});
+    std::fs::write(env.home.join("calls"), format!("{list}\n{}\n", calls.join("\n"))).unwrap();
+    let (t, err) = tool(&env, "start_background_agent", json!({"name": "one", "task": "MCP", "cwd": env.dir}));
+    assert!(!err, "{t}");
+    tool(&env, "read_background_agents", json!({"target": "one", "waitSeconds": 20}));
+    let (names, own, plain) = from_inside(&env);
+    assert!(!names.iter().any(|n| n.contains("config")) && own.len() == METHODS.len() && plain.len() == METHODS.len());
+    assert!(own.iter().chain(&plain).all(refused), "{own:?} {plain:?}");
+}
+
 #[test]
 fn a_killed_daemon_leaves_a_record_that_can_be_continued() {
     let mut env = verified("kill");

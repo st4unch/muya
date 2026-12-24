@@ -1,0 +1,9 @@
+{"provider": {
+  "id": "muya-example-7f3a91c04b2d", "rev": "b1946ac92492d234", "name": "Example proxy",
+  "state": "ready", "approval": "approved", "enabled": true,
+  "api": "openai-completions", "baseUrl": "https://models.example.test/v1",
+  "auth": "bearer", "headerNames": ["x-team"], "network": "auto", "plainHttp": false,
+  "keepWhileLocked": false, "envNames": [],
+  "models": [{"id": "example-model", "name": "example-model", "contextWindow": 128000, "maxTokens": 16384, "reasoning": false, "images": false}],
+  "compat": {}, "source": "manual", "usedBy": [], "createdAt": 1798070400000, "changedAt": 1798070400000
+}}

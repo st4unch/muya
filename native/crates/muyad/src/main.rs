@@ -221,6 +221,30 @@ fn main() {
         });
         rpc = rpc.with_background(b.clone(), pi);
     }
+    // Custom model providers. The proxy's requests run on their own threads for the life of the daemon.
+    let models = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap_or_else(|e| fail(format!("runtime: {e}")));
+    if let Some(dir) = muyad.state_dir() {
+        use muya_core::background::{claude, model_proxy, providers};
+        match model_proxy::ModelProxy::new(&dir, models.handle().clone()) {
+            Ok(proxy) => {
+                let weak = std::sync::Arc::downgrade(&muyad);
+                rpc = rpc.with_providers(providers::Providers::open(providers::Config {
+                    state_dir: dir,
+                    audit_dir: muya_core::gateway::audit::audit_dir(),
+                    vault: vault.clone(),
+                    proxy,
+                    shell: Box::new(|| model_proxy::ShellProxy::from_env(muya_core::schedules::login_env())),
+                    claude: Box::new(claude::connection),
+                    changed: Box::new(move || {
+                        if let Some(m) = weak.upgrade() {
+                            let _ = m.emit_event("background-config-changed", &serde_json::Value::Null);
+                        }
+                    }),
+                }));
+            }
+            Err(e) => eprintln!("muyad: model providers not started: {e}"),
+        }
+    }
     // A test-hooks build can make the two inventory methods unknown, to exercise the app's fallback.
     let no_inventory = cfg!(feature = "test-hooks") && std::env::var_os("MUYA_TEST_NO_INVENTORY").is_some();
     if !no_inventory {
