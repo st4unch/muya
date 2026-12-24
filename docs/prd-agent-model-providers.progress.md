@@ -7,7 +7,7 @@ max_retries_per_phase: 4
 phases:
   phase-1:
     status: in_progress
-    checkpoint: "f318b41"
+    checkpoint: "4945026"
     retries: 0
   phase-2:
     status: pending
@@ -31,7 +31,7 @@ AC-58, AC-59, AC-63, AC-66 to AC-68), Phase 3 import (AC-37 to AC-40), Phase 4 p
 Next: Phase 1, starting with the test rig and AC-61. The operator approved the start on 2026-12-24.
 
 ## Entry condition for Phase 1
-The separate file-tool containment fix has landed on this branch, with its tests. Commit: `f318b41`.
+The separate file-tool containment fix has landed on this branch, with its tests. Commit: `4945026`.
 
 ## Release gate
 RG-1: not run
@@ -42,11 +42,14 @@ A phase closes only with the command and result line here. "0 tests run" is a fa
 
 | Phase | Criteria | Command | Result |
 |---|---|---|---|
-| 1 | AC-13, AC-18, AC-51, AC-61 | PRD §11.1 | not run |
+| 1 | AC-61, first run (Pi started by the test) | `cargo test -p muyad --features test-hooks --test model_providers_real -- --ignored --test-threads=1` | 2 passed, 0 failed (run twice, by the implementer and the orchestrator) |
+| 1 | AC-13, AC-18, AC-51, AC-61 on the finished proxy | PRD §11.1 | not run |
 | 1 | AC-65, AC-70 | PRD §11.1 | not run |
 | 2 | AC-34, AC-59, AC-63 | PRD §11.1 | not run |
 
-AC-61, socket and loopback comparison: not run. If only a socket step fails, Phase 1 stops and the PRD is revised (§10).
+AC-61, socket and loopback comparison: every step passed in all three formats, so the transport of D2 stands. First text 1536 to 1650 ms before
+the provider's last event, stop closed the provider's connection after 4 ms; loopback 1536 to 1644 ms and 3 to 6 ms. Without the socket
+nothing reached the provider or the HTTP proxy. To repeat on the finished proxy.
 
 ## Checks on the document (v0.6)
 `prd-lint` 0 P0, 0 P1. `cites` 18, 0 broken. `ac` 69 criteria, 0 not binary. Every criterion is in exactly one phase. The table of §7.7
@@ -66,8 +69,13 @@ was walked for all 108 combinations in v0.4: each had a row.
 | 2026-12-24 | `docs/prd-agent-model-providers.md` | v0.5 after round 4: key rule limited to existing vault entries, texts of rows 7, 9 and 11, answer headers in the stand-in log | AC-12, AC-22, AC-69 |
 | 2026-12-24 | `docs/prd-verify/agent-model-providers-p0-round-4.txt` | P0 of round 4 | — |
 | 2026-12-24 | `docs/prd-agent-model-providers.md` | v0.6, approved: rule for a locked vault covers every destination field, the key, header values and the lock option | AC-71 new |
+| 2026-12-24 | `background/model_proxy.rs`, `background/pi/model_fetch.js` | Smallest socket listener and Pi's way to it | AC-61, part of AC-5 |
+| 2026-12-24 | `muyad`: `model_provider_fixture.rs`, `tests/fixtures/pi_standin.mjs`, `tests/common/model_rig.rs`, `tests/model_providers*.rs` | Test rig of §11.1 | AC-61 |
 
 ## Decisions
+- Slice A: `model_fetch.js` opens a connection of its own for each request (`agent: false`), so no HTTP proxy setting of Node applies.
+- Slice A: `muyad` has `tokio-rustls` as an optional dependency of `test-hooks`, for the fake provider's HTTPS. Not in release builds.
+- Slice A: open for the next slice: HTTPS of the fake provider has not answered a request yet; the 256 KiB rule is not proven by a test.
 All in PRD §15.5 (D1 to D20). Not open to redesign: no Claude plan sign-in, bridge or relay in Pi (§1.5).
 
 ## Probes (2026-12-24, throwaway `HOME`, dummy values, local fake server)
@@ -77,7 +85,7 @@ All in PRD §15.5 (D1 to D20). Not open to redesign: no Claude plan sign-in, bri
 - Sandbox file rules on stand-in state files: reading, writing and replacing denied. Not tried: the socket from inside the sandbox (AC-51).
 
 ## To record before Phase 1 changes anything
-- The failures of `cargo test --workspace --no-fail-fast` at the base (code of `f318b41`): 1571 passed, 8 failed, 45 ignored. Failing on
+- The failures of `cargo test --workspace --no-fail-fast` at the base (code of `4945026`): 1571 passed, 8 failed, 45 ignored. Failing on
   5.0.26 as well: `handoff_link…`, `stable_copy…`, `ac24b detach_stops_output…`, `mass_delete_waits_for_confirm` (not every time). Only under
   load, pass alone: `sessions…5x_faster`, `vault_sync::watch::obsidian…`, `vault_sync::watch::note_change…`,
   `applying_a_sync_does_not_echo_changed`.
