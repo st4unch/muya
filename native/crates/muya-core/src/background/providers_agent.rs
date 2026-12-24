@@ -10,6 +10,8 @@ pub const MAX_WAITING_PER_SESSION: usize = 3;
 const MAX_NOTE: usize = 200;
 /// The least time between two changes of a waiting proposal by one session.
 const CHANGE_EVERY: Duration = Duration::from_secs(10);
+/// How often one waiting proposal can be changed; after that only the operator's decision moves it.
+const MAX_CHANGES: u8 = 5;
 
 const ARGS: [&str; 7] = ["name", "api", "url", "models", "auth", "headerNames", "note"];
 /// Argument names under which a secret would arrive.
@@ -30,7 +32,7 @@ pub struct Proposed {
     pub id: String,
     pub name: String,
     pub session: String,
-    /// New, or other than what waited before: worth telling the operator. False: nothing was changed.
+    /// A new proposal: worth a notification. A change of a waiting one only refreshes what is shown.
     pub news: bool,
 }
 
@@ -169,7 +171,7 @@ fn record(d: Draft, session: &str, label: &str) -> Result<Provider, String> {
     }
     p.approval = Approval::Pending;
     let note = shown(d.note.as_deref().unwrap_or_default(), MAX_NOTE);
-    p.proposed_by = Some(ProposedBy { session: shown(label, MAX_NAME), at: p.created_at, note, by: session.into() });
+    p.proposed_by = Some(ProposedBy { session: shown(label, MAX_NAME), at: p.created_at, note, by: session.into(), changes: 0 });
     // What a start would reject in the file must never reach it.
     check_record(&p, true)?;
     Ok(p)
@@ -222,6 +224,15 @@ impl Providers {
             let label = old.proposed_by.as_ref().map(|b| b.session.clone()).unwrap_or_default();
             return Ok(Proposed { id: old.id.clone(), name: old.name.clone(), session: label, news: false });
         }
+        if let Some(old) = &replaced {
+            let made = old.proposed_by.as_ref().map_or(0, |b| b.changes);
+            if made >= MAX_CHANGES {
+                return Err(fail("LIMIT", format_args!("This waiting proposal was already changed {MAX_CHANGES} times. It waits for the operator.")));
+            }
+            if let Some(by) = &mut new.proposed_by {
+                by.changes = made + 1;
+            }
+        }
         #[allow(unused_mut)]
         let mut now = Instant::now();
         #[cfg(test)]
@@ -249,7 +260,7 @@ impl Providers {
         drop(g);
         self.done();
         let label = new.proposed_by.map(|b| b.session).unwrap_or_default();
-        Ok(Proposed { id: new.id, name: new.name, session: label, news: true })
+        Ok(Proposed { id: new.id, name: new.name, session: label, news: replaced.is_none() })
     }
 
     /// The providers of `background_agent_models`: model names and states, no address and nothing about a key beyond the state.

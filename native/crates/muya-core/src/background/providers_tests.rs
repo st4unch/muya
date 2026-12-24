@@ -1024,14 +1024,55 @@ fn a_repeated_proposal_changes_nothing_and_a_changed_one_waits_ten_seconds() {
     assert!(again.id == id && !again.news);
     assert_eq!(state(), before, "the same proposal again changed something");
 
-    assert!(propose("second", "sess-A").unwrap().news);
+    assert!(!propose("second", "sess-A").unwrap().news, "a change is not told again");
+    assert_ne!(state(), before, "the change was not stored or did not refresh the page");
     let before = state();
     let refused = propose("third", "sess-A").unwrap_err();
     assert!(refused.starts_with("LIMIT: ") && refused.contains("every 10 seconds"), "{refused}");
     assert_eq!(state(), before);
     assert!(!propose("second", "sess-A").unwrap().news, "the same again is no change");
     providers.lock().skew = CHANGE_EVERY_TEST;
-    assert!(propose("third", "sess-A").unwrap().news);
+    assert!(!propose("third", "sess-A").unwrap().news);
+}
+
+#[test]
+fn a_waiting_proposal_is_changed_five_times_and_then_waits_for_the_operator() {
+    let f = fx();
+    let _ = std::fs::remove_file(f.state().join("model.sock"));
+    let open_again = || {
+        Providers::open(Config {
+            state_dir: f.state(),
+            audit_dir: f.dir.path().join("audit"),
+            vault: f.vault.clone(),
+            proxy: f.providers.proxy().clone(),
+            shell: Box::new(ShellProxy::default),
+            login: Box::new(Vec::new),
+            claude: Box::new(|| json!({"signedIn": false})),
+            changed: Box::new(|| {}),
+        })
+    };
+    let draft = |name: &str, note: String| json!({"name": name, "api": "openai-completions", "url": "https://models.example.test/v1", "models": [{"id": "example-model"}], "note": note});
+    let mut providers = open_again();
+    let first = providers.propose(&draft("Example proxy", "0".into()), "sess-A", "tab").unwrap();
+    assert!(first.news);
+    for n in 1..=5 {
+        providers.lock().skew = CHANGE_EVERY_TEST * n;
+        // A restart of the daemon in the middle keeps the count.
+        if n == 3 {
+            providers = open_again();
+        }
+        // Another writing of the name is the same proposal.
+        let name = if n % 2 == 0 { "EXAMPLE PROXY" } else { "Example proxy" };
+        assert!(!providers.propose(&draft(name, n.to_string()), "sess-A", "tab").unwrap().news, "{n}");
+    }
+    providers.lock().skew = CHANGE_EVERY_TEST * 9;
+    let refused = providers.propose(&draft("Example proxy", "6".into()), "sess-A", "tab").unwrap_err();
+    assert!(refused.starts_with("LIMIT: ") && refused.contains("5 times"), "{refused}");
+    providers = open_again();
+    assert!(providers.propose(&draft("Example proxy", "7".into()), "sess-A", "tab").unwrap_err().starts_with("LIMIT: "));
+    // The operator decides; only then is the name free again.
+    providers.reject(&first.id).unwrap();
+    assert!(providers.propose(&draft("Example proxy", "8".into()), "sess-A", "tab").unwrap().news);
 }
 
 #[test]

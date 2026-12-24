@@ -89,6 +89,13 @@ pub struct ProposedBy {
     /// The verified identity of that session; `session` is only its tab's name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub by: String,
+    /// Changes of the waiting proposal so far; stored, so that a restart does not start the count again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub changes: u8,
+}
+
+fn is_zero(n: &u8) -> bool {
+    *n == 0
 }
 
 impl ProposedBy {
@@ -824,6 +831,7 @@ impl Providers {
         }
         if let Some(by) = v.get_mut("proposedBy").and_then(Value::as_object_mut) {
             by.remove("by");
+            by.remove("changes");
         }
         if state == "needs_key" && p.key_stored && self.entry(&p.id).is_none() {
             v["keyLost"] = json!(true);
