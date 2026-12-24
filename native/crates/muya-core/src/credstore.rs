@@ -118,6 +118,37 @@ struct StoreData {
     // Gateway OAuth secrets are audience-bound. The SSH and agent credential APIs never list or resolve these.
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     gateway_oauth: std::collections::HashMap<String, Zeroizing<String>>,
+    // Keys of model providers (docs/prd-agent-model-providers.md §6). Like the map above, never listed or resolved.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    model_providers: std::collections::BTreeMap<String, ModelSecret>,
+    // Fields of a newer Muya, kept so that a write by this one does not drop them.
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The approved destination of a provider's key. Texts, not enums: a newer value must not make the vault unreadable.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct Destination {
+    pub api: String,
+    pub base_url: String,
+    pub auth: String,
+    pub header_names: Vec<String>,
+    pub network: String,
+    pub plain_http: bool,
+}
+
+/// One entry of `model_providers`. No `Debug`: it holds the key.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct ModelSecret {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<Zeroizing<String>>,
+    pub headers: std::collections::BTreeMap<String, Zeroizing<String>>,
+    pub destination: Destination,
+    pub keep_while_locked: bool,
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Public KDF header persisted alongside the ciphertext (non-secret).
@@ -984,6 +1015,39 @@ pub(crate) fn gateway_oauth_set(
     Ok(())
 }
 
+pub(crate) fn model_secret(store: &CredStore, id: &str) -> Result<Option<ModelSecret>, String> {
+    let guard = store.0.lock().map_err(|_| "state poisoned")?;
+    let vault = guard.as_ref().ok_or(LOCKED_MSG)?;
+    Ok(vault.data.model_providers.get(id).cloned())
+}
+
+/// Writes or removes one entry and gives back what was there, so that the caller can take the write back.
+pub(crate) fn model_secret_set(store: &CredStore, id: &str, value: Option<ModelSecret>) -> Result<Option<ModelSecret>, String> {
+    let path = default_store_path()?;
+    let mut guard = store.0.lock().map_err(|_| "state poisoned")?;
+    let vault = guard.as_mut().ok_or(LOCKED_MSG)?;
+    let put = |map: &mut std::collections::BTreeMap<String, ModelSecret>, value: Option<ModelSecret>| match value {
+        Some(value) => map.insert(id.to_owned(), value),
+        None => map.remove(id),
+    };
+    if value.is_none() && !vault.data.model_providers.contains_key(id) {
+        return Ok(None);
+    }
+    let previous = put(&mut vault.data.model_providers, value);
+    if let Err(error) = seal_to_path(&path, &vault.key, &vault.kdf, &vault.data) {
+        put(&mut vault.data.model_providers, previous);
+        return Err(error);
+    }
+    Ok(previous)
+}
+
+/// The value of the entry with exactly this id (`keyFrom`): names are not matched.
+pub(crate) fn secret_for_id(store: &CredStore, id: &str) -> Result<Option<Zeroizing<String>>, String> {
+    let guard = store.0.lock().map_err(|_| "state poisoned")?;
+    let vault = guard.as_ref().ok_or(LOCKED_MSG)?;
+    Ok(vault.data.credentials.iter().find(|c| c.id == id).map(|c| c.secret.clone()))
+}
+
 /// Update an EXISTING secret's value, matched by NAME (label) or id — the write
 /// side of the agent secret store (rotation). Update-only: a missing reference
 /// errors (use `add_credential` to create). Unlock-gated; reseals to disk under
@@ -1727,6 +1791,22 @@ mod tests {
         c2.group = "prod".into();
         let round: Credential = serde_json::from_str(&serde_json::to_string(&c2).unwrap()).unwrap();
         assert_eq!(round.group, "prod");
+    }
+
+    #[test]
+    fn a_write_keeps_the_provider_map_and_fields_it_does_not_know() {
+        let dir = tempdir().unwrap();
+        let store = test_store(dir.path());
+        {
+            let mut guard = store.0.lock().unwrap();
+            let u = guard.as_mut().unwrap();
+            u.data = serde_json::from_str(r#"{"version":1,"credentials":[],"newer_map":{"a":1},"model_providers":{"p":{"key":"k","newer":true}}}"#).unwrap();
+        }
+        add_credential(&store, "name".into(), String::new(), "token".into(), "value".into()).unwrap();
+        let again = unlock_at(&dir.path().join("vault.enc"), b"pw").unwrap();
+        assert_eq!(again.data.other["newer_map"], serde_json::json!({"a": 1}));
+        assert_eq!(again.data.model_providers["p"].other["newer"], serde_json::json!(true));
+        assert!(!again.data.other.contains_key("model_providers"));
     }
 
     #[test]
