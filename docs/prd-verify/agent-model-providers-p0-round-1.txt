@@ -1,0 +1,8 @@
+DA1 prd-agent-model-providers.md automatic role leaves an unusable custom model for another vendor
+S1 prd-agent-model-providers.md exported copy of an imported key stays in the agent environment
+S2 prd-agent-model-providers.md protection claim wider than the files the design covers
+S3 prd-agent-model-providers.md seal key assumption missing from the register
+S4 prd-agent-model-providers.md run token scope and unix socket alternative not evaluated
+I1 prd-agent-model-providers.md AC-23 unchanged tests contradict planned signature changes
+I2 prd-agent-model-providers.md seal bytes undefined and approval field missing
+I3 prd-agent-model-providers.md AC-47 operator-only criterion stalls the phases

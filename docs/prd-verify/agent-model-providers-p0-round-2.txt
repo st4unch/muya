@@ -1,0 +1,4 @@
+S2-1 prd-agent-model-providers.md one statement in section 9 broader than its evidence
+S2-2 prd-agent-model-providers.md saved built-in role model wins over the custom default on automatic starts
+S2-3 prd-agent-model-providers.md project settings can redirect the claude gateway sign-in
+I2-1 prd-agent-model-providers.md new work folder rule collides with AC-23 and AC-36 test harnesses
