@@ -1,0 +1,8 @@
+{
+  "name": "muya-pi-engine",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The pinned Pi that Muya installs on request (docs/prd-background-agents.md, P4)",
+  "dependencies": { "@earendil-works/pi-coding-agent": "1.11.0" },
+  "overrides": { "semver": "7.8.6" }
+}

@@ -92,7 +92,7 @@ tools_line = s.send("tools/list", {})
 tools = json.loads(tools_line)["result"]["tools"]
 golden = open(GOLDEN).read().rstrip("\n")
 prefix = golden[: golden.rindex("]}}")] if golden.endswith("]}}") else golden
-check(len(tools) == 54 and tools_line.startswith(prefix), "step 1 tools/list holds 54 tools (45 classic, 4 agent MCP, 4 gateway, list_terminals), the first 45 byte-identical to 5.0.14",
+check(len(tools) == 57 and tools_line.startswith(prefix), "step 1 tools/list holds 57 tools (45 classic, 8 native, 4 gateway), the first 45 byte-identical to 5.0.14",
       f"{len(tools)} tools, prefix match {tools_line.startswith(prefix)}")
 ver = subprocess.run([SIDECAR, "--version"], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": HOME}).stdout.strip()
 check(ver == "muya-mcp " + init["result"]["serverInfo"]["version"], "step 2 --version equals serverInfo.version", f"{ver!r} vs {init['result']['serverInfo']['version']!r}")

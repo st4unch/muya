@@ -16,3 +16,5 @@ serde_json = "1.0.150"
 [profile.release]
 # Function names stay for crash reports; DWARF would embed build paths.
 strip = "debuginfo"
+lto = "thin"
+codegen-units = 1

@@ -9,6 +9,7 @@ pub mod agents;
 pub mod app_location;
 pub mod app_prefs;
 pub mod askpass;
+pub mod background;
 pub mod bg_service;
 pub mod bridge;
 pub mod bridge_exec;

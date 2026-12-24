@@ -11,7 +11,7 @@ pub struct ToolMeta {
 }
 
 /// The groups in digest order, with the one phrase the digest shows for each.
-pub const GROUPS: [(&str, &str); 8] = [
+pub const GROUPS: [(&str, &str); 9] = [
     ("ssh", "servers, remote commands, file copy"),
     ("sessions", "agent sessions and terminal tabs"),
     ("secrets", "stored secrets, authenticated requests"),
@@ -20,6 +20,7 @@ pub const GROUPS: [(&str, &str); 8] = [
     ("bridge", "remote Claude bridge"),
     ("misc", "usage limits, plan board"),
     ("mcp", "servers in Muya's MCP gateway"),
+    ("resources", "installed agents, skills, hooks, plugins"),
 ];
 
 const fn m(name: &'static str, read_only: bool, destructive: Option<bool>, group: &'static str) -> ToolMeta {
@@ -76,10 +77,17 @@ pub const MUYA_TOOL_META: [ToolMeta; 45] = [
 ];
 
 /// The Muya 5 tools after the 45, in the order of `native_tools_json`.
-pub const NATIVE_TOOL_META: [ToolMeta; 5] = [
+pub const NATIVE_TOOL_META: [ToolMeta; 12] = [
     m("mcp_add_server", false, Some(false), "mcp"),
     m("mcp_update_server", false, Some(true), "mcp"),
     m("mcp_list_servers", true, Some(false), "mcp"),
     m("mcp_remove_server", false, Some(true), "mcp"),
     m("list_terminals", true, Some(false), "sessions"),
+    m("start_background_agent", false, Some(false), "sessions"),
+    m("read_background_agents", true, Some(false), "sessions"),
+    m("send_to_background_agent", false, Some(false), "sessions"),
+    m("stop_background_agent", false, Some(true), "sessions"),
+    m("search_resources", true, Some(false), "resources"),
+    m("read_resource", true, Some(false), "resources"),
+    m("load_resources", true, Some(false), "resources"),
 ];

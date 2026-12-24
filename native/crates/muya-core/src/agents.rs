@@ -84,6 +84,23 @@ pub fn claude_bin_supporting(probe: &[&str]) -> Option<String> {
     })
 }
 
+/// The first `claude` whose `--help` lists every one of `flags`. The exit code proves nothing here:
+/// `claude --unknown-flag --help` also ends with 0.
+pub fn claude_bin_with_flags(flags: &[&str]) -> Option<String> {
+    claude_candidates().into_iter().find(|c| help_lists_flags(c, flags))
+}
+
+/// The `claude` Muya would try first, whatever it can do: to tell "too old" from "not installed".
+pub fn any_claude_bin() -> Option<String> {
+    claude_candidates().into_iter().next()
+}
+
+fn help_lists_flags(bin: &str, flags: &[&str]) -> bool {
+    let Ok(o) = Command::new(bin).arg("--help").stdin(std::process::Stdio::null()).output() else { return false };
+    let help = String::from_utf8_lossy(&o.stdout);
+    flags.iter().all(|f| help.split(|c: char| c.is_whitespace() || c == ',').any(|w| w == *f))
+}
+
 fn claude_candidates() -> Vec<String> {
     claude_candidates_from(
         claude_via_login_shell(),
@@ -928,6 +945,19 @@ mod tests {
         let d = std::env::temp_dir().join(format!("muya-claude-pick-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn a_flag_counts_only_when_the_help_names_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("claude");
+        std::fs::write(&bin, "#!/bin/sh\necho '  --alpha-two <x>  text, --beta'\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let has = |f: &[&str]| help_lists_flags(bin.to_str().unwrap(), f);
+        assert!(has(&["--alpha-two", "--beta"]));
+        assert!(!has(&["--alpha"]) && !has(&["--beta", "--gamma"]));
+        assert!(!help_lists_flags("/nope/claude", &[]));
     }
 
     #[test]

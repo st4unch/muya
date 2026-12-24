@@ -100,6 +100,8 @@ pub trait BrokerHost: Send + Sync + 'static {
     fn gateway(&self) -> Option<&Arc<crate::gateway::downstream::Gateway>> { None }
     /// Persistent agent SSH sessions.
     fn agent_ssh(&self) -> &crate::agent_ssh::AgentSshStore;
+    /// The agents that run without a terminal; None = this host has none.
+    fn background(&self) -> Option<&Arc<crate::background::manager::Manager>> { None }
 
     /// Deliver an event to the UI (`ssh-broker-open`, `muya://deliver-message`, ...).
     fn emit(&self, event: &str, payload: serde_json::Value) -> Result<(), String>;
@@ -113,6 +115,10 @@ pub trait BrokerHost: Send + Sync + 'static {
 
     /// Gives a [`claim_delivery`](Self::claim_delivery) key back after a failed hand-off.
     fn release_delivery(&self, _key: &str) {}
+
+    fn resource_snapshot(&self) -> Result<Arc<crate::inventory::model::Snapshot>, String> {
+        Err(NATIVE_ONLY.into())
+    }
 
     // ---- password vault ---------------------------------------------------
     fn gateway_oauth_vault(&self) -> Option<Arc<dyn crate::gateway::downstream::OAuthVault>> { None }
@@ -399,7 +405,7 @@ static CHANNEL_OWNERS: LazyLock<StdMutex<HashMap<String, i32>>> =
 static PEER_SESSIONS: LazyLock<StdMutex<HashMap<i32, String>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
-fn pid_alive(pid: i32) -> bool {
+pub(crate) fn pid_alive(pid: i32) -> bool {
     pid > 0 && unsafe { libc::kill(pid, 0) } == 0
 }
 
@@ -906,6 +912,8 @@ struct BrokerReq {
     /// `bridge_mcp::handle`.
     #[serde(default)]
     bridge: Option<serde_json::Value>,
+    #[serde(default)]
+    resource_args: Option<serde_json::Value>,
     #[serde(default)]
     limit: Option<u32>,
     #[serde(default)]
@@ -1571,6 +1579,73 @@ fn redact_resp<H: BrokerHost>(host: &H, resp: String) -> String {
     }
 }
 
+async fn handle_resource_load<H: BrokerHost>(host: &H, req: BrokerReq, pid: Option<i32>, guest: Option<crate::background::tools::Guest>) -> String {
+    use crate::inventory::load::{error, Caller, Loads};
+    static LOADS: LazyLock<Loads> = LazyLock::new(Loads::default);
+    let fail = |e: Value| json!({"ok":false,"error":e}).to_string();
+    let unverified = || {
+        fail(error(
+            "UNVERIFIED_CALLER",
+            "Run this tool from a Muya agent session.",
+        ))
+    };
+    let agent = guest.is_some();
+    let (session, owner, cwd) = if let Some(g) = guest {
+        (g.caller(), g.pid, std::path::PathBuf::from(g.cwd))
+    } else {
+        let Some(peer) = pid.filter(|p| *p > 1) else {
+            return unverified();
+        };
+        let Some((session, owner)) = resolve_by_ancestry(host, peer).await else {
+            return unverified();
+        };
+        // Claude's registry also lists sessions outside Muya. Require a live tab for all providers.
+        let chain = ancestors_via(peer, parent_of);
+        let tabs = blocking(|| host.terminal_list()).unwrap_or_default();
+        let Some(tab) = tabs.iter().find(|t| {
+            t.pid.is_some_and(|p| p > 1 && chain.contains(&p))
+                && (t.claude_session_id.as_ref() == Some(&session)
+                    || tab_by_ancestry(std::slice::from_ref(t), &chain)
+                        == Some((session.clone(), owner)))
+        }) else {
+            return unverified();
+        };
+        let cwd = std::path::PathBuf::from(&tab.cwd);
+        // Tab IDs outlive the CLI in a reusable shell. Pin that invocation as well.
+        let owner = if tab.claude_session_id.is_none() && tab.pid == Some(owner) {
+            chain
+                .windows(2)
+                .find(|pair| pair[1] == owner)
+                .map_or(owner, |pair| pair[0])
+        } else {
+            owner
+        };
+        (session, owner, cwd)
+    };
+    let args = req.resource_args.unwrap_or(Value::Null);
+    let load = req.op == "load_resources";
+    let snapshot = load.then(|| host.resource_snapshot());
+    let result = tokio::task::spawn_blocking(move || {
+        let caller = Caller::bind(session, owner, &cwd, agent)?;
+        match snapshot {
+            Some(snapshot) => LOADS.load(
+                caller,
+                snapshot
+                    .map_err(|e| error("RESOURCE_NOT_FOUND", &e))?
+                    .as_ref(),
+                args,
+            ),
+            None => LOADS.read(caller, args),
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(data)) => redact_resp(host, json!({"ok":true,"data":data}).to_string()),
+        Ok(Err(e)) => fail(e),
+        Err(_) => fail(error("RESOURCE_NOT_FOUND", "Resource lookup failed.")),
+    }
+}
+
 /// Handle one broker request line → one JSON response string (no trailing NL).
 pub async fn handle_request<H: BrokerHost>(host: &H, line: &str) -> String {
     handle_request_from(host, line, None).await
@@ -1582,7 +1657,73 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
         Ok(r) => r,
         Err(e) => return err_resp(format!("bad request: {e}")),
     };
-    req.caller = verified_caller(pid);
+    let guest = match (pid, host.background()) {
+        (Some(p), Some(m)) => blocking(|| m.guest(p)),
+        _ => None,
+    };
+    if req.op == "background_tools" {
+        return guest.map_or_else(|| err_resp("only a background agent has a list of attached tools"), |g| g.list().to_string());
+    }
+    if let Some(g) = &guest {
+        let id = || serde_json::from_str::<Value>(line).ok().and_then(|v| v["id"].as_str().map(str::to_string)).unwrap_or_default();
+        let reads = || host.gateway().is_some_and(|w| w.entries().iter().any(|e| e.read_only && e.id == id()));
+        if let Err(e) = g.allows(&req.op, reads) {
+            return err_resp(e);
+        }
+    }
+    let scoped_read = req.op == "read_resource" && req.resource_args.as_ref()
+        .is_some_and(|a| a.get("load_id").is_some() || a.get("relative_path").is_some());
+    if req.op == "load_resources" || scoped_read {
+        return handle_resource_load(host, req, pid, guest).await;
+    }
+    if req.op == "skills_mcp" {
+        let snapshot = match host.resource_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => return err_resp(error),
+        };
+        let v = req.resource_args.unwrap_or(Value::Null);
+        let read = v["method"] == "resources/read";
+        return match tokio::task::spawn_blocking(move || {
+            crate::inventory::skills::answer(&snapshot, v["client"].as_str().unwrap_or_default(), v["method"].as_str().unwrap_or_default(), &v["params"])
+        }).await {
+            Ok(Ok(data)) => {
+                let plain = json!({"ok": true, "data": data}).to_string();
+                let shown = redact_resp(host, plain.clone());
+                // A file with a masked secret in it would no longer match the digest that was listed for it.
+                if read && shown != plain {
+                    return json!({"ok": false, "code": -32002, "error": "This file holds a secret of the Password Store, so it is not served."}).to_string();
+                }
+                shown
+            }
+            Ok(Err((code, message))) => json!({"ok": false, "code": code, "error": message}).to_string(),
+            Err(_) => err_resp("Resource lookup failed."),
+        };
+    }
+    if matches!(req.op.as_str(), "search_resources" | "read_resource") {
+        let snapshot = match host.resource_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => return err_resp(error),
+        };
+        let args = req.resource_args.unwrap_or_else(|| json!({}));
+        let search = req.op == "search_resources";
+        let result = tokio::task::spawn_blocking(move || {
+            if search {
+                crate::inventory::discovery::search(&snapshot, args)
+            } else {
+                crate::inventory::discovery::read(&snapshot, args)
+            }
+        }).await;
+        return match result {
+            Ok(Ok(data)) => redact_resp(host, json!({ "ok": true, "data": data }).to_string()),
+            Ok(Err(error)) => err_resp(error),
+            Err(_) => err_resp("Resource lookup failed."),
+        };
+    }
+    if guest.is_some() {
+        // Nothing can be typed or pushed into a background agent, so it is nobody's place to report or answer to.
+        (req.opened_by, req.split_with, req.session_id) = (None, None, None);
+    }
+    req.caller = guest.as_ref().map(|g| g.caller()).unwrap_or_else(|| verified_caller(pid));
     if req.caller.is_empty() {
         if let Some(p) = pid {
             req.caller = bind_by_ancestry(host, p).await;
@@ -1590,12 +1731,54 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
     }
     req.caller_pid = pid;
 
+    // The answer to a message from a background agent.
+    if let Some(id) = req.target.as_deref().filter(|_| req.op == "send_to_session").and_then(|t| t.trim().strip_prefix("background:")) {
+        let Some(m) = host.background().filter(|_| guest.is_none() && !req.caller.is_empty()) else {
+            return err_resp("FORBIDDEN: only an agent in a Muya tab can send to a background agent.");
+        };
+        let text = req.text.as_deref().unwrap_or_default();
+        if text.trim().is_empty() {
+            return err_resp("`send_to_session` requires non-empty `text`");
+        }
+        let text = format!("[message from {} via Muya]\n{text}", req.caller);
+        return match blocking(|| m.send(crate::background::manager::Who::Operator, id, &text)) {
+            Ok(()) => json!({"ok": true, "delivered": "muya", "target": {"id": format!("background:{id}")}}).to_string(),
+            Err(e) => err_resp(e),
+        };
+    }
+
     // The gateway's ops (`gw.*`) are answered before the config load: an audit record must not depend on the SSH
     // config, and a reserved op gets the same answer whatever state it is in (PRD D26).
     if req.op.starts_with("gw.") {
         return match crate::gateway::handle(host, &req.op, line, &req.caller, pid).await {
             Some(resp) => resp,
             None => err_resp(format!("unknown op '{}'", req.op)),
+        };
+    }
+
+    if crate::background::manager::OPS.contains(&req.op.as_str()) {
+        let Some(m) = host.background().cloned() else {
+            return err_resp("background agents are not available here");
+        };
+        let (line, caller) = (line.to_string(), req.caller.clone());
+        // Starting probes the CLI and reading can wait: neither belongs on an async thread.
+        let starts = req.op == "start_background_agent";
+        let resp = tokio::task::spawn_blocking(move || {
+            let v = m.agent_op(&line, &caller, pid);
+            if let Some(id) = v["agent"]["id"].as_str().filter(|_| starts).map(str::to_string) {
+                // Asking for the session list takes a moment, and the caller does not need the answer.
+                std::thread::spawn(move || {
+                    if let Some(s) = running_sessions::<H>().ok().and_then(|all| all.into_iter().find(|s| s.id == caller)) {
+                        m.name_owner(&id, &s.name);
+                    }
+                });
+            }
+            v
+        })
+        .await;
+        return match resp {
+            Ok(v) => redact_resp(host, v.to_string()),
+            Err(e) => err_resp(e.to_string()),
         };
     }
 
@@ -4659,7 +4842,7 @@ async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 /// Parent pid (macOS `proc_pidinfo`), `None` when unreadable.
-fn parent_of(pid: i32) -> Option<i32> {
+pub(crate) fn parent_of(pid: i32) -> Option<i32> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     let rc = unsafe {
@@ -4675,7 +4858,7 @@ fn parent_of(pid: i32) -> Option<i32> {
 }
 
 /// `pid` and its ancestors (nearest first), via `parent`. Capped; stops at launchd or an unreadable link.
-fn ancestors_via(pid: i32, parent: impl Fn(i32) -> Option<i32>) -> Vec<i32> {
+pub(crate) fn ancestors_via(pid: i32, parent: impl Fn(i32) -> Option<i32>) -> Vec<i32> {
     let mut out = vec![pid];
     let mut cur = pid;
     for _ in 0..64 {
@@ -4742,6 +4925,10 @@ async fn serve_connection<H: BrokerHost>(stream: tokio::net::UnixStream, host: A
                 if let Some(session_id) = subscribe_request(&line) {
                     // M8: the session id is the caller's identity later on, so it must be the Claude
                     // process this sidecar actually runs under, not an id another process made up.
+                    if host.background().is_some_and(|m| blocking(|| m.guest(peer_pid.unwrap_or(0))).is_some()) {
+                        let _ = write_half.write_all(format!("{}\n", err_resp("FORBIDDEN: a background agent does not get messages this way")).as_bytes()).await;
+                        return;
+                    }
                     let claim = check_session_claim::<H>(&session_id, peer_pid.unwrap_or(0)).await;
                     if claim == SessionClaim::Mismatch {
                         let e = format!("session '{session_id}' belongs to another Claude process than the one this sidecar runs under");

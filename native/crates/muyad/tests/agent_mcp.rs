@@ -89,7 +89,7 @@ fn start(tag: &str, sessions: &str) -> Env {
     env.kids.push(muyad);
     let (m, b) = (env.dir.join("m.sock"), env.dir.join("b.sock"));
     wait_for("muyad + broker sockets", || {
-        m.exists() && UnixStream::connect(&b).is_ok()
+        UnixStream::connect(&m).is_ok() && UnixStream::connect(&b).is_ok()
     });
     env
 }

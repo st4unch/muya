@@ -646,6 +646,7 @@ final class Store: @unchecked Sendable {
     // MARK: Daemon events, auto-allow, migration
 
     /// Posted on the main thread for every `Control::Event` the daemon sends (userInfo: name, payload).
+    private(set) lazy var background = BackgroundCenter(store: self)
     static let eventNotification = Notification.Name("MuyaDaemonEvent")
     /// How many daemon events arrived so far (a page that polls as a fallback relaxes once events flow).
     private(set) var eventsSeen = 0
@@ -667,8 +668,18 @@ final class Store: @unchecked Sendable {
         for s in sessions where s.exited == nil {
             if let sc = s.screen, sc.permission, let k = sc.approveKey { prompting["\(s.id)|\(sc.promptKey)"] = (s.id, k) }
         }
+        let asks = Dictionary(MainActor.assumeIsolated { background.asks }.map { ("background|\($0.agentID)|\($0.id)", $0) }, uniquingKeysWith: { a, _ in a })
         let now = Date()
-        for key in autoAllow.tick(prompting: Set(prompting.keys), enabled: enabled, now: now) {
+        for key in autoAllow.tick(prompting: Set(prompting.keys).union(asks.keys), enabled: enabled, now: now) {
+            if let a = asks[key] {
+                autoAllowed += 1
+                MainActor.assumeIsolated {
+                    background.act("answer", ["id": a.agentID, "askId": a.id, "allow": true]) { [weak self] why in
+                        if why != nil { self?.autoAllow.renew(key, now: Date()) }   // not delivered: once more, if it is still open
+                    }
+                }
+                continue
+            }
             guard let p = prompting[key] else { continue }
             if let sc = sessions.first(where: { $0.id == p.id })?.screen {
                 answerVerified(session: p.id, promptKey: sc.promptKey, choice: .key(p.key, index: sc.approveIndex))
@@ -797,6 +808,14 @@ final class Store: @unchecked Sendable {
         if agent == "opencode", launch != nil { noteAgentLaunch(s, launch: launch, command: command) }
         conn.send(.paste(id: s.id, text: command))
         conn.send(.key(id: s.id, key: "enter", mods: 0, text: nil))
+    }
+
+    /// A plain shell tab that runs `command`. Not for starting an agent: `claude auth login` is no conversation to resume.
+    func runInNewTab(_ command: String, name: String) -> Bool {
+        guard let s = spawn(cwd: NSHomeDirectory(), name: name), let conn = connection else { return false }
+        conn.send(.paste(id: s.id, text: command))
+        conn.send(.key(id: s.id, key: "enter", mods: 0, text: nil))
+        return true
     }
 
     /// P3: told when the user closes a session (⌘⇧T brings it back).

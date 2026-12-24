@@ -87,6 +87,31 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    /// A background agent asks for permission and nobody is looking at Muya: it would wait without end. A click opens the Agents page.
+    func backgroundAsk(_ ask: BackgroundAsk) {
+        guard !disabled, !NSApp.isActive || !NSApp.windows.contains(where: { $0.isVisible && !$0.isMiniaturized }) else { return }
+        let index = posted.count, body = "\(ask.agentName) wants to use \(ask.tool)."
+        posted.append((0, "Background agent needs permission", body, "pending"))
+        guard let center else { posted[index].outcome = "no-bundle"; return }
+        let add: @Sendable () -> Void = {
+            let c = UNMutableNotificationContent()
+            c.title = "Background agent needs permission"; c.body = body; c.userInfo = ["background": ask.agentID]; c.threadIdentifier = "muya-background"
+            center.add(UNNotificationRequest(identifier: "background-\(ask.agentID)-\(ask.id)", content: c, trigger: nil))
+        }
+        let mayAsk = mayAskForPermission
+        center.getNotificationSettings { settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral: add()
+            case .notDetermined where mayAsk: center.requestAuthorization(options: [.alert]) { granted, _ in if granted { add() } }
+            default: break
+            }
+        }
+        posted[index].outcome = "handed-over"
+    }
+
+    /// Set by the main window: opens the Agents page.
+    var onOpenBackground: (() -> Void)?
+
     func gateway(_ event: String, payload: String) {
         guard !disabled, let data = payload.data(using: .utf8),
               let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -171,7 +196,11 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
         let id = (response.notification.request.content.userInfo["session"] as? NSNumber)?.uint64Value
-        DispatchQueue.main.async { if let id { self.focus(session: id) }; done() }
+        let background = response.notification.request.content.userInfo["background"] != nil
+        DispatchQueue.main.async {
+            if let id { self.focus(session: id) } else if background { NSApp.activate(ignoringOtherApps: true); self.onOpenBackground?() }
+            done()
+        }
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {

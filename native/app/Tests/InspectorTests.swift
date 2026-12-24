@@ -172,6 +172,19 @@ func runInspectorTests() {
         let ev = src.events(cwd: repo, root: root, home: home)
         check(ev.count == 1 && ev[0].kind == .edit, "transcript read from the temp home: \(ev)")
         check(src.events(cwd: base, root: nil, home: home).isEmpty, "folder without transcripts")
+
+        // Unchanged transcript: served from the cache (rewrite the file with same size+mtime is not needed; a changed size must re-read).
+        let tfile = home + "/.claude/projects/" + slug + "/s1.jsonl"
+        check(src.events(cwd: repo, root: root, home: home) == ev, "unchanged transcript: same events")
+        let h = FileHandle(forWritingAtPath: tfile)!
+        h.seekToEndOfFile(); h.write(Data(line.utf8)); try h.close()
+        check(src.events(cwd: repo, root: root, home: home).count == 2, "grown transcript is re-read, not served stale")
+        let c = TranscriptCache(), pr = TranscriptPrint(path: "/x", mtime: Date(timeIntervalSince1970: 5), size: 10)
+        check(c.lookup(pr) == nil, "empty cache misses")
+        c.store(pr, ev)
+        check(c.lookup(pr) == ev, "same print hits")
+        check(c.lookup(TranscriptPrint(path: "/x", mtime: pr.mtime, size: 11)) == nil, "size change misses")
+        check(c.lookup(TranscriptPrint(path: "/x", mtime: Date(timeIntervalSince1970: 6), size: 10)) == nil, "mtime change misses")
     }
 
     test("Activity AGENT FILES: edited vs read-only, counts, first-touched order") {

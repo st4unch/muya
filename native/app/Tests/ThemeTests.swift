@@ -47,7 +47,7 @@ func runThemeTests() {
         check(String(describing: ThemeIcon.terminalGroup.def.shapes) != String(describing: ThemeIcon.splitPane.def.shapes), "terminalGroup differs from splitPane")
     }
     test("icons: every web icon has shapes and a non-empty path inside the 24 viewBox") {
-        check(ThemeIcon.allCases.count == 43, "37 web icons + stop + agentOpened + command + Codex + mcpRail + terminalGroup (native only), got \(ThemeIcon.allCases.count)")
+        check(ThemeIcon.allCases.count == 44, "37 web icons + stop + agentsRail + agentOpened + command + Codex + mcpRail + terminalGroup (native only), got \(ThemeIcon.allCases.count)")
         for ic in ThemeIcon.allCases {
             let bb = ThemeIcons.path(ic).boundingBox
             check(!ic.def.shapes.isEmpty && bb.width > 0 && bb.minX >= -0.5 && bb.maxX <= 24.5 && bb.minY >= -0.5 && bb.maxY <= 24.5, "\(ic) bounds \(bb)")

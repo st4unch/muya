@@ -409,12 +409,12 @@ final class InputFrame: NSView {
 
 /// Weekday toggle (30 x 40, radius 7): primary fill when on, like the editor's day buttons.
 final class DayToggle: NSButton {
-    init(_ title: String, tag: Int) {
+    init(_ title: String, tag: Int, width: CGFloat = 40) {
         super.init(frame: .zero)
         self.title = title; self.tag = tag
         setButtonType(.pushOnPushOff); isBordered = false
         translatesAutoresizingMaskIntoConstraints = false
-        widthAnchor.constraint(equalToConstant: 40).isActive = true
+        widthAnchor.constraint(equalToConstant: width).isActive = true
         heightAnchor.constraint(equalToConstant: 30).isActive = true
         setAccessibilityLabel(title)
     }

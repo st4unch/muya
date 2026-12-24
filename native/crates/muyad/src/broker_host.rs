@@ -43,6 +43,8 @@ struct Inner {
     cyberark: Arc<muya_core::cyberark::CyberarkState>,
     /// `ssh_open` session id -> the terminal session it opened (for `ssh_send`).
     ssh_tabs: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// The agents without a terminal; the Rpc serves the same ones.
+    background: Option<Arc<muya_core::background::manager::Manager>>,
 }
 
 /// How often the idle reaper looks (classic `lib.rs`: every 5 minutes; sessions go after `IDLE_TIMEOUT`, 30 minutes).
@@ -67,7 +69,7 @@ impl MuyadBrokerHost {
     /// `schedules`: the daemon's timers (`--scheduler`) or a store-only client.
     pub fn new(muyad: Arc<Muyad>, schedules: ScheduleState) -> Self {
         let delivery_keys = DeliveryKeys::in_claude_dir(&muya_core::schedules::claude_dir());
-        Self(Arc::new(Inner { muyad, broker: BrokerState::default(), agent_ssh: AgentSshStore::default(), schedules, delivery_keys, bridge: None, vault: Arc::new(CredStore::default()), cyberark: Arc::default(), ssh_tabs: Default::default() }))
+        Self(Arc::new(Inner { muyad, broker: BrokerState::default(), agent_ssh: AgentSshStore::default(), schedules, delivery_keys, bridge: None, vault: Arc::new(CredStore::default()), cyberark: Arc::default(), ssh_tabs: Default::default(), background: None }))
     }
 
     /// Agent SSH sessions (`ssh_session_open`) have no other garbage collector: one the agent never closes (crash, context
@@ -87,6 +89,12 @@ impl MuyadBrokerHost {
     pub fn with_vault(self, vault: Arc<CredStore>) -> Self {
         let inner = Arc::try_unwrap(self.0).unwrap_or_else(|_| unreachable!("with_vault is called before the host is shared"));
         Self(Arc::new(Inner { vault, ..inner }))
+    }
+
+    /// Serve the background agent tools from `background` (call before `spawn`).
+    pub fn with_background(self, background: Option<Arc<muya_core::background::manager::Manager>>) -> Self {
+        let inner = Arc::try_unwrap(self.0).unwrap_or_else(|_| unreachable!("with_background is called before the host is shared"));
+        Self(Arc::new(Inner { background, ..inner }))
     }
 
     /// Serve the `bridge_*` agent tools from `bridge` (call before `spawn`).
@@ -140,6 +148,10 @@ impl BrokerHost for MuyadBrokerHost {
         &self.0.agent_ssh
     }
 
+    fn background(&self) -> Option<&Arc<muya_core::background::manager::Manager>> {
+        self.0.background.as_ref()
+    }
+
     fn emit(&self, event: &str, payload: Value) -> Result<(), String> {
         match event {
             // The agent's `ssh_open` / `ssh_send`: the daemon owns the terminal, so it opens it (with the password
@@ -183,6 +195,10 @@ impl BrokerHost for MuyadBrokerHost {
 
     fn gateway_oauth_vault(&self) -> Option<Arc<dyn muya_core::gateway::downstream::OAuthVault>> {
         Some(self.0.vault.clone())
+    }
+
+    fn resource_snapshot(&self) -> Result<Arc<muya_core::inventory::model::Snapshot>, String> {
+        self.0.muyad.rpc.get().ok_or("Resources Inventory is unavailable.")?.discovery_snapshot()
     }
 
     fn vault_is_unlocked(&self) -> bool {

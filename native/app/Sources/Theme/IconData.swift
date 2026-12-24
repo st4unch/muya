@@ -25,6 +25,7 @@ public enum ThemeIcon: String, CaseIterable {
     case fileImage
     case filePdf
     case sessionsRail
+    case agentsRail
     case queueRail
     case kanbanRail
     case resourcesRail
@@ -71,6 +72,7 @@ public enum ThemeIcon: String, CaseIterable {
         case .fileImage: return ThemeIconDef(size: 14, stroke: 1.8, shapes: [.rect(x: 3, y: 3, w: 18, h: 18, rx: 2), .circle(cx: 9, cy: 9, r: 2), .path("m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21")]) // src/redesign/icons.tsx:101
         case .filePdf: return ThemeIconDef(size: 14, stroke: 1.8, shapes: [.path("M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"), .path("M8 18v-5h1.5a1.5 1.5 0 0 1 0 3H8M13 13v5h1a2 2 0 0 0 2-2v-1a2 2 0 0 0-2-2Z")]) // src/redesign/icons.tsx:111
         case .sessionsRail: return ThemeIconDef(size: 18, stroke: 1.8, shapes: [.path("M3 12a9 9 0 1 0 3-6.7L3 8"), .path("M3 3v5h5"), .path("M12 7v5l3 2")]) // src/redesign/icons.tsx:120
+        case .agentsRail: return ThemeIconDef(size: 18, stroke: 1.8, shapes: [.rect(x: 4, y: 8, w: 16, h: 12, rx: 3), .path("M12 8V4M9 4h6M9 13v2M15 13v2M2 13v3M22 13v3")]) // native only: robot head
         case .queueRail: return ThemeIconDef(size: 18, stroke: 1.8, shapes: [.path("M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01")]) // src/redesign/icons.tsx:130
         case .kanbanRail: return ThemeIconDef(size: 18, stroke: 1.8, shapes: [.rect(x: 3, y: 3, w: 5, h: 18, rx: 1), .rect(x: 10, y: 3, w: 5, h: 12, rx: 1), .rect(x: 17, y: 3, w: 4, h: 8, rx: 1)]) // src/redesign/icons.tsx:138
         case .resourcesRail: return ThemeIconDef(size: 18, stroke: 1.8, shapes: [.path("M22 12h-4l-3 9L9 3l-3 9H2")]) // src/redesign/icons.tsx:148

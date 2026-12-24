@@ -5,7 +5,7 @@
 import Foundation
 
 public enum RailTarget: String, CaseIterable, Sendable {
-    case control = "Control", files = "Files", sessions = "Sessions", queue = "Queue", kanban = "Kanban", resources = "Resources", ssh = "SSH", schedules = "Schedules", mcp = "MCP"
+    case control = "Control", files = "Files", sessions = "Sessions", agents = "Agents", queue = "Queue", kanban = "Kanban", resources = "Resources", ssh = "SSH", schedules = "Schedules", mcp = "MCP"
 }
 
 public struct ScreenRoute: Equatable, Sendable {

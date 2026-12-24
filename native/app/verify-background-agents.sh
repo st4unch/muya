@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# muya-verify: gui
+# docs/prd-background-agents.md AC8: the Agents page of the real dev app against a throwaway stack (own HOME, own sockets) with a stand-in `claude`
+# that speaks the stream-json protocol. The app's real buttons are pressed through its debug socket. Screenshots in dark and light (BG_SHOTS).
+# Stops only the pids it started. No kill-by-name.
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."          # native/
+NATIVE=$PWD; HERE=$NATIVE/app; fails=0
+bad() { echo "FAIL $1"; fails=$((fails + 1)); }
+export PATH=/opt/homebrew/opt/zig@0.15/bin:$PATH
+eval "$(bash "$NATIVE/scripts/ghostty-env.sh")" >/dev/null 2>&1
+cargo build --locked -p muyad -p muya-ptyd --features muyad/test-hooks >/tmp/muya-bg-build.$$ 2>&1 || { tail -20 /tmp/muya-bg-build.$$; rm -f /tmp/muya-bg-build.$$; echo "FAIL building the daemons"; exit 1; }
+rm -f /tmp/muya-bg-build.$$
+APP="$HERE/build/MuyaNative.app/Contents/MacOS/MuyaNative"
+[ -x "$APP" ] || bash app/build.sh >/dev/null || { echo "FAIL building the app"; exit 1; }
+WORK=$(mktemp -d /tmp/muya-bgv.XXXXXX); WORK=$(cd "$WORK" && pwd -P)
+PIDS=()
+cleanup() { for p in ${PIDS[@]+"${PIDS[@]}"}; do kill "$p" 2>/dev/null; done; for p in ${PIDS[@]+"${PIDS[@]}"}; do wait "$p" 2>/dev/null; done; rm -rf "$WORK"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+H=$WORK/home; mkdir -p "$H/bin" "$H/project"
+# The login shell puts the system's folders first: without this the real node, npm and open would be used.
+echo 'PATH="$HOME/bin:$PATH"; export PATH' > "$H/.profile"
+cat > "$H/bin/claude" <<'CLI'
+#!/bin/sh
+case "$1" in
+  agents) echo '[]'; exit 0;;
+  --help) echo '--replay-user-messages --permission-prompts --strict-mcp-config --setting-sources'; exit 0;;
+  auth) if [ "$2" = login ]; then rm -f "$HOME/signed-out"; echo "Login successful"; exit 0; fi; if [ -f "$HOME/signed-out" ]; then echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; fi; echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max","email":"someone@example.com"}'; exit 0;;
+esac
+printf '%s\n' "$@" > "$HOME/claude-args"
+resumed=no
+for a in "$@"; do [ "$a" = --resume ] && resumed=yes; done
+result() { echo '{"type":"result","subtype":"success","is_error":'$2',"result":"'"$1"'","session_id":"s","usage":{"input_tokens":10,"cache_creation_input_tokens":2490,"cache_read_input_tokens":10000,"output_tokens":420}}'; }
+ask() { printf '%s\n' '{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"Bash","description":"Run the tests","input":{"command":"'"$1"'"}}}'; }
+while IFS= read -r line; do
+  uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+  case "$line" in *'"type":"user"'*) echo '{"type":"user","isReplay":true,"uuid":"'$uuid'"}';; esac
+  case "$line" in
+    *'"behavior":"allow"'*) result 'All 12 tests passed. Nothing is left.' false;;
+    *'"behavior":"deny"'*) result 'I was not allowed to run the tests.' false;;
+    *'"interrupt"'*) result 'Stopped.' false;;
+    *TASK-ASK*) ask 'npm test -- --run';;
+    *TASK-LONG-ASK*) ask 'cd project \n npm ci \n npm test -- --run';;
+    *TASK-WORK*) ;;
+    *TASK-OUT*) result 'Not logged in · Please run /login' true;;
+    *) result "resumed=$resumed" false;;
+  esac
+done
+CLI
+# Pi without a download: `node` runs shell scripts, `npm ci` checks Muya's lock file and writes a stand-in Pi, `open` records the page.
+cat > "$H/bin/node" <<'CLI'
+#!/bin/sh
+[ "$1" = --version ] && { echo v22.19.0; exit 0; }
+exec /bin/sh "$@"
+CLI
+cat > "$H/bin/npm" <<'CLI'
+#!/bin/sh
+echo "$@" > "$HOME/npm-args"
+[ -f "$HOME/npm-fails" ] && { echo 'npm error network is down' >&2; exit 1; }
+grep -q '"integrity": "sha512-' package-lock.json || exit 1
+sleep 1
+d=node_modules/@earendil-works/pi-coding-agent/dist/bundle; mkdir -p "$d"; cp "$HOME/pi-cli" "$d/cli.js"
+CLI
+printf '#!/bin/sh\necho "$1" >> "$HOME/opened"\n' > "$H/bin/open"
+cat > "$H/pi-cli" <<'CLI'
+auth=$PI_CODING_AGENT_DIR/auth.json
+case "$1 $2" in
+  "--version ") echo 1.11.0; exit 0;;
+  "auth login")
+    [ -t 0 ] && [ -t 1 ] || { echo 'requires an interactive terminal' >&2; exit 1; }
+    echo 'Open this URL to sign in:'; echo '  https://auth.example.com/authorize?x=1'; "$HOME/bin/open" 'https://auth.example.com/authorize?x=1'
+    while [ ! -f "$HOME/browser-done" ]; do sleep 0.1; done
+    rm "$HOME/browser-done"; echo '{"openai":{"type":"oauth","access":"stand-in"}}' > "$auth"; echo 'Signed in with ChatGPT'; exit 0;;
+  "auth logout") echo '{}' > "$auth"; exit 0;;
+esac
+echo "$@" >> "$HOME/pi-args"
+grep -q muya-ask "$(printf '%s\n' "$@" | grep 'gate.js$')" 2>/dev/null && echo '{"type":"extension_ui_request","id":"g","method":"setStatus","statusKey":"muya-gate","statusText":"ready"}'
+say() { echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"'"$1"'"}],"stopReason":"stop"}}'; echo '{"type":"agent_settled","aborted":false}'; }
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in *'"type":"prompt"'*) echo '{"id":"'$id'","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}';; esac
+  case "$line" in
+    *get_available_models*) echo '{"type":"response","command":"get_available_models","success":true,"data":{"models":[{"id":"gpt-one","name":"One","provider":"openai"},{"id":"gpt-two","name":"Two","provider":"openai"}]}}';;
+    *PI-ASK*) printf '%s\n' '{"type":"extension_ui_request","id":"q1","method":"confirm","title":"muya-ask","message":"{\"tool\":\"edit\",\"input\":{\"path\":\"total.txt\",\"edits\":[{\"oldText\":\"41\",\"newText\":\"42\"}]}}"}';;
+    *'"confirmed":true'*) say 'The total is 42 now.';;
+    *'"type":"prompt"'*) say 'done';;
+  esac
+done
+CLI
+# `codex app-server` that only knows its limits.
+cat > "$H/bin/codex" <<'CLI'
+#!/bin/sh
+[ "$1" = app-server ] || exit 1
+[ "$2" = --help ] && exit 0
+while IFS= read -r line; do
+  case "$line" in *rateLimits/read*) echo asked >> "$HOME/codex-asked"; n=$(date +%s); echo '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":97,"windowDurationMins":300,"resetsAt":'$((n + 3000))'},"secondary":{"usedPercent":60,"windowDurationMins":10080,"resetsAt":'$((n + 300000))'}}}}';; esac
+done
+CLI
+printf '#!/bin/sh\necho "[]"\n' > "$H/bin/opencode"; chmod +x "$H/bin/"*
+env -i HOME="$H" TMPDIR="$WORK" PATH=/usr/bin:/bin MUYA_PTYD_EXIT_WITH_PARENT=1 target/debug/muya-ptyd --socket "$WORK/p.sock" >"$WORK/ptyd.log" 2>&1 & PIDS+=($!)
+for _ in $(seq 100); do [ -S "$WORK/p.sock" ] && break; sleep 0.1; done
+env -i HOME="$H" TMPDIR="$WORK" PATH="$H/bin:/usr/bin:/bin" SHELL=/bin/sh MUYA_SSH_BROKER_SOCK="$WORK/b.sock" \
+  target/debug/muyad --socket "$WORK/m.sock" --ptyd "$WORK/p.sock" --broker --state-dir "$WORK" >"$WORK/muyad.log" 2>&1 & PIDS+=($!); DAEMON=$!
+for _ in $(seq 150); do [ -S "$WORK/m.sock" ] && break; sleep 0.1; done
+env HOME="$H" TMPDIR="$WORK" PATH="$H/bin:/usr/bin:/bin" MUYA_SOCKET="$WORK/m.sock" MUYA_DEBUG_SOCKET="$WORK/app.sock" "$APP" >"$WORK/app.log" 2>&1 & PIDS+=($!); APPPID=$!
+for _ in $(seq 100); do [ -S "$WORK/app.sock" ] && break; sleep 0.1; done
+[ -S "$WORK/app.sock" ] || { echo "FAIL the app never bound its debug socket"; tail -5 "$WORK/muyad.log" "$WORK/app.log"; exit 1; }
+SHOTS=${BG_SHOTS:-$HERE/screenshots}; mkdir -p "$SHOTS"
+python3 -I "$HERE/verify-background-agents.py" "$H" "$WORK/app.sock" "$SHOTS" || fails=$((fails + 1))
+kill -0 "$DAEMON" 2>/dev/null || bad "muyad died during the run"
+kill -0 "$APPPID" 2>/dev/null || bad "the app died during the run"
+echo "verify-background-agents: $fails failure(s)"
+[ "$fails" = 0 ]

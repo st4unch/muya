@@ -201,6 +201,26 @@ fn main() {
         Ok(sync) => rpc = rpc.with_sync(sync),
         Err(e) => eprintln!("muyad: notes vault sync not started: {e}"),
     }
+    // Agents without a terminal, for the app and for the MCP tools.
+    // Off without a private state folder: their records could not be kept.
+    let background = muyad.state_dir().map(|dir| {
+        let weak = std::sync::Arc::downgrade(&muyad);
+        muya_core::background::manager::Manager::open(muya_core::background::manager::Config::standard(&dir), move || {
+            if let Some(m) = weak.upgrade() {
+                let _ = m.emit_event("background-changed", &serde_json::Value::Null);
+            }
+        })
+    });
+    if let (Some(b), Some(dir)) = (&background, muyad.state_dir()) {
+        let weak = std::sync::Arc::downgrade(&muyad);
+        let pi = muya_core::background::pi_setup::PiHome::new(&dir.join("pi"));
+        let pi = muya_core::background::pi_setup::PiSetup::new(pi, move || {
+            if let Some(m) = weak.upgrade() {
+                let _ = m.emit_event("background-pi-changed", &serde_json::Value::Null);
+            }
+        });
+        rpc = rpc.with_background(b.clone(), pi);
+    }
     // A test-hooks build can make the two inventory methods unknown, to exercise the app's fallback.
     let no_inventory = cfg!(feature = "test-hooks") && std::env::var_os("MUYA_TEST_NO_INVENTORY").is_some();
     if !no_inventory {
@@ -229,7 +249,7 @@ fn main() {
     // Opt-in during the transition: serve the MCP broker (muya_core::broker) from here. A live
     // broker socket (the Tauri app's) is left alone; muyad then runs without one.
     if args.iter().any(|a| a == "--broker") {
-        match muyad::broker_host::MuyadBrokerHost::new(muyad.clone(), schedules).with_vault(vault).with_cyberark(cyberark).with_bridge(bridge).spawn() {
+        match muyad::broker_host::MuyadBrokerHost::new(muyad.clone(), schedules).with_vault(vault).with_cyberark(cyberark).with_bridge(bridge).with_background(background).spawn() {
             Ok(()) => eprintln!("muyad: serving the MCP broker"),
             Err(e) => eprintln!("muyad: broker not started: {e}"),
         }

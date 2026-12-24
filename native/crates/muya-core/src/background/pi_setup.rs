@@ -1,0 +1,429 @@
+//! Getting Pi onto this Mac, and signed in, when the operator asks for it on the Agents page.
+//!
+//! The install is a pinned `npm ci` from the lock file in `pi/`: every package is checked against its hash and no install script
+//! runs. The sign-in is Pi's own "Sign in with ChatGPT"; Pi keeps the result in Muya's private folder, and Muya never passes it on.
+
+use crate::fsutil::atomic_write;
+use crate::schedules::{kill_group, login_env};
+use crate::spawn::{pipe_cloexec, spawn_cloexec, wait_timeout, Stdio};
+use serde_json::{json, Value};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub const VERSION: &str = "1.11.0";
+const NODE_MIN: (u32, u32) = (22, 19);
+const PACKAGE: &str = include_str!("pi/package.json");
+const LOCK: &str = include_str!("pi/package-lock.json");
+const GATE: &str = include_str!("pi/gate.js");
+const CLI: &str = "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
+const NO_NODE: &str = "Pi needs Node.js 22.19 or newer, which was not found. Install it from nodejs.org, then try again.";
+const PROVIDER: &str = "openai";
+
+/// Muya's own folder for Pi: the program, its settings and sign-in, its conversations.
+#[derive(Debug, Clone)]
+pub struct PiHome(PathBuf);
+
+impl PiHome {
+    pub fn new(dir: &Path) -> Self {
+        Self(dir.into())
+    }
+
+    fn app(&self) -> PathBuf {
+        self.0.join(format!("app-{VERSION}"))
+    }
+
+    fn agent(&self) -> PathBuf {
+        self.0.join("agent")
+    }
+
+    pub fn gate(&self) -> PathBuf {
+        self.0.join("gate.js")
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.0
+    }
+
+    /// The temporary folder of the agents' shell commands.
+    pub(super) fn tmp(&self) -> PathBuf {
+        self.0.join("tmp")
+    }
+
+    pub fn sessions(&self) -> PathBuf {
+        self.0.join("sessions")
+    }
+
+    pub fn installed(&self) -> bool {
+        self.app().join(CLI).is_file()
+    }
+
+    /// Whether Pi holds a ChatGPT sign-in. Only its kind is looked at.
+    pub fn signed_in(&self) -> bool {
+        let read = std::fs::read(self.agent().join("auth.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        read.is_some_and(|v| v[PROVIDER]["type"] == "oauth")
+    }
+
+    /// `node <cli.js>`, or why Pi cannot run.
+    pub fn command(&self) -> Result<Vec<String>, String> {
+        if !self.installed() {
+            return Err("Pi is not installed. Install it on the Agents page first.".into());
+        }
+        let node = find_node().ok_or(NO_NODE)?;
+        Ok(vec![node, self.app().join(CLI).to_string_lossy().into_owned()])
+    }
+
+    /// The login environment, pointed at this folder. Claude sign-in tokens are taken out: Muya does not use a Claude plan through Pi.
+    pub fn env(&self, node: &str) -> Vec<(String, String)> {
+        env_from(login_env().iter().map(|(k, v)| (k.clone(), v.clone())), node, &self.agent())
+    }
+
+    /// The gate and the settings are written before every start, so an older or edited copy is never used.
+    pub fn write_config(&self) -> Result<(), String> {
+        for d in [self.0.clone(), self.agent(), self.sessions(), self.tmp()] {
+            private_dir(&d)?;
+        }
+        atomic_write(&self.gate(), GATE.as_bytes())?;
+        atomic_write(&self.agent().join("settings.json"), json!({"defaultProvider": PROVIDER}).to_string().as_bytes())
+    }
+
+    /// Muya's own MCP server, the only one an agent can reach. One file serves all agents: each asks for its own tools.
+    pub fn write_mcp(&self, server: &Value) -> Result<(), String> {
+        let mut s = server.clone();
+        // A command on a server or an approval can take long; "direct" shows the tools without a search first.
+        s["exposure"] = json!("direct");
+        s["timeout"] = json!(3600);
+        atomic_write(&self.agent().join("mcp.json"), json!({"mcpServers": {"muya": s}, "autoEnableCodemode": false}).to_string().as_bytes())
+    }
+}
+
+fn private_dir(d: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())
+}
+
+pub fn env_from(login: impl Iterator<Item = (String, String)>, node: &str, agent_dir: &Path) -> Vec<(String, String)> {
+    let gone = |k: &str| {
+        k.starts_with("PI_") || k.starts_with("CLAUDE_CODE_") || ["CLAUDECODE", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "NODE_OPTIONS"].contains(&k)
+    };
+    let mut env: Vec<(String, String)> = login.filter(|(k, _)| !gone(k)).collect();
+    let bin = Path::new(node).parent().unwrap_or(Path::new("/")).to_string_lossy().into_owned();
+    match env.iter_mut().find(|(k, _)| k == "PATH") {
+        Some((_, p)) if !p.split(':').any(|d| d == bin) => *p = format!("{p}:{bin}"),
+        Some(_) => {}
+        None => env.push(("PATH".into(), format!("/usr/bin:/bin:/usr/sbin:/sbin:{bin}"))),
+    }
+    env.push(("PI_CODING_AGENT_DIR".into(), agent_dir.to_string_lossy().into_owned()));
+    env.push(("MUYA_BACKGROUND".into(), "1".into()));
+    env
+}
+
+/// The first `node` that is new enough: the login shell's PATH, then the usual places. Each one is run, not just looked at.
+fn find_node() -> Option<String> {
+    let path = login_env().get("PATH").cloned().unwrap_or_default();
+    node_in(std::env::split_paths(&path).chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from)))
+}
+
+pub fn node_in(dirs: impl Iterator<Item = PathBuf>) -> Option<String> {
+    dirs.filter(|d| d.is_absolute()).map(|d| d.join("node")).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()).find(|n| {
+        let argv = [n.clone(), "--version".into()];
+        run(&argv, "/", &[], Duration::from_secs(5), |_| {}).is_ok_and(|(ok, out)| ok && new_enough(&out))
+    })
+}
+
+fn new_enough(version: &str) -> bool {
+    let mut n = version.trim().trim_start_matches('v').split('.').map(|x| x.parse::<u32>().unwrap_or(0));
+    (n.next().unwrap_or(0), n.next().unwrap_or(0)) >= NODE_MIN
+}
+
+/// Runs to the end or to `limit`, whole group included. Gives success and the last 64 KB of stdout and stderr together.
+fn run(argv: &[String], cwd: &str, env: &[(String, String)], limit: Duration, started: impl FnOnce(i32)) -> Result<(bool, String), String> {
+    let (r, w) = pipe_cloexec().map_err(|e| e.to_string())?;
+    // SAFETY: both descriptors are fresh from pipe_cloexec and get exactly one owner.
+    let (from, to) = unsafe { (File::from_raw_fd(r), File::from_raw_fd(w)) };
+    let out = Stdio::Fd(to.as_raw_fd());
+    let pid = spawn_cloexec(argv, Some(cwd), env, [Stdio::Null, out, out], true).map_err(|e| e.to_string())?;
+    drop(to);
+    started(pid);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let reader = std::thread::spawn(move || collect(from, &sink, |_| {}));
+    let code = finish(pid, limit);
+    let end = Instant::now() + Duration::from_secs(2);
+    while !reader.is_finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let text = String::from_utf8_lossy(&seen.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+    Ok((code == Some(0), text))
+}
+
+/// The exit code; None = it was ended, by a signal or because it took too long.
+fn finish(pid: i32, limit: Duration) -> Option<i32> {
+    let code = wait_timeout(pid, Some(limit));
+    if code.is_none() {
+        kill_group(pid, libc::SIGKILL);
+        let _ = wait_timeout(pid, None);
+    }
+    code.flatten()
+}
+
+fn collect(mut from: File, sink: &Mutex<Vec<u8>>, mut on: impl FnMut(&str)) {
+    let mut buf = [0u8; 4096];
+    while let Ok(n @ 1..) = from.read(&mut buf) {
+        let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
+        s.extend_from_slice(&buf[..n]);
+        let over = s.len().saturating_sub(64 * 1024);
+        s.drain(..over);
+        let text = String::from_utf8_lossy(&s).into_owned();
+        drop(s);
+        on(&text);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Job {
+    Installing,
+    SigningIn,
+}
+
+#[derive(Default)]
+struct Doing {
+    job: Option<Job>,
+    pid: Option<i32>,
+    cancelled: bool,
+    error: Option<String>,
+    /// The sign-in page, in case the browser did not open.
+    link: Option<String>,
+}
+
+/// The slow steps, one at a time, each on its own thread. `changed` tells the app to ask for `status` again.
+pub struct PiSetup {
+    home: PiHome,
+    changed: Box<dyn Fn() + Send + Sync>,
+    doing: Mutex<Doing>,
+}
+
+impl PiSetup {
+    pub fn new(home: PiHome, changed: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self { home, changed: Box::new(changed), doing: Mutex::default() })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Doing> {
+        self.doing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn status(&self) -> Value {
+        let node = find_node().is_some();
+        let d = self.lock();
+        json!({
+            "version": VERSION, "installed": self.home.installed(), "node": node, "signedIn": self.home.signed_in(),
+            "busy": d.job.map(|j| if j == Job::Installing { "installing" } else { "signingIn" }),
+            "error": d.error.clone().or_else(|| (!node).then(|| NO_NODE.to_string())), "link": d.link,
+        })
+    }
+
+    fn begin(self: &Arc<Self>, job: Job, work: impl FnOnce(&Self) -> Result<(), String> + Send + 'static) -> Result<(), String> {
+        {
+            let mut d = self.lock();
+            if d.job.is_some() {
+                return Err("Pi is still busy with the last step.".into());
+            }
+            *d = Doing { job: Some(job), ..Default::default() };
+        }
+        (self.changed)();
+        let me = self.clone();
+        std::thread::spawn(move || {
+            // A panic must not leave the page busy for ever.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&me))).unwrap_or_else(|_| Err("Something went wrong inside Muya.".into()));
+            let cancelled = me.lock().cancelled;
+            *me.lock() = Doing { error: r.err().filter(|_| !cancelled), ..Default::default() };
+            (me.changed)();
+        });
+        Ok(())
+    }
+
+    /// Remembers the process, or ends it at once if the operator has already cancelled.
+    fn running(&self, pid: i32) {
+        let mut d = self.lock();
+        d.pid = Some(pid);
+        if d.cancelled {
+            kill_group(pid, libc::SIGTERM);
+        }
+    }
+
+    fn gone(&self) {
+        self.lock().pid = None;
+    }
+
+    pub fn cancel(&self) {
+        let mut d = self.lock();
+        d.cancelled = d.job.is_some();
+        if let Some(pid) = d.pid {
+            kill_group(pid, libc::SIGTERM);
+        }
+    }
+
+    pub fn install(self: &Arc<Self>) -> Result<(), String> {
+        self.begin(Job::Installing, |me| {
+            let node = find_node().ok_or(NO_NODE)?;
+            let npm = npm_for(&node).ok_or("npm was not found next to Node.js. Reinstall Node.js from nodejs.org.")?;
+            private_dir(&me.home.0)?;
+            let part = me.home.0.join("app.partial");
+            let _ = std::fs::remove_dir_all(&part);
+            private_dir(&part)?;
+            let r = me.install_into(&part, &node, &npm);
+            if r.is_err() {
+                let _ = std::fs::remove_dir_all(&part);
+            }
+            r
+        })
+    }
+
+    fn install_into(&self, part: &Path, node: &str, npm: &str) -> Result<(), String> {
+        std::fs::write(part.join("package.json"), PACKAGE).and_then(|()| std::fs::write(part.join("package-lock.json"), LOCK)).map_err(|e| e.to_string())?;
+        let (cwd, env) = (part.to_string_lossy().into_owned(), self.home.env(node));
+        let argv = [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev"].map(String::from);
+        let r = run(&argv, &cwd, &env, Duration::from_secs(15 * 60), |p| self.running(p));
+        self.gone();
+        let (ok, out) = r?;
+        if !ok {
+            return Err(format!("Pi could not be downloaded: {}", reason(&out)));
+        }
+        let argv = [node.to_string(), part.join(CLI).to_string_lossy().into_owned(), "--version".into()];
+        let r = run(&argv, &cwd, &env, Duration::from_secs(30), |p| self.running(p));
+        self.gone();
+        let (ok, out) = r?;
+        if !ok || !out.split_whitespace().any(|w| w == VERSION) {
+            return Err(format!("Pi was downloaded but does not start: {}", reason(&out)));
+        }
+        if self.lock().cancelled {
+            return Err("Cancelled.".into());
+        }
+        let app = self.home.app();
+        let _ = std::fs::remove_dir_all(&app);
+        std::fs::rename(part, &app).map_err(|e| e.to_string())?;
+        self.home.write_config()
+    }
+
+    /// Pi opens the browser itself and waits for the answer. It insists on a terminal, so it gets one.
+    pub fn sign_in(self: &Arc<Self>) -> Result<(), String> {
+        self.begin(Job::SigningIn, |me| {
+            let mut argv = me.home.command()?;
+            me.home.write_config()?;
+            let env = me.home.env(&argv[0]);
+            argv.extend(["auth", "login", PROVIDER].map(String::from));
+            let (mut master, mut slave) = (0, 0);
+            // Wide, so that a long link stays on one line.
+            let mut size = libc::winsize { ws_row: 50, ws_col: 4096, ws_xpixel: 0, ws_ypixel: 0 };
+            // SAFETY: openpty fills both descriptors or fails; each then gets exactly one owner.
+            let (ours, theirs) = unsafe {
+                if libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) != 0 {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
+                libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+                libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+                (File::from_raw_fd(master), File::from_raw_fd(slave))
+            };
+            let tty = Stdio::Fd(theirs.as_raw_fd());
+            let pid = spawn_cloexec(&argv, Some(&me.home.agent().to_string_lossy()), &env, [tty, tty, tty], true).map_err(|e| e.to_string())?;
+            drop(theirs);
+            me.running(pid);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let code = std::thread::scope(|s| {
+                let ours = &ours;
+                let sink = &seen;
+                s.spawn(move || {
+                    let Ok(from) = ours.try_clone() else { return };
+                    collect(from, sink, |text| {
+                        if me.lock().link.is_none() {
+                            if let Some(l) = link(text) {
+                                me.lock().link = Some(l);
+                                (me.changed)();
+                            }
+                        }
+                    });
+                });
+                finish(pid, Duration::from_secs(10 * 60))
+            });
+            me.gone();
+            let out = String::from_utf8_lossy(&seen.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+            match code {
+                Some(0) if me.home.signed_in() => Ok(()),
+                None => Err("The sign-in was not finished in time. Try again.".into()),
+                _ => Err(format!("The sign-in did not work: {}", reason(&out))),
+            }
+        })
+    }
+
+    pub fn sign_out(&self) -> Result<(), String> {
+        if self.lock().job.is_some() {
+            return Err("Pi is still busy with the last step.".into());
+        }
+        let mut argv = self.home.command()?;
+        let env = self.home.env(&argv[0]);
+        argv.extend(["auth", "logout", PROVIDER].map(String::from));
+        let (_, out) = run(&argv, &self.home.agent().to_string_lossy(), &env, Duration::from_secs(30), |_| {})?;
+        (self.changed)();
+        if self.home.signed_in() { Err(format!("Pi could not sign out: {}", reason(&out))) } else { Ok(()) }
+    }
+
+    /// The models Pi can use right now, as `{id: "provider/model", name}`.
+    pub fn models(&self) -> Result<Vec<Value>, String> {
+        let mut argv = self.home.command()?;
+        self.home.write_config()?;
+        let env = self.home.env(&argv[0]);
+        argv.extend(["--mode", "rpc", "--no-session", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--no-approve", "--offline"].map(String::from));
+        let pipe = || pipe_cloexec().map_err(|e| e.to_string());
+        let ((in_r, in_w), (out_r, out_w)) = (pipe()?, pipe()?);
+        // SAFETY: all four descriptors are fresh from pipe_cloexec and get exactly one owner.
+        let (in_r, mut in_w, out_r, out_w) = unsafe { (File::from_raw_fd(in_r), File::from_raw_fd(in_w), File::from_raw_fd(out_r), File::from_raw_fd(out_w)) };
+        let pid = spawn_cloexec(&argv, Some(&self.home.agent().to_string_lossy()), &env, [Stdio::Fd(in_r.as_raw_fd()), Stdio::Fd(out_w.as_raw_fd()), Stdio::Null], true)
+            .map_err(|e| e.to_string())?;
+        drop((in_r, out_w));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for l in BufReader::new(out_r.take(32 * 1024 * 1024)).split(b'\n').map_while(Result::ok) {
+                match serde_json::from_slice::<Value>(&l) {
+                    Ok(v) if v["command"] == "get_available_models" => {
+                        let _ = tx.send(v);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let _ = in_w.write_all(b"{\"type\":\"get_available_models\"}\n");
+        let v = rx.recv_timeout(Duration::from_secs(20));
+        drop(in_w);
+        finish(pid, Duration::from_secs(3));
+        let v = v.map_err(|_| "Pi did not list its models.")?;
+        let text = |m: &Value, k: &str| m[k].as_str().unwrap_or_default().to_string();
+        Ok(v["data"]["models"].as_array().into_iter().flatten().map(|m| json!({"id": format!("{}/{}", text(m, "provider"), text(m, "id")), "name": text(m, "name")})).collect())
+    }
+}
+
+/// npm next to this `node`, else the login shell's.
+fn npm_for(node: &str) -> Option<String> {
+    let path = login_env().get("PATH").cloned().unwrap_or_default();
+    let beside = Path::new(node).parent().map(Path::to_path_buf);
+    beside.into_iter().chain(std::env::split_paths(&path)).map(|d| d.join("npm")).find(|p| p.is_absolute() && p.is_file()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// The sign-in page in Pi's output, once its line is complete.
+pub fn link(text: &str) -> Option<String> {
+    let at = text.find("https://")?;
+    let end = text[at..].find(char::is_whitespace)?;
+    Some(text[at..at + end].to_string())
+}
+
+/// The last line that says something, without control characters or links.
+pub fn reason(out: &str) -> String {
+    let clean = |l: &str| l.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
+    let lines: Vec<String> = out.lines().map(clean).filter(|l| !l.is_empty() && !l.contains("https://") && !l.contains("A complete log")).collect();
+    let line = lines.iter().rev().find(|l| l.to_lowercase().contains("error") || l.to_lowercase().contains("fail")).or(lines.last());
+    line.map_or_else(|| "no reason was given.".into(), |l| super::worker::cut(l, 300))
+}

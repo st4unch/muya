@@ -78,11 +78,20 @@ fn start_with_idle(tag: &str, idle: &str) -> Env {
     let mut env = Env { dir, home, kids: vec![ptyd] };
     let p = env.dir.join("p.sock");
     wait_for("ptyd", || p.exists());
-    let muyad = Command::new(env!("CARGO_BIN_EXE_muyad"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_muyad"));
+    if tag == "resource-load" {
+        command.arg("--broker");
+        let skill = env.home.join(".claude/skills/fixture");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "Fixture").unwrap();
+        std::fs::write(&fake, "#!/bin/sh\nif [ -s \"$HOME/registry\" ]; then cat \"$HOME/registry\"; else echo '[]'; fi\n").unwrap();
+    }
+    let muyad = command
         .env_clear()
         .env("HOME", &env.home)
         .env("PATH", "/usr/bin:/bin")
         .env("MUYA_VAULT_IDLE_SECS", idle)
+        .env("MUYA_VAULT_IDLE_APP_ONLY", "1")
         .env("MUYA_SSH_BROKER_SOCK", env.dir.join("b.sock"))
         .arg("--socket")
         .arg(env.dir.join("m.sock"))
@@ -714,4 +723,49 @@ fn gateway_audit_tail_lists_the_newest_records() {
     let one = app.rpc("gateway.audit_tail", json!({ "limit": 1 })).unwrap();
     assert_eq!(one["records"].as_array().unwrap().len(), 1);
     assert_eq!(one["records"][0]["ts"], "2026-12-09T09:00:00.000Z");
+}
+
+#[test]
+fn resource_load_requires_ancestry_and_rejects_invalid_bundles() {
+    let env = start("resource-load");
+    let mut app = App::connect(&env.dir.join("m.sock"));
+    let sock = env.dir.join("b.sock");
+    let call = |v: Value| {
+        let mut s = connect_retry(&sock);
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        writeln!(s, "{v}").unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(s), &mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let result = call(json!({"op":"load_resources","caller":"fixture","resource_args":{"skill_ids":["s"]}}));
+    assert_eq!(result["error"]["code"], "UNVERIFIED_CALLER", "{result}");
+    let mut id = Value::Null;
+    wait_for("outside search", || {
+        let r = call(json!({"op":"search_resources","resource_args":{"kind":"skill"}}));
+        id = r["data"]["items"][0]["id"].clone();
+        id.is_string()
+    });
+    let cwd = env.dir.join("work");
+    app.rpc("workspace.set_roots", json!({"roots":[cwd]})).unwrap();
+    // The fixture registry lists a real PTY leader. Only its children may load.
+    let cases = [
+        (json!({"profile_id":id,"skill_ids":[id]}), "INCOMPATIBLE_RESOURCE"),
+        (json!({"skill_ids":[id,"unknown"]}), "RESOURCE_NOT_FOUND"),
+        (json!({"skill_ids":[id,id,id,id,id,id]}), "INCOMPATIBLE_RESOURCE"),
+    ];
+    let mut script = format!(r#"echo '[{{"sessionId":"fixture","pid":'$$',"cwd":"{}","status":"idle"}}]' > ../home/registry
+"#, cwd.display());
+    for (i, (args, _)) in cases.iter().enumerate() {
+        let req = json!({"op":"load_resources","resource_args":args});
+        script.push_str(&format!("echo '{req}' | /usr/bin/nc -U -w 3 '{}' > result{i}\n",sock.display()));
+    }
+    script.push_str("touch done; sleep 15");
+    app.send(Control::Spawn { argv: vec!["/bin/sh".into(), "-c".into(), script], cwd: cwd.display().to_string(), env: vec![], cols: 100, rows: 24, uuid: None });
+    wait_for("broker replies", || cwd.join("done").exists());
+    for (i, (_, code)) in cases.iter().enumerate() {
+        let r: Value = serde_json::from_slice(&std::fs::read(cwd.join(format!("result{i}"))).unwrap()).unwrap();
+        assert_eq!(r["error"]["code"], *code, "{r}");
+        assert!(r.get("data").is_none());
+    }
 }

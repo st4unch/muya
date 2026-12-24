@@ -366,9 +366,9 @@ pub async fn credstore_unlock(master: String, state: &CredStore) -> Result<(), S
 // remains available as the fallback (Touch ID never enrolled/canceled/disabled).
 // ---------------------------------------------------------------------------
 
-/// The one "store is locked" error, shown to agents and humans alike. It auto-locks after 15 minutes idle,
+/// The one "store is locked" error, shown to agents and humans alike. It auto-locks after 15 minutes without anyone using this Mac,
 /// so an agent holding a placeholder can hit it; say who can fix it and how.
-pub const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes idle";
+pub const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes without anyone using this Mac";
 
 #[cfg(not(feature = "e2e"))]
 const KEYCHAIN_SERVICE: &str = "com.staunch.muya.vault";

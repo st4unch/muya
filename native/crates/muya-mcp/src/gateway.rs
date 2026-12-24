@@ -148,7 +148,13 @@ fn broker_rerank(mut stream: UnixStream, query: &str) -> Option<Value> {
 /// What `tools/list` answers: the full list, or the nine tools of `compact` mode. Only the listing is
 /// filtered; `tools/call` dispatches every tool in both modes.
 pub fn listed_tools() -> Value {
-    let full = full_tools_list();
+    let mut full = full_tools_list();
+    if let Some(given) = attached() {
+        if let Some(tools) = full["tools"].as_array_mut() {
+            tools.retain(|t| given.iter().any(|g| t["name"] == **g));
+        }
+        return full;
+    }
     if !compact_mode() {
         return full;
     }
@@ -160,9 +166,22 @@ pub fn listed_tools() -> Value {
     json!({ "tools": tools })
 }
 
+/// Inside a background agent (`--agent`): the names of the Muya tools attached to it. The broker knows them and checks every call
+/// again; without an answer there are none. `None` in every other session.
+pub fn attached() -> Option<&'static [String]> {
+    static GIVEN: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    GIVEN
+        .get_or_init(|| {
+            std::env::args().nth(1).filter(|a| a == "--agent")?;
+            let reply = super::app_call(&json!({"op": "background_tools"})).unwrap_or_default();
+            Some(serde_json::from_value(reply["tools"].clone()).unwrap_or_default())
+        })
+        .as_deref()
+}
+
 fn catalog() -> &'static [CatalogEntry] {
     static ENTRIES: OnceLock<Vec<CatalogEntry>> = OnceLock::new();
-    ENTRIES.get_or_init(entries)
+    ENTRIES.get_or_init(|| entries().into_iter().filter(|e| attached().is_none_or(|a| a.contains(&e.name))).collect())
 }
 
 /// Built on the first search, never at startup.

@@ -4,6 +4,45 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.26] - 2026-12-24
+
+### Added
+
+- **Background agents.** The new Agents page runs agents without a terminal. Start one yourself, or let an agent you
+  work with hand it a task. You can message it while it works, stop it, close it and reopen it with its conversation.
+  It works without asking you: Claude with its permission checks bypassed, Pi in a sandbox where commands
+  write only in its folder and have no network, or without one if you choose that. When a command needs to leave the
+  sandbox, Pi asks. Questions appear on the Control page, and "Auto-allow permission prompts" answers them too.
+  Each agent shows which session started it, its task and the tokens it used.
+  They start with only file and shell tools, so they use far fewer tokens than a full Claude session.
+- **Choose Claude or Pi for a background agent.** Claude uses your Claude Code sign-in; if Claude
+  Code is missing, too old or signed out, a button on the Agents page takes care of it in a terminal tab. Pi runs OpenAI
+  models with your ChatGPT plan: install it and sign in once on the Agents page. Pi needs Node.js 22.19 or newer. Your
+  Codex sign-in is not touched.
+- **Four ready-made agents: Planner, Worker, Verifier, Recheck.** Start one from the Agents page, or let an agent pick one
+  by its role. Each works on Claude or on Pi: by default Muya takes the one that is ready and has plan left, and says so
+  when it had to switch. Planner and Recheck cannot change your files. You can change the engine, model and instructions
+  of each, and go back to the default. The page counts how often each was used.
+- **Background agents can use Muya's tools.** SSH servers, the Password Store, connected MCP servers, skills, sessions,
+  schedules and more. Pick them when you start an agent, or let the agent that started it attach them later when they turn
+  out to be needed. An agent has only what was attached to it, never sees the value of a secret, and Planner and Recheck
+  get only tools that read.
+- **Agents can find and load your installed skills through Muya**, also skills that were installed for another CLI. Apps that
+  support the new MCP Skills extension get the list from Muya directly.
+- **What is left of your plans.** The Agents page shows how much of the 5-hour and weekly limits is used and when they
+  reset, and warns you before you start an agent on a plan that is almost used up. The ChatGPT numbers need the Codex
+  CLI, signed in.
+
+### Changed
+
+- **Less work in the background.** Muya no longer refreshes its status, session and folder lists while its window is hidden, and
+  no longer reads an unchanged conversation again. Its background programs are smaller.
+
+### Fixed
+
+- **The vault stays open while you use your Mac.** It locked after 15 minutes without a touch on Muya itself, even when
+  you were working in another app. It now locks after 15 minutes in which nobody used the Mac.
+
 ## [5.0.25] - 2026-12-23
 
 ### Added
@@ -505,8 +544,6 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Removed
 - **Side-by-side install of classic and Native.** There is now one Muya. Use Return to Muya Classic to go back.
-
-## [5.0.25] - 2026-12-23
 
 ## [4.1.22] - 2026-11-16
 

@@ -1,0 +1,93 @@
+//! The macOS sandbox around the shell commands of a Pi agent that works without asking (docs/prd-background-agents.md, rule 6).
+//!
+//! A command may read the Mac except for secrets, write only in the agent's folder and its own temporary folder, and has no
+//! network. Claude does not need this: its automatic mode judges every action itself.
+
+use std::path::{Path, PathBuf};
+
+/// Under the home folder: sign-ins, keys and private data. Never readable, unless the agent's own folder lies inside.
+const SECRETS: [&str; 24] = [
+    ".ssh", ".aws", ".gnupg", ".codex", ".pi", ".azure", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".password-store",
+    ".config/gh", ".config/gcloud", ".config/op", ".config/opencode", ".local/share/opencode",
+    "Library/Keychains", "Library/Application Support", "Library/Cookies", "Library/Mail", "Library/Messages", "Library/Containers",
+];
+
+fn quote(p: &Path) -> String {
+    format!("\"{}\"", p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn real(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.into())
+}
+
+/// The shared git folder when `cwd` is a linked worktree: committing writes there.
+fn shared_git(cwd: &Path) -> Option<PathBuf> {
+    let link = std::fs::read_to_string(cwd.join(".git")).ok()?;
+    let own = real(&cwd.join(link.strip_prefix("gitdir:")?.trim()));
+    // The worktree's own entry must point back here, or any folder could name any git folder.
+    let back = std::fs::read_to_string(own.join("gitdir")).ok()?;
+    if real(Path::new(back.trim())) != real(&cwd.join(".git")) {
+        return None;
+    }
+    let common = real(&own.join(std::fs::read_to_string(own.join("commondir")).ok()?.trim()));
+    own.starts_with(common.join("worktrees")).then_some(common)
+}
+
+/// All of them under `home`, as they are named and where links lead: a folder of settings may be kept elsewhere.
+fn secrets(home: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = SECRETS.iter().map(|s| home.join(s)).collect();
+    for e in std::fs::read_dir(home).into_iter().flatten().flatten() {
+        // `.claude`, `.claude.json` and further Claude profiles.
+        if e.file_name().to_string_lossy().starts_with(".claude") {
+            all.push(e.path());
+        }
+    }
+    let linked: Vec<PathBuf> = all.iter().map(|s| real(s)).filter(|r| !all.contains(r)).collect();
+    all.extend(linked);
+    all
+}
+
+/// True for the home folder, what lies above it and folders like `~/.config`: an agent there could read sign-ins with its file
+/// tools and change what starts with the next login.
+pub fn holds_secrets(home: &Path, cwd: &Path) -> bool {
+    let (home, cwd) = (real(home), real(cwd));
+    secrets(&home).iter().any(|s| s.starts_with(&cwd))
+}
+
+/// Without `write` the folder can only be read. `private` is Muya's Pi folder with the sign-in; `tmp` lies in it and is the only part a command may use.
+pub fn profile(home: &Path, cwd: &Path, private: &Path, tmp: &Path, write: bool) -> String {
+    let (home, cwd, private, tmp) = (real(home), real(cwd), real(private), real(tmp));
+    let mut p = String::from(
+        "(version 1)(deny default)(allow process-exec process-fork process-info*)(allow signal (target same-sandbox))\
+         (allow sysctl-read)(allow ipc-posix-sem)(allow pseudo-tty)(allow file-ioctl)(allow file-read*)\
+         (allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\")(global-name \"com.apple.system.logger\")\
+          (global-name \"com.apple.system.notification_center\")(global-name \"com.apple.logd\"))\
+         (allow file-write* (literal \"/dev/null\")(literal \"/dev/zero\")(literal \"/dev/tty\")(regex #\"^/dev/(fd/|ttys|ptmx)\"))",
+    );
+    let mut rule = |verb: &str, ops: &str, kind: &str, at: &Path| p.push_str(&format!("({verb} {ops} ({kind} {}))", quote(at)));
+    if write {
+        rule("allow", "file-write*", "subpath", &cwd);
+    }
+    let mut gits = vec![cwd.join(".git")];
+    if let Some(g) = shared_git(&cwd).filter(|_| write) {
+        rule("allow", "file-write*", "subpath", &g);
+        gits.push(g);
+    }
+    let secrets = secrets(&home);
+    for s in &secrets {
+        rule("deny", "file-read* file-write*", "subpath", s);
+    }
+    if secrets.iter().any(|s| cwd.starts_with(s)) {
+        rule("allow", if write { "file-read* file-write*" } else { "file-read*" }, "subpath", &cwd);
+    }
+    // What git runs later, outside this sandbox, for whoever works here next. A `.git` file could be pointed elsewhere.
+    for g in gits {
+        for part in ["hooks", "config", "config.worktree"] {
+            rule("deny", "file-write*", "subpath", &g.join(part));
+        }
+        rule("deny", "file-write*", "literal", &g);
+    }
+    rule("deny", "file-read* file-write*", "subpath", &private);
+    rule("allow", "file-read* file-write*", "subpath", &tmp);
+    p
+}

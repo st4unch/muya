@@ -30,6 +30,10 @@ const CYBERARK_LOGON: &str = "Log on to CyberArk first (SSH > CyberArk tab).";
 
 pub struct Rpc {
     schedules: schedules::ScheduleState,
+    /// The agents without a terminal (`background.*`).
+    background: Option<std::sync::Arc<muya_core::background::manager::Manager>>,
+    /// Installing Pi and signing it in (`background.pi.*`).
+    pi: Option<std::sync::Arc<muya_core::background::pi_setup::PiSetup>>,
     muyad: Weak<Muyad>,
     /// The password store, shared with the MCP broker (`MuyadBrokerHost`). Same file and format as classic Muya
     /// (`~/.claude/muya-ssh-vault.enc`, `muya_core::credstore`): a classic user's vault opens here unchanged.
@@ -357,8 +361,54 @@ fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, String> {
 }
 
 impl Rpc {
+    pub fn with_background(mut self, background: std::sync::Arc<muya_core::background::manager::Manager>, pi: std::sync::Arc<muya_core::background::pi_setup::PiSetup>) -> Self {
+        self.background = Some(background);
+        self.pi = Some(pi);
+        self
+    }
+
+    /// `background.*`: the app is the operator, so it reaches every agent and answers permission questions.
+    fn background_call(&self, method: &str, params: &str) -> Result<Value, String> {
+        use muya_core::background::manager::{StartReq, Who::Operator};
+        let m = self.background.as_ref().ok_or("background agents are not available here")?;
+        let pi = self.pi.as_ref().ok_or("Pi is not available here")?;
+        let v: Value = serde_json::from_str(params).unwrap_or(Value::Null);
+        let text = |k: &str| v[k].as_str().ok_or_else(|| format!("{k} missing"));
+        let done = |()| Value::Null;
+        match method {
+            "background.pi.status" => Ok(pi.status()),
+            "background.pi.models" => Ok(json!({ "models": pi.models()? })),
+            "background.pi.install" => pi.install().map(done),
+            "background.pi.signIn" => pi.sign_in().map(done),
+            "background.pi.cancel" => {
+                pi.cancel();
+                Ok(Value::Null)
+            }
+            "background.pi.signOut" => pi.sign_out().map(done),
+            "background.list" => Ok(json!({ "agents": m.list(Operator) })),
+            "background.connections" => Ok(json!({ "claude": muya_core::background::claude::connection() })),
+            "background.usage" => Ok(muya_core::background::usage::usage(pi.status()["signedIn"] == true)),
+            "background.roles" => Ok(json!({
+                "roles": m.roles().list(),
+                "tools": muya_core::background::tools::GROUPS.map(|(id, name)| json!({"id": id, "name": name})),
+            })),
+            // An empty change is the default again.
+            "background.role.set" => m.roles().set(text("id")?, serde_json::from_value(v.clone()).map_err(|e| e.to_string())?).map(done),
+            "background.start" => m.start(Operator, serde_json::from_value::<StartReq>(v.clone()).map_err(|e| e.to_string())?),
+            "background.send" => m.send(Operator, text("id")?, text("text")?).map(done),
+            "background.stop" => m.stop(Operator, text("id")?, false).map(done),
+            "background.close" => m.stop(Operator, text("id")?, true).map(done),
+            "background.answer" => {
+                let allow = v["allow"].as_bool().ok_or("allow missing")?;
+                m.answer(text("id")?, text("askId")?, allow).map(done)
+            }
+            "background.remove" => m.remove(text("id")?).map(done),
+            o => Err(format!("unknown method {o}")),
+        }
+    }
+
     pub fn new(schedules: schedules::ScheduleState) -> Self {
-        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None }
+        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None, background: None, pi: None }
     }
 
     /// Lets the git/plan methods see the folders of the sessions this daemon spawned.
@@ -383,6 +433,11 @@ impl Rpc {
     pub fn with_idle(mut self, clock: std::sync::Arc<crate::vault_idle::IdleClock>) -> Self {
         self.idle = clock;
         self
+    }
+
+    /// Share the typed Resources snapshot with the MCP broker.
+    pub(crate) fn discovery_snapshot(&self) -> Result<std::sync::Arc<muya_core::inventory::model::Snapshot>, String> {
+        self.inventory.as_ref().ok_or("Resources Inventory is unavailable.")?.discovery_snapshot()
     }
 
     /// Serve `resources.inventory` and `resources.inventory_refresh` from this host.
@@ -655,6 +710,9 @@ impl Rpc {
                 sessions::export_session_markdown_blocking(&p.session_id, &p.cwd, p.path.as_deref(), &p.dest, p.overwrite)?;
                 Ok(json!({ "dest": p.dest }))
             }
+            // It starts agents without limits and answers their questions: only the app, which is the operator.
+            m if m.starts_with("background.") && caller != crate::rpc_bridge::Caller::Operator => Err(format!("BadRequest: {m} is app-only")),
+            m if m.starts_with("background.") => self.background_call(m, params),
             "schedules.list" => {
                 let r = self.schedules.list()?;
                 let mut v = to_value(&r)?;
@@ -1151,7 +1209,7 @@ mod operator_only_tests {
     fn an_agent_caller_cannot_read_or_change_tool_policies_or_answer_an_approval() {
         let rpc = Rpc::new(schedules::ScheduleState::client());
         let cancel = AtomicBool::new(false);
-        for m in ["gateway.tool_policies", "gateway.tool_policy_save", "gateway.tool_policy_reset", "gateway.tool_test", "gateway.calls_pending", "gateway.call_decide"] {
+        for m in ["gateway.tool_policies", "gateway.tool_policy_save", "gateway.tool_policy_reset", "gateway.tool_test", "gateway.calls_pending", "gateway.call_decide", "background.answer", "background.start", "background.list"] {
             let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, "{}", &cancel).unwrap_err();
             assert_eq!(e, format!("BadRequest: {m} is app-only"));
             let e = rpc.call_as(crate::rpc_bridge::Caller::Operator, m, "{}", &cancel).unwrap_err();

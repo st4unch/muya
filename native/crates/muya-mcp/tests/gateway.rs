@@ -18,8 +18,8 @@ mod mcp_text;
 
 const SIDECAR: &str = env!("CARGO_BIN_EXE_muya-ssh-mcp");
 /// FNV-1a of the full advertised tool list.
-const TOOLS_HASH: &str = "e3d0a258";
-const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes idle";
+const TOOLS_HASH: &str = "45b23588";
+const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes without anyone using this Mac";
 
 fn repo_file(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").join(rel)
@@ -247,7 +247,7 @@ fn write_mode(dir: &Path, content: &str) {
 }
 
 #[test]
-fn full_list_is_the_golden_prefix_plus_eight() {
+fn full_list_is_the_golden_prefix_plus_twelve() {
     let dir = work("list");
     let line = tools_list_line(&dir);
     let golden = std::fs::read_to_string(repo_file("native/crates/muya-tool-catalog/tests/golden/tools-list-45.json")).unwrap();
@@ -256,9 +256,11 @@ fn full_list_is_the_golden_prefix_plus_eight() {
     assert!(line.starts_with(prefix), "the first 45 tools are not the golden's bytes");
     assert!(line[prefix.len()..].starts_with(",{\"name\":\"mcp_add_server\""), "the Muya 5 tools come straight after the golden's 45");
     let names = tool_names(&line);
-    assert_eq!(names.len(), 54);
+    assert_eq!(names.len(), 61);
     assert_eq!(names[45..50], ["mcp_add_server", "mcp_update_server", "mcp_list_servers", "mcp_remove_server", "list_terminals"]);
-    assert_eq!(names[50..], ["search_tools", "describe_tool", "run_tool", "set_reply_format"]);
+    assert_eq!(names[50..54], ["start_background_agent", "read_background_agents", "send_to_background_agent", "stop_background_agent"]);
+    assert_eq!(names[54..57], ["search_resources", "read_resource", "load_resources"]);
+    assert_eq!(names[57..], ["search_tools", "describe_tool", "run_tool", "set_reply_format"]);
     let snap = std::fs::read_to_string(repo_file("native/crates/muya-core/tests/snapshots/tools-list.json")).unwrap();
     assert_eq!(snap.strip_suffix('\n').unwrap(), line, "the regenerated snapshot is the line");
     let broker = Broker::start(&dir, Stub::Silent);
@@ -274,7 +276,7 @@ fn meta_tool_stray_key_is_ignored() {
     // Schemas first: none of the three carries additionalProperties.
     let dir = work("stray");
     let list = parsed(&tools_list_line(&dir));
-    for t in list["result"]["tools"].as_array().unwrap().iter().skip(50).take(3) {
+    for t in list["result"]["tools"].as_array().unwrap().iter().skip(57).take(3) {
         assert!(t["inputSchema"].get("additionalProperties").is_none(), "{}", t["name"]);
     }
     let direct = |name: &str, args: Value| one(Path::new(SIDECAR), script(), call(name, args));
@@ -620,7 +622,7 @@ fn schema_mismatch_passes_through() {
 }
 
 #[test]
-fn compact_mode_lists_eight_and_dispatches_everything() {
+fn compact_mode_lists_nine_and_dispatches_everything() {
     let dir = work("compact");
     write_mode(&dir, r#"{"mcpToolMode":"compact"}"#);
     let full_dir = work("full");
@@ -636,7 +638,7 @@ fn compact_mode_lists_eight_and_dispatches_everything() {
         if let Some(s) = off {
             write_mode(&d, s);
         }
-        assert_eq!(tool_names(&tools_list_line(&d)).len(), 54, "{off:?}");
+        assert_eq!(tool_names(&tools_list_line(&d)).len(), 61, "{off:?}");
     }
     let in_mode = |mode: Option<&str>, tool: &str, args: Value| {
         let d = work("cm");
@@ -676,7 +678,7 @@ fn tools_list_with_env(dir: &Path, extra: &[(&str, &str)]) -> String {
 #[test]
 fn a_scheduled_run_keeps_the_full_list_in_compact() {
     let full = tool_names(&tools_list_line(&work("schedfull")));
-    assert_eq!(full.len(), 54);
+    assert_eq!(full.len(), 61);
     let compact = work("schedc");
     write_mode(&compact, r#"{"mcpToolMode":"compact"}"#);
     assert_eq!(tool_names(&tools_list_with_env(&compact, &[("MUYA_SCHEDULE", "1")])), full);
@@ -684,7 +686,7 @@ fn a_scheduled_run_keeps_the_full_list_in_compact() {
     assert_eq!(tool_names(&tools_list_with_env(&compact, &[("MUYA_SCHEDULE", "0")])).len(), 9);
     let fulld = work("schedf");
     write_mode(&fulld, r#"{"mcpToolMode":"full"}"#);
-    assert_eq!(tool_names(&tools_list_with_env(&fulld, &[("MUYA_SCHEDULE", "1")])).len(), 54);
+    assert_eq!(tool_names(&tools_list_with_env(&fulld, &[("MUYA_SCHEDULE", "1")])).len(), 61);
 }
 
 #[test]
@@ -724,15 +726,17 @@ fn meta_tool_descriptions_are_final() {
     let s = d("search_tools");
     let head = "Find Muya tools by what they do. Give a short plain-language query; the answer lists up to limit matching tools (default 5, at most 10) by id (muya.<tool>), with the input schema of the first three. A tool that is in your tool list is called directly by its name; use run_tool only for a tool that is not in your tool list. Catalog: ";
     let digest = s.strip_prefix(head).expect("the search_tools text, then the digest");
-    assert!(digest.len() <= 600 && digest.contains("muya") && digest.contains("50"));
-    for g in ["ssh 12", "sessions 10", "secrets 6", "operations 2", "schedules 7", "bridge 7", "misc 2", "mcp 4"] {
+    assert!(digest.len() <= 600 && digest.contains("muya") && digest.contains("57"));
+    for g in ["ssh 12", "sessions 14", "secrets 6", "operations 2", "schedules 7", "bridge 7", "misc 2", "mcp 4", "resources 3"] {
         assert!(digest.contains(g), "{g}");
     }
     assert_eq!(digest, d_again(), "identical across two runs");
     fn d_again() -> String {
         let dir = work("desc50b");
         let list = parsed(&tools_list_line(&dir));
-        let s = list["result"]["tools"][50]["description"].as_str().unwrap().to_string();
+        let search = list["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "search_tools").unwrap();
+        let s = search["description"].as_str().unwrap();
         s.split("Catalog: ").nth(1).unwrap().to_string()
     }
 }

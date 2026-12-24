@@ -272,6 +272,16 @@ impl InventoryHost {
         }
     }
 
+    /// Read the same typed snapshot used by the Resources page.
+    pub fn discovery_snapshot(&self) -> Result<Arc<Snapshot>, String> {
+        if !self.enabled() {
+            return Err("Resources Inventory is disabled in Muya.".into());
+        }
+        let snapshot = self.sh.ctl.lock().unwrap().served.clone();
+        self.request_revalidate();
+        snapshot.ok_or_else(|| "Resources Inventory is scanning. Retry shortly.".into())
+    }
+
     fn enabled(&self) -> bool {
         inventory_enabled(self.sh.prefs.as_deref())
     }

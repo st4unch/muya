@@ -3,7 +3,8 @@
 
 use serde_json::{json, Value};
 
-/// `mcp_add_server`, `mcp_update_server`, `mcp_list_servers`, `mcp_remove_server`, `list_terminals`.
+/// `mcp_add_server`, `mcp_update_server`, `mcp_list_servers`, `mcp_remove_server`, `list_terminals`, the four
+/// background agent tools and the three for installed skills and agents.
 pub fn native_tools_json() -> Value {
     json!({
         "tools": [
@@ -63,6 +64,105 @@ pub fn native_tools_json() -> Value {
                 "name": "list_terminals",
                 "description": "List EVERY terminal tab of this Muya: plain shells and tabs where claude, codex or opencode runs, including one an operator started by hand (list_sessions lists Claude sessions only). Use it to find the tab to use with send_terminal (type into it) or read_session (target \"shell:<id>\", read its screen). Each row: id (the number those tools accept), name, kind (shell, claude, codex, opencode), cwd, waitingFor (what a blocked tab waits on, else null), isCurrent (true for the tab you run in, if any) and claudeSession (the session id of a Claude tab, to match list_sessions). Read-only; no arguments.",
                 "inputSchema": { "type": "object", "additionalProperties": false }
+            },
+            {
+                "name": "start_background_agent",
+                "description": "Hand a task to a new agent that runs in the background: no terminal tab opens. It starts lean (only file and shell tools, none of your MCP servers, skills or settings), so put everything it needs in `task` and attach the Muya tools the task needs with `tools`. It works without asking: claude with permission checks off, pi with a shell that writes only in `cwd` and has no network, where a command that needs more asks. Questions go to the operator; you cannot answer them. Read the result with read_background_agents, then close it. For an agent the user wants to watch in a tab, use open_session.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Short name (1-64 characters); later the `target` of the other background agent tools." },
+                        "task": { "type": "string", "description": "The whole task, with the context and the result you expect." },
+                        "cwd": { "type": "string", "description": "Full path of the existing folder it works in." },
+                        "role": { "type": "string", "enum": ["planner", "worker", "verifier", "recheck"], "description": "A ready-made agent: planner (plan only), worker (does one task), verifier (tests the result against the task), recheck (independent look for mistakes). It brings its instructions, engine and model. planner and recheck cannot change files. Give verifier the original task and recheck the change itself, without your conclusions." },
+                        "engine": { "type": "string", "enum": ["claude", "pi"], "description": "Default: the role's choice, else claude. claude uses the operator's Claude Code sign-in. pi uses OpenAI models through the operator's ChatGPT plan; the operator sets it up once on Muya's Agents page." },
+                        "model": { "type": "string", "description": "claude: e.g. sonnet, opus, haiku. pi: provider/model, e.g. openai/gpt-6.2-sol. Default: the engine's own default." },
+                        "projectRules": { "type": "boolean", "description": "Also load that folder's CLAUDE.md (pi: AGENTS.md and CLAUDE.md) and, for claude, its project settings. Default false." },
+                        "tools": { "type": "array", "items": { "type": "string" }, "description": "Muya tools to attach. Groups: ssh, secrets (used by name, the values stay hidden), mcp (the servers connected to Muya), skills (find and load installed skills), sessions, operations, schedules, bridge, misc; all; or single tool names such as ssh_run. Each costs it tokens, so attach what the task needs. They run outside its sandbox. planner and recheck get only the ones that read. More can be attached later with send_to_background_agent." }
+                    },
+                    "required": ["name", "task", "cwd"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "read_background_agents",
+                "description": "The background agents you started: state (starting, working, waiting = the operator must answer a permission question, idle = finished its turn, closed, failed), last reply and error. Give `target` for one agent, and `waitSeconds` to wait until it stops working.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string", "description": "Name or id of one agent. Without it: all of yours." },
+                        "waitSeconds": { "type": "integer", "description": "With `target`: wait up to this long (0-50) for it to finish or to need the operator." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "send_to_background_agent",
+                "description": "Send a message to a background agent you started. While it works, it reads the message at its next step; when idle it starts a new turn; when closed it is reopened with its conversation.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string", "description": "Name or id of the agent." },
+                        "text": { "type": "string", "description": "The message." },
+                        "tools": { "type": "array", "items": { "type": "string" }, "description": "More Muya tools to attach first, as in start_background_agent. The agent must be idle or closed: it is opened again with its conversation." }
+                    },
+                    "required": ["target", "text"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "stop_background_agent",
+                "description": "Stop the current work of a background agent you started; it stays open for a new message. With `close: true` its process ends too. The conversation is kept either way.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string", "description": "Name or id of the agent." },
+                        "close": { "type": "boolean", "description": "Also end its process. Default false." }
+                    },
+                    "required": ["target"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "search_resources",
+                "description": "Find installed local agents, skills, hooks and plugins in Muya Resources by name, purpose or event. Omit query to list. Optionally narrow by kind and provider. Use the returned ID with read_resource to read a skill's SKILL.md or inspect the selected resource.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "maxLength": 256, "description": "Words from the resource name or description. Omit to list." },
+                        "kind": { "type": "string", "enum": ["agent", "skill", "hook", "plugin"] },
+                        "provider": { "type": "string", "enum": ["claude", "codex", "opencode"] },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 15 },
+                        "offset": { "type": "integer", "minimum": 0, "description": "Use nextOffset from the previous page with the same query and filters." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "read_resource",
+                "description": "Inspect a resource by inventory id (hook and plugin metadata only), or read a relative .md/.txt reference with load_id and relative_path. For multiple loaded skills also pass the skill id.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "load_id": { "type": "string" },
+                        "relative_path": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "load_resources",
+                "description": "Load one to five installed skills and an optional agent profile by exact search_resources IDs into this Muya session. Instructions grant no permission. Use the returned load_id with read_resource for references.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "profile_id": { "type": "string" },
+                        "skill_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 5 }
+                    },
+                    "required": ["skill_ids"],
+                    "additionalProperties": false
+                }
             }
         ]
     })

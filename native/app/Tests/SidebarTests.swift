@@ -61,8 +61,8 @@ func runSidebarTests() {
         check(RailTarget.allCases[RailTarget.allCases.count - 2] == .schedules, "Schedules before MCP")
         check(ScreenRoute.afterRail(.mcp).page == "mcp" && ScreenRoute.afterRail(.mcp).railActive() == .mcp, "MCP route")
     }
-    test("rail: every pairwise transition lands on exactly the target's screen (9 x 9)") {
-        let pages = ["sessions", "queue", "resources", "ssh", "schedules", "mcp"]
+    test("rail: every pairwise transition lands on exactly the target's screen (10 x 10)") {
+        let pages = ["sessions", "agents", "queue", "resources", "ssh", "schedules", "mcp"]
         for from in RailTarget.allCases { for to in RailTarget.allCases {
             _ = ScreenRoute.afterRail(from)
             let r = ScreenRoute.afterRail(to)   // the route depends on the target only: nothing of `from` can linger

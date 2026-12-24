@@ -295,6 +295,9 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     let viewer = ViewerPane()
     let sessionsPage: SessionsPage
     let schedulesPage: SchedulesPage
+    let backgroundPage: BackgroundAgentsPage
+    /// Permission questions of the background agents, on the Control page.
+    let backgroundBar: BackgroundAsksBar
     let queuePage = QueuePage()
     lazy var sshPage: SSHHubPage = SSHPageFactory.make(store: store, showTerminal: { [weak self] in self?.showControl() })
     lazy var resourcesService: ResourcesService = MainActor.assumeIsolated { ResourcesService(rpc: StoreSSHRpc(store: store)) }
@@ -357,6 +360,8 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         spotlight = SpotlightSearch(home: store.home)
         sessionsPage = SessionsPage(store: store, agents: agents)
         schedulesPage = SchedulesPage(store: store)
+        backgroundPage = BackgroundAgentsPage(store: store)
+        backgroundBar = MainActor.assumeIsolated { BackgroundAsksBar(center: store.background) }
         settings = SettingsController(store: store)
         tileView = TileContainer(store: store, first: Tile(store: store))
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 700), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
@@ -379,8 +384,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         window.makeFirstResponder(terminal)
         DispatchQueue.main.async { [rootSplit] in rootSplit?.setPosition(CGFloat(AgentsWidth.restore(saved: nil, window: Double(rootSplit?.bounds.width ?? 1120))), ofDividerAt: 0) /* agents.width default: 296, 264 at ≤1360 wide (usePanelLayout.ts); the app opens at 1120 */ }
         // Working directories are not reported by the daemon; look at the shells now and then.
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.store.refreshDirectories() }
-        refreshTimer?.tolerance = 1.5
+        startDirectoryTimer()
         files.window = window
         files.home = store.home
         _ = serviceGate
@@ -410,7 +414,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         SettingsController.applyAppearance(store.prefs.string("appearance"))
         queuePage.cwdProvider = { [weak self] in self?.store.selected?.cwd }
         queuePage.pathsProvider = { [weak self] in self?.store.sessions.map(\.cwd) ?? [] }
-        for page in [sessionsPage, schedulesPage, queuePage, sshPage, resourcesPage, mcpPage] as [PageView] { page.onClose = { [weak self] in self?.showPage(nil) } }
+        for page in [sessionsPage, backgroundPage, schedulesPage, queuePage, sshPage, resourcesPage, mcpPage] as [PageView] { page.onClose = { [weak self] in self?.showPage(nil) } }
         sessionsPage.onResume = { [weak self] _ in self?.showPage(nil) }
         sessionsPage.onAgents = { [weak self] rows in self?.resume.remember(rows) }
         schedulesPage.onScheduledPrompt = { [weak self] in self?.openScheduledPrompt() }
@@ -697,6 +701,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         items += [
             PaletteItem(id: "view:control", group: "Views", title: "Terminals"),
             PaletteItem(id: "view:sessions", group: "Views", title: "Sessions"),
+            PaletteItem(id: "view:agents", group: "Views", title: "Agents (background)"),
             PaletteItem(id: "view:schedules", group: "Views", title: "Schedules"),
             PaletteItem(id: "view:mcp", group: "Views", title: "MCP"),
             PaletteItem(id: "view:resources", group: "Views", title: "Resources"),
@@ -709,6 +714,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
             PaletteItem(id: "cmd:newin", group: "Commands", title: "New session in folder…"),
             PaletteItem(id: "cmd:close", group: "Commands", title: "Close terminal"),
             PaletteItem(id: "cmd:grid", group: "Commands", title: "Toggle grid"),
+            PaletteItem(id: "cmd:newagent", group: "Commands", title: "New background agent"),
             PaletteItem(id: "cmd:newschedule", group: "Commands", title: "New schedule"),
             PaletteItem(id: "cmd:sprompt", group: "Commands", title: "Scheduled prompt…"),
             PaletteItem(id: "cmd:cleanup", group: "Commands", title: "Clean up Claude sessions…"),
@@ -738,6 +744,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
             switch arg {
             case "sessions": showPage(sessionsPage)
             case "schedules": showPage(schedulesPage)
+            case "agents": showPage(backgroundPage)
             case "resources": showPage(resourcesPage)
             case "mcp": showPage(mcpPage)
             case "queue": openQueue(.queue)
@@ -753,6 +760,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
             case "newin": newSession()
             case "close": closeSession()
             case "grid": toggleGrid()
+            case "newagent": showPage(backgroundPage); backgroundPage.openFormWhenReady()
             case "newschedule": showPage(schedulesPage); schedulesPage.newTapped()
             case "sprompt": openScheduledPrompt()
             case "cleanup": showPage(sessionsPage); sessionsPage.openCleanup()
@@ -781,12 +789,19 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         setWindowVisible(visible)
     }
 
+    private func startDirectoryTimer() {
+        refreshTimer?.invalidate()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.store.refreshDirectories() }
+        refreshTimer?.tolerance = 1.5
+    }
+
     func setWindowVisible(_ visible: Bool) {
         guard visible != windowVisible else { return }
         windowVisible = visible
         TerminalView.drawingSuspended = !visible
         store.setActive(visible && !sleeping)
         if visible { frameStats.start() } else { frameStats.stop() }
+        if visible { startDirectoryTimer(); store.refreshDirectories(); pollStatus() } else { refreshTimer?.invalidate(); refreshTimer = nil }
         if visible { for t in tileView.tiles where !t.isHidden { t.terminal.requestDraw() } }
     }
 
@@ -887,9 +902,13 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         // Over the terminal's bottom rows, above the composer and the status strip; it never resizes the grid.
         pendingBar.translatesAutoresizingMaskIntoConstraints = false
         main.addSubview(pendingBar)
+        backgroundBar.translatesAutoresizingMaskIntoConstraints = false
+        main.addSubview(backgroundBar)
         NSLayoutConstraint.activate([
             pendingBar.leadingAnchor.constraint(equalTo: main.leadingAnchor, constant: 16), pendingBar.trailingAnchor.constraint(equalTo: main.trailingAnchor, constant: -16),
             pendingBar.bottomAnchor.constraint(equalTo: statusStrip.topAnchor, constant: -10),
+            backgroundBar.leadingAnchor.constraint(equalTo: pendingBar.leadingAnchor), backgroundBar.trailingAnchor.constraint(equalTo: pendingBar.trailingAnchor),
+            backgroundBar.bottomAnchor.constraint(equalTo: pendingBar.topAnchor, constant: -8),
         ])
         NSLayoutConstraint.activate([
             sessionBar.topAnchor.constraint(equalTo: main.topAnchor), sessionBar.leadingAnchor.constraint(equalTo: main.leadingAnchor), sessionBar.trailingAnchor.constraint(equalTo: main.trailingAnchor),
@@ -900,7 +919,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         viewer.translatesAutoresizingMaskIntoConstraints = false
         viewer.isHidden = true
         main.addSubview(viewer)
-        for v in [sessionsPage, schedulesPage, queuePage, sshPage, resourcesPage, mcpPage] as [PageView] {
+        for v in [sessionsPage, backgroundPage, schedulesPage, queuePage, sshPage, resourcesPage, mcpPage] as [PageView] {
             v.isHidden = true
             Kit.pin(v, in: main)
         }
@@ -1123,6 +1142,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     func store(_ store: Store, connectionChanged connected: Bool, message: String) {
+        MainActor.assumeIsolated { store.background.load() }
         if connected {
             MainActor.assumeIsolated { sshPage.serviceCameBack() }
             NotificationCenter.default.post(name: InventoryLogic.connectedNotification, object: nil)

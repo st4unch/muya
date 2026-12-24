@@ -617,7 +617,7 @@ public enum SettingsSchema {
         SettingRow(id: "keepRunningInBackground", section: "Startup", title: "Keep running when the window is closed", helper: "Sessions and schedules stay alive; closing the window only hides it.", kind: .toggle, store: "core"),
         SettingRow(id: "openAtLogin", section: "Startup", title: "Open at login", helper: "Starts Muya when you log in to your Mac.", kind: .toggle, store: "ui"),
         SettingRow(id: "resumeOnLaunch", section: "Startup", title: "Resume agent sessions on launch", helper: "Reopen Claude and known Codex conversations.", kind: .toggle, store: "ui"),
-        SettingRow(id: "autoApprove", section: "Startup", title: "Auto-allow permission prompts", helper: "Answers a Claude permission prompt for you after 2 seconds.", kind: .toggle, store: "ui"),
+        SettingRow(id: "autoApprove", section: "Startup", title: "Auto-allow permission prompts", helper: "Answers a permission prompt for you after 2 seconds, in Claude sessions and background agents.", kind: .toggle, store: "ui"),
         SettingRow(id: "permissionMode", section: "Claude", title: "Default permission mode", helper: "How Claude sessions start.", kind: .popup(NewAgentCommand.modes.map(\.label)), store: "ui"),
         SettingRow(id: "claudeStatusInFooter", section: "Claude", title: "Claude status in Muya's footer", helper: "Shows model, context and cost through a statusLine in ~/.claude/settings.json.", kind: .toggle, store: "core"),
         SettingRow(id: "claudeCleanupDays", section: "Claude", title: "Delete old Claude sessions after", helper: "Claude removes session history older than this (cleanupPeriodDays).", kind: .popup(cleanupChoices), store: "core"),

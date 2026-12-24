@@ -45,6 +45,7 @@ diffy = "0.5.2"
 unicode-normalization = "0.1.26"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSFileManager", "NSURL", "NSError"] }
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
 
 
 [dev-dependencies]

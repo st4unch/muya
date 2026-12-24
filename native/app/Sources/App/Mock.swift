@@ -124,6 +124,31 @@ enum MockData {
         case "update_status", "beta_update_status": return ["installed": "5.0.0", "canSwitch": true, "kind": "release", "returnVersion": "4.1.22", "pending": ["version": "5.1.0"]] as [String: Any]
         case "return_classic_preflight": return ["live": 2, "agents": 1] as [String: Any]
         case "update_check": return ["installed": "5.0.0", "available": true, "version": "5.1.0"] as [String: Any]
+        case "background.connections": return ["claude": ["found": true, "signedIn": true, "method": "claude.ai", "plan": "max"]]
+        case "background.usage":
+            let now = Int(Date().timeIntervalSince1970)
+            return ["claude": [["minutes": 300, "used": 41, "resetsAt": now + 7200], ["minutes": 10080, "used": 10, "resetsAt": now + 400_000]], "chatgpt": [["minutes": 300, "used": 96, "resetsAt": now + 9000], ["minutes": 10080, "used": 52, "resetsAt": now + 300_000]]]
+        case "background.pi.status": return ["version": "1.11.0", "installed": true, "node": true, "signedIn": true]
+        case "background.pi.models": return ["models": [["id": "openai/gpt-6.2-sol", "name": "GPT-6.2 Sol"], ["id": "openai/gpt-6-luna", "name": "GPT-6 Luna"]]]
+        case "background.roles":
+            func r(_ id: String, _ name: String, _ d: String, _ files: String, _ model: String, _ engines: [String], _ used: Int) -> [String: Any] {
+                ["id": id, "name": name, "description": d, "files": files, "claudeDefault": model, "engines": engines, "engine": "", "claudeModel": "", "piModel": "", "text": "Your role is \(name).", "changed": false, "uses": ["started": used, "failed": 0]]
+            }
+            return ["roles": [
+                r("planner", "Planner", "Reads the project and turns a goal into small steps. Changes nothing.", "read", "opus", ["claude", "pi"], 3),
+                r("worker", "Worker", "Does one described task and runs the checks closest to it.", "change", "sonnet", ["claude", "pi"], 11),
+                r("verifier", "Verifier", "Runs the checks and compares the result with the task, point by point.", "check", "sonnet", ["claude", "pi"], 7),
+                r("recheck", "Recheck", "Looks with fresh eyes for what the others missed. Changes nothing.", "read", "opus", ["pi", "claude"], 0),
+            ], "tools": [("ssh", "SSH servers"), ("secrets", "Password Store"), ("mcp", "MCP servers"), ("skills", "Skills"), ("sessions", "Sessions and terminals"), ("operations", "Operations"), ("schedules", "Schedules"), ("bridge", "Other Macs"), ("misc", "Plan board and usage")].map { ["id": $0.0, "name": $0.1] }]
+        case "background.list":
+            func a(_ id: String, _ name: String, _ state: String, _ reply: String, _ more: [String: Any] = [:]) -> [String: Any] {
+                ["id": id, "name": name, "engine": "claude", "model": "", "cwd": "/home/someone/Projects/muya", "projectRules": false, "owner": "", "hasHistory": true, "changedMs": NSNumber(value: now - h / 12), "state": state, "lastReply": reply].merging(more) { $1 }
+            }
+            return ["agents": [
+                a("b1", "Test fixer", "waiting", "", ["model": "sonnet", "task": "Run the unit tests of this project and fix what fails. Change only test files.", "tokens": ["read": 26_580, "cached": 24_060, "written": 868], "asks": [["id": "p1", "tool": "Bash", "description": "Run the unit tests", "input": ["command": "npm test -- --run"]]]]),
+                a("b2", "Docs review", "working", "I read the six pages. Two links are broken; I am checking the rest.", ["owner": "c3d4e5f6-0001", "ownerName": "Release work", "tools": ["skills", "mcp"], "task": "Read every page under docs/ and list the links that no longer work.", "tokens": ["read": 143_200, "cached": 121_000, "written": 3_910]]),
+                a("b3", "Totals", "closed", "Wrote total.txt with 42. I checked the sum by hand. Nothing is left."),
+            ] as [[String: Any]]] as [String: Any]
         case "schedules.list":
             return ["runner": "here", "jobs": [
                 job("s1", "Nightly dependency audit", "/home/someone/Projects/muya", ["kind": "daily", "time": "02:30"], enabled: true, timeout: 30, bypass: true, chrome: true, model: "opus", effort: "high", next: tomorrow(4, 21), runs: 12, ok: 11,

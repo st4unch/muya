@@ -17,8 +17,7 @@ final class StoreSSHRpc: SSHRpc {
     }
 }
 
-/// Keeps the daemon's idle clock honest (classic: 15 minutes without mouse / key / scroll anywhere in Muya locks the
-/// Password Store) and refreshes the page when the daemon says it locked (`muya://vault-locked`).
+/// Tells the daemon that the operator uses Muya (it also counts input in other apps itself: muyad `vault_idle`), and refreshes the page when the daemon says it locked (`muya://vault-locked`).
 @MainActor
 final class VaultIdleBridge: NSObject {
     private weak var store: Store?

@@ -18,11 +18,32 @@ protocol InspectorSource {
     func events(cwd: String, root: String?, home: String) -> [ActivityEvent]
 }
 
+/// What identifies one state of a transcript file: where it is, when it changed and how long it is.
+struct TranscriptPrint: Equatable {
+    var path: String
+    var mtime: Date
+    var size: UInt64
+}
+
+/// The last parsed transcript, keyed by its fingerprint. Thread-safe (the Inspector and review queues both read).
+final class TranscriptCache {
+    private let lock = NSLock()
+    private var last: (print: TranscriptPrint, events: [ActivityEvent])?
+    func lookup(_ p: TranscriptPrint) -> [ActivityEvent]? {
+        lock.lock(); defer { lock.unlock() }
+        return last?.print == p ? last?.events : nil
+    }
+    func store(_ p: TranscriptPrint, _ e: [ActivityEvent]) {
+        lock.lock(); last = (p, e); lock.unlock()
+    }
+}
+
 final class LocalGitSource: InspectorSource {
     static let maxOutput = 8 << 20
     static let maxFileBytes = 1 << 20
     static let transcriptTail = 3 << 20
     let gitPath: String
+    private let cache = TranscriptCache()
 
     init(gitPath: String = "/usr/bin/git") { self.gitPath = gitPath }
 
@@ -112,11 +133,16 @@ final class LocalGitSource: InspectorSource {
             guard let file = newest, let h = FileHandle(forReadingAtPath: folder + "/" + file.0) else { continue }
             defer { try? h.close() }
             let size = (try? h.seekToEnd()) ?? 0
+            // Same file, same mtime and size as the last read: the 3 MB tail would parse to the same events.
+            let print = TranscriptPrint(path: folder + "/" + file.0, mtime: file.1, size: size)
+            if let hit = cache.lookup(print) { return hit }
             let start = size > UInt64(Self.transcriptTail) ? size - UInt64(Self.transcriptTail) : 0
             try? h.seek(toOffset: start)
             var s = String(decoding: h.readDataToEndOfFile(), as: UTF8.self)
             if start > 0, let nl = s.firstIndex(of: "\n") { s = String(s[s.index(after: nl)...]) } // drop the cut first line
-            return TranscriptParser.parse(s)
+            let parsed = TranscriptParser.parse(s)
+            cache.store(print, parsed)
+            return parsed
         }
         return []
     }

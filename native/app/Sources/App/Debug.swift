@@ -428,6 +428,7 @@ extension DebugServer {
             if let r = runRestore(cmd, arg) { return r }
             if let r = runIdentity(cmd, arg) { return r }
             if let r = runMcpLayout(cmd, arg) { return r }
+            if let r = runBackground(cmd, arg) { return r }
             if let r = runInventory(cmd, arg) { return r }
             if let r = runGroups(cmd, arg) { return r }
             if let r = runFolderAccess(cmd, arg) { return r }
