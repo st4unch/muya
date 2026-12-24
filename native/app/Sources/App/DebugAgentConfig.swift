@@ -35,6 +35,9 @@ extension DebugServer {
                                              "buttons": [("review", r.review), ("test", r.test), ("edit", r.edit), ("remove", r.remove)].filter { !$0.1.isHiddenOrHasHiddenAncestor && $0.1.isEnabled }.map(\.0)] as [String: Any] },
                 "waiting": view.waiting.map(\.text),
             ]
+            if let s = view.importSheet { out["import"] = s.debugState }
+            out["imported"] = view.importedText
+            out["revealed"] = view.waiting.filter { view.inView($0.id) }.map(\.id)
             if let f = view.form { out["form"] = f.debugState }
             if let r = view.review { out["review"] = r.debugState }
             if let a = view.ask ?? (view.form?.childSheet as? AskSheet) ?? (view.review?.childSheet as? AskSheet) {
@@ -43,12 +46,22 @@ extension DebugServer {
             if let s = VaultUnlock.sheet, s.window.isVisible { out["unlockSheet"] = s.window.title }
             return json(out)
         case "cfg-audit":   // the sheet that is open, or else the page: labels and layout
-            guard let w = view.form?.panel ?? view.review?.panel ?? Optional(c.window) else { return "error: no window" }
+            guard let w = view.form?.panel ?? view.review?.panel ?? view.importSheet?.panel ?? Optional(c.window) else { return "error: no window" }
             var total = 0; var bad: [String] = []
             audit(w.contentView, &total, &bad)
             return "controls=\(total) unlabelled=\(bad.count) \(bad.joined(separator: "; "))\n" + LayoutAudit.report(w, name: "audited")
         case "cfg-texts": page.layoutSubtreeIfNeeded(); return texts(view).joined(separator: "\n")
         case "cfg-add": return press(view.add)
+        case "cfg-import":   // cfg-import [open] | use <name> | close | scroll bottom
+            if first.isEmpty || first == "open" { return press(view.importButton) }
+            guard let s = view.importSheet else { return "error: no import sheet" }
+            switch first {
+            case "use": return press(s.uses.first { $0.name == rest }?.button)
+            case "close": return press(s.done)
+            case "scroll": s.debugScroll(); return "ok"
+            default: return "error: cfg-import"
+            }
+        case "cfg-notify-click": return c.store.notifier.debugClickProposal() ? "ok" : "error: no proposal"
         case "cfg-press":   // cfg-press <review|test|edit|remove|toggle|waiting> <provider name>
             if first == "waiting" { return press(view.waiting.first { $0.text.hasPrefix(rest + "|") }?.review) }
             guard let r = named(rest) else { return "error: no such provider" }
@@ -91,6 +104,8 @@ extension DebugServer {
             switch first {
             case "key": r.secrets.key.stringValue = rest; return "ok"
             case "headers": r.debugHeaders(rest); return "ok"
+            case "plain": r.plain.isOn.toggle(); return "ok"
+            case "scroll": r.debugScroll(rest); return "ok"
             case "approve": return press(r.approve); case "reject": return press(r.reject); case "cancel": return press(r.cancel)
             default: return "error: cfg-review"
             }

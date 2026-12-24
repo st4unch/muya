@@ -32,6 +32,7 @@ extension MainController {
         }
         MainActor.assumeIsolated { backgroundBar.onOpen = { [weak self] in self?.showPage(self?.backgroundPage) } }
         store.notifier.onOpenBackground = { [weak self] in guard let self else { return }; self.window.makeKeyAndOrderFront(nil); self.showPage(self.backgroundPage) }
+        store.notifier.onOpenProposal = { [weak self] id in guard let self else { return }; self.window.makeKeyAndOrderFront(nil); self.showPage(self.backgroundPage); self.backgroundPage.showProposal(id) }
         MainActor.assumeIsolated { store.background.load() }
         composer.onModeMenu = { [weak self] anchor in self?.modeMenu(anchor) }
         sessionBar.collapsed = store.prefs.bool("muya.sessionHeaderCollapsed")

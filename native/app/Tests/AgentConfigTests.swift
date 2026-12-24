@@ -168,4 +168,35 @@ func runAgentConfigTests() {
         var d = ProviderDraft(record()); d.kind = .responses
         check((d.patch(record())["compat"] as? [String: Any])?.isEmpty == true, "settings of another format are dropped")
     }
+    test("configuration: the daemon's import answer is read and a draft is sent as it is") {
+        let found = ImportResult(reply: object("import.json"))!
+        check(found.clients.map(\.client) == ["codex", "opencode", "claude"] && found.drafts.count == 3 && found.skipped.first?.reason == "It signs in with a helper program.", "\(found)")
+        let example = object("import.json")["drafts"] as! [[String: Any]]
+        var d = ProviderDraft(found.drafts[1]); d.key = "dummy-key"; d.headers = d.headers.map { HeaderDraft(name: $0.name, value: "dummy") }
+        let sent = d.saveParams(nil)["provider"] as! [String: Any], wanted = example[1]["provider"] as! [String: Any]
+        for k in ["name", "api", "baseUrl", "auth", "source"] { check("\(sent[k]!)" == "\(wanted[k]!)", "\(k): \(sent[k] ?? "-")") }
+        for k in ["headerNames", "envNames"] { check(sent[k] as? [String] == wanted[k] as? [String], "\(k): \(sent[k] ?? "-")") }
+        check(ImportResult.words("nothing found") == "Nothing found" && ImportResult.title("claude") == "Claude Code", "words")
+        check(ImportResult(reply: ["drafts": []]) == nil, "not an answer")
+    }
+    test("configuration: an imported draft waits without a key, and only that lets its header values wait") {
+        let found = ImportResult(reply: object("import.json"))!
+        var d = ProviderDraft(found.drafts[1])
+        check(d.problems(nil)["headers"] == nil && d.key.isEmpty, "no key: the review asks for both")
+        d.key = "dummy-key"
+        check(d.problems(nil)["headers"] != nil, "with a key every header needs its value")
+        var manual = d; manual.key = ""; manual.source = "manual"
+        check(manual.problems(nil)["headers"] != nil, "by hand nothing changed")
+        check(ProviderDraft(found.drafts[2]).kind == .gateway, "a gateway")
+    }
+    test("configuration: a proposal is told in the page's words, and its http address needs a tick") {
+        let p = AgentConfig(reply: object("get-pending.json"))!.providers[0]
+        check(p.approval == "pending" && p.note == "The proxy this tab uses" && AgentConfigLogic.needsReview(p), "\(p)")
+        check(AgentConfigLogic.waitingText(p) == "Proposed by docs tab. Review it before it is used.", AgentConfigLogic.waitingText(p))
+        check(AgentConfigLogic.proposalNotice("Example proxy") == "An agent proposed the model provider Example proxy. Review it under Agents › Configuration; it does nothing until you approve.", "the PRD's sentence")
+        let odd = AgentConfigLogic.proposalNotice("a\nb\u{202E}" + String(repeating: "x", count: 200))
+        check(!odd.contains("\n") && !odd.contains("\u{202E}") && odd.count < 260, odd)
+        let plain = record(["baseUrl": "http://models.example.test/v1"])
+        check(AgentConfigLogic.needsPlainTick(plain, place: "internal network") && !AgentConfigLogic.needsPlainTick(plain, place: "this Mac") && !AgentConfigLogic.needsPlainTick(p, place: "internet"), "the tick")
+    }
 }

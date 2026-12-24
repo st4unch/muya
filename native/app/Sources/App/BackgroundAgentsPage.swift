@@ -117,6 +117,12 @@ final class BackgroundAgentsPage: PageView {
 
     override func didShow() { shown = true; center.load(); checkConnections(); center.loadConfig(); refresh() }
 
+    /// A click on a proposal's notification: the Configuration view, at its row.
+    func showProposal(_ id: String) {
+        showView(1)
+        configView.reveal(id)
+    }
+
     func showView(_ i: Int) {
         viewSwitch.selected = i
         agentsView.isHidden = i != 0; configView.isHidden = i == 0; newButton.isHidden = i != 0

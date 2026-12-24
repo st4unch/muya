@@ -69,7 +69,13 @@ final class AgentConfigView: NSView {
     private let providerHost = NSView()
     private(set) var rows: [ProviderRow] = []
     private let waitingHost = NSView()
-    private(set) var waiting: [(id: String, review: ModalButton, text: String)] = []
+    private(set) var waiting: [(id: String, review: ModalButton, text: String, row: NSView)] = []
+    let importButton = ModalButton("Import", height: 32)
+    private let imported = BackgroundAskParts.text(AgentConfigLogic.importedText, ThemeFont.sans(12), .textFaint)
+    private(set) var importSheet: ImportSheet?
+    /// The proposal a notification was clicked for, until its row is on screen.
+    private var revealID: String?
+    var importedText: String { imported.isHidden ? "" : imported.stringValue }
     let endAccess = ModalButton("End all model access now", style: .danger, height: 32)
     private let endError = BackgroundAskParts.text("", ThemeFont.sans(12), .dangerText)
     private(set) var form: ProviderForm?
@@ -112,7 +118,10 @@ final class AgentConfigView: NSView {
 
         add.onClick = { [weak self] in self?.openForm(nil) }
         add.setContentHuggingPriority(.required, for: .horizontal)
-        let addRow = Kit.hstack([add, BackgroundAskParts.spacer()], spacing: 0)
+        importButton.onClick = { [weak self] in self?.openImport() }
+        importButton.setContentHuggingPriority(.required, for: .horizontal)
+        imported.isHidden = true
+        let addRow = Kit.hstack([add, importButton, BackgroundAskParts.spacer()], spacing: 8)
         endAccess.onClick = { [weak self] in self?.confirmEndAccess() }
         endAccess.setContentHuggingPriority(.required, for: .horizontal)
         endError.isHidden = true
@@ -120,13 +129,13 @@ final class AgentConfigView: NSView {
         empty.isHidden = true
 
         column.orientation = .vertical; column.alignment = .leading; column.spacing = 10
-        let blocks: [NSView] = [bannerRow, ThemedText.label("Connections"), claudeBox, piBox, defaultBox, ThemedText.label("Model providers"), empty, providerHost, addRow, ThemedText.label("Waiting for you"), waitingHost, endRow]
+        let blocks: [NSView] = [bannerRow, ThemedText.label("Connections"), claudeBox, piBox, defaultBox, ThemedText.label("Model providers"), empty, providerHost, addRow, imported, ThemedText.label("Waiting for you"), waitingHost, endRow]
         for v in blocks {
             v.translatesAutoresizingMaskIntoConstraints = false
             column.addArrangedSubview(v)
             v.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
         }
-        column.setCustomSpacing(20, after: defaultBox); column.setCustomSpacing(20, after: addRow); column.setCustomSpacing(24, after: waitingHost)
+        column.setCustomSpacing(20, after: defaultBox); column.setCustomSpacing(20, after: imported); column.setCustomSpacing(24, after: waitingHost)
         column.setCustomSpacing(18, after: bannerRow)
         Kit.pin(column, in: self)
         NotificationCenter.default.addObserver(self, selector: #selector(changed), name: BackgroundCenter.configChanged, object: nil)
@@ -141,7 +150,7 @@ final class AgentConfigView: NSView {
         let problem = center.configProblem.map { "Could not read the configuration: \($0)" }
         guard let c = center.config else {
             banner.stringValue = problem ?? ""; bannerRow.isHidden = problem == nil; unlock.isHidden = true
-            add.isEnabled = false; endAccess.isEnabled = true
+            add.isEnabled = false; importButton.isEnabled = false; endAccess.isEnabled = true
             return
         }
         let locked = c.vaultLocked ? "The Password Store is locked. Providers with a key need an unlock." : nil
@@ -149,7 +158,7 @@ final class AgentConfigView: NSView {
         banner.stringValue = why ?? ""; bannerRow.isHidden = why == nil
         unlock.isHidden = !(c.vaultLocked && c.readOnly == nil)
         let readOnly = c.readOnly != nil
-        add.isEnabled = !readOnly
+        add.isEnabled = !readOnly; importButton.isEnabled = !readOnly
         claudeSwitch.isOn = c.claude.useUserSignIn; claudeSwitch.isEnabled = !readOnly
 
         let (choices, selected) = AgentConfigLogic.defaultChoices(c)
@@ -199,18 +208,36 @@ final class AgentConfigView: NSView {
         let views: [NSView] = c.waiting.map { p in
             let title = ThemedText.title(p.name)
             title.lineBreakMode = .byTruncatingTail; title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            let texts = BackgroundAskParts.fill([title, BackgroundAskParts.text(AgentConfigLogic.waitingText(p)), BackgroundAskParts.text(p.baseUrl, ThemeFont.mono(11), .textFaint)], spacing: 3)
+            let why = BackgroundAsk.visible(AgentConfigLogic.waitingText(p))
+            let address = BackgroundAskParts.text(p.baseUrl, ThemeFont.mono(11), .textFaint)
+            address.lineBreakMode = .byCharWrapping
+            // An agent's text stands below the address, and says whose it is.
+            let note = p.approval == "pending" && !p.note.isEmpty ? "Note from the agent: " + BackgroundAsk.visible(String(p.note.prefix(200))) : ""
+            let texts = BackgroundAskParts.fill([title, address, BackgroundAskParts.text(why)] + (note.isEmpty ? [] : [BackgroundAskParts.text(note)]), spacing: 3)
             texts.setContentHuggingPriority(.defaultLow, for: .horizontal)
             let review = ModalButton("Review", style: .primary, label: "Review \(p.name)")
             review.isEnabled = c.readOnly == nil
             review.setContentHuggingPriority(.required, for: .horizontal); review.setContentCompressionResistancePriority(.required, for: .horizontal)
             review.onClick = { [weak self] in self?.openReview(p) }
             let row = Kit.hstack([texts, review], spacing: 12); row.distribution = .fill
-            waiting.append((p.id, review, "\(p.name)|\(AgentConfigLogic.waitingText(p))"))
+            waiting.append((p.id, review, "\(p.name)|\(why)" + (note.isEmpty ? "" : "|\(note)"), row))
             return row
         }
         Kit.pin(ModalLayout.rowsBox(views, inset: NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)), in: waitingHost)
+        showReveal()
     }
+
+    /// Scrolls to a proposal. It never opens the review: only that click may look its host up.
+    func reveal(_ id: String) { revealID = id; showReveal() }
+    private func showReveal() {
+        guard let id = revealID, let found = waiting.first(where: { $0.id == id }) else { return }
+        revealID = nil
+        DispatchQueue.main.async { [weak self] in
+            self?.window?.layoutIfNeeded()
+            found.row.scrollToVisible(found.row.bounds.insetBy(dx: 0, dy: -24))
+        }
+    }
+    func inView(_ id: String) -> Bool { waiting.first { $0.id == id }.map { $0.row.visibleRect.height >= $0.row.bounds.height - 1 } ?? false }
 
     @objc private func testMoved() {
         for row in rows {
@@ -242,17 +269,37 @@ final class AgentConfigView: NSView {
         run("save", draft.saveParams(p), for: p.id) { [weak self] in self?.test(p) }
     }
 
-    func openForm(_ p: ModelProviderRecord?) {
+    func openForm(_ p: ModelProviderRecord?, imported draft: ImportDraft? = nil) {
         guard form == nil, review == nil, let window else { return }
-        let f = ProviderForm(p, store: store, window: window)
+        let f = ProviderForm(p, imported: draft, store: store, window: window)
+        f.onImported = { [weak self] in self?.imported.isHidden = false }
         f.onClosed = { [weak self] in self?.form = nil; self?.center.loadConfig() }
         form = f
         f.present(on: window, first: f.name)
     }
 
-    private func openReview(_ p: ModelProviderRecord) {
+    private func openImport() {
+        guard form == nil, review == nil, importSheet == nil, let window else { return }
+        let s = ImportSheet(store: store, window: window)
+        s.onClosed = { [weak self, weak s] in if self?.importSheet === s { self?.importSheet = nil } }
+        s.onUse = { [weak self] d in self?.openForm(nil, imported: d) }
+        importSheet = s
+        s.present(on: window)
+    }
+
+    /// The open review shows what is no longer there: read again, then ask anew with the fresh record.
+    private func reviewAgain(_ p: ModelProviderRecord) {
+        center.loadConfig { [weak self] in
+            guard let self else { return }
+            self.review?.close()
+            if let fresh = self.center.config?.provider(p.id), AgentConfigLogic.needsReview(fresh) { self.openReview(fresh, notice: AgentConfigLogic.changedText) }
+        }
+    }
+
+    private func openReview(_ p: ModelProviderRecord, notice: String = "") {
         guard form == nil, review == nil, let window else { return }
-        let r = ProviderReview(p, store: store, window: window)
+        let r = ProviderReview(p, notice: notice, store: store, window: window)
+        r.onChanged = { [weak self] p in self?.reviewAgain(p) }
         r.onClosed = { [weak self] in self?.review = nil; self?.center.loadConfig() }
         r.onRemove = { [weak self] p in DispatchQueue.main.async { self?.remove(p) } }
         review = r

@@ -15,6 +15,14 @@ public enum CompatValue: Equatable, Sendable {
 
 public struct ProviderModel: Equatable, Sendable {
     public var id: String, name: String, contextWindow: Int, maxTokens: Int, reasoning: Bool, images: Bool
+
+    /// Limits a file does not name are the defaults of §7.1.
+    init?(json m: [String: Any]) {
+        guard let id = m["id"] as? String else { return nil }
+        self.id = id; name = m["name"] as? String ?? id
+        contextWindow = (m["contextWindow"] as? NSNumber)?.intValue ?? 128_000; maxTokens = (m["maxTokens"] as? NSNumber)?.intValue ?? 16_384
+        reasoning = m["reasoning"] as? Bool ?? false; images = m["images"] as? Bool ?? false
+    }
 }
 
 public struct TestCheck: Equatable, Sendable {
@@ -35,10 +43,7 @@ public struct ModelProviderRecord: Equatable, Sendable {
         enabled = json["enabled"] as? Bool ?? false
         headerNames = json["headerNames"] as? [String] ?? []; network = s("network").isEmpty ? "auto" : s("network"); plainHttp = json["plainHttp"] as? Bool ?? false
         keepWhileLocked = json["keepWhileLocked"] as? Bool; envNames = json["envNames"] as? [String] ?? []
-        models = (json["models"] as? [[String: Any]] ?? []).compactMap { m in
-            guard let id = m["id"] as? String else { return nil }
-            return ProviderModel(id: id, name: m["name"] as? String ?? id, contextWindow: (m["contextWindow"] as? NSNumber)?.intValue ?? 128_000, maxTokens: (m["maxTokens"] as? NSNumber)?.intValue ?? 16_384, reasoning: m["reasoning"] as? Bool ?? false, images: m["images"] as? Bool ?? false)
-        }
+        models = (json["models"] as? [[String: Any]] ?? []).compactMap(ProviderModel.init(json:))
         compat = (json["compat"] as? [String: Any] ?? [:]).compactMapValues(CompatValue.init)
         let by = json["proposedBy"] as? [String: Any] ?? [:]
         proposedBy = by["session"] as? String ?? ""; note = by["note"] as? String ?? ""
@@ -109,6 +114,38 @@ public struct ConfigFailure: Equatable, Sendable {
         guard code == "IN_USE", sentence.hasPrefix("Still used by "), let end = sentence.range(of: ". Close them first.") else { return "" }
         return String(sentence[sentence.index(sentence.startIndex, offsetBy: 14)..<end.lowerBound])
     }
+}
+
+/// A provider read from another client's files (§7.8). It never holds a key or a header value.
+public struct ImportDraft: Equatable, Sendable {
+    public let client: String, name: String, api: String, baseUrl: String, auth: String
+    public let headerNames: [String], models: [ProviderModel], envNames: [String], needsKey: Bool, keyHint: String
+
+    public init?(json: [String: Any]) {
+        guard let p = json["provider"] as? [String: Any], let name = p["name"] as? String else { return nil }
+        func s(_ k: String) -> String { p[k] as? String ?? "" }
+        self.name = name; client = json["client"] as? String ?? s("source"); api = s("api"); baseUrl = s("baseUrl"); auth = s("auth")
+        headerNames = p["headerNames"] as? [String] ?? []; envNames = p["envNames"] as? [String] ?? []
+        models = (p["models"] as? [[String: Any]] ?? []).compactMap(ProviderModel.init(json:))
+        needsKey = json["needsKey"] as? Bool ?? false; keyHint = json["keyHint"] as? String ?? ""
+    }
+}
+
+/// What `import` found, client by client.
+public struct ImportResult: Equatable, Sendable {
+    public struct Skipped: Equatable, Sendable { public let client: String, name: String, reason: String }
+    public struct Client: Equatable, Sendable { public let client: String, result: String }
+    public let clients: [Client], drafts: [ImportDraft], skipped: [Skipped]
+
+    public init?(reply: Any) {
+        guard let j = reply as? [String: Any], let c = j["clients"] as? [[String: Any]] else { return nil }
+        clients = c.map { Client(client: $0["client"] as? String ?? "", result: $0["result"] as? String ?? "") }
+        drafts = (j["drafts"] as? [[String: Any]] ?? []).compactMap(ImportDraft.init(json:))
+        skipped = (j["skipped"] as? [[String: Any]] ?? []).map { Skipped(client: $0["client"] as? String ?? "", name: $0["name"] as? String ?? "", reason: $0["reason"] as? String ?? "") }
+    }
+
+    public static func title(_ client: String) -> String { ["codex": "Codex", "opencode": "opencode", "claude": "Claude Code"][client] ?? client }
+    public static func words(_ result: String) -> String { ["found": "Found", "nothing found": "Nothing found", "format not recognised": "Format not recognised"][result] ?? result }
 }
 
 /// The progress of one test, from the `background-config-test` events.
@@ -186,7 +223,14 @@ public struct ProviderDraft: Sendable {
     public var models: [ModelDraft] = [], headers: [HeaderDraft] = [], compat: [String: CompatValue] = [:]
     public var key = "", keyFrom: String?
     public var keepWhileLocked = false
+    /// Where a new record came from, and the variable names its key is read from there. Both only go with a new one.
+    public var source = "manual", envNames: [String] = []
     public init() {}
+    public init(_ d: ImportDraft) {
+        name = d.name; kind = .of(api: d.api, baseUrl: d.baseUrl); auth = d.auth; baseUrl = d.baseUrl
+        models = d.models.map(ModelDraft.init); headers = d.headerNames.map { HeaderDraft(name: $0) }
+        source = d.client; envNames = d.envNames
+    }
     public init(_ p: ModelProviderRecord) {
         name = p.name; kind = .of(api: p.api, baseUrl: p.baseUrl); auth = p.auth; baseUrl = p.baseUrl; network = p.network; plainHttp = p.plainHttp
         models = p.models.map(ModelDraft.init); headers = p.headerNames.map { HeaderDraft(name: $0) }; compat = p.compat
@@ -216,7 +260,7 @@ public struct ProviderDraft: Sendable {
         put("models", models.map(\.json), changed: models.map(\.same) != was?.models.map(\.same))
         let kept = compat.filter { AgentConfigLogic.compatFits($0.key, api: kind.api) }
         put("compat", kept.mapValues(\.json), changed: kept != old?.compat)
-        if old == nil { j["enabled"] = true; j["source"] = "manual" }
+        if old == nil { j["enabled"] = true; j["source"] = source; if !envNames.isEmpty { j["envNames"] = envNames } }
         return j
     }
 
@@ -259,7 +303,8 @@ public struct ProviderDraft: Sendable {
         if names.contains("") { out["headers"] = "Give every header a name, or remove it." }
         else if names.count != Set(names).count { out["headers"] = "Each header name can be used once." }
         else if names.count > 16 { out["headers"] = "There can be at most 16 headers." }
-        else if old == nil && headers.contains(where: { $0.value.isEmpty }) { out["headers"] = "Enter a value for every header." }
+        // An imported provider saved without its key waits for the review, which asks for the header values with it.
+        else if old == nil && headers.contains(where: { $0.value.isEmpty }) && !(source != "manual" && usesKey && key.isEmpty && keyFrom == nil) { out["headers"] = "Enter a value for every header." }
         if needModels { if let why = modelProblem() { out["models"] = why } }
         return out
     }
@@ -296,6 +341,16 @@ public enum AgentConfigLogic {
     public static let endAccessAsk = "Agents that use a model provider lose access at once. Providers with a key need an unlock before they work again."
     public static let keepHelp = "For agents that work while you are away. The key then stays in Muya's memory until you press Lock or End all model access now."
     public static let keyLostText = "The key is no longer in the Password Store. An older Muya may have removed it."
+    public static let importedText = "Muya now has its own copy. Remove the old one if you no longer need it."
+    public static let changedText = "This changed after it was shown. Review it again."
+    public static let agentText = "An agent wrote the name, address, models and note. Muya has not checked them."
+    /// A key to an address over http needs the operator's tick, except on this Mac itself.
+    public static func needsPlainTick(_ p: ModelProviderRecord, place: String) -> Bool { p.baseUrl.lowercased().hasPrefix("http://") && !p.plainHttp && place != "this Mac" }
+    /// The notification of a proposal (§8). The name is the agent's: one line, cleaned, short.
+    public static func proposalNotice(_ name: String) -> String {
+        let one = BackgroundAsk.visible(String(name.prefix(64))).split(whereSeparator: \.isNewline).joined(separator: " ")
+        return "An agent proposed the model provider \(one). Review it under Agents › Configuration; it does nothing until you approve."
+    }
     public static let keyStoredHint = "Leave empty to keep the stored key"
     public static let thisMacWarning = "This address is this Mac itself. Anything that listens on that port gets the key and your work."
 

@@ -89,6 +89,7 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
     let addHeader = ModalButton("Add header"), addModel = ModalButton("Add model"), loadModels = ModalButton("Load models"), advancedToggle = ModalButton("Advanced…")
     let test = ModalButton("Test", height: 32), save = ModalButton("Save", style: .primary, height: 32), unlock = ModalButton("Unlock"), cancel = ModalButton("Cancel", height: 32)
     let tests = ProviderTestView()
+    private let keyHint = ThemedText.plainHelper("")
     private var errors: [String: NSTextField] = [:]
     private let summary = BackgroundAskParts.text("", ThemeFont.sans(12), .dangerText)
     private var compat: [String: CompatValue]
@@ -98,9 +99,12 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
     private var busy = false
     private var testNote = ""
 
-    init(_ p: ModelProviderRecord?, store: Store, window: NSWindow?) {
+    /// The form was opened from an import and saved.
+    var onImported: (() -> Void)?
+
+    init(_ p: ModelProviderRecord?, imported: ImportDraft? = nil, store: Store, window: NSWindow?) {
         self.store = store; original = p
-        let draft = p.map(ProviderDraft.init) ?? ProviderDraft()
+        let draft = p.map(ProviderDraft.init) ?? imported.map(ProviderDraft.init) ?? ProviderDraft()
         initial = draft; compat = draft.compat
         kind = ThemedSelect(ProviderKind.allCases.map(\.title), selected: draft.kind.rawValue)
         let hasKey = p != nil && p?.state != "needs_key"
@@ -126,14 +130,17 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
         frame.add(frame.group("Type", kind))
         frame.add(frame.group("Name", BackgroundAskParts.fill([FieldBox(name), error("name")], spacing: 4)))
         frame.add(frame.group("Address", BackgroundAskParts.fill([FieldBox(address), error("baseUrl"), plainRow, error("plainHttp")], spacing: 4)))
-        let k = BackgroundAskParts.fill([ThemedText.label("Key"), secrets, error("key")], spacing: 8)
+        keyHint.stringValue = imported.map { $0.keyHint.isEmpty ? "" : $0.keyHint.prefix(1).uppercased() + $0.keyHint.dropFirst() + "." } ?? ""
+        keyHint.isHidden = keyHint.stringValue.isEmpty
+        let k = BackgroundAskParts.fill([ThemedText.label("Key"), secrets, keyHint, error("key")], spacing: 8)
         Kit.pin(BackgroundAskParts.fill([frame.group("Sign-in", BackgroundAskParts.fill([auth, error("auth")], spacing: 4)), k], spacing: 20), in: keyHolder)
         keyRows = k
         frame.add(keyHolder)
         Kit.pin(ModalLayout.rowsBox([ModalLayout.settingRow(title: "Keep usable while the Password Store is locked", helper: AgentConfigLogic.keepHelp, control: keep)]), in: keepHolder)
         frame.add(keepHolder)
-        notPassed.stringValue = "Not passed to Pi agents: " + (p?.envNames.joined(separator: ", ") ?? "")
-        notPassed.isHidden = p?.envNames.isEmpty ?? true
+        let envNames = p?.envNames ?? draft.envNames
+        notPassed.stringValue = "Not passed to Pi agents: " + envNames.joined(separator: ", ")
+        notPassed.isHidden = envNames.isEmpty
         frame.add(notPassed)
         frame.add(frame.group("Network", BackgroundAskParts.fill([network, error("network")], spacing: 4)))
         for s in [headerList, modelList, loadedList, advancedList] { s.orientation = .vertical; s.alignment = .leading; s.spacing = 8 }
@@ -336,6 +343,7 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
 
     var draft: ProviderDraft {
         var d = ProviderDraft()
+        d.source = initial.source; d.envNames = initial.envNames
         d.name = name.stringValue; d.kind = ProviderKind(rawValue: kind.selected) ?? .openai; d.auth = Self.auths[auth.selected]
         d.baseUrl = address.stringValue; d.network = Self.networks[network.selected]; d.plainHttp = plain.isOn
         d.headers = headerRows.map { HeaderDraft(name: $0.name.stringValue, value: $0.value.stringValue) }
@@ -376,7 +384,7 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
         center.configure("save", d.saveParams(original, closeAgents: closeAgents)) { [weak self] _, e in
             guard let self else { return }
             self.busy = false; self.save.isEnabled = true
-            guard let e else { return self.close() }
+            guard let e else { if self.initial.source != "manual" && self.original == nil { self.onImported?() }; return self.close() }
             if e.code == "IN_USE" {
                 let ask = AskSheet(title: "Agents use this provider", message: "Still used by \(e.users). They are closed so that the change can be saved.", confirm: "Close them and save", danger: true) { [weak self] in self?.submit(closeAgents: true) }
                 self.childSheet = ask
@@ -402,7 +410,7 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
          "models": modelRows.map { "\($0.id.stringValue)|\($0.context.stringValue)|\($0.output.stringValue)" },
          "loaded": loaded.map(\.id), "notPassed": notPassed.isHidden ? "" : notPassed.stringValue,
          "errors": errors.compactMapValues { $0.isHidden ? nil : $0.stringValue }, "summary": summary.isHidden ? "" : summary.stringValue, "test": tests.text,
-         "compat": compat.mapValues(\.text), "advanced": !advancedList.isHidden]
+         "compat": compat.mapValues(\.text), "advanced": !advancedList.isHidden, "keyLine": keyHint.isHidden ? "" : keyHint.stringValue]
     }
     func debugScroll(_ to: String) {
         let views: [String: NSView] = ["name": name, "key": secrets, "models": modelList, "test": tests, "advanced": advancedList, "headers": headerList]
@@ -427,14 +435,17 @@ final class ProviderReview: ConfigSheet {
     private let warning = BackgroundAskParts.text(AgentConfigLogic.thisMacWarning, ThemeFont.sans(12), .warningText)
     let secrets = ProviderSecretFields("API key")
     private var headerFields: [(name: String, field: NSSecureTextField)] = []
-    let keep = ThemedSwitch()
+    let keep = ThemedSwitch(), plain = ThemedCheckbox()
+    private var plainRow = NSStackView()
+    /// The proposal changed under the open sheet: the page reads it again and opens the review anew.
+    var onChanged: ((ModelProviderRecord) -> Void)?
     let approve = ModalButton("Approve", style: .primary, height: 32), reject: ModalButton, cancel = ModalButton("Cancel", height: 32), unlock = ModalButton("Unlock")
     private let error = BackgroundAskParts.text("", ThemeFont.sans(12), .dangerText)
     private var busy = false
     var onRemove: ((ModelProviderRecord) -> Void)?
     private var shownTexts: [String] = []
 
-    init(_ p: ModelProviderRecord, store: Store, window: NSWindow?) {
+    init(_ p: ModelProviderRecord, notice: String = "", store: Store, window: NSWindow?) {
         self.store = store; record = p
         reject = ModalButton(p.approval == "pending" ? "Reject" : "Remove provider", style: .danger, height: 32)
         super.init(title: "Review \(p.name)", width: 560)
@@ -443,11 +454,17 @@ final class ProviderReview: ConfigSheet {
         let address = line(p.baseUrl, ThemeFont.mono(13))
         address.isSelectable = true; address.lineBreakMode = .byCharWrapping; address.setAccessibilityLabel("Address")
         warning.isHidden = true
-        var about: [NSView] = [address, placeLine, warning]
+        let proposed = p.approval == "pending"
+        if !notice.isEmpty { frame.add(line(notice, ThemeFont.sans(13), .warningText)) }
+        plain.setAccessibilityLabel("Send the key without encryption")
+        plainRow = Kit.hstack([plain, ThemedText.title("Send the key without encryption")], spacing: 8)
+        plainRow.isHidden = true
+        var about: [NSView] = [address, placeLine, warning, plainRow]
         if p.plainHttp { about.append(line("The key is sent without encryption.", ThemeFont.sans(12), .warningText)) }
         frame.add(frame.group("Sends its work and your key to", BackgroundAskParts.fill(about, spacing: 6)))
-        frame.add(line(AgentConfigLogic.waitingText(p)))
-        if !p.note.isEmpty { frame.add(frame.group("Note from the proposer", line(BackgroundAsk.visible(String(p.note.prefix(200)))))) }
+        frame.add(line(BackgroundAsk.visible(AgentConfigLogic.waitingText(p))))
+        if proposed { frame.add(line(AgentConfigLogic.agentText, ThemeFont.sans(12), .textFaint)) }
+        if !p.note.isEmpty { frame.add(frame.group(proposed ? "Note from the agent" : "Note from the proposer", line(BackgroundAsk.visible(String(p.note.prefix(200)))))) }
         let kind = ProviderKind.of(api: p.api, baseUrl: p.baseUrl)
         let sign = p.auth == "none" ? "no key" : p.auth == "bearer" ? "bearer token" : "x-api-key header"
         frame.add(frame.group("Settings", line("\(kind.title)  ·  \(sign)  ·  \(p.network == "direct" ? "direct" : "your shell's proxy")")))
@@ -484,6 +501,7 @@ final class ProviderReview: ConfigSheet {
             self.place = AgentConfigLogic.place((v as? [String: Any])?["place"] as? String ?? "unknown")
             self.placeLine.stringValue = "Currently resolves to: \(self.place)"
             self.warning.isHidden = self.place != "this Mac"
+            self.plainRow.isHidden = !AgentConfigLogic.needsPlainTick(self.record, place: self.place)
             self.approve.isEnabled = e == nil
             if let e { self.fail(e) }
         }
@@ -500,7 +518,8 @@ final class ProviderReview: ConfigSheet {
 
     private func submit() {
         guard !busy, approve.isEnabled else { return }
-        var params: [String: Any] = ["id": record.id, "shown": record.rev, "place": place, "provider": [String: Any]()]
+        let edits: [String: Any] = !plainRow.isHidden && plain.isOn ? ["plainHttp": true] : [:]
+        var params: [String: Any] = ["id": record.id, "shown": record.rev, "place": place, "provider": edits]
         if record.auth != "none" {
             if let from = secrets.keyFrom { params["keyFrom"] = from.id } else if !secrets.key.stringValue.isEmpty { params["key"] = secrets.key.stringValue }
         }
@@ -508,14 +527,16 @@ final class ProviderReview: ConfigSheet {
         if !headers.isEmpty { params["headers"] = headers }
         if keep.isOn != (record.keepWhileLocked ?? false) { params["keepWhileLocked"] = keep.isOn }
         // The daemon takes an approval without a key, and the provider would go on waiting for one.
-        if record.state == "needs_key" && record.auth != "none" && params["key"] == nil && params["keyFrom"] == nil {
-            return fail(ConfigFailure("KEY_REQUIRED: Enter the key, or copy it from the Password Store."))
+        if record.state == "needs_key" || record.state == "pending" {
+            if record.auth != "none" && params["key"] == nil && params["keyFrom"] == nil { return fail(ConfigFailure("KEY_REQUIRED: Enter the key, or copy it from the Password Store.")) }
+            if headers.count < record.headerNames.count { return fail(ConfigFailure("KEY_REQUIRED: Enter a value for every header.")) }
         }
         busy = true; approve.isEnabled = false; error.isHidden = true
         center.configure("approve", params) { [weak self] _, e in
             guard let self else { return }
             self.busy = false; self.approve.isEnabled = true
-            if let e { self.fail(e) } else { self.close() }
+            guard let e else { return self.close() }
+            if e.code == "CHANGED" { self.onChanged?(self.record) } else { self.fail(e) }
         }
     }
     private func turnDown() {
@@ -523,6 +544,18 @@ final class ProviderReview: ConfigSheet {
         center.configure("reject", ["id": record.id]) { [weak self] _, e in if let e { self?.fail(e) } else { self?.close() } }
     }
 
+    /// Text runs that a click would follow; agent text must give none.
+    static func links(_ v: NSView?) -> Int {
+        guard let v else { return 0 }
+        var n = 0
+        if let t = v as? NSTextField { let s = t.attributedStringValue; s.enumerateAttribute(.link, in: NSRange(location: 0, length: s.length)) { value, _, _ in if value != nil { n += 1 } } }
+        return v.subviews.reduce(n) { $0 + links($1) }
+    }
+    func debugScroll(_ to: String) {
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let v: NSView = to == "bottom" ? error.superview ?? error : secrets
+        v.scrollToVisible(v.bounds)
+    }
     func debugHeaders(_ value: String) { for h in headerFields { h.field.stringValue = value } }
 
     override func wipe() {
@@ -532,7 +565,7 @@ final class ProviderReview: ConfigSheet {
 
     var debugState: [String: Any] {
         ["title": title, "address": record.baseUrl, "place": placeLine.stringValue, "warning": warning.isHidden ? "" : warning.stringValue, "key": secrets.debug,
-         "approve": approve.isEnabled, "reject": reject.title, "error": error.isHidden ? "" : error.stringValue, "texts": shownTexts,
+         "approve": approve.isEnabled, "reject": reject.title, "plainShown": !plainRow.isHidden, "links": Self.links(panel.contentView), "error": error.isHidden ? "" : error.stringValue, "texts": shownTexts,
          "headers": headerFields.map { ["name": $0.name, "value": $0.field.stringValue.isEmpty ? "empty" : "set"] }]
     }
 }

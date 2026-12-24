@@ -112,6 +112,42 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// Set by the main window: opens the Agents page.
     var onOpenBackground: (() -> Void)?
 
+    /// Set by the main window: opens Agents › Configuration at a proposal. It opens no review.
+    var onOpenProposal: ((String) -> Void)?
+    private var proposal = ""
+
+    /// An agent proposed a model provider. The notice carries its name and nothing else of the proposal.
+    func modelProvider(_ payload: String) {
+        guard !disabled, let data = payload.data(using: .utf8), let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let id = fields["id"] as? String, let name = fields["name"] as? String else { return }
+        proposal = id
+        let index = posted.count, body = AgentConfigLogic.proposalNotice(name)
+        posted.append((0, "Model provider proposed", body, "pending"))
+        guard let center else { posted[index].outcome = "no-bundle"; return }
+        let add: @Sendable () -> Void = {
+            let c = UNMutableNotificationContent()
+            c.title = "Model provider proposed"; c.body = body; c.userInfo = ["modelProvider": id]; c.threadIdentifier = "muya-model-provider"
+            center.add(UNNotificationRequest(identifier: "model-provider-\(id)", content: c, trigger: nil))
+        }
+        let mayAsk = mayAskForPermission
+        center.getNotificationSettings { settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral: add()
+            case .notDetermined where mayAsk: center.requestAuthorization(options: [.alert]) { granted, _ in if granted { add() } }
+            default: break
+            }
+        }
+        posted[index].outcome = "handed-over"
+    }
+
+    /// The last proposal's click (debug socket).
+    func debugClickProposal() -> Bool {
+        guard !proposal.isEmpty else { return false }
+        openProposal(proposal)
+        return true
+    }
+    private func openProposal(_ id: String) { NSApp.activate(ignoringOtherApps: true); onOpenProposal?(id) }
+
     func gateway(_ event: String, payload: String) {
         guard !disabled, let data = payload.data(using: .utf8),
               let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -197,8 +233,9 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
         let id = (response.notification.request.content.userInfo["session"] as? NSNumber)?.uint64Value
         let background = response.notification.request.content.userInfo["background"] != nil
+        let proposed = response.notification.request.content.userInfo["modelProvider"] as? String
         DispatchQueue.main.async {
-            if let id { self.focus(session: id) } else if background { NSApp.activate(ignoringOtherApps: true); self.onOpenBackground?() }
+            if let proposed { self.openProposal(proposed) } else if let id { self.focus(session: id) } else if background { NSApp.activate(ignoringOtherApps: true); self.onOpenBackground?() }
             done()
         }
     }

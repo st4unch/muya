@@ -580,6 +580,7 @@ final class Store: @unchecked Sendable {
                 self.adoptStartedTerminal(name, payload)
                 self.daemonEvent(name, payload)
                 if name.hasPrefix("muya://gateway-") { self.notifier.gateway(name, payload: payload) }
+                if name == "muya://model-provider-proposed" { self.notifier.modelProvider(payload) }
                 NotificationCenter.default.post(name: Store.eventNotification, object: self, userInfo: ["name": name, "payload": payload])
             }
         default: break

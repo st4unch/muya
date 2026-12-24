@@ -83,15 +83,20 @@ final class BackgroundCenter {
 
     private func configMoved() { if configWanted { loadConfig() } }
 
+    private var configWaiters: [() -> Void] = []
+
     /// Asking also starts Claude Code once, so it runs when something shows the answer, never on a timer.
     func loadConfig(_ then: (() -> Void)? = nil) {
         configWanted = true
         configRevision += 1
+        if let then { configWaiters.append(then) }
         let request = configRevision
         store.call("background.config.get") { [weak self] r in
             guard let self else { return }
-            defer { then?() }
+            // A superseded answer is dropped; who waits is told when the newest one is in.
             guard self.configRevision == request else { return }
+            let waiters = self.configWaiters; self.configWaiters = []
+            defer { waiters.forEach { $0() } }
             switch r {
             case let .success(v): if let c = AgentConfig(reply: v) { self.config = c; self.configProblem = nil } else { self.configProblem = "The answer could not be read." }
             case let .failure(e): self.configProblem = ConfigFailure(describe(e)).sentence
