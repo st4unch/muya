@@ -437,7 +437,9 @@ fn ac69_a_stored_key_does_not_follow_to_another_scheme_host_or_port() {
             json!({"provider": patch, "key": "new"}),
             json!({"provider": patch, "headers": {"x-team": "new"}}),
         ] {
-            assert_eq!(code(f.edit(&id, request)), "KEY_REQUIRED", "{what}");
+            let answer = f.edit(&id, request);
+            assert!(answer.is_err(), "{what}: accepted without the key and every header value");
+            assert_eq!(code(answer), "KEY_REQUIRED", "{what}");
         }
         assert_eq!(f.disk(), before, "{what}");
         assert!(f.edit(&id, json!({"provider": patch, "key": "new", "headers": {"x-team": "new"}})).is_ok(), "{what}");
@@ -489,7 +491,7 @@ fn ac71_a_locked_vault_refuses_every_change_of_destination_and_key() {
     ];
     for patch in &patches {
         assert_eq!(code(f.edit(&id, json!({"provider": patch}))), "VAULT_LOCKED", "{patch}");
-        assert_eq!(code(f.edit(&id, json!({"provider": patch, "key": "new"}))).as_str(), if patch["auth"] == "none" { "BAD_FIELD" } else { "VAULT_LOCKED" }, "{patch}");
+        assert_eq!(code(f.edit(&id, json!({"provider": patch, "key": "new"}))), "VAULT_LOCKED", "{patch}");
     }
     for request in [json!({"key": "new"}), json!({"headers": {"x-team": "new"}}), json!({"keepWhileLocked": true})] {
         assert_eq!(code(f.edit(&id, request.clone())), "VAULT_LOCKED", "{request}");
@@ -740,6 +742,29 @@ fn without_a_password_store_only_a_provider_without_a_key_can_be_saved() {
     let id = v["id"].as_str().unwrap();
     let _grant = f.grant(id).unwrap();
     assert!(f.ask(id).starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn a_key_that_cannot_be_sent_is_refused_at_save() {
+    let f = fx();
+    let provider = json!({"name": "P", "api": "openai-completions", "baseUrl": "https://models.example.test", "models": [{"id": "m"}]});
+    for key in ["a\u{7}b", "a\u{7f}b", "a\nb", ""] {
+        assert_eq!(code(f.save(json!({"provider": provider, "key": key}))), "BAD_FIELD", "{key:?}");
+    }
+    assert!(!f.file().exists());
+}
+
+#[test]
+fn an_edit_that_switches_off_ends_access_like_the_switch() {
+    let (f, fake) = (fx(), Fake::start(true));
+    let id = f.add(&fake.url(), true);
+    let _grant = f.grant(&id).unwrap();
+    let _s = f.streaming(&id);
+    let at = Instant::now();
+    f.edit(&id, json!({"provider": {"enabled": false}})).unwrap();
+    closed_within_a_second(&fake, at);
+    assert_eq!(f.providers.held_keys(), 0);
+    assert!(f.ask(&id).contains("Example proxy was switched off."));
 }
 
 #[test]

@@ -724,6 +724,12 @@ impl Providers {
         self.apply(req, true)
     }
 
+    /// With the vault locked, nothing that a stored key belongs to may change (§7.1). Decided before any other rule.
+    fn locked_out(vault: Vault, old: Option<&Provider>, new: &Provider, req: &SaveReq) -> bool {
+        let secret = req.key.is_some() || req.key_from.is_some() || !req.headers.is_empty() || req.keep_while_locked.is_some();
+        vault == Vault::Locked && old.is_some_and(|o| needs_secret(o) && (destination(o) != destination(new) || secret))
+    }
+
     fn apply(&self, mut req: SaveReq, approve: bool) -> Result<Value, String> {
         // Lookups can take seconds, so they happen before the lock; `rev` shows whether the record moved meanwhile.
         let (early, shown_place) = {
@@ -744,6 +750,9 @@ impl Providers {
                 return Err(fail("NOT_FOUND", "That provider no longer exists."));
             }
             let new = patched(old.as_ref(), &req.provider)?;
+            if Self::locked_out(self.vault_state(), old.as_ref(), &new, &req) {
+                return Err(vault_locked());
+            }
             if approve || old.as_ref().is_none_or(|o| destination(o) != destination(&new)) {
                 self.check_address(&new)?;
             }
@@ -772,6 +781,9 @@ impl Providers {
             }
         }
         let vault = self.vault_state();
+        if Self::locked_out(vault, old.as_ref(), &new, &req) {
+            return Err(vault_locked());
+        }
 
         let key_from = req.key_from.is_some();
         if key_from && req.key.is_some() {
@@ -786,8 +798,8 @@ impl Providers {
             if new.auth == "none" {
                 return Err(bad("key", "is not used when the provider signs in with nothing."));
             }
-            if key.is_empty() || key.len() > MAX_KEY || key.contains(['\r', '\n', '\0']) {
-                return Err(bad(if key_from { "keyFrom" } else { "key" }, "is empty, too long or has a line break."));
+            if key.is_empty() || key.len() > MAX_KEY || !header_allowed("x-key", key) {
+                return Err(bad(if key_from { "keyFrom" } else { "key" }, "is empty, too long or has a character that cannot be sent."));
             }
         }
         let mut headers = BTreeMap::new();
@@ -813,9 +825,8 @@ impl Providers {
         let mut write: Option<Option<ModelSecret>> = None;
         match vault {
             Vault::Locked => {
-                let stored_needs = old.as_ref().is_some_and(needs_secret);
                 let wants = needs_secret(&new) && (key_given || headers_given || req.keep_while_locked == Some(true));
-                if (stored_needs && (dest_changed || secret_given)) || wants {
+                if wants {
                     return Err(vault_locked());
                 }
             }
@@ -853,6 +864,11 @@ impl Providers {
             }
         }
 
+        // Switched off by an edit counts like the switch.
+        if old.as_ref().is_some_and(|o| o.enabled) && !new.enabled {
+            g.held.remove(&new.id);
+            self.cfg.proxy.end(End::SwitchedOff, |t| t.provider == new.id);
+        }
         // Address, format, header or key of a provider in use.
         let restarts = old.is_some() && (dest_changed || key_given || headers_given);
         if restarts {
