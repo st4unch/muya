@@ -1057,6 +1057,13 @@ fn a_key_is_known_in_any_case_and_after_a_mark() {
             assert!(got.as_ref().is_err_and(|e| e.starts_with("LOOKS_LIKE_A_KEY")), "key {at} after {mark:?}: {got:?}");
         }
     }
+    let cut = ["Qa7Lm2Zx9K-", "d4Tn8Vb3R"].concat();
+    let mut more: Vec<String> = ["GLPAT-", ".glpat-", ".ghp_", "_XOXB-"].iter().map(|p| format!("{p}{cut}")).collect();
+    more.push(["note-----BEGIN", " private key"].concat());
+    for (at, key) in more.iter().enumerate() {
+        let got = f.providers.propose(&draft(&format!("see {key}")), "sess-A", "a");
+        assert!(got.as_ref().is_err_and(|e| e.starts_with("LOOKS_LIKE_A_KEY")), "cut key {at}: {got:?}");
+    }
     assert!(!f.file().exists());
     let ids = [
         "gpt-4o-mini-2024-07-18", "claude-3-5-sonnet-20241022", "anthropic.claude-3-5-sonnet-20241022-v2:0", "us.meta.llama3-2-90b-instruct-v1:0",

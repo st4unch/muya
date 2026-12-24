@@ -693,6 +693,7 @@ impl Providers {
                 match parsed {
                     Some(mut saved) => {
                         // The list leads to deletions in the vault: only ids of Muya, and no more than there can be providers.
+                        // A longer one is cut here; the entries of the ids cut off stay in the vault, unused.
                         let mut seen = HashSet::new();
                         saved.keys_to_delete.retain(|id| id_form(id) && seen.len() < MAX_PROVIDERS && seen.insert(id.clone()));
                         saved

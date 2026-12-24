@@ -76,6 +76,11 @@ fn key_body(prefix: &str, after: &str) -> bool {
             let id = run("");
             id.len() == 16 && (digit(&id) || !lower(&id))
         }
+        // No name begins like these, so the body counts as a whole: its own marks may cut it into short parts.
+        "ghp_" | "gho_" | "ghs_" | "github_pat_" | "glpat-" | "xoxb-" | "xoxp-" | "AIza" => {
+            let body = run("-_");
+            body.len() >= 20 && (digit(&body) || (upper(&body) && lower(&body)))
+        }
         _ => {
             let body = run("-_");
             body.split(['-', '_']).any(|part| part.len() >= 16 && (digit(part) || (upper(part) && lower(part))))
@@ -93,8 +98,8 @@ fn key_inside(text: &str) -> bool {
             return false;
         }
         let rest = &text[at..];
-        let token: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || "-_=.".contains(*c)).collect();
-        signed_token(token.trim_end_matches('.'))
+        let token = || rest.chars().take_while(|c| c.is_ascii_alphanumeric() || "-_=.".contains(*c)).collect::<String>();
+        rest.starts_with("eyJ") && signed_token(token().trim_end_matches('.'))
             || KEY_STARTS.iter().any(|p| rest.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p)) && key_body(p, &rest[p.len()..]))
     })
 }
@@ -102,7 +107,7 @@ fn key_inside(text: &str) -> bool {
 /// Whether a text holds something with the form of a key, as a whole or as a word of it.
 fn holds_key(text: &str) -> bool {
     let whole = text.trim_start();
-    if KEY_STARTS.iter().any(|p| whole.starts_with(p)) || signed_token(whole.trim_end()) || key_inside(text) {
+    if KEY_STARTS.iter().any(|p| whole.starts_with(p)) || signed_token(whole.trim_end()) || text.to_ascii_uppercase().contains("-----BEGIN") || key_inside(text) {
         return true;
     }
     let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || BREAKS.contains(c)).filter(|w| !w.is_empty()).collect();
