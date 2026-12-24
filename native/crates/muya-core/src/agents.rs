@@ -598,8 +598,20 @@ pub fn claude_session_in(leader: i32) -> Result<Option<String>, String> {
 /// The conversation that the Claude `pid` shows now, from the file it keeps about itself: `/clear` changes it, and the process stays.
 /// Starts nothing. `None`: no such file, one that is not understood, or one left by an earlier process with this pid (`started`: seconds).
 pub fn claude_session_of(pid: i32, started: i64) -> Option<String> {
-    let f = std::fs::read(crate::schedules::claude_dir().join(format!("sessions/{pid}.json"))).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&f).ok()?;
+    session_in_file(&crate::schedules::claude_dir().join(format!("sessions/{pid}.json")), pid, started)
+}
+
+fn session_in_file(file: &std::path::Path, pid: i32, started: i64) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    // No link is followed, and a pipe there cannot hold up anyone.
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(file).ok()?;
+    if !f.metadata().is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024) {
+        return None;
+    }
+    let mut b = Vec::new();
+    f.take(64 * 1024).read_to_end(&mut b).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
     v["sessionId"].as_str().filter(|i| !i.is_empty() && v["pid"] == pid && v["startedAt"].as_i64().is_some_and(|at| at / 1000 >= started)).map(str::to_string)
 }
 
@@ -680,6 +692,22 @@ pub fn stop_agent(id: String) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_of_a_claude_is_a_small_regular_file_of_that_process() {
+        let d = tempfile::tempdir().unwrap();
+        let (f, link, pipe) = (d.path().join("7.json"), d.path().join("link"), d.path().join("pipe"));
+        let body = r#"{"pid":7,"sessionId":"s","startedAt":9500}"#;
+        std::fs::write(&f, body).unwrap();
+        assert_eq!(session_in_file(&f, 7, 9).as_deref(), Some("s"));
+        assert_eq!((session_in_file(&f, 8, 9), session_in_file(&f, 7, 10)), (None, None), "another process, or an earlier one");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        assert!(std::process::Command::new("/usr/bin/mkfifo").arg(&pipe).status().unwrap().success());
+        assert_eq!((session_in_file(&link, 7, 9), session_in_file(&pipe, 7, 9), session_in_file(d.path(), 7, 9)), (None, None, None));
+        std::fs::write(&f, format!("{body}{}", " ".repeat(64 * 1024))).unwrap();
+        assert_eq!(session_in_file(&f, 7, 9), None, "too large");
+    }
+
 
     #[test]
     fn opencode_rows_are_tagged_and_never_invent_a_status() {
