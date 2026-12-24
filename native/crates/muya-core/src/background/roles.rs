@@ -191,6 +191,18 @@ impl Roles {
         self.lock().changes.get(id).cloned().unwrap_or_default()
     }
 
+    /// Roles whose saved built-in Pi model a custom default overrides (docs/prd-agent-model-providers.md §7.7, row 6).
+    pub fn builtin_pi_models(&self) -> Vec<Value> {
+        ROLES
+            .iter()
+            .filter_map(|r| {
+                let c = self.change(r.id);
+                let builtin = c.engine.is_empty() && !c.pi_model.is_empty() && !c.pi_model.starts_with("muya-");
+                builtin.then(|| json!({"id": r.id, "name": r.name, "piModel": c.pi_model}))
+            })
+            .collect()
+    }
+
     pub fn text(&self, role: &Role) -> String {
         Some(self.change(role.id).text).filter(|t| !t.is_empty()).unwrap_or_else(|| role.text.into())
     }

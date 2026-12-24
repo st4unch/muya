@@ -1,0 +1,729 @@
+//! Records, keys and grants of custom providers (docs/prd-agent-model-providers.md §11.2). The vault and every file
+//! are throwaway; the provider is a listener of this process on loopback; this process is the one a grant is bound to.
+
+use super::*;
+use crate::background::model_proxy::Seams;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+const KEY: &str = "SENTINEL-KEY-4711";
+const TEAM: &str = "SENTINEL-TEAM-0815";
+
+/// A provider that records what it is asked. With `stream` it sends one event and then waits for the far side to close.
+struct Fake {
+    port: u16,
+    requests: Arc<Mutex<Vec<String>>>,
+    connections: Arc<AtomicUsize>,
+    closed: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Fake {
+    fn start(stream: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fake = Self { port, requests: Arc::default(), connections: Arc::default(), closed: Arc::default() };
+        let (requests, connections, closed) = (fake.requests.clone(), fake.connections.clone(), fake.closed.clone());
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                connections.fetch_add(1, Ordering::SeqCst);
+                let (requests, closed) = (requests.clone(), closed.clone());
+                std::thread::spawn(move || serve(s, stream, &requests, &closed));
+            }
+        });
+        fake
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.port)
+    }
+
+    fn asked(&self) -> String {
+        self.requests.lock().unwrap().join("\n")
+    }
+
+    fn untouched(&self) -> bool {
+        self.connections.load(Ordering::SeqCst) == 0
+    }
+}
+
+fn serve(mut s: TcpStream, stream: bool, requests: &Mutex<Vec<String>>, closed: &Mutex<Option<Instant>>) {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    let complete = |got: &[u8]| {
+        let text = String::from_utf8_lossy(got).into_owned();
+        let Some((head, body)) = text.split_once("\r\n\r\n") else { return false };
+        let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()));
+        body.len() >= length.unwrap_or(0)
+    };
+    while !complete(&got) {
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    requests.lock().unwrap().push(String::from_utf8_lossy(&got).into_owned());
+    if stream {
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n7\r\ndata: 1\r\n");
+        while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+        *closed.lock().unwrap() = Some(Instant::now());
+    } else {
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
+    }
+}
+
+fn open(dir: &Path, vault: &Arc<CredStore>, runtime: &tokio::runtime::Runtime) -> Arc<Providers> {
+    let seams = Seams { dns: Some(dir.join("dns.json")), ..Default::default() };
+    Providers::open(Config {
+        state_dir: dir.join("state"),
+        audit_dir: dir.join("audit"),
+        vault: vault.clone(),
+        proxy: ModelProxy::with_seams(&dir.join("state"), runtime.handle().clone(), seams).unwrap(),
+        shell: Box::new(ShellProxy::default),
+        claude: Box::new(|| json!({"signedIn": false})),
+        changed: Box::new(|| {}),
+    })
+}
+
+struct Fx {
+    providers: Arc<Providers>,
+    vault: Arc<CredStore>,
+    runtime: tokio::runtime::Runtime,
+    dir: tempfile::TempDir,
+}
+
+fn fx() -> Fx {
+    // Short enough for a socket address.
+    let dir = tempfile::Builder::new().prefix("mp").tempdir_in("/tmp").unwrap();
+    std::fs::create_dir(dir.path().join("state")).unwrap();
+    std::fs::write(dir.path().join("dns.json"), "{}").unwrap();
+    let vault = Arc::new(credstore::test_store(dir.path()));
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let providers = open(dir.path(), &vault, &runtime);
+    Fx { providers, vault, runtime, dir }
+}
+
+impl Fx {
+    fn state(&self) -> PathBuf {
+        self.dir.path().join("state")
+    }
+
+    fn file(&self) -> PathBuf {
+        self.state().join("agent-config.json")
+    }
+
+    /// The bytes of the record file and of the vault.
+    fn disk(&self) -> (Vec<u8>, Vec<u8>) {
+        (std::fs::read(self.file()).unwrap_or_default(), std::fs::read(self.dir.path().join("vault.enc")).unwrap())
+    }
+
+    fn lock(&self) {
+        credstore::lock_store(&self.vault).unwrap();
+    }
+
+    fn unlock(&self) {
+        self.runtime.block_on(credstore::credstore_unlock("pw".into(), &self.vault)).unwrap();
+        self.providers.unlocked();
+    }
+
+    /// A new daemon: a locked vault and nothing in memory.
+    fn restart(&mut self) {
+        self.lock();
+        let _ = std::fs::remove_file(self.state().join("model.sock"));
+        self.providers = open(self.dir.path(), &self.vault, &self.runtime);
+    }
+
+    fn save(&self, request: Value) -> Result<Value, String> {
+        self.providers.save(serde_json::from_value(request).unwrap()).map(|v| v["provider"].clone())
+    }
+
+    fn approve(&self, request: Value) -> Result<Value, String> {
+        self.providers.approve(serde_json::from_value(request).unwrap()).map(|v| v["provider"].clone())
+    }
+
+    fn view(&self, id: &str) -> Value {
+        self.providers.get(vec![])["providers"].as_array().unwrap().iter().find(|p| p["id"] == id).cloned().unwrap_or(Value::Null)
+    }
+
+    /// An edit with the `rev` of the version shown now.
+    fn edit(&self, id: &str, mut request: Value) -> Result<Value, String> {
+        request["id"] = json!(id);
+        request["shown"] = self.view(id)["rev"].clone();
+        self.save(request)
+    }
+
+    /// A provider with the key and one header, and its id.
+    fn add(&self, url: &str, keep: bool) -> String {
+        let v = self.save(json!({"provider": {"name": "Example proxy", "api": "openai-completions", "baseUrl": url, "auth": "bearer",
+            "headerNames": ["x-team"], "models": [{"id": "example-model"}]}, "key": KEY, "headers": {"x-team": TEAM}, "keepWhileLocked": keep}));
+        v.unwrap()["id"].as_str().unwrap().into()
+    }
+
+    fn grant(&self, id: &str) -> Result<Grant, Refusal> {
+        let grant = self.providers.grant(id, "example-model", "run-1")?;
+        grant.bind(std::process::id() as i32).unwrap();
+        Ok(grant)
+    }
+
+    fn refused(&self, id: &str) -> Refusal {
+        match self.grant(id) {
+            Ok(_) => panic!("a grant was given"),
+            Err(r) => r,
+        }
+    }
+
+    fn call(&self, id: &str) -> UnixStream {
+        let body = r#"{"model":"example-model"}"#;
+        let mut s = UnixStream::connect(self.providers.proxy().socket()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(s, "POST /m/{id}/chat/completions HTTP/1.1\r\nhost: muya.invalid\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+        s
+    }
+
+    fn ask(&self, id: &str) -> String {
+        let mut out = String::new();
+        let _ = self.call(id).read_to_string(&mut out);
+        out
+    }
+
+    /// A run in the middle of a stream.
+    fn streaming(&self, id: &str) -> UnixStream {
+        let mut s = self.call(id);
+        let mut got = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !String::from_utf8_lossy(&got).contains("data: 1") {
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "{}", String::from_utf8_lossy(&got));
+            got.extend_from_slice(&buf[..n]);
+        }
+        s
+    }
+
+    fn audit(&self) -> String {
+        let Ok(files) = std::fs::read_dir(self.dir.path().join("audit")) else { return String::new() };
+        files.flatten().map(|f| std::fs::read_to_string(f.path()).unwrap()).collect()
+    }
+
+    fn edit_on_disk(&self, change: impl Fn(&mut Value)) {
+        let mut v: Value = serde_json::from_slice(&std::fs::read(self.file()).unwrap()).unwrap();
+        change(&mut v["providers"][0]);
+        std::fs::write(self.file(), v.to_string()).unwrap();
+    }
+}
+
+fn closed_within_a_second(fake: &Fake, since: Instant) {
+    while fake.closed.lock().unwrap().is_none() {
+        assert!(since.elapsed() < Duration::from_secs(1), "the provider's connection stayed open");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn code(r: Result<Value, String>) -> String {
+    let e = r.expect_err("it was accepted");
+    e.split(':').next().unwrap().into()
+}
+
+#[test]
+fn the_normal_form_of_an_address() {
+    assert_eq!(normal_url("HTTPS://Models.Example.test:443/v1/?a=1").unwrap(), "https://models.example.test/v1?a=1");
+    assert_eq!(normal_url("http://bücher.example.test:80/").unwrap(), "http://xn--bcher-kva.example.test");
+    assert_eq!(normal_url("https://models.example.test:8443/v1//?b=2&a=1").unwrap(), "https://models.example.test:8443/v1?b=2&a=1");
+    for bad in ["ftp://example.test", "https://user@example.test", "https://u:p@example.test", "https://example.test/#x", "models.example.test"] {
+        assert!(normal_url(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn ac1_the_key_is_in_the_vault_only_and_reaches_the_provider() {
+    let (f, fake) = (fx(), Fake::start(false));
+    let id = f.add(&fake.url(), false);
+    assert_eq!(std::fs::metadata(f.file()).unwrap().permissions().mode() & 0o777, 0o600);
+    let text = std::fs::read_to_string(f.file()).unwrap();
+    assert!(!text.contains(KEY) && !text.contains(TEAM), "{text}");
+    let answers = f.providers.get(vec![]).to_string();
+    assert!(!answers.contains(KEY) && !answers.contains(TEAM) && !f.audit().contains("SENTINEL"), "{answers}");
+    let _grant = f.grant(&id).unwrap();
+    assert!(f.ask(&id).starts_with("HTTP/1.1 200"));
+    let asked = fake.asked();
+    assert!(asked.contains(&format!("authorization: Bearer {KEY}")) && asked.contains(&format!("x-team: {TEAM}")), "{asked}");
+}
+
+#[test]
+fn ac3_the_credential_lists_neither_list_nor_resolve_a_provider_key() {
+    let f = fx();
+    let id = f.add("https://models.example.test/v1", false);
+    assert!(credstore::list_meta(&f.vault).unwrap().is_empty());
+    for reference in [id.as_str(), "Example proxy"] {
+        assert!(credstore::secret_for_ref(&f.vault, reference).is_err());
+        assert!(credstore::reveal_cred(&f.vault, reference).is_err());
+    }
+    assert!(credstore::secret_for_id(&f.vault, &id).unwrap().is_none(), "keyFrom cannot copy a provider's key either");
+    // Another write of the vault keeps the map.
+    credstore::add_credential(&f.vault, "other".into(), String::new(), "token".into(), "value".into()).unwrap();
+    f.lock();
+    f.unlock();
+    assert_eq!(credstore::model_secret(&f.vault, &id).unwrap().unwrap().key.unwrap().as_str(), KEY);
+}
+
+#[test]
+fn ac4_each_destination_field_changed_on_disk_refuses_the_start() {
+    for field in ["api", "baseUrl", "auth", "headerNames", "network", "plainHttp"] {
+        let (mut f, fake, other) = (fx(), Fake::start(false), Fake::start(false));
+        let id = f.add(&fake.url(), false);
+        f.edit_on_disk(|p| {
+            p[field] = match field {
+                "api" => json!("openai-responses"),
+                "baseUrl" => json!(other.url()),
+                "auth" => json!("x-api-key"),
+                "headerNames" => json!(["x-other"]),
+                "network" => json!("direct"),
+                _ => json!(true),
+            }
+        });
+        f.restart();
+        f.unlock();
+        let r = f.refused(&id);
+        assert_eq!((r.state, r.text.as_str()), (Refused::ChangedOutside, "Example proxy was changed outside Muya. Review it under Agents › Configuration."), "{field}");
+        assert_eq!(f.view(&id)["state"], "changed_outside", "{field}");
+        assert!(other.untouched() && fake.untouched(), "{field}");
+    }
+}
+
+#[test]
+fn ac4_with_a_locked_vault_a_planted_keyless_record_gets_no_secret() {
+    let (mut f, fake, other) = (fx(), Fake::start(false), Fake::start(false));
+    let id = f.add(&fake.url(), true);
+    f.edit_on_disk(|p| {
+        p["baseUrl"] = json!(other.url());
+        p["auth"] = json!("none");
+    });
+    f.restart();
+    assert_eq!(f.refused(&id).state, Refused::Locked, "a header value is still needed");
+    f.edit_on_disk(|p| p["headerNames"] = json!([]));
+    f.restart();
+    let _grant = f.grant(&id).unwrap();
+    assert!(f.ask(&id).starts_with("HTTP/1.1 200"));
+    let asked = other.asked();
+    assert!(!asked.contains("SENTINEL") && !asked.to_ascii_lowercase().contains("authorization"), "{asked}");
+}
+
+#[test]
+fn ac16_addresses_that_are_refused() {
+    let f = fx();
+    let save = |url: &str| f.save(json!({"provider": {"name": "P", "api": "openai-completions", "baseUrl": url, "auth": "none", "models": [{"id": "m"}]}}));
+    for url in ["http://8.8.8.8/v1", "http://10.1.2.3/v1", "http://169.254.169.254/v1", "https://169.254.169.254/v1", "https://u:p@models.example.test/v1", "https://models.example.test/v1?api_key=abc", "https://models.example.test/v1?Access_Token=abc"] {
+        assert_eq!(code(save(url)), "BAD_FIELD", "{url}");
+    }
+    assert!(!f.file().exists());
+    assert!(save("http://127.0.0.1:9/v1").is_ok() && save("https://models.example.test/v1?api-version=2").is_ok());
+}
+
+#[test]
+fn ac55_plain_http_by_name_and_the_place_in_the_network() {
+    let f = fx();
+    std::fs::write(f.dir.path().join("dns.json"), r#"{"inside.example.test":["10.0.0.5"],"out.example.test":["8.8.8.8"],"both.example.test":["10.0.0.5","8.8.8.8"]}"#).unwrap();
+    let save = |host: &str, tick: bool| f.save(json!({"provider": {"name": "P", "api": "openai-completions", "baseUrl": format!("http://{host}/v1"), "auth": "none", "plainHttp": tick, "models": [{"id": "m"}]}}));
+    assert_eq!(code(save("inside.example.test", false)), "BAD_FIELD");
+    assert_eq!(code(save("out.example.test", true)), "BAD_FIELD");
+    assert_eq!(code(save("both.example.test", true)), "BAD_FIELD");
+    assert_eq!(code(save("gone.example.test", false)), "BAD_FIELD");
+    for (host, place) in [("inside.example.test", "internal network"), ("gone.example.test", "unknown"), ("localhost:9", "this Mac")] {
+        let id = save(host, true).unwrap()["id"].as_str().unwrap().to_string();
+        assert_eq!(f.providers.place(&id).unwrap()["place"], place);
+    }
+}
+
+#[test]
+fn ac17_a_plan_token_is_refused_from_every_source() {
+    let f = fx();
+    let token = "sk-ant-oat01-dummy";
+    let entry = credstore::add_credential(&f.vault, "plan".into(), String::new(), "token".into(), token.into()).unwrap();
+    let provider = json!({"name": "P", "api": "anthropic-messages", "baseUrl": "https://models.example.test", "headerNames": ["x-team"], "models": [{"id": "m"}]});
+    for request in [
+        json!({"provider": provider, "key": token, "headers": {"x-team": "a"}}),
+        json!({"provider": provider, "key": "fine", "headers": {"x-team": token}}),
+        json!({"provider": provider, "keyFrom": entry.id, "headers": {"x-team": "a"}}),
+    ] {
+        assert_eq!(code(f.save(request)), "SUBSCRIPTION_TOKEN");
+    }
+    assert!(!f.file().exists() && f.providers.get(vec![])["providers"] == json!([]));
+    f.lock();
+    f.unlock();
+    let guard = serde_json::to_string(&f.providers.get(vec![])).unwrap();
+    assert!(!guard.contains("sk-ant"), "{guard}");
+}
+
+#[test]
+fn ac19_ids() {
+    let f = fx();
+    let add = |name: &str| f.save(json!({"provider": {"name": name, "api": "openai-completions", "baseUrl": "https://models.example.test", "auth": "none", "models": [{"id": "m"}]}})).unwrap()["id"].as_str().unwrap().to_string();
+    for name in ["Example proxy", "!touch pwned $HOME", "日本", "A very long name of a provider that goes on"] {
+        assert!(id_form(&add(name)), "{name}");
+    }
+    let first = add("Again");
+    f.providers.remove(&first, false).unwrap();
+    assert_ne!(add("Again"), first);
+}
+
+#[test]
+fn ac56_header_names_and_values_that_are_refused() {
+    let f = fx();
+    let save = |name: &str, value: &str| f.save(json!({"provider": {"name": "P", "api": "openai-completions", "baseUrl": "https://models.example.test", "auth": "none", "headerNames": [name], "models": [{"id": "m"}]}, "headers": {name: value}}));
+    for name in ["authorization", "x-api-key", "host", "cookie", "connection", "transfer-encoding", "proxy-authorization", "x-forwarded-for", "X-Forwarded-Host"] {
+        assert_eq!(code(save(name, "v")), "BAD_FIELD", "{name}");
+    }
+    for value in ["a\rb", "a\nb", "a\0b"] {
+        assert_eq!(code(save("x-team", value)), "BAD_FIELD", "{value:?}");
+    }
+    assert!(!f.file().exists());
+    assert!(save("x-team", "fine").is_ok());
+}
+
+#[test]
+fn fields_and_limits_are_checked() {
+    let f = fx();
+    let base = json!({"name": "P", "api": "openai-completions", "baseUrl": "https://models.example.test", "auth": "none", "models": [{"id": "m"}]});
+    let with = |field: &str, value: Value| {
+        let mut p = base.clone();
+        p[field] = value;
+        f.save(json!({"provider": p}))
+    };
+    for (field, value) in [
+        ("name", json!("")),
+        ("name", json!("a\u{7}")),
+        ("api", json!("other")),
+        ("auth", json!("basic")),
+        ("network", json!("vpn")),
+        ("source", json!("elsewhere")),
+        ("models", json!([])),
+        ("models", json!([{"id": "a b"}])),
+        ("models", json!([{"id": "-a"}])),
+        ("models", json!([{"id": "a".repeat(81)}])),
+        ("models", json!([{"id": "a"}, {"id": "a"}])),
+        ("models", json!([{"id": "a", "contextWindow": 0}])),
+        ("compat", json!({"supportsStore": "yes"})),
+        ("compat", json!({"maxTokensField": "!rm"})),
+        ("compat", json!({"supportsTemperature": true})),
+        ("envNames", json!(["A B"])),
+    ] {
+        assert_eq!(code(with(field, value.clone())), "BAD_FIELD", "{field} {value}");
+    }
+    assert!(with("models", json!([{"id": "a b"}])).unwrap_err().contains("' '"), "the character is named");
+    assert_eq!(code(with("models", json!((0..65).map(|i| json!({"id": format!("m{i}")})).collect::<Vec<_>>()))), "LIMIT");
+    for _ in 0..MAX_PROVIDERS {
+        f.save(json!({"provider": base})).unwrap();
+    }
+    assert_eq!(code(f.save(json!({"provider": base}))), "LIMIT");
+}
+
+#[test]
+fn ac69_a_stored_key_does_not_follow_to_another_scheme_host_or_port() {
+    let (mut f, fake, other) = (fx(), Fake::start(false), Fake::start(false));
+    let url = fake.url();
+    for (what, to) in [
+        ("scheme", url.replace("http://", "https://")),
+        ("host", url.replace("127.0.0.1", "localhost")),
+        ("port", other.url()),
+    ] {
+        let id = f.add(&url, false);
+        let before = f.disk();
+        let patch = json!({"baseUrl": to});
+        for request in [
+            json!({"provider": patch}),
+            json!({"provider": patch, "key": "new"}),
+            json!({"provider": patch, "headers": {"x-team": "new"}}),
+        ] {
+            assert_eq!(code(f.edit(&id, request)), "KEY_REQUIRED", "{what}");
+        }
+        assert_eq!(f.disk(), before, "{what}");
+        assert!(f.edit(&id, json!({"provider": patch, "key": "new", "headers": {"x-team": "new"}})).is_ok(), "{what}");
+        f.providers.remove(&id, false).unwrap();
+    }
+    assert!(fake.untouched() && other.untouched());
+
+    // Changed on disk: an approval without the key does not take the planted address over.
+    let id = f.add(&url, false);
+    f.edit_on_disk(|p| p["baseUrl"] = json!(other.url()));
+    f.restart();
+    f.unlock();
+    let shown = f.view(&id)["rev"].clone();
+    let before = f.disk();
+    assert_eq!(code(f.approve(json!({"id": id, "shown": shown, "place": "this Mac"}))), "KEY_REQUIRED");
+    assert_eq!(f.disk(), before);
+    assert!(other.untouched());
+    assert_eq!(code(f.approve(json!({"id": id, "shown": shown, "place": "internet", "key": "new", "headers": {"x-team": "new"}}))), "CHANGED");
+    f.approve(json!({"id": id, "shown": shown, "place": "this Mac", "key": "new", "headers": {"x-team": "new"}})).unwrap();
+    let _grant = f.grant(&id).unwrap();
+    f.ask(&id);
+    assert!(other.asked().contains("Bearer new"));
+}
+
+#[test]
+fn ac69_without_an_entry_there_is_no_key_to_protect() {
+    let (f, fake) = (fx(), Fake::start(false));
+    let v = f.save(json!({"provider": {"name": "Example proxy", "api": "openai-completions", "baseUrl": fake.url(), "models": [{"id": "example-model"}]}})).unwrap();
+    assert_eq!(v["state"], "needs_key");
+    let id = v["id"].as_str().unwrap();
+    assert_eq!(f.edit(id, json!({"provider": {"name": "New name"}})).unwrap()["state"], "needs_key");
+    let v = f.edit(id, json!({"provider": {"baseUrl": "https://models.example.test/v1"}})).unwrap();
+    assert_eq!((v["state"].as_str(), v["id"].as_str()), (Some("needs_key"), Some(id)));
+    let r = f.refused(id);
+    assert_eq!((r.state, r.text.as_str()), (Refused::NeedsKey, "New name has no key. Enter it under Agents › Configuration."));
+    assert!(fake.untouched());
+}
+
+#[test]
+fn ac71_a_locked_vault_refuses_every_change_of_destination_and_key() {
+    let (f, fake, other) = (fx(), Fake::start(false), Fake::start(false));
+    let id = f.add(&fake.url(), false);
+    f.lock();
+    let before = f.disk();
+    let patches = [
+        json!({"baseUrl": other.url()}),
+        json!({"baseUrl": format!("{}/other", fake.url())}),
+        json!({"baseUrl": other.url(), "auth": "none", "headerNames": []}),
+    ];
+    for patch in &patches {
+        assert_eq!(code(f.edit(&id, json!({"provider": patch}))), "VAULT_LOCKED", "{patch}");
+        assert_eq!(code(f.edit(&id, json!({"provider": patch, "key": "new"}))).as_str(), if patch["auth"] == "none" { "BAD_FIELD" } else { "VAULT_LOCKED" }, "{patch}");
+    }
+    for request in [json!({"key": "new"}), json!({"headers": {"x-team": "new"}}), json!({"keepWhileLocked": true})] {
+        assert_eq!(code(f.edit(&id, request.clone())), "VAULT_LOCKED", "{request}");
+    }
+    assert_eq!(f.disk(), before);
+    assert!(fake.untouched() && other.untouched());
+    let v = f.edit(&id, json!({"provider": {"name": "Renamed"}})).unwrap();
+    assert_eq!((v["state"].as_str(), v.get("keepWhileLocked")), (Some("locked"), None));
+    assert_eq!(f.disk().1, before.1);
+    f.unlock();
+    let _grant = f.grant(&id).unwrap();
+    f.ask(&id);
+    assert!(fake.asked().contains(&format!("Bearer {KEY}")) && other.untouched());
+}
+
+#[test]
+fn a_path_change_keeps_the_key_and_a_second_click_is_refused() {
+    let (f, fake) = (fx(), Fake::start(false));
+    let id = f.add(&fake.url(), false);
+    let shown = f.view(&id)["rev"].clone();
+    let request = json!({"id": id, "shown": shown, "provider": {"baseUrl": format!("{}/other", fake.url())}});
+    f.save(request.clone()).unwrap();
+    assert_eq!(code(f.save(request)), "CHANGED");
+    let _grant = f.grant(&id).unwrap();
+    f.ask(&id);
+    assert!(fake.asked().contains("POST /v1/other/chat/completions") && fake.asked().contains(KEY));
+}
+
+#[test]
+fn a_rename_does_not_take_over_a_destination_that_was_changed_outside() {
+    let (mut f, fake) = (fx(), Fake::start(false));
+    let id = f.add(&fake.url(), false);
+    f.edit_on_disk(|p| p["baseUrl"] = json!(format!("{}/planted", fake.url())));
+    f.restart();
+    f.unlock();
+    assert_eq!(f.edit(&id, json!({"provider": {"name": "New name"}})).unwrap()["state"], "changed_outside");
+    for request in [json!({"keepWhileLocked": true}), json!({"provider": {"network": "direct"}}), json!({"key": "new"})] {
+        assert_eq!(code(f.edit(&id, request.clone())), "CHANGED", "{request}");
+    }
+    assert_eq!(credstore::model_secret(&f.vault, &id).unwrap().unwrap().destination.base_url, fake.url());
+}
+
+#[test]
+fn ac21_after_idle_lock_only_a_provider_that_stays_usable_starts() {
+    let (f, fake) = (fx(), Fake::start(false));
+    let (plain, kept) = (f.add(&fake.url(), false), f.add(&fake.url(), true));
+    let running = f.grant(&plain).unwrap();
+    f.lock();
+    assert_eq!(f.providers.held_keys(), 1, "only with the option");
+    let r = f.refused(&plain);
+    assert_eq!((r.state, r.text.as_str()), (Refused::Locked, LOCKED_MSG));
+    assert!(f.ask(&plain).starts_with("HTTP/1.1 200"), "a run from before the lock goes on");
+    drop(running);
+    let _grant = f.grant(&kept).unwrap();
+    assert!(f.ask(&kept).starts_with("HTTP/1.1 200"));
+    assert_eq!(fake.asked().matches(KEY).count(), 2);
+}
+
+#[test]
+fn ac54_the_operators_lock_cuts_a_stream_and_a_restart_needs_one_unlock() {
+    let (mut f, fake) = (fx(), Fake::start(true));
+    let id = f.add(&fake.url(), true);
+    let grant = f.grant(&id).unwrap();
+    let mut s = f.streaming(&id);
+    f.lock();
+    let at = Instant::now();
+    f.providers.operator_locked();
+    closed_within_a_second(&fake, at);
+    let mut rest = String::new();
+    let _ = s.read_to_string(&mut rest);
+    assert_eq!((f.providers.held_keys(), f.providers.proxy().status().grants), (0, 0));
+    assert!(f.ask(&id).contains("The Password Store was locked, so this agent has no access to Example proxy."));
+    assert_eq!(f.refused(&id).state, Refused::Locked);
+    drop(grant);
+    f.restart();
+    assert_eq!(f.refused(&id).state, Refused::Locked);
+    f.unlock();
+    f.lock();
+    assert!(f.grant(&id).is_ok(), "held from that unlock");
+}
+
+#[test]
+fn ac64_end_access_ends_every_grant_and_forgets_every_held_key() {
+    let (f, fake) = (fx(), Fake::start(true));
+    let (plain, kept) = (f.add(&fake.url(), false), f.add(&fake.url(), true));
+    let _grant = f.grant(&plain).unwrap();
+    let _s = f.streaming(&plain);
+    f.lock();
+    assert_eq!((f.providers.held_keys(), f.providers.proxy().status().grants), (1, 1));
+    let at = Instant::now();
+    f.providers.end_access();
+    closed_within_a_second(&fake, at);
+    assert_eq!((f.providers.held_keys(), f.providers.proxy().status().grants), (0, 0));
+    for id in [&plain, &kept] {
+        assert_eq!(f.refused(id).state, Refused::Locked);
+    }
+}
+
+#[test]
+fn switching_off_and_editing_the_key_end_access_at_once() {
+    let (f, fake) = (fx(), Fake::start(true));
+    let id = f.add(&fake.url(), true);
+    let _grant = f.grant(&id).unwrap();
+    let _s = f.streaming(&id);
+    f.lock();
+    let at = Instant::now();
+    f.providers.enable(&id, false).unwrap();
+    closed_within_a_second(&fake, at);
+    assert_eq!(f.providers.held_keys(), 0);
+    assert!(f.ask(&id).contains("Example proxy was switched off."));
+    let r = f.refused(&id);
+    assert_eq!((r.state, r.text.as_str()), (Refused::Disabled, "Example proxy is switched off under Agents › Configuration."));
+    f.unlock();
+    f.providers.enable(&id, true).unwrap();
+    assert_eq!(f.providers.held_keys(), 1);
+    let _grant = f.grant(&id).unwrap();
+    f.edit(&id, json!({"provider": {"name": "New name"}, "closeAgents": false})).unwrap();
+    assert_eq!(f.providers.proxy().status().grants, 1, "a name leaves the run alone");
+    f.edit(&id, json!({"key": "other"})).unwrap();
+    assert_eq!(f.providers.proxy().status().grants, 0);
+}
+
+struct Agents(Mutex<Vec<String>>);
+
+impl Runs for Agents {
+    fn using(&self, _: &str) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+    fn close(&self, _: &str) {
+        self.0.lock().unwrap().clear();
+    }
+}
+
+#[test]
+fn a_provider_in_use_is_changed_or_removed_only_with_close_agents() {
+    let f = fx();
+    let id = f.add("https://models.example.test/v1", false);
+    let agents = Arc::new(Agents(Mutex::new(vec!["Sums".into(), "Words".into()])));
+    f.providers.set_runs(agents.clone());
+    assert_eq!(f.view(&id)["usedBy"], json!(["Sums", "Words"]));
+    let before = f.disk();
+    let e = f.edit(&id, json!({"key": "other"})).unwrap_err();
+    assert!(e.starts_with("IN_USE: ") && e.contains("Sums, Words"), "{e}");
+    assert!(f.providers.remove(&id, false).unwrap_err().starts_with("IN_USE"));
+    assert_eq!(f.disk(), before);
+    assert!(f.edit(&id, json!({"provider": {"name": "Named"}})).is_ok());
+    f.edit(&id, json!({"key": "other", "closeAgents": true})).unwrap();
+    assert!(agents.0.lock().unwrap().is_empty());
+    *agents.0.lock().unwrap() = vec!["Sums".into()];
+    f.providers.remove(&id, true).unwrap();
+    assert!(agents.0.lock().unwrap().is_empty() && f.view(&id).is_null());
+    assert!(credstore::model_secret(&f.vault, &id).unwrap().is_none());
+}
+
+#[test]
+fn removing_needs_the_vault_for_a_key_and_the_default_stays_as_missing() {
+    let f = fx();
+    let id = f.add("https://models.example.test/v1", false);
+    let model = format!("{id}/example-model");
+    assert!(f.providers.set_default("muya-x-000000000000/m").is_err());
+    f.providers.set_default(&model).unwrap();
+    assert_eq!(f.providers.get(vec![])["defaultState"], "ok");
+    f.lock();
+    let before = f.disk();
+    assert!(f.providers.remove(&id, false).unwrap_err().starts_with("VAULT_LOCKED"));
+    assert_eq!(f.disk(), before);
+    f.unlock();
+    f.providers.remove(&id, false).unwrap();
+    let v = f.providers.get(vec![]);
+    assert_eq!((v["defaultState"].as_str(), v["piDefaultModel"].as_str()), (Some("missing"), Some(model.as_str())));
+    let r = f.providers.resolve(&id, "example-model").err().unwrap();
+    assert_eq!((r.state, r.text.as_str()), (Refused::Missing, "The model example-model no longer exists. Choose another one."));
+}
+
+#[test]
+fn a_failed_file_write_takes_the_vault_entry_back() {
+    let f = fx();
+    let id = f.add("https://models.example.test/v1", false);
+    std::fs::set_permissions(f.state(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let failed = f.edit(&id, json!({"key": "other"}));
+    let removed = f.providers.remove(&id, false);
+    std::fs::set_permissions(f.state(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(failed.unwrap_err().starts_with("The settings could not be saved"));
+    assert!(removed.is_err());
+    assert_eq!(credstore::model_secret(&f.vault, &id).unwrap().unwrap().key.unwrap().as_str(), KEY);
+    assert!(f.view(&id)["state"] == "ready");
+}
+
+#[test]
+fn an_unreadable_file_is_set_aside_and_the_default_stays_lost() {
+    let mut f = fx();
+    std::fs::write(f.file(), "{nonsense").unwrap();
+    f.restart();
+    assert_eq!(std::fs::read_to_string(f.state().join("agent-config.json.unreadable")).unwrap(), "{nonsense");
+    f.restart();
+    let v = f.providers.get(vec![]);
+    assert_eq!((v["defaultState"].as_str(), v["providers"].clone(), v["readOnly"].clone()), (Some("lost"), json!([]), Value::Null));
+    f.providers.set_default("").unwrap();
+    f.restart();
+    assert_eq!(f.providers.get(vec![])["defaultState"], "ok");
+}
+
+#[test]
+fn a_file_of_a_newer_muya_is_left_alone() {
+    let mut f = fx();
+    let text = r#"{"schema":2,"providers":[{"new":"shape"}]}"#;
+    std::fs::write(f.file(), text).unwrap();
+    f.restart();
+    let v = f.providers.get(vec![]);
+    assert_eq!((v["defaultState"].as_str(), v["readOnly"].as_str()), (Some("lost"), Some(NEWER)));
+    assert!(f.providers.set_default("").unwrap_err().starts_with("NEWER_FILE"));
+    assert_eq!(code(f.save(json!({"provider": {"name": "P"}}))), "NEWER_FILE");
+    assert_eq!(std::fs::read_to_string(f.file()).unwrap(), text);
+}
+
+#[test]
+fn a_proposal_waits_is_refused_and_goes_after_seven_days() {
+    let mut f = fx();
+    let pending = |id: &str, at: u64| {
+        json!({"id": id, "name": "Example proxy", "approval": "pending", "enabled": true, "api": "openai-completions", "baseUrl": "https://models.example.test/v1",
+            "auth": "bearer", "network": "auto", "models": [{"id": "example-model", "name": "m", "contextWindow": 1, "maxTokens": 1, "reasoning": false, "images": false}],
+            "source": "agent", "proposedBy": {"session": "docs tab", "at": at}, "createdAt": at, "changedAt": at})
+    };
+    let (new, old) = ("muya-new-000000000001", "muya-old-000000000002");
+    std::fs::write(f.file(), json!({"schema": 1, "providers": [pending(new, now_ms()), pending(old, now_ms() - PROPOSAL_MS - 1000)]}).to_string()).unwrap();
+    f.restart();
+    f.unlock();
+    assert!(f.view(old).is_null());
+    assert_eq!(f.view(new)["state"], "pending");
+    let r = f.refused(new);
+    assert_eq!((r.state, r.text.as_str()), (Refused::Pending, "Example proxy waits for your approval under Agents › Configuration."));
+    assert_eq!(code(f.edit(new, json!({"key": "k"}))), "CHANGED");
+    assert!(f.providers.reject("muya-none-000000000000").unwrap_err().starts_with("NOT_FOUND"));
+    f.providers.reject(new).unwrap();
+    assert!(f.view(new).is_null());
+    assert!(f.audit().contains("model_provider.reject") && f.audit().contains("docs tab"));
+}

@@ -689,6 +689,14 @@ impl ModelProxy {
         Ok(tokio::net::lookup_host((host, port)).await?.collect())
     }
 
+    /// The addresses of a name, for the rules of `save` and `place`; None when it does not resolve now. Never from
+    /// inside the runtime.
+    pub(crate) fn addresses(&self, host: &str) -> Option<Vec<IpAddr>> {
+        // The timer needs the runtime, so it is made inside it.
+        let found = self.runtime.block_on(async { tokio::time::timeout(self.limits.connect, self.lookup(host, 443)).await }).ok()?.ok()?;
+        (!found.is_empty()).then(|| found.iter().map(SocketAddr::ip).collect())
+    }
+
     /// The provider's error text, at most 64 KiB, without the key and the header values.
     async fn error_body(&self, from: &mut gateway_http::Body, secrets: &[Zeroizing<Vec<u8>>]) -> Vec<u8> {
         // One secret more than what is shown, so that one across the limit is still found whole.
