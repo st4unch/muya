@@ -425,3 +425,16 @@ fn a_deeply_nested_file_is_refused() {
         assert_eq!(result(&got, client), "format not recognised", "{got}");
     }
 }
+
+#[test]
+fn a_file_with_more_than_64_provider_tables_is_refused() {
+    let tables = |n: usize| (0..n).map(|i| format!("[model_providers.p{i}]\nbase_url = \"https://p{i}.example.test/v1\"\n")).collect::<String>();
+    let h = Home::new();
+    h.write(".codex/config.toml", tables(MAX_ENTRIES));
+    assert_eq!(drafts(&h.import(&[])).len(), MAX_ENTRIES, "64 are read");
+    h.write(".codex/config.toml", tables(MAX_ENTRIES + 1));
+    h.write(".codex/two.config.toml", tables(1));
+    let got = h.import(&[]);
+    assert_eq!(reason(&got, "config.toml"), TOO_MANY);
+    assert_eq!(drafts(&got).len(), 1, "the other files are still read: {got}");
+}

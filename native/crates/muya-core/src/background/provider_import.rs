@@ -29,6 +29,7 @@ const NO_ADDRESS: &str = "It has no address.";
 const HELPER: &str = "It signs in with a helper program.";
 const PLAN: &str = "It uses a Claude plan sign-in. Claude plans work through Claude Code only.";
 const HOLDS_KEY: &str = "It has a key where a name or an address belongs.";
+const TOO_MANY: &str = "It has more than 64 providers.";
 
 const KEY_STARTS: [&str; 17] = [
     "sk-", "sk_", "rk_", "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AKIA", "ASIA", "AIza", "hf_",
@@ -350,6 +351,12 @@ fn codex(home: &Path, env: &[(String, String)]) -> Out {
             out.unreadable_format(&path);
             continue;
         };
+        // Before any table is compared with another: the work grows with the square of their number.
+        if parsed["model_providers"].as_object().is_some_and(|p| p.len() > MAX_ENTRIES) {
+            let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            out.skip(&file, TOO_MANY);
+            continue;
+        }
         if at == 0 {
             base = parsed.clone();
         }
