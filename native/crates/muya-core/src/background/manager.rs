@@ -153,6 +153,8 @@ pub struct Config {
     pub sweep_every: Duration,
     pub max_running: usize,
     pub make_spec: MakeSpec,
+    /// The note for a Claude model that is not listed; it asks the installed CLI, so a fake engine replaces it.
+    pub unlisted: Box<dyn Fn(bool, &str) -> Option<String> + Send + Sync>,
     /// Whether an engine can take work, for the automatic choice of a role.
     pub ready: Box<dyn Fn(&str) -> Ready + Send + Sync>,
     /// Muya's state folder, which Pi never works in (§9 of docs/prd-agent-model-providers.md).
@@ -179,6 +181,7 @@ impl Config {
             file: state_dir.join("background-agents.json"),
             state_dir: state_dir.into(),
             providers: None,
+            unlisted: Box::new(super::models::unlisted_note),
             idle_after,
             sweep_every,
             max_running: 6,
@@ -516,7 +519,7 @@ impl Manager {
         let id = new_id();
         let wanted = Wanted { engine: engine.into(), cwd: cwd.clone(), model: model.into(), project_rules: q.project_rules, permission, files, tools: !tools.is_empty(), ..Default::default() };
         let ready = self.prepare(&id, self.with_role(role, q.seat.as_ref(), wanted))?;
-        let unlisted = (named && engine == "claude" && q.seat.is_none()).then(|| super::models::unlisted_note(self.claude_switch(), model)).flatten();
+        let unlisted = (named && engine == "claude" && q.seat.is_none()).then(|| (self.cfg.unlisted)(self.claude_switch(), model)).flatten();
         let note = [note, unlisted.unwrap_or_default()].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" ");
         {
             let mut g = self.lock();

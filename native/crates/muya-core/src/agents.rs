@@ -87,7 +87,11 @@ pub fn claude_bin_supporting(probe: &[&str]) -> Option<String> {
 /// The newest `claude` whose `--help` lists every one of `flags`, chosen as the one tabs get. The exit code proves
 /// nothing here: `claude --unknown-flag --help` also ends with 0.
 pub fn claude_bin_with_flags(flags: &[&str]) -> Option<String> {
-    let able: Vec<String> = claude_candidates().into_iter().filter(|c| help_lists_flags(c, flags)).collect();
+    pick_with_flags(claude_candidates(), flags)
+}
+
+fn pick_with_flags(candidates: Vec<String>, flags: &[&str]) -> Option<String> {
+    let able: Vec<String> = candidates.into_iter().filter(|c| help_lists_flags(c, flags)).collect();
     // A single one is not asked for its version.
     if able.len() < 2 {
         return able.into_iter().next();
@@ -977,6 +981,27 @@ mod tests {
         assert!(has(&["--alpha-two", "--beta"]));
         assert!(!has(&["--alpha"]) && !has(&["--beta", "--gamma"]));
         assert!(!help_lists_flags("/nope/claude", &[]));
+    }
+
+    #[test]
+    fn of_the_claudes_with_the_flags_the_newest_is_taken() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let cli = |dir: &str, version: &str, help: &str| {
+            let dir = d.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("claude");
+            std::fs::write(&p, format!("#!/bin/sh\ncase \"$1\" in --version) echo '{version} (Claude Code)';; --help) echo '{help}';; esac\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let older = cli("first", "2.0.0", "--alpha");
+        let newer = cli("second", "2.1.0", "--alpha");
+        let newest_without = cli("third", "3.0.0", "--beta");
+        let all = vec![older.clone(), newer.clone(), newest_without];
+        assert_eq!(pick_with_flags(all, &["--alpha"]), Some(newer));
+        assert_eq!(pick_with_flags(vec![older.clone()], &["--alpha"]), Some(older));
+        assert_eq!(pick_with_flags(Vec::new(), &["--alpha"]), None);
     }
 
     #[test]

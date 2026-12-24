@@ -748,10 +748,15 @@ fn a_claude_model_that_is_not_listed_is_started_with_a_note() {
 fn a_start_does_not_wait_for_a_slow_list() {
     let w = listing();
     mode(&w, "slow");
-    let before = std::time::Instant::now();
-    let a = started(&w, "slow", json!({"model": "claude-example-9"}));
-    // The look itself takes 8 s here; the start gives it 1 s.
-    assert!(before.elapsed() < Duration::from_secs(7), "{:?}", before.elapsed());
+    let timed = |name: &str, ask: Value| {
+        let before = std::time::Instant::now();
+        let a = started(&w, name, ask);
+        (before.elapsed(), a)
+    };
+    let (plain, _) = timed("plain", json!({}));
+    let (named, a) = timed("slow", json!({"model": "claude-example-9"}));
+    // The look takes 8 s here; a named model gives it 1 s on top of what any start takes.
+    assert!(named < plain + Duration::from_secs(3), "{named:?} after {plain:?}");
     assert_eq!(a["agent"]["note"], "", "{a}");
 }
 
