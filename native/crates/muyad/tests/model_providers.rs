@@ -531,7 +531,8 @@ fn ac55_plain_http_is_checked_again_at_every_connect() {
     let mut t = target(PROVIDER, FORMATS[0], format!("http://{name}:{}/v1", provider.port));
     t.plain_http = true;
     let (grant, mut pi) = run(&dir, &proxy, t.clone());
-    for addresses in [vec!["203.0.113.5"], vec!["127.0.0.1", "203.0.113.5"], vec!["127.0.0.1", "169.254.169.254"]] {
+    // Loopback first where there is one: with the rule broken, the request then stays on this Mac.
+    for addresses in [vec!["127.0.0.1", "203.0.113.5"], vec!["127.0.0.1", "169.254.169.254"], vec!["203.0.113.5"]] {
         dns_file(dir.path(), json!({name: addresses}));
         let said = pi.ask(&raw(&request("/chat/completions")));
         assert!(said.starts_with("status=502 ") && said.contains("Example proxy is no longer inside your network. The key was not sent."), "{addresses:?}: {said}");
@@ -672,4 +673,29 @@ fn test_limits_are_read_from_their_text() {
     let mut l = Limits::default();
     l.set("first_byte_ms=1000,idle_ms=7,state_ms=500,max_answer=9,junk");
     assert_eq!((l.first_byte, l.idle, l.max_answer, l.header), (Duration::from_secs(1), Duration::from_millis(7), 9, Duration::from_secs(10)));
+}
+
+#[test]
+fn the_socket_replaces_only_a_left_over_file_and_must_fit_an_address() {
+    let dir = short_dir();
+    let at = dir.path().join("model.sock");
+    std::fs::write(&at, "left over").unwrap();
+    let proxy = Proxy::new(dir.path());
+    let t = || target(PROVIDER, FORMATS[0], "http://127.0.0.1:9/v1".into());
+    assert!(!at.metadata().is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_socket(&m.file_type())), "opened before the first grant");
+    let _grant = proxy.of(t());
+    assert!(std::os::unix::fs::FileTypeExt::is_socket(&at.metadata().unwrap().file_type()));
+    // A socket that someone listens on is left alone.
+    let second = Proxy::new(dir.path());
+    assert!(second.proxy.grant(t(), "run-1").is_err());
+    let long = dir.path().join("x".repeat(100));
+    std::fs::create_dir(&long).unwrap();
+    assert_eq!(Proxy::new(&long).proxy.grant(t(), "run-1").err().unwrap(), "Muya could not open its model connection.");
+}
+
+#[test]
+fn ac14_the_lower_case_proxy_name_counts() {
+    let env = [("HTTPS_PROXY", "http://upper"), ("https_proxy", "http://lower"), ("ALL_PROXY", "  "), ("NO_PROXY", "a.test")];
+    let got = ShellProxy::from_env(&env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+    assert_eq!((got.https.as_deref(), got.all, got.no_proxy.as_deref()), (Some("http://lower"), None, Some("a.test")));
 }
