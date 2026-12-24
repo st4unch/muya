@@ -5,6 +5,8 @@ pub mod crew;
 pub mod crew_run;
 pub(crate) mod lineage;
 pub mod manager;
+pub mod notice;
+pub(crate) mod notice_reply;
 pub mod pi;
 pub mod roles;
 pub mod sandbox;
@@ -17,9 +19,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use serde_json::Value;
 
-/// Tells the session that started something that it is over. Only a Claude session that listens can be told; the others read it.
-fn tell(owner: &str, kind: &str, name: &str, text: &str) {
-    crate::broker::push_channel(owner, &serde_json::json!({"content": text, "meta": {"kind": kind, "from": name}}));
+/// The first way to tell the session that started something: Claude's channel. `false`: it does not listen, and nothing was sent.
+pub fn tell(owner: &str, kind: &str, name: &str, text: &str) -> bool {
+    crate::broker::push_channel(owner, &serde_json::json!({"content": text, "meta": {"kind": kind, "from": name}}))
 }
 
 /// Whose end a caller waits for right now, by id: that caller gets the answer and needs no message.

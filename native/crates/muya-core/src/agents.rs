@@ -587,6 +587,14 @@ pub fn claude_statuses() -> std::collections::HashMap<i32, String> {
     ask().unwrap_or_default().into_iter().filter_map(|a| Some((a.pid?.try_into().ok()?, a.state.or(a.status)?.to_lowercase()))).collect()
 }
 
+/// The conversation of the Claude on the terminal whose session leader is `leader`, by one call of `claude agents`. `Err`: Claude could not be asked.
+pub fn claude_session_in(leader: i32) -> Result<Option<String>, String> {
+    let out = crate::opencode::output_capped(Command::new(claude_bin()).args(["agents", "--json"]).stdin(std::process::Stdio::null()), crate::opencode::CLI_TIMEOUT).map_err(|e| e.to_string())?;
+    let rows: Vec<RawAgent> = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    let here = |a: &RawAgent| a.parent_session_id.is_none() && a.pid.and_then(|p| i32::try_from(p).ok()).is_some_and(|p| p > 1 && unsafe { libc::getsid(p) } == leader);
+    Ok(rows.into_iter().find(here).and_then(|a| a.session_id).filter(|i| !i.is_empty()))
+}
+
 fn fetch_claude_sessions(include_all: Option<bool>) -> Result<Vec<AgentSession>, String> {
     let mut cmd = Command::new(claude_bin());
     cmd.args(["agents", "--json"]);

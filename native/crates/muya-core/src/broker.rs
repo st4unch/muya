@@ -104,6 +104,13 @@ pub trait BrokerHost: Send + Sync + 'static {
     fn background(&self) -> Option<&Arc<crate::background::manager::Manager>> { None }
     /// The crews that work with them.
     fn crews(&self) -> Option<&Arc<crate::background::crew_run::Crews>> { None }
+    /// The Muya tab that `pid` runs in, with the agent program of that tab, for a caller verified as `caller`.
+    fn caller_tab(&self, _pid: i32, _caller: &str) -> Option<crate::background::notice::OwnerTab> { None }
+    /// Whether anything waits to be told to a session; cheap.
+    fn has_notices(&self) -> bool { false }
+    /// Takes what is due for the session in `tab`, to be attached to an answer; [`notice_written`](Self::notice_written) must follow.
+    fn take_notice(&self, _tab: &crate::background::notice::OwnerTab) -> Option<crate::background::notice::Attached> { None }
+    fn notice_written(&self, _notice: crate::background::notice::Attached, _written: bool) {}
 
     /// Deliver an event to the UI (`ssh-broker-open`, `muya://deliver-message`, ...).
     fn emit(&self, event: &str, payload: serde_json::Value) -> Result<(), String>;
@@ -325,6 +332,11 @@ static SSH_SESSIONS: LazyLock<StdMutex<HashSet<String>>> =
 static CHANNELS: LazyLock<StdMutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
+/// The process that listens on `session_id`'s live channel.
+pub fn channel_pid(session_id: &str) -> Option<i32> {
+    channel_live(session_id).then(|| CHANNEL_OWNERS.lock().unwrap().get(session_id).copied()).flatten()
+}
+
 /// Push one channel event (`{"content": …, "meta": {…}}`) to `session_id`'s sidecar.
 /// False when that session has no live subscriber — the caller falls back to the
 /// terminal, so a message is never silently dropped.
@@ -439,7 +451,7 @@ fn try_register_channel(
     true
 }
 
-fn verified_caller(pid: Option<i32>) -> String {
+pub(crate) fn verified_caller(pid: Option<i32>) -> String {
     pid.and_then(|p| PEER_SESSIONS.lock().ok().and_then(|m| m.get(&p).cloned()))
         .unwrap_or_default()
 }
@@ -496,7 +508,7 @@ async fn resolve_by_ancestry<H: BrokerHost>(host: &H, pid: i32) -> Option<(Strin
 /// not its sidecar holds a channel subscription (that needs the optional `--dangerously-load-development-channels`
 /// flag, which most sessions are not started with). Nothing the caller sends is trusted: the broker reads the
 /// peer's parents from the kernel and the Claude pids from the registry. Empty when no Claude session is above it.
-async fn bind_by_ancestry<H: BrokerHost>(host: &H, pid: i32) -> String {
+pub(crate) async fn bind_by_ancestry<H: BrokerHost>(host: &H, pid: i32) -> String {
     if pid <= 1 {
         return String::new();
     }
@@ -1752,8 +1764,12 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
             return err_resp("`send_to_session` requires non-empty `text`");
         }
         let text = format!("[message from {} via Muya]\n{text}", req.caller);
+        let before = pid.and_then(|p| blocking(|| m.due_for(id, host.caller_tab(p, &req.caller).as_ref())));
         return match blocking(|| m.send(crate::background::manager::Who::Operator, id, &text)) {
-            Ok(()) => json!({"ok": true, "delivered": "muya", "target": {"id": format!("background:{id}")}}).to_string(),
+            Ok(()) => {
+                m.drop_due(id, before);
+                json!({"ok": true, "delivered": "muya", "target": {"id": format!("background:{id}")}}).to_string()
+            }
             Err(e) => err_resp(e),
         };
     }
@@ -1774,8 +1790,9 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
         let (line, caller) = (line.to_string(), req.caller.clone());
         // Starting probes the CLI and reading can wait: neither belongs on an async thread.
         let starts = req.op == "start_background_agent";
+        let tab = pid.and_then(|p| blocking(|| host.caller_tab(p, &caller)));
         let resp = tokio::task::spawn_blocking(move || {
-            let v = m.agent_op(&line, &caller, pid);
+            let v = m.agent_op_in(&line, &caller, pid, tab);
             if let Some(id) = v["agent"]["id"].as_str().filter(|_| starts).map(str::to_string) {
                 // Asking for the session list takes a moment, and the caller does not need the answer.
                 std::thread::spawn(move || {
@@ -1798,7 +1815,8 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
             return err_resp("crews are not available here");
         };
         let (line, caller) = (line.to_string(), req.caller.clone());
-        return match tokio::task::spawn_blocking(move || c.agent_op(&line, &caller, pid)).await {
+        let tab = pid.and_then(|p| blocking(|| host.caller_tab(p, &caller)));
+        return match tokio::task::spawn_blocking(move || c.agent_op_in(&line, &caller, pid, tab)).await {
             Ok(v) => redact_resp(host, v.to_string()),
             Err(e) => err_resp(e.to_string()),
         };
@@ -3868,7 +3886,7 @@ const MAX_TERMINAL_TEXT: usize = 16 * 1024;
 const MAX_BROADCAST_TARGETS: usize = 64;
 
 /// Runs blocking host work from an async handler without stalling the runtime's other tasks.
-fn blocking<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn blocking<R>(f: impl FnOnce() -> R) -> R {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(f)
@@ -4964,8 +4982,11 @@ async fn serve_connection<H: BrokerHost>(stream: tokio::net::UnixStream, host: A
                     return;
                 }
                 let mut resp = handle_request_from(&*host, &line, peer_pid).await;
+                let after = crate::background::notice_reply::add(&*host, &line, peer_pid, &mut resp).await;
                 resp.push('\n');
-                if write_half.write_all(resp.as_bytes()).await.is_err() {
+                let written = write_half.write_all(resp.as_bytes()).await.is_ok();
+                after.written(&*host, written);
+                if !written {
                     break;
                 }
             }

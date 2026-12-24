@@ -76,6 +76,11 @@ pub fn shell_is_free(pid: i32) -> bool {
     info(pid).is_some_and(|i| i.e_tpgid == i.pbi_pgid && !children(pid).iter().any(|c| info(*c).is_some_and(|k| k.pbi_pgid == i.pbi_pgid)))
 }
 
+/// The process `pid` holds the terminal of the shell `leader`: what is typed there reaches it.
+pub fn holds_terminal(leader: i32, pid: i32) -> bool {
+    info(leader).zip(info(pid)).is_some_and(|(l, p)| p.pbi_pgid == l.e_tpgid)
+}
+
 /// The agent `kind` that holds the terminal of the shell `pid`.
 pub fn agent_in(pid: i32, kind: &str) -> Option<Proc> {
     let front = info(pid)?.e_tpgid;
