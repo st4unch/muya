@@ -219,6 +219,7 @@ fn main() {
             }
         })
     });
+    muyad.start_notices(background.clone(), crews.clone(), muyad::notice_host::Times::standard());
     if let (Some(b), Some(c), Some(dir)) = (&background, &crews, muyad.state_dir()) {
         let weak = std::sync::Arc::downgrade(&muyad);
         let pi = muya_core::background::pi_setup::PiHome::new(&dir.join("pi"));

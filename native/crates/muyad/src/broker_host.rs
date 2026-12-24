@@ -157,6 +157,22 @@ impl BrokerHost for MuyadBrokerHost {
         self.0.crews.as_ref()
     }
 
+    fn caller_tab(&self, pid: i32, caller: &str) -> Option<muya_core::background::notice::OwnerTab> {
+        self.0.muyad.tab_of_caller(pid, caller)
+    }
+
+    fn has_notices(&self) -> bool {
+        self.0.muyad.has_notices()
+    }
+
+    fn take_notice(&self, tab: &muya_core::background::notice::OwnerTab) -> Option<muya_core::background::notice::Attached> {
+        self.0.muyad.take_notice(tab)
+    }
+
+    fn notice_written(&self, notice: muya_core::background::notice::Attached, written: bool) {
+        self.0.muyad.notice_written(notice, written);
+    }
+
     fn emit(&self, event: &str, payload: Value) -> Result<(), String> {
         match event {
             // The agent's `ssh_open` / `ssh_send`: the daemon owns the terminal, so it opens it (with the password

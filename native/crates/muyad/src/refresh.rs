@@ -64,6 +64,11 @@ impl Refresh {
         self.jobs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(test)]
+    pub fn hold(&self, id: u64) {
+        self.jobs().insert("test".into(), Job::Working(id));
+    }
+
     /// Typed text would reach the shell instead of the agent.
     pub fn holds(&self, id: u64) -> bool {
         self.jobs().values().any(|j| matches!(j, Job::Working(i) if *i == id))
