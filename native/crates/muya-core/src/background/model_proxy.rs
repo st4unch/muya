@@ -214,8 +214,6 @@ impl Limits {
 struct Live {
     target: Target,
     url: Url,
-    /// The provider's headers and the key, marked as sensitive.
-    set: HeaderMap,
     run: String,
     /// Process id and the kernel's process number.
     bound: OnceLock<(i32, u64)>,
@@ -340,7 +338,7 @@ impl ModelProxy {
 
     pub fn status(&self) -> Status {
         let s = self.lock();
-        let holds = |g: &&Arc<Live>| !g.set.is_empty();
+        let holds = |g: &&Arc<Live>| g.target.auth != Auth::None || !g.target.headers.is_empty();
         Status { grants: s.grants.len(), held_keys: s.grants.iter().filter(holds).count() }
     }
 
@@ -365,7 +363,8 @@ impl ModelProxy {
     /// The socket is opened with the first grant. `run` names it in the log.
     pub fn grant(self: &Arc<Self>, target: Target, run: &str) -> Result<Grant, String> {
         let url = endpoint(&target)?;
-        let set = own_headers(&target)?;
+        // Refused now rather than at the first request.
+        own_headers(&target)?;
         let mut s = self.lock();
         if !s.listening {
             self.listen().map_err(|_| UNAVAILABLE)?;
@@ -375,7 +374,6 @@ impl ModelProxy {
         let live = Arc::new(Live {
             target,
             url,
-            set,
             run: run.into(),
             bound: OnceLock::new(),
             ended: CancellationToken::new(),
@@ -490,9 +488,9 @@ impl ModelProxy {
             return Ok(record.refuse(t.api, Refusal(403, "model_not_allowed", format!("This model is not in the list of {}.", t.name))));
         }
         let mut headers = only(&parts.headers, |n, _| PASSED_ON.contains(&n));
-        for (name, value) in &live.set {
-            headers.insert(name.clone(), value.clone());
-        }
+        // Built for this request only: between requests the values exist only where they are erased when dropped.
+        let Ok(own) = own_headers(t) else { return Err(ErrorKind::InvalidData.into()) };
+        headers.extend(own);
         let deadline = tokio::time::Instant::now() + self.limits.first_byte;
         let late = || Refusal(504, "timeout", format!("{} did not answer in time.", t.name));
         let client = match tokio::time::timeout_at(deadline, self.route(&live)).await {

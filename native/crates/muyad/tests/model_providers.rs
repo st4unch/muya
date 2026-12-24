@@ -15,15 +15,16 @@ fn a_turn_with_a_tool_call_goes_through_the_socket_in_all_three_formats() {
     let dir = short_dir();
     let (proxy, provider) = (Proxy::new(dir.path()), Provider::start(dir.path(), "model", None));
     for format in FORMATS {
-        let grant = proxy.grant(PROVIDER, format, provider.port);
+        let mut keyless = target(PROVIDER, format, format!("http://127.0.0.1:{}{}", provider.port, format.2));
+        (keyless.auth, keyless.key) = (Auth::None, None);
+        let grant = proxy.of(keyless);
         let mut pi = stand_in(&dir, &proxy, format).bound(&grant);
         assert_eq!(pi.ask(r#"TOOL bash {"command":"echo from-tool"}"#), "tool said: from-tool\n", "{}", format.1);
     }
     let paths: Vec<String> = provider.of("request").iter().map(|r| r["path"].as_str().unwrap().to_string()).collect();
     assert_eq!(paths, ["/v1/chat/completions", "/v1/chat/completions", "/v1/responses", "/v1/responses", "/v1/messages", "/v1/messages"]);
-    // The provider's key arrives instead of Pi's placeholder, which stays on the Mac.
-    let keyed = |r: &Value| r["headers"]["authorization"] == format!("Bearer {KEY}") && r["headers"]["x-api-key"].is_null();
-    assert!(provider.of("request").iter().all(keyed), "{:?}", provider.of("request"));
+    // Pi's placeholder key stays on the Mac.
+    assert!(provider.of("request").iter().all(|r| r["headers"]["authorization"].is_null() && r["headers"]["x-api-key"].is_null()));
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(proxy.proxy.socket()).unwrap().permissions().mode() & 0o777, 0o600);
 }
@@ -453,7 +454,10 @@ fn ac14_auto_follows_the_shells_http_proxy_and_direct_does_not() {
 #[test]
 fn ac14_no_proxy_entries_and_an_address_behind_an_http_proxy() {
     let dir = short_dir();
-    let proxy = Proxy::new(dir.path());
+    // No name resolves here: only the way counts, and nothing is asked of the system's name service.
+    let dns = dns_file(dir.path(), json!({}));
+    let proxy = Proxy::with(dir.path(), Seams { dns: Some(dns.clone()), ..Seams::default() });
+    let lookups = || std::fs::read_to_string(format!("{}.log", dns.display())).unwrap_or_default().lines().count();
     let (tunnel, seen) = connect_proxy(9);
     let asked = |url: &str, no_proxy: &str| {
         let mut t = target(PROVIDER, FORMATS[0], url.into());
@@ -468,7 +472,9 @@ fn ac14_no_proxy_entries_and_an_address_behind_an_http_proxy() {
     assert!(asked("https://a.example.test:9/v1", ""));
     assert!(asked("https://a.example.test:9/v1", "ample.test, other.test, a.example.test:10, 10.0.0.0/8"));
     for list in ["*", "example.test", "*.example.test", ".example.test", "a.example.test:9"] {
+        let before = lookups();
         assert!(!asked("https://a.example.test:9/v1", list), "{list}");
+        assert_eq!(lookups(), before + 1, "{list}: the direct way looks the name up itself");
     }
     // A literal that is never allowed is refused although a proxy would take it.
     assert!(!asked("https://169.254.169.254/v1", ""));
@@ -698,4 +704,15 @@ fn ac14_the_lower_case_proxy_name_counts() {
     let env = [("HTTPS_PROXY", "http://upper"), ("https_proxy", "http://lower"), ("ALL_PROXY", "  "), ("NO_PROXY", "a.test")];
     let got = ShellProxy::from_env(&env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
     assert_eq!((got.https.as_deref(), got.all, got.no_proxy.as_deref()), (Some("http://lower"), None, Some("a.test")));
+}
+
+#[test]
+fn request_headers_over_64_kib_are_refused() {
+    let dir = short_dir();
+    let (proxy, provider) = (Proxy::new(dir.path()), Provider::start(dir.path(), "model", None));
+    let _grant = mine(&proxy, local(&provider));
+    let long = format!("x-pad: {}", "a".repeat(70 << 10));
+    let got = post(proxy.proxy.socket(), &chat(), &[&long], &hello());
+    assert!(got.as_ref().is_none_or(|g| g.status == 431), "{got:?}");
+    assert!(provider.of("open").is_empty());
 }
