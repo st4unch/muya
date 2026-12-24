@@ -82,7 +82,7 @@ final class AgentConfigView: NSView {
 
     var bannerText: String { bannerRow.isHidden ? "" : banner.stringValue }
     var errorTexts: String { [claudeError, endError].filter { !$0.isHidden }.map(\.stringValue).joined(separator: "|") }
-    var defaultText: String { "\(defaultModel.titleOfSelectedItem ?? "")|\(defaultHelp.stringValue)" }
+    var defaultText: String { "\(defaultModel.titleOfSelectedItem ?? "")|\(defaultHelp.isHidden ? "" : defaultHelp.stringValue)" }
     var emptyText: String { empty.isHidden ? "" : empty.stringValue }
 
     /// `claude` and `pi`: the connection rows the page keeps up to date.
@@ -161,7 +161,9 @@ final class AgentConfigView: NSView {
         defaultHelp.stringValue = AgentConfigLogic.defaultHelp(c)
         defaultHelp.textColor = Theme.dynamic(c.defaultState == "ok" ? .textFaint : .warningText)
 
-        empty.isHidden = !c.providers.isEmpty
+        // A file that cannot be read gives no providers and no default: neither is said to be missing.
+        empty.isHidden = !c.providers.isEmpty || readOnly
+        defaultHelp.isHidden = readOnly
         let ids = c.providers.map(\.id)
         if ids != shown {
             shown = ids

@@ -562,6 +562,7 @@ def newer_checks():
     dbg("cfg-view config")
     check(until(lambda: cfg()["banner"] == "These settings were made by a newer Muya, so nothing can be changed here." and not cfg()["unlock"]), "a newer file says why it is read-only", cfg()["banner"])
     check(dbg("cfg-add").startswith("error") and not cfg()["claudeSwitchEnabled"] and all(r["buttons"] == [] for r in cfg()["rows"]), "and nothing can be changed", cfg())
+    check(cfg()["empty"] == "" and cfg()["default"].endswith("|"), "and it claims neither an empty list nor a lost default", cfg())
     shots("newer-file")
 
 
