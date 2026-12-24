@@ -438,3 +438,70 @@ fn a_file_with_more_than_64_provider_tables_is_refused() {
     assert_eq!(reason(&got, "config.toml"), TOO_MANY);
     assert_eq!(drafts(&got).len(), 1, "the other files are still read: {got}");
 }
+
+/// Each field for the name of a variable, with something there that is no conventional name.
+#[test]
+fn what_is_no_conventional_name_is_never_shown_as_one() {
+    // Made up, and put together here so that no scanner takes them for real.
+    let odd = |n: usize| format!("{}{n}", ["qz7", "Lm2x", "Kd4t"].concat());
+    let shaped = [["AKIA", "IOSFODNN7EXAMPLE"].concat(), ["GHP_", "QA7LM2ZX9KD4"].concat(), ["Q7W8E9R0T1", "Y2U3I4O5P6"].concat(), "lower_case_name".into()];
+    let h = Home::new();
+    let codex = shaped.iter().enumerate().map(|(i, n)| format!("[model_providers.s{i}]\nbase_url = \"https://s{i}.example.test/v1\"\nenv_key = \"{n}\"\n")).collect::<String>();
+    h.write(
+        ".codex/config.toml",
+        format!("{codex}[model_providers.h]\nbase_url = \"https://h.example.test/v1\"\nenv_http_headers = {{ x-team = \"{}\" }}\n", odd(1)),
+    );
+    h.write(
+        ".config/opencode/opencode.json",
+        json!({"provider": {
+            "r": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "https://r.example.test/v1", "apiKey": format!("{{env:{}}}", odd(2))},
+                "headers": {"x-team": format!("{{env:{}}}", odd(3))}},
+            "l": {"npm": "@ai-sdk/openai-compatible", "env": [odd(4)], "options": {"baseURL": "https://l.example.test/v1"}},
+        }})
+        .to_string(),
+    );
+    let got = h.import(&[]);
+    let all = drafts(&got);
+    assert_eq!(all.len(), 7, "{got}");
+    let text = got.to_string();
+    assert!(!shaped.iter().cloned().chain((1..5).map(odd)).any(|v| text.contains(&v)), "{got}");
+    for d in &all {
+        assert_eq!((&d["needsKey"], &d["provider"]["envNames"]), (&json!(true), &json!([])), "{d}");
+        assert_eq!(d["keyHint"], format!("your {} setup reads it from a variable", if d["client"] == "codex" { "Codex" } else { "opencode" }), "{d}");
+    }
+}
+
+/// The last guard sees what was rejected, wherever else it turns up, also when its own entry gives nothing.
+#[test]
+fn a_rejected_name_does_not_come_back_in_another_field() {
+    let odd = ["qz7", "Lm2x", "Kd4t"].concat();
+    let fields = [
+        format!("[model_providers.a]\nenv_key = \"{odd}\"\n"),
+        format!("[model_providers.a]\nenv_http_headers = {{ x-team = \"{odd}\" }}\n"),
+    ];
+    let other = |h: &Home| h.write(".config/opencode/opencode.json", json!({"provider": {"o": {"npm": "@ai-sdk/openai-compatible", "name": odd, "options": {"baseURL": "https://o.example.test/v1"}}}}).to_string());
+    for codex in fields {
+        let h = Home::new();
+        h.write(".codex/config.toml", codex);
+        other(&h);
+        let got = h.import(&[]);
+        assert!(drafts(&got).is_empty() && !got.to_string().contains(&odd), "{got}");
+    }
+    for entry in [json!({"options": {"apiKey": format!("{{env:{odd}}}")}}), json!({"env": [odd]})] {
+        let h = Home::new();
+        h.write(".config/opencode/opencode.json", json!({"provider": {"a": entry}}).to_string());
+        h.write(".codex/config.toml", format!("[model_providers.b]\nname = \"{odd}\"\nbase_url = \"https://b.example.test/v1\"\n"));
+        let got = h.import(&[]);
+        assert!(drafts(&got).is_empty() && !got.to_string().contains(&odd), "{got}");
+    }
+}
+
+#[test]
+fn conventional_names_work_and_a_word_of_a_field_name_drops_nothing() {
+    for name in ["OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "EXAMPLE_KEY", "_KEY", "KEY2"] {
+        assert!(usable_env_name(name), "{name}");
+    }
+    let h = Home::new();
+    h.write(".codex/config.toml", "[model_providers.a]\nbase_url = \"https://a.example.test/v1\"\nenv_key = \"provider\"\n");
+    assert_eq!(drafts(&h.import(&[])).len(), 1, "a field name is no leak");
+}

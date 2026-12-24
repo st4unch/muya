@@ -77,10 +77,8 @@ pub fn import(env: &[(String, String)]) -> Value {
     let mut all = [codex(&home, env), opencode(&home, env), claude(&home, env)];
     // The last guard: whatever a file did with its values, none of them leaves in another field.
     let secrets: Vec<String> = all.iter().flat_map(|o| o.secrets.iter().cloned()).filter(|s| s.len() >= MIN_SECRET).collect();
-    let leaks = |v: &Value| {
-        let text = v.to_string();
-        text.contains("sk-ant-oat") || secrets.iter().any(|s| text.contains(s.as_str()))
-    };
+    // Values only: a rejected word may be one of the field names Muya itself writes.
+    let leaks = |v: &Value| any_text(v, &|text| text.contains("sk-ant-oat") || secrets.iter().any(|s| text.contains(s.as_str())));
     let (mut clients, mut drafts, mut skipped) = (vec![], vec![], vec![]);
     for out in &mut all {
         // "found": there is something to show. A file that configures no provider is "nothing found".
@@ -100,6 +98,15 @@ pub fn import(env: &[(String, String)]) -> Value {
         }
     }
     json!({"clients": clients, "drafts": drafts, "skipped": skipped})
+}
+
+fn any_text(v: &Value, found: &dyn Fn(&str) -> bool) -> bool {
+    match v {
+        Value::String(s) => found(s),
+        Value::Array(all) => all.iter().any(|v| any_text(v, found)),
+        Value::Object(map) => map.values().any(|v| any_text(v, found)),
+        _ => false,
+    }
 }
 
 /// What one client gave.
@@ -138,6 +145,13 @@ impl Out {
 
     fn secret(&mut self, value: &str) {
         self.secrets.push(value.trim().to_string());
+    }
+
+    /// What a file has where the name of a variable belongs: anything but such a name is taken for a secret.
+    fn variable(&mut self, value: &str) {
+        if !usable_env_name(value) {
+            self.secret(value);
+        }
     }
 
     /// A file that is there but was not taken is reported, never silently left out.
@@ -272,15 +286,14 @@ fn shown(name: &str) -> String {
     }
 }
 
-/// A key written where a variable name belongs often has the form of a name, so long mixed text is not taken.
+/// A conventional variable name. A key written in such a place often passes as an identifier, so nothing else is taken.
 fn usable_env_name(n: &str) -> bool {
-    let random = n.len() >= 20 && !n.contains('_') && n.bytes().any(|b| b.is_ascii_digit()) && n.bytes().any(|b| b.is_ascii_lowercase());
     n.len() <= 128
-        && n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && n.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+        && n.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && (n.len() < 20 || n.contains('_'))
         && !["MUYA_", "PI_"].iter().any(|p| n.starts_with(p))
-        && !looks_like_key(n)
-        && !random
+        && !KEY_STARTS.iter().any(|p| n.starts_with(&p.to_ascii_uppercase()))
 }
 
 /// The stored form of an address, without the query parameters that carry a credential.
@@ -398,6 +411,11 @@ fn codex(home: &Path, env: &[(String, String)]) -> Out {
         for value in token.into_iter().chain(plain.values().filter_map(Value::as_str)) {
             out.secret(value);
         }
+        let from_env = table(&p["env_http_headers"]);
+        let key_env = text(&p["env_key"]);
+        for name in key_env.into_iter().chain(from_env.values().filter_map(Value::as_str)) {
+            out.variable(name);
+        }
         if id == "amazon-bedrock" || !p["aws"].is_null() {
             out.skip(name, "It uses Amazon Bedrock.");
         } else if CODEX_BUILT_IN.contains(&id.as_str()) {
@@ -418,8 +436,6 @@ fn codex(home: &Path, env: &[(String, String)]) -> Out {
                     e.address = url.into();
                 }
             }
-            let from_env = table(&p["env_http_headers"]);
-            let key_env = text(&p["env_key"]);
             e.env_names = key_env.into_iter().chain(from_env.values().filter_map(Value::as_str)).map(str::to_string).collect();
             let all_headers: Vec<&String> = plain.keys().chain(from_env.keys()).collect();
             let named = |n: &str| all_headers.iter().any(|h| h.eq_ignore_ascii_case(n));
@@ -431,10 +447,16 @@ fn codex(home: &Path, env: &[(String, String)]) -> Out {
                 "none"
             };
             e.headers = all_headers.iter().map(|h| h.to_string()).collect();
-            e.key_hint = match key_env.filter(|n| usable_env_name(n)) {
-                Some(n) => Some(format!("your Codex setup reads it from {n}")),
-                None if token.is_some() || !plain.is_empty() => Some("your Codex setup has it in the file".into()),
-                None => from_env.values().filter_map(Value::as_str).find(|n| usable_env_name(n)).map(|n| format!("your Codex setup reads it from {n}")),
+            // A name that is not taken is not shown either.
+            let from = |n: &str| format!("your Codex setup reads it from {n}");
+            e.key_hint = match key_env {
+                Some(n) if usable_env_name(n) => Some(from(n)),
+                _ if token.is_some() || !plain.is_empty() => Some("your Codex setup has it in the file".into()),
+                Some(_) => Some(from("a variable")),
+                None => match from_env.values().filter_map(Value::as_str).find(|n| usable_env_name(n)) {
+                    Some(n) => Some(from(n)),
+                    None => (!from_env.is_empty()).then(|| from("a variable")),
+                },
             };
             e.models = models.clone();
             out.add(e);
@@ -488,9 +510,14 @@ fn opencode(home: &Path, env: &[(String, String)]) -> Out {
         let key = text(&options["apiKey"]);
         let token = text(&options["authToken"]);
         for value in key.into_iter().chain(token).chain(headers.values().filter_map(Value::as_str)) {
-            if reference(value).is_none() && !value.starts_with("{file:") {
-                out.secret(value);
+            match reference(value) {
+                Some(name) => out.variable(name),
+                None if !value.starts_with("{file:") => out.secret(value),
+                None => {}
             }
+        }
+        for name in p["env"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            out.variable(name);
         }
         if key.into_iter().chain(token).chain(headers.values().filter_map(Value::as_str)).any(plan_token) {
             out.skip(name, PLAN);
@@ -533,10 +560,13 @@ fn opencode(home: &Path, env: &[(String, String)]) -> Out {
         e.key_hint = match secret {
             Some(v) if v.starts_with("{file:") => Some(from("a file")),
             Some(v) => match reference(v) {
-                Some(n) => Some(n).filter(|n| usable_env_name(n)).map(from),
+                Some(n) => Some(from(if usable_env_name(n) { n } else { "a variable" })),
                 None => Some("your opencode setup has it in the file".into()),
             },
-            None => listed.iter().find(|n| usable_env_name(n)).map(|n| from(n)),
+            None => match listed.iter().find(|n| usable_env_name(n)) {
+                Some(n) => Some(from(n)),
+                None => (!listed.is_empty()).then(|| from("a variable")),
+            },
         };
         for (key, m) in table(&p["models"]) {
             if m["disabled"] == true {
