@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,8 @@ struct Me {
     /// Comes up on top a moment after the next paste.
     ambush: Option<String>,
     soon: Option<Instant>,
+    /// Begins to work for so long with the next paste, as if a prompt that was queued had its turn.
+    works: Option<u64>,
 }
 
 fn fixture(name: &str) -> String {
@@ -41,7 +44,9 @@ impl Me {
             o += &fixture(s);
         } else {
             let busy = self.busy.is_some();
-            let mut rows: Vec<String> = self.text.chars().collect::<Vec<_>>().chunks(94).map(|c| c.iter().collect()).collect();
+            // opencode's box ends with its lower edge.
+            let wide = if self.program == "opencode" { 76 } else { 94 };
+            let mut rows: Vec<String> = self.text.chars().collect::<Vec<_>>().chunks(wide).map(|c| c.iter().collect()).collect();
             let n = rows.len().max(1);
             let end = rows.last().map_or(0, |r| r.chars().count());
             let at = |y: usize, s: &str| format!("\x1b[{y};1H\x1b[0m\x1b[2K{s}\x1b[0m");
@@ -77,7 +82,7 @@ impl Me {
                     for (i, r) in rows.iter().enumerate() {
                         o += &at(10 + i, &format!("  ┃  {r}"));
                     }
-                    o += &(at(10 + n, "  ┃") + &at(11 + n, "  ┃  Build · Big Pickle OpenCode") + &at(12 + n, &format!("  ╹{}", "▀".repeat(80))));
+                    o += &(at(10 + n, "  ┃") + &at(11 + n, "  ┃  Reviewer · Big Pickle OpenCode") + &at(12 + n, &format!("  ╹{}", "▀".repeat(80))));
                     o += &at(13 + n, if busy { "   ⬝⬝⬝■■■■■  esc interrupt        tab agents  ctrl+p commands" } else { "   /tmp/w                    8.2K (4%)  ctrl+p commands" });
                     o += &format!("\x1b[{};{}H", 9 + n, 6 + end);
                 }
@@ -96,13 +101,16 @@ impl Me {
             return say(&self.log, json!({"enter": "ignored"}));
         }
         let text = std::mem::take(&mut self.text);
-        say(&self.log, json!({"submit": text}));
+        say(&self.log, json!({"submit": text, "busy": self.busy.is_some()}));
         self.busy = Some(Instant::now() + Duration::from_millis(300));
     }
 
     fn paste(&mut self, s: &str) {
         self.soon = self.ambush.is_some().then(|| Instant::now() + Duration::from_millis(100));
-        // What opencode is believed to do with a long paste.
+        if let Some(ms) = self.works.take() {
+            self.busy = Some(Instant::now() + Duration::from_millis(ms));
+        }
+        // What the code of opencode 2.4.6 does with a long paste.
         if self.program == "opencode" && s.chars().count() > 150 { self.text += "[Pasted ~1 lines]" } else { self.text += s }
     }
 
@@ -127,6 +135,8 @@ impl Me {
                 }
                 '\x03' => self.text.clear(),
                 '\x1b' => return String::new(),
+                // Codex and Claude take a suggestion or complete a name with it.
+                '\t' => self.text += "tabbed",
                 c if !c.is_control() => self.text.push(c),
                 _ => {}
             }
@@ -170,12 +180,32 @@ fn call(pipe: &Pipe, home: &Path, log: PathBuf, what: Value) {
     });
 }
 
+static ENDS: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn slow_end(_: i32) {
+    ENDS.store(true, SeqCst);
+}
+
+fn leave(pipe: &Pipe, listed: &Path) {
+    print!("\x1b[?2004l\x1b[?25h\x1b[0m\x1b[2J\x1b[H");
+    let _ = std::io::stdout().flush();
+    if let Some((mut c, _)) = pipe.lock().unwrap().take() {
+        let _ = c.kill();
+    }
+    let _ = std::fs::remove_file(listed);
+    // A shell without a line editor would keep the raw mode.
+    let _ = Command::new("/bin/stty").arg("sane").status();
+}
+
 fn main() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let dir = home.join("stand-in");
     let args: Vec<String> = std::env::args().collect();
     let program = Path::new(&args[0]).file_name().unwrap().to_string_lossy().into_owned();
     let tab = std::env::var("STAND_IN");
+    if args.get(1).is_some_and(|a| a == "--version") {
+        return println!("999.0.2 (Claude Code)");
+    }
     if tab.is_err() {
         // As a program that is asked something, or as a background agent.
         say(&dir.join("starts.log"), json!([program, args.get(1)]));
@@ -190,7 +220,7 @@ fn main() {
         return println!("[]");
     }
     let name = tab.unwrap();
-    let mut me = Me { program, log: dir.join(format!("{name}.log")), text: String::new(), shows: std::env::var("STAND_IN_SHOWS").ok(), busy: None, deaf: 0, note: String::new(), ambush: None, soon: None };
+    let mut me = Me { program, log: dir.join(format!("{name}.log")), text: String::new(), shows: std::env::var("STAND_IN_SHOWS").ok(), busy: None, deaf: 0, note: String::new(), ambush: None, soon: None, works: None };
     let (cmd, listed) = (dir.join(format!("{name}.cmd")), dir.join(format!("{name}.claude")));
     // What Claude 2.1.358 keeps about itself. An older one does not, and finds the file of a dead process that had its pid.
     let own = home.join(format!(".claude/sessions/{}.json", std::process::id()));
@@ -205,6 +235,10 @@ fn main() {
     if me.program == "claude" {
         list(&args.iter().position(|a| a == "--resume").map_or_else(|| format!("sess-{}", std::process::id()), |i| args[i + 1].clone()));
     }
+    // One that takes a while to end, for the test of a session refresh. Only a flag: the box is shown until then.
+    if std::env::var("STAND_IN_SLOW_END").is_ok() {
+        unsafe { libc::signal(libc::SIGTERM, slow_end as *const () as usize) };
+    }
     unsafe {
         let mut t: libc::termios = std::mem::zeroed();
         libc::tcgetattr(0, &mut t);
@@ -216,7 +250,16 @@ fn main() {
     say(&me.log, json!({"started": std::process::id()}));
     let pipe = Pipe::default();
     let mut left = String::new();
+    let mut ends: Option<Instant> = None;
     loop {
+        if ENDS.load(SeqCst) && ends.is_none() {
+            say(&me.log, json!({"asked": "to end"}));
+            ends = Some(Instant::now() + Duration::from_secs(4));
+        }
+        if ends.is_some_and(|e| Instant::now() > e) {
+            leave(&pipe, &listed);
+            return;
+        }
         let mut p = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
         let some = unsafe { libc::poll(&mut p, 1, 15) } > 0;
         let mut changed = some;
@@ -250,9 +293,16 @@ fn main() {
                 if let Some(s) = v["ambush"].as_str() {
                     me.ambush = Some(s.into());
                 }
+                me.works = v["works"].as_u64().or(me.works);
                 me.deaf = v["deaf"].as_u64().unwrap_or(me.deaf);
                 if let Some(s) = v["session"].as_str() {
                     list(s);
+                }
+                if v["nofile"] == true {
+                    let _ = std::fs::remove_file(&own);
+                }
+                if let Some(on) = v["pastes"].as_bool() {
+                    print!("\x1b[?2004{}", if on { 'h' } else { 'l' });
                 }
                 if v["call"].is_object() {
                     call(&pipe, &home, me.log.clone(), v["call"].clone());
@@ -261,14 +311,7 @@ fn main() {
                     let _ = Command::new("/bin/sh").args(["-c", c]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
                 }
                 if v["exit"] == true {
-                    print!("\x1b[?2004l\x1b[?25h\x1b[0m\x1b[2J\x1b[H");
-                    let _ = std::io::stdout().flush();
-                    if let Some((mut c, _)) = pipe.lock().unwrap().take() {
-                        let _ = c.kill();
-                    }
-                    let _ = std::fs::remove_file(&listed);
-                    // A shell without a line editor would keep the raw mode.
-                    let _ = Command::new("/bin/stty").arg("sane").status();
+                    leave(&pipe, &listed);
                     return;
                 }
                 for i in 0..v["moves"].as_u64().unwrap_or(0) {

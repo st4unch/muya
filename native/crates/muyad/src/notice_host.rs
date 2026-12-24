@@ -8,7 +8,7 @@ use crate::ready::{self, Look};
 use crate::{Muyad, Phase};
 use muya_core::background::crew_run::Crews;
 use muya_core::background::manager::{now_ms, Manager};
-use muya_core::background::notice::{ancestors, clean, line, Attached, Change, Key, Kind, Notice, OwnerTab};
+use muya_core::background::notice::{ancestors, clean, line, short, Attached, Change, Key, Kind, Notice, OwnerTab};
 use muya_core::cli_version;
 use muya_proto::SessionInfo;
 use std::collections::{HashMap, HashSet};
@@ -22,6 +22,10 @@ const SETTLE: Duration = Duration::from_millis(150);
 const OPENCODE_PASTE: usize = 120;
 /// Seconds until the state of a tab is surely about the program that runs there now.
 const STATE_SETTLED: u64 = 5;
+/// So often in an hour the operator is told; what is late meanwhile comes in one text.
+const TOLD_PER_HOUR: usize = 4;
+/// The box is looked at again after so many Backspaces.
+const BACK: usize = 8;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Times {
@@ -113,6 +117,12 @@ impl Tabs {
         lock(&self.keys).get(&id).copied().unwrap_or(Keys { last: self.since, count: 0, enters: 0 })
     }
 
+    /// Runs `send` unless a key came after the `count`th. A key that comes meanwhile waits, so it goes to the terminal after what was sent.
+    fn unless_a_key(&self, id: u64, count: u64, send: impl FnOnce() -> bool) -> Option<bool> {
+        let keys = lock(&self.keys);
+        (keys.get(&id).map_or(0, |k| k.count) == count).then(send)
+    }
+
     pub(crate) fn forget(&self, id: u64) {
         lock(&self.keys).remove(&id);
     }
@@ -140,6 +150,8 @@ struct Hub {
     leaving: Mutex<HashSet<Key>>,
     logged: Mutex<HashMap<String, String>>,
     notifier: Mutex<Arc<dyn Notifier>>,
+    /// When the operator was told in the last hour.
+    told: Mutex<Vec<Instant>>,
 }
 
 /// By the tab's uuid.
@@ -156,6 +168,8 @@ struct Tab {
 
 enum End {
     Delivered,
+    /// Through the channel after all, once Claude had said which conversation it shows.
+    Pushed,
     Unconfirmed,
     /// Nothing of it was typed.
     Held(String),
@@ -214,6 +228,40 @@ impl Hub {
     }
 }
 
+/// The conversation, from what a program was started with and what its tab shows. The person can have gone on to another one: opencode's
+/// state says which, and for Codex it is nobody's where the two differ.
+fn which(program: &str, named: Option<String>, shown: Option<String>) -> String {
+    match (named, shown) {
+        (Some(n), Some(s)) if n != s && program != "opencode" => format!("{n} or {s}"),
+        (n, s) => s.or(n).unwrap_or_default(),
+    }
+}
+
+/// The listener of `session`'s live channel is the Claude `now`, or below it.
+fn has_channel(session: &str, now: &OwnerTab) -> bool {
+    now.program == "claude" && muya_core::broker::channel_pid(session).is_some_and(|p| ancestors(p).contains(&now.pid))
+}
+
+/// The Claude that `pid` runs below, as an owner outside of every tab, if it says which conversation it shows.
+fn claude_above(pid: i32) -> Option<OwnerTab> {
+    ancestors(pid).into_iter().filter_map(cli_version::proc).find_map(|p| {
+        let conversation = muya_core::agents::claude_session_of(p.pid, p.started)?;
+        Some(OwnerTab { tab: String::new(), program: "claude".into(), pid: p.pid, started: p.started, conversation })
+    })
+}
+
+/// Time for a test to press a key exactly here. Says that it waits, and waits for `<file>.go`.
+#[cfg(feature = "test-hooks")]
+fn pause(at: &str) {
+    let Some(f) = std::env::var_os("MUYA_TEST_NOTICE_PAUSE").map(|d| std::path::Path::new(&d).join(at)) else { return };
+    if std::fs::rename(&f, f.with_extension("here")).is_ok() {
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end && std::fs::remove_file(f.with_extension("go")).is_err() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 impl Muyad {
     /// Starts telling owners. Call once, after the sessions are known.
     pub fn start_notices(self: &Arc<Self>, agents: Option<Arc<Manager>>, crews: Option<Arc<Crews>>, times: Times) {
@@ -228,6 +276,7 @@ impl Muyad {
             leaving: Default::default(),
             logged: Default::default(),
             notifier: Mutex::new(Arc::new(HelperNotifier::detect())),
+            told: Default::default(),
         });
         if self.notices.hub.set(hub.clone()).is_err() {
             return;
@@ -278,7 +327,9 @@ impl Muyad {
         let now = now_ms();
         let mut next = hub.times.look;
         for n in all.iter().filter(|n| !n.due.told) {
-            next = next.min(hub.times.operator.saturating_sub(Duration::from_millis(now.saturating_sub(n.due.since_ms))));
+            let left = hub.times.operator.saturating_sub(Duration::from_millis(now.saturating_sub(n.due.since_ms)));
+            // None left: it waits for its turn.
+            next = if left.is_zero() { next } else { next.min(left) };
         }
         let mut groups: Vec<Vec<Notice>> = Vec::new();
         for n in all {
@@ -301,6 +352,10 @@ impl Muyad {
         *lock(&hub.waits) = groups.iter().filter_map(|g| find(g)).map(|s| s.id).collect();
         hub.holds.store(true, SeqCst);
         for g in groups {
+            if g[0].tab.outside() {
+                self.tell_outside(hub, &g);
+                continue;
+            }
             let Some(info) = find(&g) else {
                 hub.log(&g, None, "held: the tab is closed");
                 continue;
@@ -320,12 +375,13 @@ impl Muyad {
             hub.log(&of, Some(info.id), "held: its program does not run there");
             return None;
         };
-        // A Claude that does not say it is asked before typing, when everything else fits.
-        if !owner.is(&now) && !(owner.program == "claude" && now.conversation.is_empty()) {
+        // A Claude that does not say it is asked, before anything goes to it and when everything else fits.
+        let unsure = owner.program == "claude" && now.conversation.is_empty();
+        if !owner.is(&now) && !unsure {
             hub.log(&of, Some(info.id), "held: another conversation");
             return None;
         }
-        if self.told_by_channel(hub, info, &of, &now) {
+        if !unsure && self.told_by_channel(hub, info, &of, &now) {
             return None;
         }
         let keys = self.notices.keys(info.id);
@@ -344,14 +400,17 @@ impl Muyad {
                 return None;
             }
         }
-        if let Err((why, again)) = self.may_type(hub, info, &owner) {
-            hub.log(&of, Some(info.id), &format!("held: {why} ({})", owner.program));
-            return again;
+        if !(unsure && has_channel(&of[0].owner, &now)) {
+            if let Err((why, again)) = self.may_type(hub, info, &owner) {
+                hub.log(&of, Some(info.id), &format!("held: {why} ({})", owner.program));
+                return again;
+            }
         }
         lock(&hub.state).entry(owner.tab.clone()).or_default().works = true;
         let (me, hub, info) = (self.clone(), hub.clone(), info.clone());
         std::thread::spawn(move || {
             let end = me.type_notice(&hub, &info, &owner, &of);
+            let pushed = matches!(end, End::Pushed);
             {
                 let mut state = lock(&hub.state);
                 let t = state.entry(owner.tab.clone()).or_default();
@@ -359,22 +418,25 @@ impl Muyad {
                 match &end {
                     End::Delivered | End::Unconfirmed => t.typed = Some(Instant::now()),
                     End::Other(o) => t.other = Some((o.pid, o.started, keys.enters)),
-                    End::Held(_) => {}
+                    End::Held(_) | End::Pushed => {}
                 }
-                // Each try may start a process, so a Claude that is not listed is not asked again at once.
+                // Each try may start a process, so a Claude that is not listed, or that no file names, is not asked again at once.
                 t.again = match &end {
-                    End::Held(w) if w.contains("claude agents") => Some(Instant::now() + hub.times.look),
+                    End::Held(w) if unsure || w.contains("claude agents") => Some(Instant::now() + hub.times.look),
                     End::Held(_) => Some(Instant::now() + Duration::from_secs(1)),
                     _ => None,
                 };
             }
             let what = match &end {
                 End::Delivered => "typed: delivered".into(),
+                End::Pushed => String::new(),
                 End::Unconfirmed => "typed: unconfirmed".into(),
                 End::Held(why) => format!("held: {why}"),
                 End::Other(_) => "held: another conversation".into(),
             };
-            hub.log(&of, Some(info.id), &what);
+            if !pushed {
+                hub.log(&of, Some(info.id), &what);
+            }
             hub.ring();
         });
         None
@@ -397,35 +459,50 @@ impl Muyad {
             "codex" => args.iter().skip_while(|a| **a != "resume").find(|a| muya_core::codex::is_thread_id(a)).map(|a| a.to_string()),
             _ => return muya_core::agents::claude_session_of(p.pid, p.started).unwrap_or_default(),
         };
-        if program == "opencode" && named.is_some() || !known || now_ms() / 1000 < p.started as u64 + STATE_SETTLED {
+        if !known || now_ms() / 1000 < p.started as u64 + STATE_SETTLED {
             return named.unwrap_or_default();
         }
         let state = self.ask(id, |reply| Cmd::Screen { reply }).unwrap_or_default();
         let v: serde_json::Value = serde_json::from_str(&state).unwrap_or_default();
         let shown = v["agentSessionId"].as_str().filter(|_| v["agentKind"] == program).map(str::to_string);
-        // Codex can have gone on to a new one. Where the two differ it is nobody's.
-        match (named, shown) {
-            (Some(n), Some(s)) if n != s => format!("{n} or {s}"),
-            (n, s) => s.or(n).unwrap_or_default(),
-        }
+        which(program, named, shown)
     }
 
     /// Claude's own channel, if the listener is the Claude of the owner's tab: the same conversation can be open in a second one.
     fn told_by_channel(&self, hub: &Hub, info: &SessionInfo, of: &[Notice], now: &OwnerTab) -> bool {
-        let owner = &of[0].owner;
-        if now.program != "claude" || !muya_core::broker::channel_pid(owner).is_some_and(|p| ancestors(p).contains(&now.pid)) {
+        if now.conversation.is_empty() || !has_channel(&of[0].owner, now) {
             return false;
         }
+        self.push(hub, Some(info.id), of)
+    }
+
+    fn push(&self, hub: &Hub, tab: Option<u64>, of: &[Notice]) -> bool {
         if !hub.claim(of) {
             return false;
         }
-        if muya_core::background::tell(owner, of[0].kind.word(), &clean(&of[0].name), &line(of)) {
+        #[cfg(feature = "test-hooks")]
+        let refused = std::env::var_os("MUYA_TEST_NOTICE_REFUSE").is_some_and(|f| std::path::Path::new(&f).exists());
+        #[cfg(not(feature = "test-hooks"))]
+        let refused = false;
+        if !refused && muya_core::background::tell(&of[0].owner, of[0].kind.word(), &short(&of[0].name), &line(of)) {
             hub.end(of);
-            hub.log(of, Some(info.id), "channel: delivered");
+            hub.log(of, tab, "channel: delivered");
             return true;
         }
         hub.release(of);
+        hub.log(of, tab, "channel: refused");
         false
+    }
+
+    /// AC-12: a Claude outside of Muya has its channel and nothing else. While that is away, or leads to another conversation, it is held.
+    fn tell_outside(&self, hub: &Hub, of: &[Notice]) {
+        match muya_core::broker::channel_pid(&of[0].owner).and_then(claude_above) {
+            Some(now) if of[0].tab.is(&now) => {
+                self.push(hub, None, of);
+            }
+            Some(_) => hub.log(of, None, "held: another conversation"),
+            None => hub.log(of, None, "held: its channel is not there"),
+        }
     }
 
     fn look(&self, id: u64, program: &str) -> Look {
@@ -447,42 +524,59 @@ impl Muyad {
         self.look(info.id, &owner.program).holds().map_or(Ok(()), |why| Err((why, None)))
     }
 
+    /// The bytes that paste `text`, if the program takes pastes as such: anything else would act on them key by key.
+    fn paste_of(&self, id: u64, text: String) -> Option<Vec<u8>> {
+        self.ask(id, |reply| Cmd::Paste { text, reply }).filter(|p| p.starts_with(b"\x1b[200~"))
+    }
+
     fn type_notice(&self, hub: &Hub, info: &SessionInfo, owner: &OwnerTab, of: &[Notice]) -> End {
-        let _typing = self.notices.typing(info.id);
         let id = info.id;
         let held = |why: &str| End::Held(why.into());
         let Some(mut now) = self.owner_now(info, owner) else { return held("its program does not run there") };
         if owner.program == "claude" {
+            // It can take seconds, in which others may type.
+            let enters = self.notices.keys(id).enters;
             match muya_core::agents::claude_session_in(info.pid) {
                 Ok(Some(s)) => now.conversation = s,
                 Ok(None) => return held("not in the list of claude agents"),
                 Err(_) => return held("claude agents did not answer"),
             }
+            if self.notices.keys(id).enters != enters {
+                return held("something changed");
+            }
         }
         if !owner.is(&now) {
             return End::Other(now);
         }
-        // The question to Claude took a moment: everything is looked at again.
+        // Only a file that names no conversation leads here with a channel.
+        if self.told_by_channel(hub, info, of, &now) {
+            return End::Pushed;
+        }
+        let _typing = self.notices.typing(id);
+        // Everything is looked at again, and a key from here on is one that came in between.
+        let count = self.notices.keys(id).count;
         if let Err((why, _)) = self.may_type(hub, info, owner) {
             return held(why);
         }
-        let same = || self.owner_now(info, owner).is_some_and(|n| (n.pid, n.started) == (now.pid, now.started));
-        let count = self.notices.keys(id).count;
-        let undisturbed = || self.notices.keys(id).count == count && !self.refresh.holds(id) && self.phase() == Phase::Normal && same();
-        if !undisturbed() || !hub.claim(of) {
-            return held("something changed");
-        }
+        #[cfg(feature = "test-hooks")]
+        pause("PASTE");
+        let same = || self.owner_now(info, owner).is_some_and(|n| (n.pid, n.started) == (now.pid, now.started) && (n.conversation.is_empty() || n.conversation == now.conversation || owner.program != "claude"));
+        let undisturbed = || !self.refresh.holds(id) && self.phase() == Phase::Normal && same();
         let text = line(of);
         let size = if owner.program == "opencode" { OPENCODE_PASTE } else { usize::MAX };
         let all: Vec<char> = text.chars().collect();
-        for (i, part) in all.chunks(size.min(all.len())).enumerate() {
-            let part: String = part.iter().collect();
-            if !self.ask(id, |reply| Cmd::Paste { text: part, reply }).is_some_and(|p| self.send_now(id, p)) {
-                if i > 0 {
-                    return End::Unconfirmed;
+        let Some(parts) = all.chunks(size.min(all.len())).map(|part| self.paste_of(id, part.iter().collect())).collect::<Option<Vec<_>>>() else { return held("its program takes no paste") };
+        if !undisturbed() || !hub.claim(of) {
+            return held("something changed");
+        }
+        for (i, part) in parts.into_iter().enumerate() {
+            match self.notices.unless_a_key(id, count, || self.send_now(id, part)) {
+                Some(true) => {}
+                _ if i > 0 => return End::Unconfirmed,
+                sent => {
+                    hub.release(of);
+                    return held(if sent.is_none() { "keys" } else { "the terminal service is being updated" });
                 }
-                hub.release(of);
-                return held("the terminal service is being updated");
             }
         }
         let seen = |ok: &dyn Fn(&Look) -> bool| {
@@ -497,13 +591,21 @@ impl Muyad {
                 std::thread::sleep(Duration::from_millis(50));
             }
         };
-        let there = |l: &Look| !l.asks && l.holds_only(&text);
-        let key = |k: &str| self.ask(id, |reply| Cmd::Key { key: k.into(), mods: 0, text: None, reply }).is_some_and(|b| self.send_now(id, b));
+        let there = |l: &Look| !l.asks && !l.busy && l.holds_only(&text);
+        // Encoded before, so that nothing stands between the check for keys and the key.
+        let encoded = |k: &str| self.ask(id, |reply| Cmd::Key { key: k.into(), mods: 0, text: None, reply }).unwrap_or_default();
+        let press = |b: &Vec<u8>| !b.is_empty() && self.notices.unless_a_key(id, count, || self.send_now(id, b.clone())) == Some(true);
         if seen(&there) {
             for _ in 0..2 {
                 // As in `type_text`: a fast Enter counts as part of the paste. The last look is after the pause.
                 std::thread::sleep(Duration::from_millis(150));
-                if !undisturbed() || !there(&self.look(id, &owner.program)) || !key("enter") {
+                let enter = encoded("enter");
+                if !undisturbed() || !there(&self.look(id, &owner.program)) {
+                    break;
+                }
+                #[cfg(feature = "test-hooks")]
+                pause("ENTER");
+                if !press(&enter) {
                     break;
                 }
                 if seen(&|l| l.text.is_some() && (l.busy || l.text.as_deref() == Some(""))) {
@@ -512,14 +614,22 @@ impl Muyad {
                 }
             }
         }
-        // What is ours goes away again, but only if the box holds nothing else.
-        if same() && there(&self.look(id, &owner.program)) {
-            for _ in 0..all.len() {
-                if !key("backspace") {
-                    break;
-                }
+        // What is ours goes away again, a few characters at a time, and only while the box holds nothing else. After a key of anyone
+        // nothing more is removed: a line that stays there is better than a lost draft.
+        let left = |l: &Look| l.text.as_deref().filter(|_| !l.asks).and_then(|t| ready::rest_of(t, &text));
+        let back = encoded("backspace");
+        let mut rest = left(&self.look(id, &owner.program)).filter(|n| *n > 0 && same());
+        while let Some(before) = rest {
+            if !(0..BACK).all(|_| press(&back)) {
+                break;
             }
-            seen(&|l| l.text.as_deref() == Some(""));
+            rest = None;
+            // Spaces are not counted, and a slow program may still be at it: one Backspace too many finds an empty box.
+            if seen(&|l| left(l).is_some_and(|n| n < before)) {
+                rest = left(&self.look(id, &owner.program)).filter(|n| *n > 0);
+            }
+            #[cfg(feature = "test-hooks")]
+            pause("BACK");
         }
         End::Unconfirmed
     }
@@ -527,8 +637,16 @@ impl Muyad {
     /// AC-20: once per notice; the mark is on disk before the notification.
     fn tell_operator(&self, hub: &Arc<Hub>, all: &[Notice]) {
         let late: Vec<&Notice> = all.iter().filter(|n| !n.due.told && now_ms().saturating_sub(n.due.since_ms) >= hub.times.operator.as_millis() as u64).collect();
+        let mut told = lock(&hub.told);
+        told.retain(|t| t.elapsed() < Duration::from_secs(3600));
+        let free = TOLD_PER_HOUR - told.len().min(TOLD_PER_HOUR);
+        if late.is_empty() || free == 0 {
+            return;
+        }
+        // The last one of the hour is for everything that is late by then.
+        let joined = late.len() >= free && late.len() > 1;
         let mut out = Vec::new();
-        for n in late {
+        for n in &late {
             if !hub.change(&n.key(), Change::Told) {
                 continue;
             }
@@ -537,9 +655,15 @@ impl Muyad {
             let folder = info.as_ref().and_then(|i| std::path::Path::new(&i.cwd).file_name().map(|f| f.to_string_lossy().into_owned()));
             let tab = Some(n.owner_name.clone()).filter(|t| !t.trim().is_empty()).or(named).or(folder).unwrap_or_else(|| "its tab".into());
             let what = if n.kind == Kind::Crew { "Crew run of" } else { "Background agent" };
-            hub.log(std::slice::from_ref(n), info.as_ref().map(|i| i.id), "the operator was told");
+            hub.log(std::slice::from_ref(*n), info.as_ref().map(|i| i.id), "the operator was told");
             out.push((info.map_or(0, |i| i.id), format!("{what} \"{}\" stopped or needs you, and \"{}\" could not be told.", clean(&n.name), clean(&tab))));
         }
+        if joined && out.len() > 1 {
+            let names: Vec<String> = late.iter().take(3).map(|n| format!("\"{}\"", clean(&n.name))).collect();
+            let more = if late.len() > 3 { format!(" and {} more", late.len() - 3) } else { String::new() };
+            out = vec![(out[0].0, format!("{}{more} stopped or need you, and the sessions that started them could not be told.", names.join(", ")))];
+        }
+        told.extend(out.iter().map(|_| Instant::now()));
         if !out.is_empty() {
             // The helper may wait for the operator.
             let notifier = lock(&hub.notifier).clone();
@@ -552,11 +676,15 @@ impl Muyad {
     /// The tab and the agent program that `pid`, verified as `caller`, runs in.
     pub(crate) fn tab_of_caller(&self, pid: i32, caller: &str) -> Option<OwnerTab> {
         let chain = ancestors(pid);
-        let info = self.sessions().into_iter().find(|s| s.exited.is_none() && chain.contains(&s.pid))?;
+        let Some(info) = self.sessions().into_iter().find(|s| s.exited.is_none() && chain.contains(&s.pid)) else {
+            // In no tab. A listener below another Claude is not the channel of this one.
+            let (me, listener) = (claude_above(pid)?, claude_above(muya_core::broker::channel_pid(caller)?)?);
+            return ((me.pid, me.started) == (listener.pid, listener.started)).then_some(me);
+        };
         // The child of the tab's shell that everything else hangs below, or the program itself where a tab has no shell.
         let at = chain.iter().position(|p| *p == info.pid)?;
-        let p = cli_version::proc(if at > 0 { chain[at - 1] } else { info.pid })?;
         let program = if caller.starts_with("codex-tab-") { "codex" } else if caller.starts_with("opencode-tab-") { "opencode" } else { "claude" };
+        let p = cli_version::proc(info.pid).filter(|p| at == 0 || cli_version::is_agent(p, program)).or_else(|| cli_version::proc(*chain.get(at.checked_sub(1)?)?))?;
         let mut conversation = self.conversation_of(info.id, program, &p, true);
         if program == "claude" && conversation.is_empty() {
             conversation = caller.to_string();
@@ -569,8 +697,12 @@ impl Muyad {
     }
 
     pub(crate) fn take_notice(&self, tab: &OwnerTab) -> Option<Attached> {
-        let hub = self.notices.hub.get()?;
+        let hub = self.notices.hub.get().filter(|_| !tab.outside())?;
         if lock(&hub.state).get(&tab.tab).is_some_and(|t| t.works) {
+            return None;
+        }
+        // The broker knows a Claude by its first conversation. Without a file that names the present one, only the way that asks Claude is left.
+        if tab.program == "claude" && muya_core::agents::claude_session_of(tab.pid, tab.started).as_ref() != Some(&tab.conversation) {
             return None;
         }
         let mut leaving = lock(&hub.leaving);
@@ -604,7 +736,7 @@ mod tests {
     fn nothing_is_typed_during_a_refresh_or_a_handoff() {
         let m = Muyad::offline(std::path::Path::new("/nonexistent"), "0.1.0+0.0.0");
         let times = Times { quiet: Duration::ZERO, ..Times::standard() };
-        let hub = Hub { agents: None, crews: None, times, rung: Default::default(), holds: AtomicBool::new(false), waits: Default::default(), state: Default::default(), leaving: Default::default(), logged: Default::default(), notifier: Mutex::new(Arc::new(HelperNotifier::detect())) };
+        let hub = Hub { agents: None, crews: None, times, rung: Default::default(), holds: AtomicBool::new(false), waits: Default::default(), state: Default::default(), leaving: Default::default(), logged: Default::default(), notifier: Mutex::new(Arc::new(HelperNotifier::detect())), told: Default::default() };
         let info = SessionInfo { id: 1, pid: 1, cols: 80, rows: 24, end_seq: 0, exited: None, cwd: String::new(), uuid: None };
         let why = || m.may_type(&hub, &info, &OwnerTab::default()).unwrap_err().0;
         assert_eq!(why(), "not recognised");
@@ -617,6 +749,33 @@ mod tests {
         *m.held.lock().unwrap() = None;
         m.refresh.hold(1);
         assert_eq!(why(), "the tab is being restarted");
+    }
+
+    #[test]
+    fn what_an_opencode_tab_shows_counts_more_than_how_it_was_started() {
+        let which = |p, n: &str, s: &str| super::which(p, Some(n.to_string()).filter(|n| !n.is_empty()), Some(s.to_string()).filter(|s| !s.is_empty()));
+        assert_eq!((which("opencode", "a", "b"), which("opencode", "a", ""), which("opencode", "", "b")), ("b".into(), "a".into(), "b".into()));
+        assert_eq!((which("codex", "a", "b"), which("codex", "a", "a"), which("codex", "", "")), ("a or b".into(), "a".into(), String::new()));
+    }
+
+    #[test]
+    fn nothing_is_sent_after_a_key_and_a_key_waits_for_what_is_sent() {
+        let t = Arc::new(Tabs::default());
+        assert_eq!(t.unless_a_key(1, 0, || true), Some(true));
+        t.key(1, false);
+        assert_eq!(t.unless_a_key(1, 0, || panic!("sent")), None);
+        let (t2, done) = (t.clone(), Arc::new(AtomicBool::new(false)));
+        let d = done.clone();
+        t.unless_a_key(1, 1, || {
+            std::thread::spawn(move || {
+                t2.key(1, false);
+                d.store(true, SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            !done.load(SeqCst)
+        })
+        .filter(|waited| *waited)
+        .expect("the key waited");
     }
 
     #[test]

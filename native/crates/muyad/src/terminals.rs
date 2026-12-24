@@ -89,9 +89,7 @@ impl Muyad {
             None => return Err(format!("no terminal {id}")),
         }
         let _typing = self.notices.typing(id);
-        if !enter {
-            self.notices.key(id, false);
-        }
+        self.notices.key(id, enter);
         let paste = self.ask(id, |reply| Cmd::Paste { text: text.to_string(), reply }).ok_or_else(|| format!("terminal {id} did not answer"))?;
         self.send_input(id, paste);
         if enter {
@@ -143,7 +141,7 @@ impl Muyad {
             None => return Err(format!("no terminal {id}")),
         }
         let _typing = self.notices.typing(id);
-        self.notices.key(id, text == "\r");
+        self.notices.key(id, text.contains('\r'));
         self.send_input(id, text.as_bytes().to_vec());
         Ok(())
     }

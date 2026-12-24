@@ -788,6 +788,7 @@ impl Muyad {
             _ => return Err("not running".into()),
         }
         let typing = self.notices.typing(id);
+        self.notices.key(id, true);
         self.send_input(id, text.as_bytes().to_vec());
         let me = self.clone();
         std::thread::spawn(move || {
@@ -1057,7 +1058,7 @@ impl Muyad {
             (_, Frame::Input { session, .. }) if self.refresh.holds(session) => None,
             (_, Frame::Input { session, data }) => {
                 let bytes = data.len();
-                self.notices.key(session, data == b"\r");
+                self.notices.key(session, data.contains(&b'\r'));
                 // Raw input has no reply; a refused frame is reported as an event to this client (P1.6 seam).
                 if !self.send_input(session, data) {
                     let ev = serde_json::json!({ "session": session, "bytes": bytes, "limit": handoff::HELD_INPUT_MAX });

@@ -459,8 +459,8 @@ fn claude_on_path() -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("claude")).find(|p| p.is_file()).expect("claude on PATH")
 }
 
-/// This test process is in no tab of Muya, so it is told nothing, also not through a channel, and its agent starts all the same. Sessions
-/// in a tab: `notice.rs`.
+/// This test process is in no tab of Muya and is no Claude that names its conversation, so it is told nothing, also not through a channel,
+/// and its agent starts all the same. Sessions in a tab, and a Claude outside of one: `notice.rs`.
 #[test]
 fn a_session_outside_every_tab_is_told_nothing_and_knows_it() {
     let env = verified("told");

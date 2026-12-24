@@ -114,6 +114,7 @@ impl Env {
         let mut c = Command::new(env!("CARGO_BIN_EXE_muyad"));
         c.env_clear().env("HOME", &self.home).env("SHELL", "/bin/sh").env("PATH", format!("{}:/usr/bin:/bin", self.home.join("bin").display()));
         c.env("MUYA_SSH_BROKER_SOCK", self.dir.join("b.sock")).env("MUYA_OSASCRIPT", self.home.join("bin/osascript"));
+        c.env("MUYA_TEST_NOTICE_REFUSE", self.home.join("refuse")).env("MUYA_TEST_NOTICE_PAUSE", &self.home);
         for (k, ms) in &self.times {
             c.env(format!("MUYA_TEST_NOTICE_{k}_MS"), ms.to_string());
         }
@@ -173,6 +174,20 @@ impl Env {
         format!("STAND_IN={name} MUYA_SSH_BROKER_SOCK={} {}/bin/{program} {args}", self.dir.join("b.sock").display(), self.home.display())
     }
 
+    /// muyad stops at `at`, once, until [`goes_on`](Self::goes_on).
+    fn stop_at(&self, at: &str) {
+        std::fs::write(self.home.join(at), "").unwrap();
+    }
+
+    fn goes_on(&self, at: &str) {
+        std::fs::remove_file(self.home.join(format!("{at}.here"))).unwrap();
+        std::fs::write(self.home.join(format!("{at}.go")), "").unwrap();
+    }
+
+    fn waits_at(&self, at: &str) {
+        until(at, SOON, || self.home.join(format!("{at}.here")).exists());
+    }
+
     fn told(&self) -> String {
         std::fs::read_to_string(self.home.join("told")).unwrap_or_default()
     }
@@ -208,6 +223,11 @@ impl App {
         let (ok, result) = self.reply(|c| if let Control::RpcReply { req: 7, ok, result } = c { Some((*ok, result.clone())) } else { None });
         assert!(ok, "{method}: {result}");
         serde_json::from_str(&result).unwrap()
+    }
+
+    fn reply_to_list(&mut self) -> Vec<muya_proto::SessionInfo> {
+        self.send(Control::List);
+        self.reply(|c| if let Control::Sessions { sessions } = c { Some(sessions.clone()) } else { None })
     }
 
     fn key(&mut self, id: u64, key: &str) {
@@ -276,7 +296,18 @@ impl Tab<'_> {
     }
 
     fn screen(&self) -> String {
-        self.env.raw(json!({"op": "read_session", "target": format!("shell:{}", self.id)})).to_string()
+        let mut a = self.env.app();
+        a.send(Control::Attach { id: self.id });
+        let mut b = [0u8; 65536];
+        loop {
+            while let Ok(Some(f)) = a.dec.next_frame() {
+                if let Frame::Output { data, .. } = f {
+                    return muyad::ready::draw(&String::from_utf8_lossy(&data).replace("\r\n", "\x1b[E"), 100, 30).lines().join("\n");
+                }
+            }
+            let n = a.s.read(&mut b).unwrap();
+            a.dec.push(&b[..n]);
+        }
     }
 
     fn call(&self, tool: &str, args: Value) -> Value {
@@ -293,6 +324,24 @@ impl Tab<'_> {
         let v: Value = serde_json::from_str(text).unwrap();
         assert_eq!(v["notify"], true, "{r}");
         v["agent"]["id"].as_str().unwrap().to_string()
+    }
+
+    /// Opens the channel of `session` below this program; what comes through it.
+    fn listens(&self, session: &str) -> impl Fn() -> String + use<> {
+        let (sub, out) = (self.env.home.join("sub.py"), self.file("heard"));
+        std::fs::write(&sub, "import socket,sys,os\ns=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]);s.sendall(('{\"op\":\"subscribe\",\"sessionId\":\"%s\"}\\n'%sys.argv[3]).encode())\nopen(sys.argv[2]+'.pid','w').write(str(os.getpid()))\nf=s.makefile()\nfor l in f:\n  open(sys.argv[2],'a').write(l)\n").unwrap();
+        let _ = std::fs::remove_file(&out);
+        self.do_it(json!({"run": format!("exec /usr/bin/python3 -I {} {} {} {session}", sub.display(), self.env.dir.join("b.sock").display(), out.display())}));
+        let heard = move || std::fs::read_to_string(&out).unwrap_or_default();
+        until("subscribed", SOON, || heard().contains("\"ok\":true"));
+        heard
+    }
+
+    /// Ends the listener of `listens`.
+    fn goes_deaf(&self) {
+        let pid = std::fs::read_to_string(self.env.home.join(format!("stand-in/{}.heard.pid", self.name))).unwrap();
+        assert!(Command::new("/bin/kill").arg(pid).status().unwrap().success());
+        std::thread::sleep(Duration::from_millis(300));
     }
 
     fn state(&self, id: &str, state: &str) {
@@ -346,7 +395,7 @@ fn nothing_is_typed_into_a_dialog_a_draft_or_a_shell() {
                 let t = env.tab(p, p, "");
                 let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/screens").join(p);
                 let mut held: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path().file_stem().unwrap().to_string_lossy().into_owned()).collect();
-                held.retain(|n| !n.contains("empty") && n != "cleared");
+                held.retain(|n| !n.contains("empty") && !["cleared", "vim-insert", "vim-normal"].contains(&n.as_str()));
                 held.sort();
                 t.do_it(json!({"show": format!("{p}/{}", held[0])}));
                 let id = t.hands_over("a", "hello");
@@ -469,6 +518,32 @@ fn a_draft_or_a_key_of_the_operator_holds_the_line() {
     assert_eq!(t.submits().len(), 1, "{:?}", t.submits());
     assert_eq!(t.next("submit"), line("b", &id, "finished"));
     assert!(last.elapsed() >= Duration::from_millis(1600), "{:?} after the last key", last.elapsed());
+    // What a paste or Tab puts into the box is a draft, and one that stands there for long stays one.
+    for way in ["paste", "tab"] {
+        std::thread::sleep(Duration::from_millis(1500));
+        let press = |app: &mut App| match way {
+            "paste" => {
+                app.send(Control::Paste { id: t.id, text: "pasted".into() });
+                app.reply(|c| matches!(c, Control::Ok).then_some(()));
+            }
+            _ => app.key(t.id, "tab"),
+        };
+        press(&mut app);
+        let before = t.submits().len();
+        let id = t.hands_over(way, "hello");
+        t.state(&id, "idle");
+        t.quiet(3000);
+        assert!(t.screen().contains(if way == "paste" { "pasted" } else { "tabbed" }), "{}", t.screen());
+        // The key alone holds it too: the box is empty again at once.
+        press(&mut app);
+        for _ in 0..12 {
+            app.key(t.id, "backspace");
+        }
+        let last = Instant::now();
+        assert_eq!(t.submits().len(), before);
+        assert_eq!(t.next("submit"), line(way, &id, "finished"));
+        assert!(last.elapsed() >= Duration::from_millis(1900), "{way}: {:?} after the last key", last.elapsed());
+    }
 }
 
 /// AC-14
@@ -513,19 +588,19 @@ fn several_ends_become_one_line() {
     let env = Env::new("many", &[]);
     let t = env.tab("opencode", "m", "");
     t.do_it(json!({"show": "opencode/rebuilt-busy"}));
-    let ids: Vec<String> = (0..6).map(|i| t.hands_over(&format!("agent-with-quite-a-long-name-{i}"), "SLOWER")).collect();
+    let ids: Vec<String> = (0..6).map(|i| t.hands_over(&format!("agent.{i}-with-quite-a-long-name"), "SLOWER")).collect();
     ids.iter().for_each(|id| t.state(id, "idle"));
     t.quiet(500);
     t.do_it(json!({"show": null}));
     let got = t.next("submit");
     println!("{got}");
     let got = got.as_str().unwrap();
-    assert!(got.starts_with("[Muya] \"agent-with-quite-a-long-name-0\", ") && got.ends_with(" and 1 more have stopped or need attention. Read them with read_background_agents or read_crew_run."), "{got}");
+    assert!(got.starts_with("[Muya] \"agent_0-with-quite-a-lon\", ") && got.ends_with(" and 1 more have stopped or need attention. Read them with read_background_agents or read_crew_run."), "{got}");
     // The next one waits for its time.
     let first = Instant::now();
     let r = t.call("send_to_background_agent", json!({"target": ids[3], "text": "again"}));
     assert_eq!(r["isError"], false, "{r}");
-    assert_eq!(t.next("submit"), line("agent-with-quite-a-long-name-3", &ids[3], "finished"));
+    assert_eq!(t.next("submit"), line("agent_3-with-quite-a-lon", &ids[3], "finished"));
     assert!(first.elapsed() > Duration::from_millis(1000), "{:?}", first.elapsed());
 }
 
@@ -559,7 +634,7 @@ fn a_busy_owner_hears_it_with_its_next_tool_answer_and_reading_ends_it() {
         assert!(!id.is_empty());
     }
     let r = env.raw(json!({"op": "list_terminals", "notices": 1}));
-    assert!(r.get("notice").is_none(), "{r}");
+    assert!(r.get("muyaNotice").is_none(), "{r}");
 }
 
 /// AC-11: a background agent asks for nobody.
@@ -642,11 +717,7 @@ fn claude_with_a_live_channel_hears_it_there_and_nothing_is_typed() {
     let env = Env::new("chan", &[]);
     let t = env.tab("claude", "c", "--resume ses_c");
     // The sidecar opens the channel itself when Claude was started with the flag; here a process below the stand-in does.
-    let sub = env.home.join("sub.py");
-    std::fs::write(&sub, "import socket,sys,os\ns=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]);s.sendall(b'{\"op\":\"subscribe\",\"sessionId\":\"ses_c\"}\\n')\nf=s.makefile()\nfor l in f:\n  open(sys.argv[2],'a').write(l)\n").unwrap();
-    t.do_it(json!({"run": format!("exec /usr/bin/python3 -I {} {} {}", sub.display(), env.dir.join("b.sock").display(), env.home.join("heard").display())}));
-    let heard = || std::fs::read_to_string(env.home.join("heard")).unwrap_or_default();
-    until("subscribed", SOON, || heard().contains("\"ok\":true"));
+    let heard = t.listens("ses_c");
     let id = t.hands_over("a\u{202e}b", "hello");
     until("the push", SOON, || heard().lines().count() == 2);
     let e: Value = serde_json::from_str(heard().lines().nth(1).unwrap()).unwrap();
@@ -669,6 +740,228 @@ fn claude_with_a_live_channel_hears_it_there_and_nothing_is_typed() {
     t.quiet(3000);
     assert_eq!(heard().lines().count(), 3, "{}", heard());
     assert!(t.submits().is_empty());
+}
+
+/// AC-5: a key that comes after the last look at the screen, and before the paste or the Enter.
+#[test]
+fn a_key_between_the_look_and_the_paste_or_the_enter_stops_it() {
+    let env = Env::new("between", &[("GAP", 100), ("QUIET", 700)]);
+    for p in PROGRAMS {
+        let t = env.tab(p, p, "");
+        let mut app = env.app();
+        env.stop_at("PASTE");
+        let id = t.hands_over("a", "hello");
+        env.waits_at("PASTE");
+        app.types(t.id, "d");
+        std::thread::sleep(Duration::from_millis(100));
+        env.goes_on("PASTE");
+        t.quiet(1500);
+        assert!(t.screen().contains('d') && !t.screen().contains("[Muya]"), "{p}: no paste\n{}", t.screen());
+        env.stop_at("ENTER");
+        app.key(t.id, "backspace");
+        env.waits_at("ENTER");
+        app.types(t.id, "raft");
+        std::thread::sleep(Duration::from_millis(100));
+        env.goes_on("ENTER");
+        until("unconfirmed", SOON, || env.log().contains(&format!("{id}: tab {}: typed: unconfirmed", t.id)));
+        t.quiet(1500);
+        assert!(t.submits().is_empty() && t.screen().contains("raft"), "{p}: no submit\n{}", t.screen());
+        // It goes out in the next answer, not by a second line.
+        let r = t.call("list_terminals", json!({}));
+        assert_eq!(r["content"][0]["text"], line("a", &id, "finished"), "{r}");
+    }
+}
+
+/// AC-14: a program that began to work after the paste is not given the Enter before it is done.
+#[test]
+fn a_program_that_became_busy_gets_no_enter() {
+    let env = Env::new("works", &[("CONFIRM", 4000)]);
+    for p in PROGRAMS {
+        let t = env.tab(p, p, "");
+        t.do_it(json!({"works": 1500}));
+        let id = t.hands_over("a", "hello");
+        assert_eq!(t.next("submit"), line("a", &id, "finished"));
+        assert_eq!(t.all().last().unwrap()["busy"], false, "{p}");
+    }
+}
+
+/// AC-14: what is taken back is only Muya's own line. A character that is typed meanwhile stays, and ends it.
+#[test]
+fn a_character_typed_while_the_line_is_taken_back_survives() {
+    let env = Env::new("back", &[("GAP", 100)]);
+    for p in PROGRAMS {
+        let t = env.tab(p, p, "");
+        let mut app = env.app();
+        t.do_it(json!({"deaf": 9}));
+        env.stop_at("BACK");
+        let id = t.hands_over("a", "hello");
+        env.waits_at("BACK");
+        app.types(t.id, "#");
+        std::thread::sleep(Duration::from_millis(100));
+        env.goes_on("BACK");
+        until("unconfirmed", SOON, || env.log().contains(&format!("{id}: tab {}: typed: unconfirmed", t.id)));
+        t.quiet(1000);
+        let left = t.screen();
+        assert!(left.contains("[Muya] Background") && left.contains('#') && !left.contains("read_background_agents."), "{p}: {left}");
+    }
+}
+
+/// What a program that knows no paste gets, it would act on key by key.
+#[test]
+fn a_program_that_takes_no_paste_gets_no_line() {
+    let env = Env::new("nopaste", &[("LOOK", 500)]);
+    let t = env.tab("codex", "n", "");
+    t.do_it(json!({"pastes": false}));
+    let id = t.hands_over("a", "hello");
+    until("held", SOON, || env.log().contains(&format!("{id}: tab {}: held: its program takes no paste", t.id)));
+    t.quiet(1500);
+    assert!(!t.screen().contains("[Muya]"), "{}", t.screen());
+    t.do_it(json!({"pastes": true}));
+    assert_eq!(t.next("submit"), line("a", &id, "finished"));
+}
+
+/// AS4 without the file that Claude keeps about itself: nothing goes out on a guess, and one question to Claude settles it.
+#[test]
+fn a_claude_without_its_file_is_asked_before_the_channel_and_gets_no_answer_on_a_guess() {
+    let env = Env::new("nofile", &[("GAP", 100), ("LOOK", 1500)]);
+    let t = env.tab("claude", "c", "--resume ses_c");
+    let heard = t.listens("ses_c");
+    let lines = || heard().lines().count();
+    let id = t.hands_over("a", "SLOW");
+    t.do_it(json!({"session": "ses_new", "nofile": true}));
+    t.state(&id, "idle");
+    t.quiet(3500);
+    let r = t.call("list_terminals", json!({}));
+    assert!(!r.to_string().contains("[Muya]") && lines() == 1, "{r}\n{}", heard());
+    assert!(env.log().contains(&format!("{id}: tab {}: held: another conversation", t.id)), "{}", env.log());
+    // The same conversation, still without a file: through the channel, and typed where there is none.
+    let t = env.tab("claude", "d", "--resume ses_d");
+    let heard = t.listens("ses_d");
+    t.do_it(json!({"nofile": true}));
+    let id = t.hands_over("b", "hello");
+    until("the push", SOON, || heard().contains(&id));
+    assert!(t.submits().is_empty());
+    t.goes_deaf();
+    let id = t.hands_over("c", "hello");
+    assert_eq!(t.next("submit"), line("c", &id, "finished"));
+}
+
+/// AC-15: a refused push leaves the line to the tab, and it does not come through the channel later.
+#[test]
+fn a_push_that_is_refused_is_typed_instead() {
+    let env = Env::new("refuse", &[("GAP", 100)]);
+    let t = env.tab("claude", "c", "--resume ses_c");
+    let heard = t.listens("ses_c");
+    std::fs::write(env.home.join("refuse"), "").unwrap();
+    let id = t.hands_over("a", "hello");
+    assert_eq!(t.next("submit"), line("a", &id, "finished"));
+    assert!(env.log().contains(&format!("{id}: tab {}: channel: refused", t.id)), "{}", env.log());
+    until("confirmed", SOON, || env.log().ends_with("typed: delivered"));
+    std::fs::remove_file(env.home.join("refuse")).unwrap();
+    t.quiet(2500);
+    assert_eq!((heard().lines().count(), t.submits().len()), (1, 1), "{}", heard());
+    // One whose sidecar is gone.
+    t.goes_deaf();
+    let id = t.hands_over("b", "hello");
+    assert_eq!(t.next("submit"), line("b", &id, "finished"));
+    t.quiet(1500);
+}
+
+/// AC-12: a Claude that runs in no tab of Muya hears through its channel, and in no other way.
+#[test]
+fn a_claude_outside_of_muya_hears_through_its_own_channel_only() {
+    let env = Env::new("out", &[("LOOK", 500)]);
+    let outside = |name: &str, session: &str| {
+        let c = Command::new(env.home.join("bin/claude")).args(["--resume", session]).env_clear().env("HOME", &env.home).env("PATH", "/usr/bin:/bin").env("STAND_IN", name)
+            .env("MUYA_SSH_BROKER_SOCK", env.dir.join("b.sock")).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let t = Tab { env: &env, program: "claude".into(), name: name.into(), id: 0, read: RefCell::new(0) };
+        t.next("started");
+        (c, t)
+    };
+    let started = |t: &Tab, name: &str, task: &str, notify: Value| {
+        let r = t.call("start_background_agent", json!({"name": name, "task": task, "cwd": env.home.join("work"), "notify": notify}));
+        assert_eq!((&r["isError"], r["content"].as_array().unwrap().len()), (&json!(false), 1), "{r}");
+        serde_json::from_str::<Value>(r["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let id_of = |v: &Value| v["agent"]["id"].as_str().unwrap().to_string();
+    let (mut first, t) = outside("o", "ses_o");
+    // Without a channel there is no way to it.
+    let v = started(&t, "none", "hello", json!(true));
+    assert!(v["notify"] == false && v["way"].is_null() && v["notifyReason"].as_str().unwrap().contains("No Muya tab"), "{v}");
+    let heard = t.listens("ses_o");
+    let v = started(&t, "quiet", "hello", json!(false));
+    assert!(v["notify"] == false && v["way"].is_null(), "{v}");
+    let v = started(&t, "a", "hello", json!(true));
+    assert_eq!((&v["notify"], &v["way"]), (&json!(true), &json!("channel")), "{v}");
+    let told = |n: usize| {
+        until("the push", SOON, || heard().lines().count() == n + 1);
+        serde_json::from_str::<Value>(heard().lines().last().unwrap()).unwrap()["content"].clone()
+    };
+    assert_eq!(told(1), line("a", &id_of(&v), "finished"));
+    // The same process with another conversation hears nothing, in no way, until it is back in the first one.
+    let v = started(&t, "b", "SLOW", json!(true));
+    t.do_it(json!({"session": "ses_new"}));
+    t.state(&id_of(&v), "idle");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(heard().lines().count(), 2, "{}", heard());
+    assert!(env.log().contains(&format!("{}: tab -: held: another conversation", id_of(&v))), "{}", env.log());
+    let r = t.call("list_terminals", json!({}));
+    assert!(!r.to_string().contains("[Muya]"), "{r}");
+    t.do_it(json!({"session": "ses_o"}));
+    assert_eq!(told(2), line("b", &id_of(&v), "finished"));
+    // While its channel is away it waits, and no tool answer brings it. Another Claude does not get it either.
+    let v = started(&t, "c", "SLOW", json!(true));
+    t.goes_deaf();
+    t.state(&id_of(&v), "idle");
+    let (mut second, other) = outside("p", "ses_p");
+    let others = other.listens("ses_p");
+    let r = t.call("list_terminals", json!({}));
+    assert!(!r.to_string().contains("[Muya]"), "{r}");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(env.log().contains(&format!("{}: tab -: held: its channel is not there", id_of(&v))), "{}", env.log());
+    let heard = t.listens("ses_o");
+    until("the push", SOON, || heard().lines().count() == 2);
+    assert!(heard().contains("\\\"c\\\""), "{}", heard());
+    assert_eq!(others().lines().count(), 1, "{}", others());
+    assert!(t.submits().is_empty() && t.all().iter().all(|v| v["keys"].is_null()), "{:?}", t.all());
+    for c in [&mut first, &mut second] {
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+    t.goes_deaf();
+    other.goes_deaf();
+}
+
+/// AC-17: a session refresh ends the Claude in the tab and starts another one there. Both have an empty box, and only the second gets the line.
+#[test]
+fn nothing_is_typed_while_the_tab_is_being_refreshed() {
+    let env = Env::new("fresh", &[]);
+    let of = |v: &str| env.home.join(format!("claude/versions/{v}/claude"));
+    for v in ["999.0.1", "999.0.2"] {
+        std::fs::create_dir_all(of(v).parent().unwrap()).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_tui-stand-in"), of(v)).unwrap();
+    }
+    std::fs::remove_file(env.home.join("bin/claude")).unwrap();
+    std::os::unix::fs::symlink(of("999.0.2"), env.home.join("bin/claude")).unwrap();
+    // The shell keeps the name, so that the program after the refresh writes to the same log.
+    let command = format!("export STAND_IN=f STAND_IN_SLOW_END=1 MUYA_SSH_BROKER_SOCK={}; {} --resume ses_f", env.dir.join("b.sock").display(), of("999.0.1").display());
+    let r = env.raw(json!({"op": "open_terminal", "name": "f", "cwd": env.home.join("work"), "command": command}));
+    let t = Tab { env: &env, program: "claude".into(), name: "f".into(), id: r["terminal"]["id"].as_u64().or(r["id"].as_u64()).unwrap_or_else(|| panic!("{r}")), read: RefCell::new(0) };
+    t.next("started");
+    let sessions = env.app().reply_to_list();
+    let uuid = sessions.iter().find(|s| s.id == t.id).and_then(|s| s.uuid.clone()).unwrap();
+    env.rpc("sessions.annotate", json!({"uuid": uuid, "kind": "claude", "agent_session_id": "ses_f", "permission_mode": null, "resume_argv": ["claude", "--resume", "ses_f"]}));
+    let id = t.hands_over("a", "SLOW");
+    env.rpc("refresh.now", json!({"uuid": uuid, "whenIdle": false}));
+    t.next("asked");
+    t.state(&id, "idle");
+    let new = t.next("started");
+    println!("the new one is {new}\n{}", env.log());
+    assert!(t.submits().is_empty(), "{:?}", t.all());
+    assert!(env.log().contains(&format!("{id}: tab {}: held: the tab is being restarted", t.id)), "{}", env.log());
+    assert_eq!(t.next("submit"), line("a", &id, "finished"));
+    t.quiet(2500);
+    assert_eq!(t.submits().len(), 1);
 }
 
 /// AC-16
@@ -734,6 +1027,23 @@ fn a_held_notice_starts_no_process() {
     assert!(!without.is_empty());
     assert_eq!(with, without, "programs started with a held notice, and with none");
     assert_eq!(typing, [r#"["claude","agents"]"#], "one question to Claude before typing");
+}
+
+/// Many notices that nobody took are not many notifications.
+#[test]
+fn the_operator_hears_a_few_times_an_hour_and_then_of_several_at_once() {
+    let env = Env::new("flood", &[("OPERATOR", 200), ("LOOK", 300)]);
+    let t = env.tab("codex", "f", "");
+    t.do_it(json!({"show": "codex/rebuilt-busy"}));
+    for i in 1..4 {
+        t.hands_over(&format!("one{i}"), "hello");
+        until("told", SOON, || env.told().lines().count() == i);
+    }
+    let ids: Vec<String> = (0..3).map(|i| t.hands_over(&format!("all{i}"), "hello")).collect();
+    ids.iter().for_each(|id| t.state(id, "idle"));
+    std::thread::sleep(Duration::from_millis(2500));
+    println!("{}", env.told());
+    assert_eq!(env.told().lines().count(), 4, "{}", env.told());
 }
 
 /// AC-20, also across a restart of muyad
