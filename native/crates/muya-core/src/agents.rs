@@ -595,6 +595,14 @@ pub fn claude_session_in(leader: i32) -> Result<Option<String>, String> {
     Ok(rows.into_iter().find(here).and_then(|a| a.session_id).filter(|i| !i.is_empty()))
 }
 
+/// The conversation that the Claude `pid` shows now, from the file it keeps about itself: `/clear` changes it, and the process stays.
+/// Starts nothing. `None`: a Claude that keeps no such file, or one that is not understood.
+pub fn claude_session_of(pid: i32) -> Option<String> {
+    let f = std::fs::read(crate::schedules::claude_dir().join(format!("sessions/{pid}.json"))).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&f).ok()?;
+    v["sessionId"].as_str().filter(|i| !i.is_empty() && v["pid"] == pid).map(str::to_string)
+}
+
 fn fetch_claude_sessions(include_all: Option<bool>) -> Result<Vec<AgentSession>, String> {
     let mut cmd = Command::new(claude_bin());
     cmd.args(["agents", "--json"]);

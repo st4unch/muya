@@ -192,7 +192,15 @@ fn main() {
     let name = tab.unwrap();
     let mut me = Me { program, log: dir.join(format!("{name}.log")), text: String::new(), shows: std::env::var("STAND_IN_SHOWS").ok(), busy: None, deaf: 0, note: String::new(), ambush: None, soon: None };
     let (cmd, listed) = (dir.join(format!("{name}.cmd")), dir.join(format!("{name}.claude")));
-    let list = |id: &str| std::fs::write(&listed, json!({"sessionId": id, "pid": std::process::id(), "kind": "interactive", "cwd": "/tmp", "name": name, "status": "idle"}).to_string()).unwrap();
+    // What Claude 2.1.358 keeps about itself; an older one does not.
+    let own = home.join(format!(".claude/sessions/{}.json", std::process::id()));
+    let list = |id: &str| {
+        if std::env::var("STAND_IN_OLD").is_err() {
+            std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+            std::fs::write(&own, json!({"pid": std::process::id(), "sessionId": id}).to_string()).unwrap();
+        }
+        std::fs::write(&listed, json!({"sessionId": id, "pid": std::process::id(), "kind": "interactive", "cwd": "/tmp", "name": name, "status": "idle"}).to_string()).unwrap()
+    };
     if me.program == "claude" {
         list(&args.iter().position(|a| a == "--resume").map_or_else(|| format!("sess-{}", std::process::id()), |i| args[i + 1].clone()));
     }

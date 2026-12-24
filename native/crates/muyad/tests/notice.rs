@@ -409,16 +409,34 @@ fn a_resumed_conversation_gets_it_and_another_one_does_not() {
     }
 }
 
-/// AS4: after `/clear` the same process holds another conversation.
+/// AS4. Measured with Claude 2.1.358: `/clear` gives the same process another session id, in `claude agents` and in its own file, and its
+/// sidecar stays, which the broker still knows under the first id.
 #[test]
-fn a_claude_with_a_new_conversation_gets_no_line_for_the_old_one() {
+fn a_claude_with_a_new_conversation_hears_only_of_its_own_agents() {
     let env = Env::new("clear", &[]);
     let t = env.tab("claude", "c", "--resume ses_a");
     let id = t.hands_over("a", "SLOW");
     t.do_it(json!({"session": "ses_b"}));
     t.state(&id, "idle");
     t.quiet(3500);
-    assert!(env.log().contains("another conversation"), "{}", env.log());
+    let r = t.call("list_terminals", json!({}));
+    assert!(!r.to_string().contains("[Muya]"), "{r}");
+    let own = t.hands_over("b", "hello");
+    assert_eq!(t.next("submit"), line("b", &own, "finished"));
+    t.quiet(2500);
+    // Back in the first one.
+    t.do_it(json!({"session": "ses_a"}));
+    assert_eq!(t.next("submit"), line("a", &id, "finished"));
+
+    // One that keeps no file about itself is asked before the line is typed.
+    let r = env.raw(json!({"op": "open_terminal", "name": "old", "cwd": env.home.join("work"), "command": format!("STAND_IN_OLD=1 {}", env.command("claude", "old", "--resume ses_c"))}));
+    let t = Tab { env: &env, program: "claude".into(), name: "old".into(), id: r["terminal"]["id"].as_u64().or(r["id"].as_u64()).unwrap(), read: RefCell::new(0) };
+    t.next("started");
+    let id = t.hands_over("c", "SLOW");
+    t.do_it(json!({"session": "ses_d"}));
+    t.state(&id, "idle");
+    t.quiet(3500);
+    assert!(env.log().contains(&format!("{id}: tab {}: held: another conversation", t.id)), "{}", env.log());
 }
 
 /// AC-5: the operator's keys, on both ways they come in.
@@ -642,6 +660,12 @@ fn claude_with_a_live_channel_hears_it_there_and_nothing_is_typed() {
     until("the push about the crew", SOON, || heard().lines().count() == 3);
     let e: Value = serde_json::from_str(heard().lines().nth(2).unwrap()).unwrap();
     assert!(e["meta"] == json!({"kind": "crew", "from": "Counters"}) && e["content"].as_str().unwrap().contains("is done. Read it with read_crew_run."), "{e}");
+    // After `/clear` that channel leads to a conversation that does not know the task.
+    let id = t.hands_over("late", "SLOW");
+    t.do_it(json!({"session": "ses_new"}));
+    t.state(&id, "idle");
+    t.quiet(3000);
+    assert_eq!(heard().lines().count(), 3, "{}", heard());
     assert!(t.submits().is_empty());
 }
 

@@ -320,6 +320,11 @@ impl Muyad {
             hub.log(&of, Some(info.id), "held: its program does not run there");
             return None;
         };
+        // A Claude that does not say it is asked before typing, when everything else fits.
+        if !owner.is(&now) && !(owner.program == "claude" && now.conversation.is_empty()) {
+            hub.log(&of, Some(info.id), "held: another conversation");
+            return None;
+        }
         if self.told_by_channel(hub, info, &of, &now) {
             return None;
         }
@@ -338,11 +343,6 @@ impl Muyad {
                 hub.log(&of, Some(info.id), "held: another conversation");
                 return None;
             }
-        }
-        // Claude's conversation is asked for only when everything else fits.
-        if owner.program != "claude" && !owner.is(&now) {
-            hub.log(&of, Some(info.id), "held: another conversation");
-            return None;
         }
         if let Err((why, again)) = self.may_type(hub, info, &owner) {
             hub.log(&of, Some(info.id), &format!("held: {why} ({})", owner.program));
@@ -380,7 +380,7 @@ impl Muyad {
         None
     }
 
-    /// The program of `owner` as it runs in its tab now; a Claude without its conversation. Reads the process table, starts nothing.
+    /// The program of `owner` as it runs in its tab now. Reads the process table, starts nothing.
     fn owner_now(&self, info: &SessionInfo, owner: &OwnerTab) -> Option<OwnerTab> {
         let same = cli_version::proc(owner.pid).filter(|p| p.started == owner.started && cli_version::holds_terminal(info.pid, p.pid) && ancestors(p.pid).contains(&info.pid));
         let p = same.or_else(|| cli_version::agent_in(info.pid, &owner.program))?;
@@ -388,14 +388,14 @@ impl Muyad {
         Some(OwnerTab { tab: info.uuid.clone().unwrap_or_default(), program: owner.program.clone(), pid: p.pid, started: p.started, conversation })
     }
 
-    /// The conversation of a Codex or opencode, as far as it is known. The state of a tab can still name the conversation of the program
+    /// The conversation in a tab, as far as it is known without starting a process. For Codex and opencode: the state of a tab can still name the conversation of the program
     /// before this one, so it counts only for a `known` process, and once that has run for a while. Another process must name its own.
     fn conversation_of(&self, id: u64, program: &str, p: &cli_version::Proc, known: bool) -> String {
         let args: Vec<&str> = p.argv.iter().map(String::as_str).collect();
         let named = match program {
             "opencode" => muya_core::opencode::argv_session_id(args.get(1..).unwrap_or_default()),
             "codex" => args.iter().skip_while(|a| **a != "resume").find(|a| muya_core::codex::is_thread_id(a)).map(|a| a.to_string()),
-            _ => return String::new(),
+            _ => return muya_core::agents::claude_session_of(p.pid).unwrap_or_default(),
         };
         if program == "opencode" && named.is_some() || !known || now_ms() / 1000 < p.started as u64 + STATE_SETTLED {
             return named.unwrap_or_default();
@@ -557,7 +557,10 @@ impl Muyad {
         let at = chain.iter().position(|p| *p == info.pid)?;
         let p = cli_version::proc(if at > 0 { chain[at - 1] } else { info.pid })?;
         let program = if caller.starts_with("codex-tab-") { "codex" } else if caller.starts_with("opencode-tab-") { "opencode" } else { "claude" };
-        let conversation = if program == "claude" { caller.to_string() } else { self.conversation_of(info.id, program, &p, true) };
+        let mut conversation = self.conversation_of(info.id, program, &p, true);
+        if program == "claude" && conversation.is_empty() {
+            conversation = caller.to_string();
+        }
         Some(OwnerTab { tab: info.uuid?, program: program.into(), pid: p.pid, started: p.started, conversation })
     }
 
