@@ -1,0 +1,11 @@
+[
+  {"testId": "t-1", "check": 1, "outcome": "running", "text": ""},
+  {"testId": "t-1", "check": 1, "outcome": "passed", "text": ""},
+  {"testId": "t-1", "check": 2, "outcome": "running", "text": ""},
+  {"testId": "t-1", "check": 2, "outcome": "passed", "text": ""},
+  {"testId": "t-1", "check": 3, "outcome": "running", "text": ""},
+  {"testId": "t-1", "check": 3, "outcome": "passed", "text": "1024 cached tokens", "cachedTokens": 1024},
+  {"testId": "t-1", "check": 4, "outcome": "running", "text": ""},
+  {"testId": "t-1", "check": 4, "outcome": "passed", "text": ""},
+  {"testId": "t-1", "done": true}
+]

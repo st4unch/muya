@@ -89,7 +89,8 @@ fn ac33_the_status_and_a_run_use_the_users_sign_in_fields_only_with_the_switch()
     let d = stand_in();
     user_settings(&d, example());
     let all = d.config("get", json!({})).unwrap();
-    assert_eq!(all["claude"], json!({"signedIn": true, "source": "userSettings", "host": "models.example.test", "useUserSignIn": false}));
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config-rpc/get-user-settings.json");
+    assert_eq!(all, serde_json::from_slice::<Value>(&std::fs::read(example).unwrap()).unwrap());
     assert!(!all.to_string().contains("helper-sentinel"));
     let connections = || d.rpc("background.connections", json!({})).unwrap()["claude"]["signedIn"].clone();
     assert_eq!(connections(), false);

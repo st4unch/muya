@@ -135,6 +135,17 @@ fn url(provider: &Provider) -> String {
     format!("http://127.0.0.1:{}/v1", provider.port)
 }
 
+fn example(name: &str) -> Value {
+    serde_json::from_slice(&bytes(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config-rpc").join(name))).unwrap()
+}
+
+/// The events of one test as the example files have them.
+fn numbered(events: &[Value]) -> Value {
+    let mut all = events.to_vec();
+    all.iter_mut().for_each(|e| e["testId"] = json!("t-1"));
+    json!(all)
+}
+
 /// A draft without a key.
 fn draft(url: &str, more: Value) -> Value {
     let mut record = json!({"name": "Example proxy", "api": "openai-completions", "baseUrl": url, "auth": "none", "models": [{"id": MODEL}]});
@@ -177,6 +188,7 @@ fn ac58_all_four_checks_pass_for_a_draft_and_nothing_is_left() {
         assert_eq!(result(&events, check).map(|x| x.0), Some("passed"), "check {check}: {events:?}");
     }
     assert_eq!(result(&events, 3).unwrap().1, "1024 cached tokens");
+    assert_eq!(numbered(&events), example("test-events-passed.json"));
     assert_eq!(events.iter().find(|e| e["check"] == 3 && e["outcome"] == "passed").unwrap()["cachedTokens"], 1024);
     assert_eq!(files(), before);
     assert_eq!(r.folders(), 0);
@@ -196,7 +208,9 @@ fn a_test_of_a_saved_provider_keeps_the_outcome_and_the_rev() {
     let fake = Provider::start(r.d.dir.path(), "model", Some(passing(None)));
     let id = saved(&r, &fake);
     let before = r.d.view_of(&id);
-    let events = r.test(json!({ "id": id }));
+    let answer = r.d.config("test", json!({ "id": id })).unwrap();
+    assert_eq!(answer, example("test.answer.json"));
+    let events = r.finished("t-1");
     assert_eq!(result(&events, 3), Some(("passed", "no caching reported")));
     assert_eq!(result(&events, 4), Some(("passed", "")), "{events:?}");
     let after = r.d.view_of(&id);
@@ -207,7 +221,7 @@ fn a_test_of_a_saved_provider_keeps_the_outcome_and_the_rev() {
     // The models of the server, for "Load models".
     let listed = Provider::start(r.d.dir.path(), "list", Some(json!([models()])));
     let got = r.d.config("models", draft(&url(&listed), json!({"models": []}))).unwrap();
-    assert_eq!(got, json!({"models": [{"id": MODEL, "contextWindow": 128000}]}));
+    assert_eq!(got, example("models.json"));
 }
 
 #[test]
@@ -279,12 +293,13 @@ fn ac26_every_failure_carries_its_text() {
 #[test]
 fn ac27_a_400_that_names_a_setting_offers_it_and_the_next_test_passes() {
     let r = plain();
-    let refused = json!({"path": "/v1/chat/completions", "status": 400, "body": r#"{"error":{"message":"Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."}}"#});
+    let refused = json!({"path": "/v1/chat/completions", "status": 400, "body": r#"{"error":{"message":"Unsupported parameter: 'max_tokens'."}}"#});
     let mut steps = vec![models(), refused];
     steps.extend(passing(None).as_array().unwrap().iter().cloned());
     let fake = Provider::start(r.d.dir.path(), "model", Some(json!(steps)));
     let id = saved(&r, &fake);
     let events = r.test(json!({ "id": id }));
+    assert_eq!(numbered(&events), example("test-events-failed.json"));
     let failed = events.iter().find(|e| e["outcome"] == "failed").unwrap();
     assert_eq!((failed["check"].clone(), failed["suggestedCompat"].clone()), (json!(2), json!({"field": "maxTokensField", "value": "max_completion_tokens"})));
     // The one click: save the setting and test again.
@@ -399,6 +414,47 @@ fn the_line_per_proxied_request_is_off_until_switched_on_and_stays_on_after_a_re
     assert!(all.len() > before, "{all:?}");
     // Run, provider, status class, code, bytes and time: never an address or a model.
     assert!(all.iter().all(|l| l.contains("run=provider-test provider=muya-test-") && l.contains(" status=2xx ") && !l.contains("127.0.0.1") && !l.contains(MODEL)), "{all:?}");
+}
+
+#[test]
+fn needs_key_tells_a_lost_vault_entry_from_a_key_never_entered() {
+    let mut r = plain();
+    let fake = Provider::start(r.d.dir.path(), "model", Some(json!([])));
+    r.d.set_up_vault();
+    let never = r.d.provider("Never", &url(&fake), json!({"auth": "bearer"}), json!({}));
+    let stored = r.d.provider("Example proxy", &url(&fake), json!({}), json!({"key": KEY}));
+    let shown = |r: &Rig, id: &str| {
+        let p = r.d.view_of(id);
+        assert!(p.get("keyStored").is_none(), "{p}");
+        (p["state"].clone(), p.get("keyLost").cloned(), p["rev"].clone())
+    };
+    let ready = shown(&r, &stored);
+    assert_eq!((ready.0.as_str(), ready.1), (Some("ready"), None));
+    assert_eq!((shown(&r, &never).0, shown(&r, &never).1), (json!("needs_key"), None));
+    // A record from before this was noted takes it up at the next unlock, with the same `rev`.
+    let file = r.d.state().join("agent-config.json");
+    let mut all: Value = serde_json::from_slice(&bytes(&file)).unwrap();
+    all["providers"].as_array_mut().unwrap().iter_mut().for_each(|p| {
+        p.as_object_mut().unwrap().remove("keyStored");
+    });
+    std::fs::write(&file, all.to_string()).unwrap();
+    r.d.restart();
+    r.d.unlock();
+    assert_eq!(shown(&r, &stored).2, ready.2);
+    // The vault and with it the entry is gone.
+    std::fs::remove_file(r.d.home().join(".claude/muya-ssh-vault.enc")).unwrap();
+    r.d.restart();
+    r.d.set_up_vault();
+    assert_eq!((shown(&r, &stored).0, shown(&r, &stored).1), (json!("needs_key"), Some(json!(true))));
+    assert_eq!(shown(&r, &never).1, None);
+    r.d.config("remove", json!({ "id": never })).unwrap();
+    let mut got = r.d.config("get", json!({})).unwrap();
+    let p = &mut got["providers"][0];
+    for (field, to) in [("id", json!("muya-example-7f3a91c04b2d")), ("rev", json!("b1946ac92492d234")), ("createdAt", json!(1_798_070_400_000u64)), ("changedAt", json!(1_798_070_400_000u64)), ("baseUrl", json!("http://127.0.0.1:4000/v1"))] {
+        assert!(!p[field].is_null(), "{field} missing");
+        p[field] = to;
+    }
+    assert_eq!(got, example("get-key-lost.json"));
 }
 
 #[test]

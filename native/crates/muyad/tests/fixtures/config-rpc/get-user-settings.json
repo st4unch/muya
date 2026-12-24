@@ -1,0 +1,2 @@
+{"schema": 1, "readOnly": null, "vault": "missing", "piDefaultModel": "", "defaultState": "ok", "rolesWithBuiltinModel": [],
+  "claude": {"signedIn": true, "source": "userSettings", "host": "models.example.test", "useUserSignIn": false}, "providers": []}

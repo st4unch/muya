@@ -117,6 +117,9 @@ pub struct Provider {
     pub proposed_by: Option<ProposedBy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_test: Option<Value>,
+    /// A vault entry was written for it: a missing one then reads as lost, not as never entered. No secret.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_stored: bool,
     pub created_at: u64,
     pub changed_at: u64,
 }
@@ -472,7 +475,7 @@ fn check_record(p: &Provider, api_compat: bool) -> Result<(), String> {
 
 fn rev(p: &Provider) -> String {
     // The outcome of a test is no change the operator has to look at again.
-    let p = Provider { last_test: None, ..p.clone() };
+    let p = Provider { last_test: None, key_stored: false, ..p.clone() };
     let hash = Sha256::digest(serde_json::to_vec(&p).unwrap_or_default());
     hash.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
@@ -506,6 +509,7 @@ fn draft(old: Option<&Provider>, patch: &Patch) -> Result<Provider, String> {
         source: "manual".into(),
         proposed_by: None,
         last_test: None,
+        key_stored: false,
         created_at: now,
         changed_at: now,
     });
@@ -772,7 +776,14 @@ impl Providers {
     fn view_of(&self, g: &Inner, p: &Provider) -> Value {
         let mut v = serde_json::to_value(p).unwrap_or_default();
         v["rev"] = json!(rev(p));
-        v["state"] = json!(self.state(g, p));
+        let state = self.state(g, p);
+        v["state"] = json!(state);
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove("keyStored");
+        }
+        if state == "needs_key" && p.key_stored && self.entry(&p.id).is_none() {
+            v["keyLost"] = json!(true);
+        }
         // Filled in by `fill_used`, once the lock is gone.
         v["usedBy"] = json!([]);
         // It lives in the vault, so it is unknown while that is locked.
@@ -1030,6 +1041,9 @@ impl Providers {
         if approve {
             new.approval = Approval::Approved;
         }
+        if let Some(value) = &write {
+            new.key_stored = value.is_some();
+        }
         // Later than before even within one millisecond, so that a second click has an old `rev`.
         new.changed_at = now_ms().max(old.as_ref().map_or(0, |o| o.changed_at + 1));
         let mut next = g.saved.clone();
@@ -1183,6 +1197,18 @@ impl Providers {
         let ids: Vec<String> = g.saved.providers.iter().map(|p| p.id.clone()).collect();
         for id in ids {
             self.hold(&mut g, &id);
+        }
+        // Entries from before this was noted.
+        let mut next = g.saved.clone();
+        let mut noted = false;
+        for p in next.providers.iter_mut().filter(|p| !p.key_stored) {
+            p.key_stored = self.entry(&p.id).is_some();
+            noted |= p.key_stored;
+        }
+        if noted {
+            if let Err(e) = self.commit(&mut g, next) {
+                crate::debuglog::log(&format!("[background] provider settings not updated: {e}"));
+            }
         }
         self.scan(&mut g, &env);
         drop(g);
