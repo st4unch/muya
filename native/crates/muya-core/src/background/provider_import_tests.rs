@@ -111,7 +111,8 @@ base_url = "https://user:{KEY}@userinfo.example.test/v1"
     );
     h.write(".codex/fast.config.toml", "model_provider = \"filed\"\nmodel = \"second-model\"\n");
     h.write(".codex/same.config.toml", "model = \"profile-model\"\n");
-    let got = h.import(&[]);
+    // A header variable without a word for a secret counts when it is set.
+    let got = h.import(&[("EXAMPLE_TEAM", "docs")]);
     assert_eq!(result(&got, "codex"), "found");
     let all = drafts(&got);
     assert_eq!(all.len(), 3, "{got}");
@@ -170,7 +171,7 @@ fn ac37_both_opencode_layouts_and_comments() {
     let h = Home::new();
     h.write(".config/opencode/opencode.json", OLD_LAYOUT);
     h.write(".config/opencode/opencode.jsonc", NEW_LAYOUT);
-    let got = h.import(&[]);
+    let got = h.import(&[("ACME_ORG", "docs")]);
     assert_eq!(result(&got, "opencode"), "found");
     let all = drafts(&got);
     assert_eq!(all.len(), 4, "{got}");
@@ -498,10 +499,34 @@ fn a_rejected_name_does_not_come_back_in_another_field() {
 
 #[test]
 fn conventional_names_work_and_a_word_of_a_field_name_drops_nothing() {
-    for name in ["OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "EXAMPLE_KEY", "_KEY", "KEY2", "HF_TOKEN"] {
-        assert!(usable_env_name(name), "{name}");
+    for name in ["OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "EXAMPLE_KEY", "_KEY", "KEY2", "HF_TOKEN", "AZURE_OPENAI_API_KEY_2", "ANTHROPIC_CUSTOM_HEADERS", "TOKEN"] {
+        assert!(env_name_form(name) && secret_word_last(name), "{name}");
     }
     let h = Home::new();
     h.write(".codex/config.toml", "[model_providers.a]\nbase_url = \"https://a.example.test/v1\"\nenv_key = \"provider\"\n");
     assert_eq!(drafts(&h.import(&[])).len(), 1, "a field name is no leak");
+}
+
+/// Capitals and digits alone do not make a name: a key can be written like that.
+#[test]
+fn capitals_alone_are_not_taken_for_a_variable() {
+    let odd = ["QZ7LM2X_", "KD4TN8VB"].concat();
+    let h = Home::new();
+    let codex = |n: &str| format!("[model_providers.a]\nbase_url = \"https://a.example.test/v1\"\nenv_key = \"{n}\"\n");
+    h.write(".codex/config.toml", codex(&odd));
+    let got = h.import(&[]);
+    let d = &drafts(&got)[0];
+    assert_eq!((&d["provider"]["envNames"], &d["keyHint"]), (&json!([]), &json!("your Codex setup reads it from a variable")), "{got}");
+    assert!(!got.to_string().contains(&odd), "{got}");
+    // It counts as a secret, so it leaves in no other field either.
+    h.write(".config/opencode/opencode.json", json!({"provider": {"o": {"npm": "@ai-sdk/openai-compatible", "name": odd, "options": {"baseURL": "https://o.example.test/v1"}}}}).to_string());
+    let got = h.import(&[]);
+    assert!(!got.to_string().contains(&odd), "{got}");
+    // Set in the login environment, it is a variable's name; so are the usual forms, set or not.
+    for (name, more) in [(odd.as_str(), vec![(odd.as_str(), "x")]), ("HF_TOKEN", vec![]), ("OPENAI_API_KEY", vec![]), ("AZURE_OPENAI_API_KEY_2", vec![])] {
+        let h = Home::new();
+        h.write(".codex/config.toml", codex(name));
+        let got = h.import(&more);
+        assert_eq!(drafts(&got)[0]["provider"]["envNames"], json!([name]), "{got}");
+    }
 }

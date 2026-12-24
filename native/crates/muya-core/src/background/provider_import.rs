@@ -117,6 +117,8 @@ struct Out {
     /// Literal secrets seen, only for the guard above.
     secrets: Vec<String>,
     unknown: bool,
+    /// What the login environment has set, by name.
+    set: Vec<String>,
 }
 
 /// A provider as a client's files describe it, before the rules of a record.
@@ -133,8 +135,14 @@ struct Entry {
 }
 
 impl Out {
-    fn new(client: &'static str) -> Self {
-        Self { client, drafts: vec![], skipped: vec![], secrets: vec![], unknown: false }
+    fn new(client: &'static str, env: &[(String, String)]) -> Self {
+        let set = env.iter().map(|(name, _)| name.clone()).collect();
+        Self { client, drafts: vec![], skipped: vec![], secrets: vec![], unknown: false, set }
+    }
+
+    /// A name that may be shown and saved: one that reads like a variable for a secret, or one that is really set.
+    fn usable(&self, n: &str) -> bool {
+        env_name_form(n) && (secret_word_last(n) || self.set.iter().any(|s| s == n))
     }
 
     fn skip(&mut self, name: &str, reason: &'static str) {
@@ -149,7 +157,7 @@ impl Out {
 
     /// What a file has where the name of a variable belongs: anything but such a name is taken for a secret.
     fn variable(&mut self, value: &str) {
-        if !usable_env_name(value) {
+        if !self.usable(value) {
             self.secret(value);
         }
     }
@@ -191,7 +199,7 @@ impl Out {
         headers.truncate(MAX_HEADERS);
         let mut env_names: Vec<String> = vec![];
         for n in e.env_names {
-            if usable_env_name(&n) && !env_names.contains(&n) && env_names.len() < MAX_ENV_NAMES {
+            if self.usable(&n) && !env_names.contains(&n) && env_names.len() < MAX_ENV_NAMES {
                 env_names.push(n);
             }
         }
@@ -286,8 +294,16 @@ fn shown(name: &str) -> String {
     }
 }
 
-/// A conventional variable name. A key written in such a place often passes as an identifier, so nothing else is taken.
-fn usable_env_name(n: &str) -> bool {
+const SECRET_WORDS: [&str; 15] =
+    ["KEY", "KEYS", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASS", "PWD", "AUTH", "CREDENTIAL", "CREDENTIALS", "PAT", "BEARER", "HEADERS"];
+
+/// Whether the last word, a number behind it aside, says that the variable holds a secret. A key in capitals does not.
+fn secret_word_last(n: &str) -> bool {
+    n.rsplit('_').map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit())).find(|w| !w.is_empty()).is_some_and(|w| SECRET_WORDS.contains(&w))
+}
+
+/// The form of a variable's name. A key often has it too, so the form alone never takes one.
+fn env_name_form(n: &str) -> bool {
     n.len() <= 128
         && n.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
         && n.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
@@ -344,7 +360,7 @@ fn known_layout(v: &Value, keys: &[&str], tables: &[&str]) -> bool {
 }
 
 fn codex(home: &Path, env: &[(String, String)]) -> Out {
-    let mut out = Out::new("codex");
+    let mut out = Out::new("codex", env);
     let (dir, roots) = folder(home, env, "CODEX_HOME", "", ".codex");
     let mut profiles: Vec<PathBuf> = std::fs::read_dir(&dir)
         .into_iter()
@@ -451,10 +467,10 @@ fn codex(home: &Path, env: &[(String, String)]) -> Out {
             // A name that is not taken is not shown either.
             let from = |n: &str| format!("your Codex setup reads it from {n}");
             e.key_hint = match key_env {
-                Some(n) if usable_env_name(n) => Some(from(n)),
+                Some(n) if out.usable(n) => Some(from(n)),
                 _ if token.is_some() || !plain.is_empty() => Some("your Codex setup has it in the file".into()),
                 Some(_) => Some(from("a variable")),
-                None => match from_env.values().filter_map(Value::as_str).find(|n| usable_env_name(n)) {
+                None => match from_env.values().filter_map(Value::as_str).find(|n| out.usable(n)) {
                     Some(n) => Some(from(n)),
                     None => (!from_env.is_empty()).then(|| from("a variable")),
                 },
@@ -488,7 +504,7 @@ fn parse_jsonc(content: &str) -> Option<Value> {
 }
 
 fn opencode(home: &Path, env: &[(String, String)]) -> Out {
-    let mut out = Out::new("opencode");
+    let mut out = Out::new("opencode", env);
     let (dir, roots) = folder(home, env, "XDG_CONFIG_HOME", "opencode", ".config/opencode");
     let mut merged = json!({});
     for file in ["opencode.json", "opencode.jsonc"] {
@@ -561,10 +577,10 @@ fn opencode(home: &Path, env: &[(String, String)]) -> Out {
         e.key_hint = match secret {
             Some(v) if v.starts_with("{file:") => Some(from("a file")),
             Some(v) => match reference(v) {
-                Some(n) => Some(from(if usable_env_name(n) { n } else { "a variable" })),
+                Some(n) => Some(from(if out.usable(n) { n } else { "a variable" })),
                 None => Some("your opencode setup has it in the file".into()),
             },
-            None => match listed.iter().find(|n| usable_env_name(n)) {
+            None => match listed.iter().find(|n| out.usable(n)) {
                 Some(n) => Some(from(n)),
                 None => (!listed.is_empty()).then(|| from("a variable")),
             },
@@ -600,7 +616,7 @@ fn claude(home: &Path, env: &[(String, String)]) -> Out {
     const MODELS: [&str; 4] = ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"];
     const SECRETS: [&str; 4] = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK"];
     const NAME: &str = "Claude Code gateway";
-    let mut out = Out::new("claude");
+    let mut out = Out::new("claude", env);
     let (dir, roots) = folder(home, env, "CLAUDE_CONFIG_DIR", "", ".claude");
     let path = dir.join("settings.json");
     let mut settings = Value::Null;
