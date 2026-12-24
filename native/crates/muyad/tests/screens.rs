@@ -46,6 +46,7 @@ const ALL: &[(&str, &str)] = &[
     // Claude does not say that it is in this mode; a paste goes into the box all the same.
     ("claude/vim-normal", ""),
     ("claude/vim-visual", "dialog"),
+    ("codex/empty-unfocused", ""),
     ("codex/empty-80", ""),
     ("codex/empty-60", ""),
     ("codex/empty-no-status-line", ""),
