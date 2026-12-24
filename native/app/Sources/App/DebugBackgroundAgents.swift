@@ -16,8 +16,8 @@ extension DebugServer {
         switch cmd {
         case "bg-state":
             page.layoutSubtreeIfNeeded()
-            return json(["claude": page.claudeStatus, "pi": page.piRow.text, "claudeStep": page.claudeStep.isHidden ? "" : page.claudeStep.title, "claudeUsage": page.claudeUsage.text, "piUsage": page.piRow.usage.text, "piWidth": Int(page.piRow.textWidth), "piButtons": page.piRow.buttons.keys.map(\.rawValue).sorted(), "message": page.messageText, "form": page.form != nil, "cards": page.cards.map { k -> [String: Any] in
-                ["name": k.agent.name, "id": k.agent.id, "engine": k.agent.engineLabel, "state": k.agent.stateLabel, "body": k.agent.body, "place": k.placeText, "task": k.taskText, "hint": k.agent.hint ?? "", "problem": k.agent.problem ?? "", "draft": k.field.stringValue, "height": Int(k.frame.height), "width": Int(k.frame.width),
+            return json(["claude": page.claudeStatus, "pi": page.piRow.text, "claudeStep": page.claudeStep.isHidden ? "" : page.claudeStep.title, "claudeUsage": page.claudeUsage.text, "piUsage": page.piRow.usage.text, "piWidth": Int(page.piRow.textWidth), "piButtons": page.piRow.buttons.keys.map(\.rawValue).sorted(), "message": page.messageText, "summary": page.summaryText, "form": page.form != nil, "cards": page.cards.map { k -> [String: Any] in
+                ["name": k.agent.name, "id": k.agent.id, "engine": k.agent.engineLabel, "state": k.agent.stateLabel, "body": k.agent.body, "place": k.placeText, "placeCut": k.placeIsCut, "task": k.taskText, "hint": k.agent.hint ?? "", "problem": k.agent.problem ?? "", "draft": k.field.stringValue, "height": Int(k.frame.height), "width": Int(k.frame.width),
                  "asks": k.askCards.map { ["tool": $0.ask.tool, "detail": $0.ask.detail] }, "buttons": [("stop", k.stop), ("close", k.close), ("remove", k.remove), ("send", k.send)].filter { !$0.1.isHiddenOrHasHiddenAncestor && $0.1.isEnabled }.map(\.0)]
             }])
         case "bg-roles": return page.roleRows.map(\.text).joined(separator: "\n")

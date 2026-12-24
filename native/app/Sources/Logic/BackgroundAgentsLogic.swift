@@ -186,11 +186,11 @@ public enum BackgroundAgentsLogic {
     /// Agents that wait for an answer come first; otherwise the daemon's order (newest first).
     public static func ordered(_ agents: [BackgroundAgent]) -> [BackgroundAgent] { agents.filter { !$0.asks.isEmpty } + agents.filter { $0.asks.isEmpty } }
 
-    /// "2 working · 1 needs permission · 3 closed"
+    /// "2 working · 1 needs permission · 3 closed". Counts by the label on each card, so the header and the cards cannot disagree.
     public static func summary(_ agents: [BackgroundAgent]) -> String {
-        func n(_ f: (BackgroundAgent) -> Bool) -> Int { agents.filter(f).count }
-        let waiting = n { $0.state == .waiting }
-        return [(n { $0.state == .working || $0.state == .starting }, "working"), (waiting, waiting == 1 ? "needs permission" : "need permission"), (n { $0.state == .idle }, "ready"), (n { !$0.isOpen }, "closed")]
+        func n(_ labels: String...) -> Int { agents.filter { labels.contains($0.stateLabel) }.count }
+        let waiting = n("Needs permission")
+        return [(n("Working", "Starting"), "working"), (waiting, waiting == 1 ? "needs permission" : "need permission"), (n("Ready"), "ready"), (n("Not signed in"), "not signed in"), (n("Failed"), "failed"), (n("Closed"), "closed")]
             .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
     }
 

@@ -32,6 +32,9 @@ func runBackgroundAgentsTests() {
     }
     test("background agents: summary and send hint") {
         check(BackgroundAgentsLogic.summary([agent(), agent(["state": "working"]), agent(["state": "waiting"]), agent(["state": "closed"])]) == "1 working · 1 needs permission · 1 ready · 1 closed", "summary")
+        // The header counts by the word each card shows: an idle agent that needs a sign-in, or that failed, is not ready.
+        let mixed = [agent(), agent(["error": "Not logged in · Please run /login"]), agent(["error": "boom"]), agent(["state": "failed", "error": "boom"]), agent(["state": "starting"])]
+        check(BackgroundAgentsLogic.summary(mixed) == "1 working · 1 ready · 1 not signed in · 2 failed", BackgroundAgentsLogic.summary(mixed))
         check(agent(["state": "closed"]).sendHint.contains("remembers") && !agent(["state": "failed", "hasHistory": false]).sendHint.contains("remembers"), "hint")
         check(!agent().canStop && !agent(["state": "closed"]).isOpen, "buttons")
     }

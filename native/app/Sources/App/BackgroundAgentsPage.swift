@@ -12,6 +12,7 @@ final class BackgroundAgentsPage: PageView {
     private let claudeHelper = ThemedText.plainHelper("Asking Claude Code about its sign-in.")
     let claudeUsage = BackgroundUsageLine()
     private var usage: [String: BackgroundAgentsLogic.PlanUsage] = [:]
+    private var claudeTone: BackgroundAgentsLogic.Connection.Tone?
     private let recheck = ModalButton("Check again", label: "Check the Claude sign-in again")
     let claudeStep = ModalButton("Sign in to Claude", style: .primary)
     private(set) var claudeNext: BackgroundAgentsLogic.Step?
@@ -26,6 +27,7 @@ final class BackgroundAgentsPage: PageView {
     private(set) var form: BackgroundAgentForm?
     private var shown = false
     var claudeStatus: String { "\(claudePill.text)|\(claudeHelper.stringValue)" }
+    var summaryText: String { summary.stringValue }
     var messageText: String { message.isHidden ? "" : message.stringValue }
 
     init(store: Store) {
@@ -115,9 +117,12 @@ final class BackgroundAgentsPage: PageView {
             guard let self else { return }
             let v: Any = if case let .success(v) = r { v } else { NSNull() }
             for plan in ["claude", "chatgpt"] { self.usage[plan] = BackgroundAgentsLogic.usage(v, plan) }
-            self.claudeUsage.show(self.usage["claude"]); self.piRow.usage.show(self.usage["chatgpt"]); self.tellForm()
+            self.showClaudeUsage(); self.piRow.usage.show(self.usage["chatgpt"]); self.tellForm()
         }
     }
+
+    /// The limits come from the last terminal session, so they outlive the sign-in: shown only when Claude is not known to be unusable.
+    private func showClaudeUsage() { claudeUsage.show(claudeTone == nil || claudeTone == .bad ? nil : usage["claude"]) }
 
     /// Opens a terminal tab with the command, so the user sees what runs and can answer it. The row checks again when the page is next shown.
     private func runClaudeStep() {
@@ -136,7 +141,7 @@ final class BackgroundAgentsPage: PageView {
             case let .success(v): c = BackgroundAgentsLogic.claude(v)
             case let .failure(e): c = .init(status: "Unknown", helper: describe(e), tone: .unknown)
             }
-            self.claudeHelper.stringValue = c.helper
+            self.claudeHelper.stringValue = c.helper; self.claudeTone = c.tone; self.showClaudeUsage()
             self.claudeNext = c.step; self.claudeStep.title = c.step?.title ?? ""; self.claudeStep.isHidden = c.step == nil
             BackgroundAgentCard.paint(self.claudePill, c.status, c.tone == .good ? .good : c.tone == .bad ? .bad : .quiet)
         }
@@ -205,7 +210,7 @@ final class BackgroundAgentCard: NSView, NSTextFieldDelegate {
     enum Tone { case good, busy, bad, quiet }
     private(set) var agent: BackgroundAgent
     private let center: BackgroundCenter
-    private let name = ThemedText.title(""), engine = NSTextField(labelWithString: ""), place = NSTextField(labelWithString: "")
+    private let name = ThemedText.title(""), engine = NSTextField(labelWithString: ""), place = ThemedText.plainHelper("")
     private let pill = ThemedPill("", fg: .clear)
     private let note = ThemedText.plainHelper(""), problem = ThemedText.plainHelper(""), task = ThemedText.plainHelper(""), reply = ThemedText.plainHelper(""), error = ThemedText.plainHelper("")
     private let asksHost = NSStackView(), composer = NSStackView()
@@ -221,7 +226,7 @@ final class BackgroundAgentCard: NSView, NSTextFieldDelegate {
         agent = a; self.center = center
         super.init(frame: .zero)
         engine.font = ThemeFont.sans(12); engine.textColor = Theme.dynamic(.textMuted); engine.lineBreakMode = .byTruncatingTail
-        place.font = ThemeFont.mono(11); place.textColor = Theme.dynamic(.textFaint); place.lineBreakMode = .byTruncatingMiddle
+        place.font = ThemeFont.mono(11); place.textColor = Theme.dynamic(.textFaint)   // wraps: every part of it matters
         name.lineBreakMode = .byTruncatingTail
         for l in [engine, place, name] { l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
         problem.textColor = Theme.dynamic(.dangerText); error.textColor = Theme.dynamic(.dangerText); error.isHidden = true
@@ -261,6 +266,11 @@ final class BackgroundAgentCard: NSView, NSTextFieldDelegate {
     }
 
     var placeText: String { place.stringValue }
+    /// Whether the whole line, wrapped at the label's width, needs more height than the label has.
+    var placeIsCut: Bool {
+        let all = NSAttributedString(string: place.stringValue, attributes: [.font: place.font ?? ThemeFont.mono(11)])
+        return all.boundingRect(with: NSSize(width: place.bounds.width - 4, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading]).height > place.bounds.height + 2
+    }
     var taskText: String { task.isHidden ? "" : task.stringValue }
     private func showPlace() {
         place.stringValue = "\(agent.startedBy)  ·  \(agent.cwd)  ·  \(ScheduleFormat.relTime(ms: agent.changedMs, now: Date()))" + (agent.projectRules ? "  ·  project rules" : "") + (agent.tools.isEmpty ? "" : "  ·  Muya tools: \(agent.tools.joined(separator: ", "))") + (agent.spent.map { "  ·  \($0)" } ?? "")
