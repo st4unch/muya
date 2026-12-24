@@ -727,3 +727,38 @@ fn a_proposal_waits_is_refused_and_goes_after_seven_days() {
     assert!(f.view(new).is_null());
     assert!(f.audit().contains("model_provider.reject") && f.audit().contains("docs tab"));
 }
+
+#[test]
+fn without_a_password_store_only_a_provider_without_a_key_can_be_saved() {
+    let (f, fake) = (fx(), Fake::start(false));
+    f.lock();
+    std::fs::remove_file(f.dir.path().join("vault.enc")).unwrap();
+    let save = |auth: &str| f.save(json!({"provider": {"name": "Local", "api": "openai-completions", "baseUrl": fake.url(), "auth": auth, "models": [{"id": "example-model"}]}}));
+    assert_eq!(code(save("bearer")), "VAULT_MISSING");
+    let v = save("none").unwrap();
+    assert_eq!((v["state"].as_str(), f.providers.get(vec![])["vault"].as_str()), (Some("ready"), Some("missing")));
+    let id = v["id"].as_str().unwrap();
+    let _grant = f.grant(id).unwrap();
+    assert!(f.ask(id).starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn key_from_takes_an_entry_by_its_id_only() {
+    let f = fx();
+    let entry = credstore::add_credential(&f.vault, "proxy key".into(), String::new(), "token".into(), KEY.into()).unwrap();
+    let provider = json!({"name": "P", "api": "openai-completions", "baseUrl": "https://models.example.test", "models": [{"id": "m"}]});
+    assert_eq!(code(f.save(json!({"provider": provider, "keyFrom": "proxy key"}))), "NOT_FOUND");
+    assert_eq!(code(f.save(json!({"provider": provider, "keyFrom": entry.id, "key": "k"}))), "BAD_FIELD");
+    f.lock();
+    assert_eq!(code(f.save(json!({"provider": provider, "keyFrom": entry.id}))), "VAULT_LOCKED");
+    assert!(!f.file().exists());
+}
+
+#[test]
+fn a_socket_another_daemon_holds_is_named_as_such() {
+    let f = fx();
+    let id = f.add("https://models.example.test/v1", false);
+    let _other = std::os::unix::net::UnixListener::bind(f.state().join("model.sock")).unwrap();
+    let r = f.refused(&id);
+    assert_eq!((r.state, r.text.as_str()), (Refused::Unavailable, "Muya could not open its model connection."));
+}
