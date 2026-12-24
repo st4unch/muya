@@ -824,6 +824,10 @@ impl Providers {
     fn view_of(&self, g: &Inner, p: &Provider) -> Value {
         let mut v = serde_json::to_value(p).unwrap_or_default();
         v["rev"] = json!(rev(p));
+        // Shown with the host in ASCII, so that look-alike letters cannot pass for another host; a file edited outside may not be.
+        if let Ok(address) = normal_url(&p.base_url) {
+            v["baseUrl"] = json!(address);
+        }
         let state = self.state(g, p);
         v["state"] = json!(state);
         if let Some(fields) = v.as_object_mut() {

@@ -1118,3 +1118,32 @@ fn a_key_is_known_in_any_case_and_after_a_mark() {
     plain["models"] = ids.iter().map(|id| json!({ "id": id })).collect();
     f.providers.propose(&plain, "sess-A", "a").unwrap();
 }
+
+/// A host written with look-alike letters is shown in its ASCII form, however it got into the file.
+#[test]
+fn a_host_with_letters_outside_ascii_is_shown_as_punycode() {
+    let f = fx();
+    let _ = std::fs::remove_file(f.state().join("model.sock"));
+    let open_again = || {
+        Providers::open(Config {
+            state_dir: f.state(),
+            audit_dir: f.dir.path().join("audit"),
+            vault: f.vault.clone(),
+            proxy: f.providers.proxy().clone(),
+            shell: Box::new(ShellProxy::default),
+            login: Box::new(Vec::new),
+            claude: Box::new(|| json!({"signedIn": false})),
+            changed: Box::new(|| {}),
+        })
+    };
+    // The first letter is Cyrillic.
+    let (lookalike, ascii) = ("https://\u{430}pple.example.test/v1", "https://xn--pple-43d.example.test/v1");
+    let providers = open_again();
+    let id = providers.propose(&json!({"name": "Example proxy", "api": "openai-completions", "url": lookalike, "models": [{"id": "example-model"}]}), "sess-A", "tab").unwrap().id;
+    let shown = |p: &Providers| p.get(vec![])["providers"].as_array().unwrap().iter().find(|v| v["id"] == id.as_str()).unwrap()["baseUrl"].clone();
+    assert_eq!(shown(&providers), ascii);
+    let stored = std::fs::read_to_string(f.file()).unwrap();
+    assert!(stored.contains(ascii), "{stored}");
+    std::fs::write(f.file(), stored.replace(ascii, lookalike)).unwrap();
+    assert_eq!(shown(&open_again()), ascii);
+}
