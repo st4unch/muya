@@ -74,6 +74,8 @@ zeroize = { version = "1", features = ["zeroize_derive", "serde"] }
 libc = "0.2"
 
 [dev-dependencies]
+# No test may reach the real vault or Keychain: this build of the store refuses the account's own home folder.
+muya-core = { path = "../native/crates/muya-core", features = ["test-hooks"] }
 # MockRuntime for the window-close test (lib.rs window_close_tests).
 tauri = { version = "2", features = ["test", "protocol-asset", "tray-icon", "image-png"] }
 tempfile = "3.27.0"

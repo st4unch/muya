@@ -104,9 +104,7 @@ say "gate: results in $GATE_LOG (pool $POOL, $NCPU cores)"
 CLASSIC=$NATIVE/tools/classic-vault/target/debug/classic-vault
 if [ ! -x "$CLASSIC" ]; then
   say "set-up: building the classic-vault helper (not in this checkout)"
-  git -C "$ROOT" show "b703a25^:src-tauri/src/credstore.rs" \
-    | grep -v '^#\[tauri::command\]' | sed -e 's/use tauri::/use crate::tauri::/' -e 's/app: tauri::AppHandle/app: crate::tauri::AppHandle/' > "$NATIVE/tools/classic-vault/src/old_credstore.rs"
-  (cd "$NATIVE/tools/classic-vault" && cargo build --quiet) >"$GATE_LOG/classic-vault-build.log" 2>&1 || { say "FAIL set-up: classic-vault helper did not build ($GATE_LOG/classic-vault-build.log)"; exit 2; }
+  bash "$NATIVE/scripts/build-classic-vault.sh" >"$GATE_LOG/classic-vault-build.log" 2>&1 || { say "FAIL set-up: classic-vault helper did not build ($GATE_LOG/classic-vault-build.log)"; exit 2; }
 fi
 
 snapshot_bins() { # <dest>: every executable the debug build produced, copied so a later rebuild cannot change it

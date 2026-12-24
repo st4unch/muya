@@ -25,6 +25,7 @@ pub mod rpc_git;
 pub mod rpc_resources;
 pub mod rpc_term_history;
 pub mod rpc_notes_sync;
+pub mod rpc_vault;
 pub mod rpc_vault_notes;
 pub mod vault_idle;
 pub mod scheduler_host;
@@ -1700,6 +1701,7 @@ impl Muyad {
         *self.begin_result.lock().unwrap() = Some(result.clone());
         let this = self.clone();
         std::thread::spawn(move || {
+            muya_core::credstore::finish_changes_before_exit();
             std::thread::sleep(Duration::from_millis(200) + this.hook_begin_exit_delay()); // the reply goes out first
             if let Some(f) = this.on_upgrade.get() {
                 f();

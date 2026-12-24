@@ -46,6 +46,8 @@ pub struct Rpc {
     vault: std::sync::Arc<credstore::CredStore>,
     /// When a person last used the store (unlock, or the app's interaction pings): see `vault_idle`.
     idle: std::sync::Arc<crate::vault_idle::IdleClock>,
+    /// Whether a change of the master password runs now.
+    changing: crate::rpc_vault::Changing,
     cyberark: std::sync::Arc<cyberark::CyberarkState>,
     metrics: rpc_agents::MetricsState,
     /// P10: the bridge (local socket + remote pairing); None = this Rpc serves no bridge.
@@ -295,6 +297,7 @@ pub fn vault_operator_only(method: &str) -> bool {
     matches!(
         method,
         "vault.reveal" | "vault.save" | "vault.remove" | "vault.add" | "vault.update" | "vault.export_backup" | "vault.export_master" | "vault.export_cred" | "vault.import_key" | "vault.import_secret"
+            | "vault.change_password" | "vault.init" | "vault.unlock" | "vault.lock" | "vault.activity" | "vault.touchid.enable" | "vault.touchid.disable"
     )
 }
 
@@ -492,7 +495,7 @@ impl Rpc {
     }
 
     pub fn new(schedules: schedules::ScheduleState) -> Self {
-        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None, background: None, crews: None, pi: None, providers: None, tester: None }
+        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), changing: Default::default(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None, background: None, crews: None, pi: None, providers: None, tester: None }
     }
 
     /// Lets the git/plan methods see the folders of the sessions this daemon spawned.
@@ -547,7 +550,7 @@ impl Rpc {
             return Err("There is no password store on this Mac yet (~/.claude/muya-ssh-vault.enc).".into());
         }
         if status.unlocked {
-            return Ok(json!({ "unlocked": true, "touchId": null }));
+            return Ok(json!({ "unlocked": true, "touchId": null, "earlierPassword": credstore::credstore_file_facts().earlier_password }));
         }
         self.idle.touch();
         let mut touch: Value = Value::Null;
@@ -579,7 +582,7 @@ impl Rpc {
         if let Some(providers) = &self.providers {
             providers.unlocked();
         }
-        Ok(json!({ "unlocked": true, "touchId": touch }))
+        Ok(json!({ "unlocked": true, "touchId": touch, "earlierPassword": credstore::credstore_file_facts().earlier_password }))
     }
 
     fn on_muyad(&self, f: impl FnOnce(&Muyad) -> Result<Value, String>) -> Result<Value, String> {
@@ -715,7 +718,7 @@ impl Rpc {
 
     fn call_routed(&self, caller: crate::rpc_bridge::Caller, method: &str, params: &str, cancel: &AtomicBool) -> Result<Value, String> {
         if vault_operator_only(method) && caller != crate::rpc_bridge::Caller::Operator {
-            return Err("the Password Store's reveal / edit / export / import are operator-only: use the Password Store tab".into());
+            return Err("the Password Store's unlock / reveal / edit / export / import and its settings are operator-only: use the Password Store tab".into());
         }
         // Resume facts decide what runs at the next login (D22): an agent must not set its own resume flags.
         if matches!(method, "refresh.status" | "refresh.now" | "refresh.cancel" | "sessions.annotate" | "sessions.close" | "sessions.registry" | "restore.begin" | "restore.now" | "restore.status")
@@ -1097,6 +1100,7 @@ impl Rpc {
             "metrics.get" => self.on_muyad(|m| Ok(self.metrics.get(&m.session_sids()))),
             "vault.status" => {
                 let s = credstore::credstore_status(&self.vault)?;
+                let file = credstore::credstore_file_facts();
                 Ok(json!({
                     "initialized": s.initialized,
                     "unlocked": s.unlocked,
@@ -1104,11 +1108,15 @@ impl Rpc {
                     // (classic's item lives in classic's access group: unlock once with the master password).
                     "biometricAvailable": credstore::credstore_biometric_available() && credstore::keychain_item_visible().unwrap_or(false),
                     "touchidReenableNeeded": credstore::touchid_reenable_needed(),
+                    "saltDigest": file.salt_digest,
+                    "earlierPassword": file.earlier_password,
+                    "changing": self.changing.now(),
                 }))
             }
             // The master password (or the Touch ID request) arrives over the owner-only, peer-checked daemon
             // socket and never leaves this process; the derived key is wiped on `vault.lock`.
             "vault.unlock" => self.vault_unlock(params),
+            "vault.change_password" => crate::rpc_vault::change_password(&self.vault, &self.changing, params),
             // The app saw a mouse / key / scroll event (classic: "any interaction anywhere in Muya"): restart the idle clock.
             "vault.activity" => {
                 self.idle.touch();
@@ -1316,6 +1324,11 @@ mod operator_only_tests {
             // the operator's own connection is not refused for that reason (it fails on its parameters instead)
             let e = rpc.call_as(crate::rpc_bridge::Caller::Operator, m, "{}", &cancel).unwrap_err();
             assert!(!e.contains("operator-only"), "{m}: {e}");
+        }
+        // Without the operator's half: some of these work without parameters, and a unit test has no home of its own.
+        for m in ["vault.change_password", "vault.init", "vault.unlock", "vault.lock", "vault.activity", "vault.touchid.enable", "vault.touchid.disable"] {
+            let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, "{}", &cancel).unwrap_err();
+            assert!(e.contains("operator-only"), "{m}: {e}");
         }
         assert!(!vault_operator_only("vault.list") && !vault_operator_only("vault.status"));
     }

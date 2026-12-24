@@ -8,10 +8,13 @@ final class StoreSSHRpc: SSHRpc {
     unowned let store: Store
     init(store: Store) { self.store = store }
     func call(_ method: String, _ params: [String: Any], done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) {
+        let closed = store.connection?.isClosed == true
         store.call(method, params) { r in
             switch r {
             case let .success(v): done(.success(v))
-            case let .failure(e): done(.failure(RpcFailure(message: describe(e))))
+            case let .failure(e):
+                let kind: RpcFailure.Kind = { switch e { case .server(code: "rpc", _): .refused; case .notConnected: .neverSent; default: closed ? .neverSent : .noAnswer } }()
+                done(.failure(RpcFailure(message: describe(e), kind: kind)))
             }
         }
     }
