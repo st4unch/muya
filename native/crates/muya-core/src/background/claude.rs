@@ -70,27 +70,37 @@ pub(super) fn find_bin() -> Option<String> {
 /// What the Agents page says about Claude: `{found, bin, signedIn, method, plan, error}`. Not found but with a `bin`: too old. Asks `claude auth status`, and passes on
 /// nothing that identifies the account. `userSettings` and `host`: it is signed in only with the fields of §7.9.
 pub fn connection() -> Value {
+    status().0
+}
+
+/// The status and a number that differs between accounts, 0 when the status names none. The number is salted anew in
+/// every daemon and is for memory only.
+pub(super) fn connection_and_account(user_sign_in: bool) -> (Value, u64) {
+    let (mut v, account) = status();
+    if user_sign_in && v["userSettings"] == true {
+        v["signedIn"] = true.into();
+    }
+    (v, account)
+}
+
+fn status() -> (Value, u64) {
     match find_bin() {
         Some(bin) => {
             let env: Vec<(String, String)> = crate::schedules::login_env().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            let mut v = connection_of(&bin, env.clone(), Duration::from_secs(15));
+            let (mut v, account) = status_of(&bin, env.clone(), Duration::from_secs(15));
             if v["signedIn"] == false {
                 second_look(&bin, env, &mut v, Duration::from_secs(15));
             }
             v["bin"] = bin.into();
-            v
+            (v, account)
         }
-        None => json!({"found": false, "bin": crate::agents::any_claude_bin(), "signedIn": false, "error": NO_CLAUDE}),
+        None => (json!({"found": false, "bin": crate::agents::any_claude_bin(), "signedIn": false, "error": NO_CLAUDE}), 0),
     }
 }
 
 /// The same as a run finds it: with the switch on, a sign-in in the user's settings counts.
 pub fn connection_with(user_sign_in: bool) -> Value {
-    let mut v = connection();
-    if user_sign_in && v["userSettings"] == true {
-        v["signedIn"] = true.into();
-    }
-    v
+    connection_and_account(user_sign_in).0
 }
 
 /// Where the settings files go; emptied at every start of `muyad`, so that a killed one leaves nothing behind for good.
@@ -107,7 +117,7 @@ fn second_look(bin: &str, env: Vec<(String, String)>, first: &mut Value, limit: 
     if let Some(file) = &file {
         lead.extend(["--settings".into(), file.path().to_string_lossy().into_owned()]);
     }
-    if look(bin, sign.over(env), lead, limit)["signedIn"] != true {
+    if look(bin, sign.over(env), lead, limit).0["signedIn"] != true {
         return;
     }
     first["userSettings"] = true.into();
@@ -117,6 +127,10 @@ fn second_look(bin: &str, env: Vec<(String, String)>, first: &mut Value, limit: 
 }
 
 pub fn connection_of(bin: &str, env: Vec<(String, String)>, limit: Duration) -> Value {
+    status_of(bin, env, limit).0
+}
+
+fn status_of(bin: &str, env: Vec<(String, String)>, limit: Duration) -> (Value, u64) {
     // A run loads no user settings, so the status must not either. Without such a file there is nothing to leave out.
     let lead = match settings_path(&env) {
         Some(file) if file.exists() => vec!["--setting-sources".to_string(), String::new()],
@@ -267,8 +281,8 @@ impl Engine for SignedIn {
     }
 }
 
-fn look(bin: &str, env: Vec<(String, String)>, lead: Vec<String>, limit: Duration) -> Value {
-    let failed = |why: &str| json!({"found": true, "signedIn": Value::Null, "error": why});
+fn look(bin: &str, env: Vec<(String, String)>, lead: Vec<String>, limit: Duration) -> (Value, u64) {
+    let failed = |why: &str| (json!({"found": true, "signedIn": Value::Null, "error": why}), 0);
     let child = std::process::Command::new(bin)
         // No project's settings count for the sign-in.
         .current_dir("/")
@@ -296,7 +310,10 @@ fn look(bin: &str, env: Vec<(String, String)>, lead: Vec<String>, limit: Duratio
     // Signed out also exits with 1, so only the answer counts.
     let Ok(v) = serde_json::from_str::<Value>(&text) else { return failed("Claude Code gave no readable sign-in status.") };
     let Some(signed_in) = v["loggedIn"].as_bool() else { return failed("Claude Code gave no readable sign-in status.") };
-    json!({"found": true, "signedIn": signed_in, "method": v["authMethod"], "plan": v["subscriptionType"], "error": Value::Null})
+    static SALT: OnceLock<std::hash::RandomState> = OnceLock::new();
+    let who = ["email", "orgId"].map(|k| v[k].as_str().unwrap_or_default());
+    let account = if who == ["", ""] { 0 } else { std::hash::BuildHasher::hash_one(SALT.get_or_init(Default::default), who) };
+    (json!({"found": true, "signedIn": signed_in, "method": v["authMethod"], "plan": v["subscriptionType"], "error": Value::Null}), account)
 }
 
 /// The argv after the binary. The task is never here: it goes over stdin.

@@ -60,6 +60,10 @@ impl PiHome {
         self.0.join("sessions")
     }
 
+    pub(super) fn cli(&self) -> PathBuf {
+        self.app().join(CLI)
+    }
+
     pub fn installed(&self) -> bool {
         self.app().join(CLI).is_file()
     }

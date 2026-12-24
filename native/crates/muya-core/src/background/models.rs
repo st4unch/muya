@@ -4,7 +4,7 @@
 use super::manager::is_model;
 use super::pi_setup::{PiHome, PiSetup};
 use super::shown;
-use crate::schedules::{kill_group, login_env};
+use crate::schedules::kill_group;
 use crate::spawn::{pipe_cloexec, spawn_cloexec, wait_timeout, Stdio};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -40,28 +40,106 @@ pub struct ClaudeModel {
     pub default: bool,
 }
 
-type List = Result<(Instant, Arc<Vec<ClaudeModel>>), String>;
+/// How long a failure is kept, so that callers in a row do not each start an engine that just failed.
+const FAILED_KEPT: Duration = Duration::from_secs(30);
+/// How long the look at Claude Code's sign-in is kept: a change of it drops the list after this long at the most.
+const STATUS_KEPT: Duration = Duration::from_secs(30);
+
+type Look<T> = Arc<OnceLock<(Instant, Result<T, String>)>>;
+
+/// The last look of one kind. Concurrent callers share it; another key, or its age, starts a new one.
+struct Shared<K, T>(Mutex<Option<(K, Look<T>)>>);
+
+impl<K, T: Clone> Shared<K, T> {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// `fits` says whether the held key answers the asked one; `keep` how long an answer stands.
+    fn get(&self, key: K, fits: impl Fn(&K, &K) -> bool, keep: impl Fn(&Result<T, String>) -> Duration, look: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        // Held only to pick the look, never while one runs.
+        let held = {
+            let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref().filter(|(k, l)| fits(k, &key) && l.get().is_none_or(|(at, got)| at.elapsed() < keep(got))) {
+                Some((_, l)) => l.clone(),
+                None => {
+                    let l: Look<T> = Arc::default();
+                    *slot = Some((key, l.clone()));
+                    l
+                }
+            }
+        };
+        held.get_or_init(|| {
+            let got = look();
+            (Instant::now(), got)
+        })
+        .1
+        .clone()
+    }
+}
+
+/// `real`, or what a test sets under `name`.
+fn limit(name: &str, real: Duration) -> Duration {
+    #[cfg(feature = "test-hooks")]
+    for part in std::env::var("MUYA_TEST_MODEL_LIMITS").unwrap_or_default().split(',') {
+        if let Some(ms) = part.split_once('=').filter(|(n, _)| n.trim() == name).and_then(|(_, v)| v.parse().ok()) {
+            return Duration::from_millis(ms);
+        }
+    }
+    let _ = name;
+    real
+}
+
+fn kept<T>(good: Duration) -> impl Fn(&Result<T, String>) -> Duration {
+    move |got| match got {
+        Ok(_) => good,
+        Err(_) => limit("list_failed_ms", FAILED_KEPT),
+    }
+}
+
+fn number(of: impl Hash) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    of.hash(&mut h);
+    h.finish()
+}
+
+/// A file as far as telling a change needs it.
+fn stamp(path: &std::path::Path) -> (Option<u64>, Option<SystemTime>) {
+    let meta = std::fs::metadata(path).ok();
+    (meta.as_ref().map(|m| m.len()), meta.and_then(|m| m.modified().ok()))
+}
 
 /// What a list belongs to; anything else asks again.
 #[derive(PartialEq)]
 struct Of {
     bin: std::path::PathBuf,
-    len: u64,
-    changed: Option<SystemTime>,
+    stamp: (Option<u64>, Option<SystemTime>),
     switch: bool,
     /// The sign-in fields, only as a number.
     fields: u64,
-}
-
-struct Slot {
-    of: Of,
-    /// What the sign-in status said; None = the list was asked for without it.
+    /// What the sign-in status said, the account only as a number; None = the list was asked for without it.
     status: Option<String>,
-    list: Arc<OnceLock<List>>,
 }
 
-/// The list of the installed Claude Code. Concurrent callers share one look, and only a good list is kept. None = it
-/// was not there within `wait`; the look goes on and fills the cache.
+fn sign_in(switch: bool, env: &[(String, String)]) -> (Option<super::claude::SignIn>, u64) {
+    let sign = switch.then(|| super::claude::user_sign_in(env)).flatten();
+    let fields = sign.as_ref().map_or(0, |s| number(s.parts()));
+    (sign, fields)
+}
+
+/// The CLI a run would take. Finding it starts every `claude` there is, so the answer is shared and kept for a moment.
+fn claude_bin() -> Result<String, String> {
+    static BIN: Shared<(), String> = Shared::new();
+    BIN.get((), |_, _| true, kept(limit("list_status_ms", STATUS_KEPT)), || {
+        super::claude::find_bin().ok_or_else(|| match crate::agents::any_claude_bin() {
+            Some(_) => "Claude Code is too old for background work. Update it.".into(),
+            None => "Claude Code is not installed.".into(),
+        })
+    })
+}
+
+/// The list of the installed Claude Code. Concurrent callers share one look. None = it was not there within `wait`;
+/// the look goes on and fills the cache.
 pub fn claude_list(switch: bool, status: Option<String>, wait: Duration) -> Option<Result<Arc<Vec<ClaudeModel>>, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -71,45 +149,32 @@ pub fn claude_list(switch: bool, status: Option<String>, wait: Duration) -> Opti
 }
 
 fn cached(switch: bool, status: Option<String>) -> Result<Arc<Vec<ClaudeModel>>, String> {
-    static SLOT: Mutex<Option<Slot>> = Mutex::new(None);
-    let Some(bin) = super::claude::find_bin() else {
-        return Err(match crate::agents::any_claude_bin() {
-            Some(_) => "Claude Code is too old for background work. Update it.".into(),
-            None => "Claude Code is not installed.".into(),
-        });
-    };
+    static LIST: Shared<Of, Arc<Vec<ClaudeModel>>> = Shared::new();
+    let bin = claude_bin()?;
     let env = super::claude::own_session_env();
-    let meta = std::fs::metadata(&bin).ok();
-    let sign = switch.then(|| super::claude::user_sign_in(&env)).flatten();
-    let of = Of {
-        bin: std::fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone().into()),
-        len: meta.as_ref().map_or(0, |m| m.len()),
-        changed: meta.and_then(|m| m.modified().ok()),
-        switch,
-        fields: sign.as_ref().map_or(0, |s| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            s.parts().hash(&mut h);
-            h.finish()
-        }),
+    let (sign, fields) = sign_in(switch, &env);
+    let real = std::fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone().into());
+    let of = Of { stamp: stamp(&real), bin: real, switch, fields, status };
+    let fits = |held: &Of, asked: &Of| {
+        held.bin == asked.bin && held.stamp == asked.stamp && held.switch == asked.switch && held.fields == asked.fields && (asked.status.is_none() || held.status == asked.status)
     };
-    // Held only to pick the look, never while one runs.
-    let list = {
-        let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
-        let usable = slot.as_ref().filter(|s| {
-            s.of == of
-                && (status.is_none() || s.status == status)
-                && s.list.get().is_none_or(|l| l.as_ref().is_ok_and(|(at, _)| at.elapsed() < KEEP))
-        });
-        match usable {
-            Some(s) => s.list.clone(),
-            None => {
-                let list: Arc<OnceLock<List>> = Arc::default();
-                *slot = Some(Slot { of, status, list: list.clone() });
-                list
-            }
+    LIST.get(of, fits, kept(KEEP), || look(&bin, env, sign).map(Arc::new))
+}
+
+/// What the sign-in status says, as far as the list depends on it, or why there is no list.
+fn claude_status(switch: bool) -> Result<String, String> {
+    static STATUS: Shared<(bool, u64), String> = Shared::new();
+    let key = (switch, sign_in(switch, &super::claude::own_session_env()).1);
+    STATUS.get(key, |a, b| a == b, kept(limit("list_status_ms", STATUS_KEPT)), || {
+        let (status, account) = super::claude::connection_and_account(switch);
+        if status["found"] == false {
+            return Err(if status["bin"].is_string() { "Claude Code is too old for background work. Update it." } else { "Claude Code is not installed." }.into());
         }
-    };
-    list.get_or_init(|| look(&bin, env, sign).map(|all| (Instant::now(), Arc::new(all)))).clone().map(|(_, all)| all)
+        if status["signedIn"] == false {
+            return Err("Claude Code is not signed in. Sign in on Muya's Agents page.".into());
+        }
+        Ok(format!("{}|{}|{}|{account}", status["signedIn"], status["method"], status["plan"]))
+    })
 }
 
 /// Asks with the `initialize` control request, which needs no model. Own process group, no settings, hooks, plugins or
@@ -183,15 +248,11 @@ fn claude_models(models: &Value) -> Vec<ClaudeModel> {
 
 /// Claude's part of the tool's answer.
 fn claude_part(switch: bool) -> Value {
-    let status = super::claude::connection_with(switch);
     let error = |why: &str| json!({ "error": why });
-    if status["found"] == false {
-        return error(if status["bin"].is_string() { "Claude Code is too old for background work. Update it." } else { "Claude Code is not installed." });
-    }
-    if status["signedIn"] == false {
-        return error("Claude Code is not signed in. Sign in on Muya's Agents page.");
-    }
-    let seen = format!("{}|{}|{}", status["signedIn"], status["method"], status["plan"]);
+    let seen = match claude_status(switch) {
+        Ok(seen) => seen,
+        Err(why) => return error(&why),
+    };
     match claude_list(switch, Some(seen), LOOK_LIMIT + Duration::from_secs(2)) {
         Some(Ok(models)) => json!({ "models": *models }),
         Some(Err(why)) => error(&why),
@@ -199,13 +260,27 @@ fn claude_part(switch: bool) -> Value {
     }
 }
 
-fn pi_list(home: &PiHome, hidden: &[String]) -> Result<Vec<Value>, String> {
-    PiSetup::new(home.clone(), || {}).models_without(hidden)
+/// What Pi's list depends on, only as a number: the installed Pi, its sign-ins and models, the hidden names and the
+/// providers. The two files can hold keys.
+fn pi_state(home: &PiHome, hidden: &[String], providers: u64) -> u64 {
+    let agent = home.root().join("agent");
+    let files = ["auth.json", "models.json"].map(|name| std::fs::read(agent.join(name)).unwrap_or_default());
+    number((home.root(), stamp(&home.cli()), files, hidden, providers))
+}
+
+/// Pi's usable models, kept as long as Claude's; concurrent callers share one look.
+fn pi_list(home: &PiHome, hidden: &[String], providers: u64) -> Result<Arc<Vec<Value>>, String> {
+    static LIST: Shared<u64, Arc<Vec<Value>>> = Shared::new();
+    let keep = |got: &Result<Arc<Vec<Value>>, String>| match got {
+        Ok(all) if !all.is_empty() => limit("list_pi_ms", KEEP),
+        _ => limit("list_failed_ms", FAILED_KEPT),
+    };
+    LIST.get(pi_state(home, hidden, providers), |a, b| a == b, keep, || PiSetup::new(home.clone(), || {}).models_without(hidden).map(Arc::new))
 }
 
 /// Pi's part: the names exactly as `model` takes them.
-fn pi_part(home: &PiHome, hidden: &[String], default: &str) -> Value {
-    let all = match pi_list(home, hidden) {
+fn pi_part(home: &PiHome, hidden: &[String], providers: u64, default: &str) -> Value {
+    let all = match pi_list(home, hidden, providers) {
         Ok(all) if all.is_empty() => return json!({"error": "Pi has no sign-in or key yet. Sign in on Muya's Agents page."}),
         Ok(all) => all,
         Err(why) => return json!({ "error": shown(&why, 300) }),
@@ -226,10 +301,10 @@ fn pi_part(home: &PiHome, hidden: &[String], default: &str) -> Value {
 }
 
 /// Both engines at once, so that a slow one does not add to the other. `engine` empty = both.
-pub(super) fn answer(engine: &str, claude_switch: bool, pi: &PiHome, hidden: &[String], pi_default: &str) -> Value {
+pub(super) fn answer(engine: &str, claude_switch: bool, pi: &PiHome, hidden: &[String], providers: u64, pi_default: &str) -> Value {
     std::thread::scope(|s| {
         let claude = (engine != "pi").then(|| s.spawn(move || claude_part(claude_switch)));
-        let pi = (engine != "claude").then(|| s.spawn(move || pi_part(pi, hidden, pi_default)));
+        let pi = (engine != "claude").then(|| s.spawn(move || pi_part(pi, hidden, providers, pi_default)));
         let mut out = json!({});
         for (name, part) in [("claude", claude), ("pi", pi)] {
             if let Some(part) = part {
@@ -262,14 +337,14 @@ pub(super) fn refused_hint(switch: bool) -> String {
 
 /// Why Pi would refuse `model`: its provider has no sign-in or key. Its files are looked at first; Pi is asked only when
 /// they do not settle it, and a Pi that cannot answer refuses nothing.
-pub(super) fn pi_refusal(home: &PiHome, hidden: &[String], model: &str) -> Option<String> {
+pub(super) fn pi_refusal(home: &PiHome, hidden: &[String], providers: u64, model: &str) -> Option<String> {
     let provider = model.split_once('/').map(|(p, _)| p);
     // A thinking level may follow the name.
     let base = model.rsplit_once(':').map_or(model, |(m, _)| m);
     if home.knows(provider, model, base) {
         return None;
     }
-    let all = pi_list(home, hidden).ok()?;
+    let all = pi_list(home, hidden, providers).ok()?;
     let found = all.iter().filter_map(|m| m["id"].as_str()).any(|id| match provider {
         Some(p) => id.split_once('/').is_some_and(|(of, _)| of == p),
         None => id.split_once('/').is_some_and(|(_, id)| id == model || id == base),

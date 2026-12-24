@@ -413,6 +413,11 @@ impl Manager {
         Ok(Prepared { spec: (self.cfg.make_spec)(&w)?, grant })
     }
 
+    /// Counts the changes of the providers; 0 without any.
+    fn providers_changed(&self) -> u64 {
+        self.cfg.providers.as_ref().map_or(0, |p| p.changes())
+    }
+
     fn pi_home(&self) -> super::pi_setup::PiHome {
         super::pi_setup::PiHome::new(&self.cfg.state_dir.join("pi"))
     }
@@ -430,7 +435,7 @@ impl Manager {
             DefaultModel::ChatGpt => "Pi's own ChatGPT model: leave `model` out".into(),
             DefaultModel::Lost => "none: the operator has to choose a default model".into(),
         };
-        let mut all = super::models::answer(engine, self.claude_switch(), &self.pi_home(), &hidden, &pi_default);
+        let mut all = super::models::answer(engine, self.claude_switch(), &self.pi_home(), &hidden, self.providers_changed(), &pi_default);
         // The operator's providers run with Pi.
         if let Some(providers) = providers.filter(|_| engine != "claude") {
             all["providers"] = providers.agent_list()["providers"].take();
@@ -507,7 +512,7 @@ impl Manager {
         if named && engine == "pi" {
             let pi = self.pi_home();
             let hidden = self.cfg.providers.as_ref().map(|p| p.hidden_env()).unwrap_or_default();
-            if let Some(why) = pi.installed().then(|| super::models::pi_refusal(&pi, &hidden, model)).flatten() {
+            if let Some(why) = pi.installed().then(|| super::models::pi_refusal(&pi, &hidden, self.providers_changed(), model)).flatten() {
                 return Err(why);
             }
         }

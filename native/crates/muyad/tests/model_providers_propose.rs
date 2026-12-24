@@ -98,9 +98,13 @@ fn world() -> World {
 }
 
 fn world_with(zshenv: String) -> World {
+    world_limited(zshenv, "")
+}
+
+fn world_limited(zshenv: String, limits: &str) -> World {
     let names = rig::short_dir();
     let dns = rig::dns_file(names.path(), json!({ HOST: ["127.0.0.1"] }));
-    let mut d = Daemon::start(Options { env: vec![("MUYA_TEST_MODEL_DNS", dns.display().to_string())], zshenv, ..Default::default() });
+    let mut d = Daemon::start(Options { env: vec![("MUYA_TEST_MODEL_DNS", dns.display().to_string()), ("MUYA_TEST_MODEL_LIMITS", limits.into())], zshenv, ..Default::default() });
     // Everything runs with the debug log switched on, so that "in no log" covers it.
     std::fs::create_dir_all(d.home().join(".claude")).unwrap();
     std::fs::write(d.home().join(".claude/muya-settings.json"), r#"{"debugLogging":true}"#).unwrap();
@@ -572,10 +576,14 @@ case "$1" in
   --help) if [ "$mode" = old ]; then echo '--print'; else echo '--replay-user-messages --permission-prompts --strict-mcp-config --setting-sources'; fi; exit 0;;
 esac
 # The status look can put `--setting-sources` in front.
-case "$*" in *"auth status"*) if [ "$mode" = signedout ]; then echo '{"loggedIn":false}'; else echo '{"loggedIn":true,"authMethod":"claude.ai"}'; fi; exit 0;; esac
+who=ACCOUNT
+case "$*" in *"auth status"*)
+  echo x >> "$HOME/auths"
+  if [ "$mode" = signedout ]; then echo '{"loggedIn":false}'; else
+    echo '{"loggedIn":true,"authMethod":"claude.ai","email":"'${who}SENTINEL$(cat "$HOME/account" 2>/dev/null)'@example.test","orgId":"'${who}SENTINEL'"}'; fi
+  exit 0;; esac
 model=; prev=
 for a in "$@"; do [ "$prev" = --model ] && model=$a; prev=$a; done
-who=ACCOUNT
 while IFS= read -r line; do
   case "$line" in *'"subtype":"initialize"'*)
     echo $$ >> "$HOME/looks"; pwd > "$HOME/look-cwd"; printf '%s\n' "$@" > "$HOME/look-args"
@@ -610,13 +618,20 @@ process.stdin.on("data", (chunk) => {
   if (!String(chunk).includes("get_available_models")) return;
   appendFileSync(process.env.HOME + "/pi-asked", "x\n");
   const models = JSON.parse(readFileSync(process.env.HOME + "/pi-models", "utf8"));
-  console.log(JSON.stringify({ type: "response", command: "get_available_models", success: true, data: { models } }));
+  let mode = "";
+  try { mode = readFileSync(process.env.HOME + "/list-mode", "utf8"); } catch {}
+  setTimeout(() => console.log(JSON.stringify({ type: "response", command: "get_available_models", success: true, data: { models } })), mode === "pause" ? 1500 : 0);
 });
 process.stdin.on("end", () => process.exit(0));
 "#;
 
+/// Nothing is kept except Claude's good list, so that a test can change what a stand-in answers.
 fn listing() -> World {
-    let w = world();
+    listing_limited("list_status_ms=0,list_failed_ms=0,list_pi_ms=0")
+}
+
+fn listing_limited(limits: &str) -> World {
+    let w = world_limited(String::new(), limits);
     std::fs::write(w.d.home().join("bin/claude"), LISTING).unwrap();
     std::fs::write(w.d.pi_folder().join("app-1.11.0").join(daemon::BUNDLE).join("cli.js"), PI_LIST).unwrap();
     pi_has(&w, json!([{"provider": "openai", "id": "example-large", "name": "Large\u{202e}"}, {"provider": "muya-x", "id": "own", "name": "own"}]));
@@ -719,6 +734,68 @@ fn calls_at_the_same_time_share_one_look() {
     let answers: Vec<Value> = asked.into_iter().map(|t| t.join().unwrap()).collect();
     assert!(answers[0]["claude"]["models"].is_array() && answers[0] == answers[1], "{answers:?}");
     assert_eq!(lines(&w, "looks"), 1);
+}
+
+/// How often each stand-in was started: sign-in status, Claude's list, Pi's list.
+fn starts(w: &World) -> (usize, usize, usize) {
+    (lines(w, "auths"), lines(w, "looks"), lines(w, "pi-asked"))
+}
+
+#[test]
+fn callers_share_the_looks_and_a_good_or_failed_one_is_kept() {
+    let w = listing_limited("");
+    mode(&w, "pause");
+    let tabs = [w.tab("sess-A", Some("a")), w.tab("sess-B", Some("b"))];
+    let asked: Vec<_> = tabs.into_iter().map(|tab| std::thread::spawn(move || (list(&tab, json!({})), tab))).collect();
+    let tab = asked.into_iter().map(|t| t.join().unwrap().1).last().unwrap();
+    assert_eq!(starts(&w), (1, 1, 1), "at the same time");
+    for _ in 0..3 {
+        assert!(list(&tab, json!({}))["claude"]["models"].is_array());
+    }
+    assert_eq!(starts(&w), (1, 1, 1), "one after the other");
+
+    // Another sign-in of Pi, then another provider: its list is asked again, Claude's is not.
+    let agent = w.d.pi_folder().join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("auth.json"), r#"{"openai":{"type":"api_key"}}"#).unwrap();
+    list(&tab, json!({}));
+    list(&tab, json!({}));
+    assert_eq!(starts(&w), (1, 1, 2), "after Pi's sign-in changed");
+    w.d.provider("Operator proxy", "https://operator.example.test/v1", json!({"auth": "none"}), json!({}));
+    list(&tab, json!({}));
+    assert_eq!(starts(&w), (1, 1, 3), "after a provider changed");
+
+    // An empty Pi list counts as a failure and is kept for a while too.
+    pi_has(&w, json!([]));
+    std::fs::write(agent.join("auth.json"), "{}").unwrap();
+    for _ in 0..3 {
+        assert!(list(&tab, json!({"engine": "pi"}))["pi"]["error"].is_string());
+    }
+    assert_eq!(starts(&w), (1, 1, 4));
+}
+
+#[test]
+fn a_failed_look_at_claude_is_not_repeated_at_once() {
+    let w = listing_limited("");
+    mode(&w, "broken");
+    let tab = w.tab("sess-A", Some("a"));
+    for _ in 0..3 {
+        let all = list(&tab, json!({"engine": "claude"}));
+        assert!(all["claude"]["error"].as_str().is_some_and(|e| e.contains("no model list")), "{all}");
+    }
+    assert_eq!(starts(&w), (1, 1, 0));
+}
+
+#[test]
+fn another_account_gets_its_own_list() {
+    let w = listing_limited("list_status_ms=0");
+    let tab = w.tab("sess-A", Some("a"));
+    list(&tab, json!({"engine": "claude"}));
+    list(&tab, json!({"engine": "claude"}));
+    assert_eq!(lines(&w, "looks"), 1, "the same account");
+    std::fs::write(w.d.home().join("account"), "two").unwrap();
+    list(&tab, json!({"engine": "claude"}));
+    assert_eq!(lines(&w, "looks"), 2, "another account");
 }
 
 /// The answer of `start_background_agent`, which must have started.

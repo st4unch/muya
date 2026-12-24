@@ -338,6 +338,7 @@ struct Inner {
 }
 
 pub struct Providers {
+    changes: std::sync::atomic::AtomicU64,
     cfg: Config,
     file: PathBuf,
     runs: OnceLock<Arc<dyn Runs>>,
@@ -719,7 +720,7 @@ impl Providers {
                 }
             }
         };
-        let providers = Arc::new(Self { cfg, file, runs: OnceLock::new(), inner: Mutex::new(Inner { saved, read_only, held: HashMap::new(), borrowed: HashMap::new(), changed_proposals: HashMap::new(), #[cfg(test)] skew: Duration::ZERO }) });
+        let providers = Arc::new(Self { cfg, file, changes: Default::default(), runs: OnceLock::new(), inner: Mutex::new(Inner { saved, read_only, held: HashMap::new(), borrowed: HashMap::new(), changed_proposals: HashMap::new(), #[cfg(test)] skew: Duration::ZERO }) });
         {
             let mut g = providers.lock();
             // Written at once: a second start must still know that the default is lost.
@@ -950,7 +951,13 @@ impl Providers {
         record_model_provider(&self.cfg.audit_dir, action, id, fields, session, key_from);
     }
 
+    /// How often something about the providers changed since this daemon started.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn done(&self) {
+        self.changes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (self.cfg.changed)();
     }
 
