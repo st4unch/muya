@@ -66,3 +66,75 @@ impl After {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::background::manager::{Config, Manager, Who};
+    use crate::background::notice::OwnerTab;
+    use crate::background::worker::Engine;
+    use crate::broker::{AgentSession, BrokerState, SecretMeta};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    /// Everyone below this test process is the owner, and its tab always has a notice: only the check for background agents says no.
+    struct Host(BrokerState, crate::agent_ssh::AgentSshStore, Arc<Manager>);
+
+    impl BrokerHost for Host {
+        fn broker(&self) -> &BrokerState { &self.0 }
+        fn agent_ssh(&self) -> &crate::agent_ssh::AgentSshStore { &self.1 }
+        fn background(&self) -> Option<&Arc<Manager>> { Some(&self.2) }
+        fn emit(&self, _: &str, _: Value) -> Result<(), String> { Ok(()) }
+        fn vault_is_unlocked(&self) -> bool { false }
+        fn vault_list_meta(&self) -> Result<Vec<SecretMeta>, String> { Err("locked".into()) }
+        fn vault_secret_for_ref(&self, _: &str) -> Result<zeroize::Zeroizing<String>, String> { Err("locked".into()) }
+        fn vault_add_credential(&self, _: String, _: String, _: String, _: String) -> Result<SecretMeta, String> { Err("locked".into()) }
+        fn vault_edit_credential(&self, _: &str, _: crate::broker::SecretEdit) -> Result<SecretMeta, String> { Err("locked".into()) }
+        async fn cyberark_password(&self, _: &str) -> Result<zeroize::Zeroizing<String>, String> { Err("no".into()) }
+        async fn schedule_op(&self, _: String, _: Option<String>, _: Option<Value>, _: Option<bool>, _: Option<usize>) -> Result<Value, String> { Err("no".into()) }
+        async fn bridge_handle(&self, _: &str, _: &Value, _: &str) -> Value { Value::Null }
+        fn read_transcript_tail(_: &str, _: &str, _: usize, _: Option<&str>) -> Result<String, String> { Err("no".into()) }
+        fn list_agent_sessions_fresh(_: Option<bool>) -> Result<Vec<AgentSession>, String> {
+            Ok(vec![AgentSession { id: "owner".into(), pid: Some(std::process::id().into()), agent: "claude".into(), ..Default::default() }])
+        }
+        fn caller_tab(&self, _: i32, caller: &str) -> Option<OwnerTab> { (caller == "owner").then(OwnerTab::default) }
+        fn has_notices(&self) -> bool { true }
+        fn take_notice(&self, _: &OwnerTab) -> Option<Attached> { Some(Attached { text: "[Muya] \"a\"".into(), keys: vec![] }) }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_gets_it_and_the_agent_it_started_does_not() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nwhile read -r l; do :; done\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m = Manager::open(
+            Config {
+                make_spec: Box::new(move |w| {
+                    let spec = crate::background::claude::Spec { bin: bin.to_string_lossy().into(), muya: None, cwd: w.cwd.clone(), env: vec![("PATH".into(), "/usr/bin:/bin".into())], model: String::new(), project_rules: false, permission: w.permission, role_text: String::new(), files: w.files };
+                    Ok(Box::new(spec) as Box<dyn Engine>)
+                }),
+                ..Config::standard(d.path())
+            },
+            || {},
+        );
+        m.start(Who::Operator, serde_json::from_value(json!({"name": "a", "task": "x", "cwd": d.path()})).unwrap()).unwrap();
+        let records: Value = serde_json::from_slice(&std::fs::read(d.path().join("background-agents.json")).unwrap()).unwrap();
+        let agent = records[0]["pid"].as_i64().unwrap() as i32;
+        let host = Host(BrokerState::default(), Default::default(), m);
+        let mut plain = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let reply = r#"{"ok":true,"b":1,"a":2}"#;
+        let ask = async |line: &str, pid: i32| {
+            let mut resp = reply.to_string();
+            let _ = add(&host, line, Some(pid), &mut resp).await;
+            resp
+        };
+        let asks = r#"{"op":"list_terminals","notices":1}"#;
+        assert_eq!(ask(asks, plain.id() as i32).await, r#"{"ok":true,"b":1,"a":2,"notice":"[Muya] \"a\""}"#);
+        assert_eq!(ask(asks, agent).await, reply, "a background agent");
+        assert_eq!(ask(r#"{"op":"list_terminals"}"#, plain.id() as i32).await, reply, "one that cannot show it");
+        assert_eq!(ask(r#"{"op":"list_terminals","notices":true}"#, plain.id() as i32).await, reply);
+        let _ = plain.kill();
+        let _ = plain.wait();
+    }
+}

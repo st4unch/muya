@@ -388,6 +388,18 @@ fn a_resumed_conversation_gets_it_and_another_one_does_not() {
             t.do_it(json!({"moves": 1}));
         }
         t.do_it(json!({"exit": true}));
+        // One that names no conversation: the state of the tab may go on naming the one before.
+        app.types(t.id, &(format!("STAND_IN_SHOWS={p}/rebuilt-permission ") + &env.command(p, p, &format!("{option} ses_a")) + "\r"));
+        t.next("started");
+        t.do_it(json!({"show": format!("{p}/rebuilt-permission")}));
+        std::thread::sleep(Duration::from_millis(5500));
+        // Muya looks at the processes again now, and keeps what it saw for two seconds.
+        t.do_it(json!({"moves": 8}));
+        t.do_it(json!({"exit": true}));
+        app.types(t.id, &(env.command(p, p, "") + "\r"));
+        t.next("started");
+        t.quiet(3500);
+        t.do_it(json!({"exit": true}));
         let elsewhere = env.tab(p, &format!("{p}-other"), &format!("{option} ses_a"));
         elsewhere.quiet(2500);
         elsewhere.do_it(json!({"exit": true}));

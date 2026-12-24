@@ -190,7 +190,7 @@ fn main() {
         return println!("[]");
     }
     let name = tab.unwrap();
-    let mut me = Me { program, log: dir.join(format!("{name}.log")), text: String::new(), shows: None, busy: None, deaf: 0, note: String::new(), ambush: None, soon: None };
+    let mut me = Me { program, log: dir.join(format!("{name}.log")), text: String::new(), shows: std::env::var("STAND_IN_SHOWS").ok(), busy: None, deaf: 0, note: String::new(), ambush: None, soon: None };
     let (cmd, listed) = (dir.join(format!("{name}.cmd")), dir.join(format!("{name}.claude")));
     let list = |id: &str| std::fs::write(&listed, json!({"sessionId": id, "pid": std::process::id(), "kind": "interactive", "cwd": "/tmp", "name": name, "status": "idle"}).to_string()).unwrap();
     if me.program == "claude" {
