@@ -37,12 +37,15 @@ const KEY_STARTS: [&str; 17] = [
 
 /// Ids Codex keeps for itself.
 const CODEX_BUILT_IN: [&str; 6] = ["openai", "ollama", "lmstudio", "oss", "amazon-bedrock", "gcp"];
-const CODEX_KEYS: [&str; 34] = [
-    "model", "model_provider", "model_providers", "model_context_window", "model_reasoning_effort", "profile", "profiles",
-    "approval_policy", "sandbox_mode", "sandbox_workspace_write", "projects", "mcp_servers", "features", "tui", "notice",
-    "shell_environment_policy", "history", "otel", "web_search", "personality", "notify", "instructions", "file_opener",
-    "hide_agent_reasoning", "check_for_update_on_startup", "cli_auth_credentials_store", "agents", "tools", "plugins",
-    "marketplaces", "skills", "memories", "analytics", "feedback",
+const CODEX_KEYS: [&str; 48] = [
+    "model", "model_provider", "model_providers", "model_context_window", "model_reasoning_effort", "profile",
+    "profiles", "approval_policy", "sandbox_mode", "sandbox_workspace_write", "projects", "mcp_servers", "features",
+    "tui", "notice", "shell_environment_policy", "history", "otel", "web_search", "personality", "notify",
+    "instructions", "file_opener", "hide_agent_reasoning", "check_for_update_on_startup",
+    "cli_auth_credentials_store", "agents", "tools", "plugins", "marketplaces", "skills", "memories", "analytics",
+    "feedback", "openai_base_url", "permissions", "hooks", "apps", "windows", "service_tier", "model_verbosity",
+    "model_reasoning_summary", "review_model", "forced_login_method", "developer_instructions", "chatgpt_base_url",
+    "mcp_oauth_credentials_store", "project_doc_max_bytes",
 ];
 /// The top-level keys of opencode's published schema, both layouts.
 const OPENCODE_KEYS: [&str; 56] = [
@@ -53,13 +56,15 @@ const OPENCODE_KEYS: [&str; 56] = [
     "autoshare", "autoupdate", "disabled_providers", "enabled_providers", "small_model", "subagent_depth", "mode", "agent",
     "provider", "layout", "permission", "tools", "attachment", "theme", "keybinds", "tui", "autocompact", "small-model",
 ];
-const CLAUDE_KEYS: [&str; 33] = [
+const CLAUDE_KEYS: [&str; 47] = [
     "$schema", "env", "permissions", "hooks", "model", "apiKeyHelper", "statusLine", "enabledPlugins",
     "extraKnownMarketplaces", "theme", "includeCoAuthoredBy", "cleanupPeriodDays", "outputStyle", "sandbox",
-    "forceLoginMethod", "alwaysThinkingEnabled", "effortLevel", "autoUpdates", "feedbackSurveyState",
-    "skipDangerousModePermissionPrompt", "companyAnnouncements", "disableAllHooks", "enableAllProjectMcpServers",
-    "enabledMcpjsonServers", "attribution", "language", "voiceEnabled", "tui", "agent", "respectGitignore",
-    "spinnerTipsEnabled", "verbose", "awsAuthRefresh",
+    "forceLoginMethod", "alwaysThinkingEnabled", "effortLevel", "skipDangerousModePermissionPrompt",
+    "companyAnnouncements", "disableAllHooks", "enableAllProjectMcpServers", "enabledMcpjsonServers", "attribution",
+    "language", "voiceEnabled", "tui", "agent", "respectGitignore", "spinnerTipsEnabled", "verbose", "awsAuthRefresh",
+    "awsCredentialExport", "availableModels", "autoUpdatesChannel", "autoCompactEnabled", "autoMemoryEnabled",
+    "editorMode", "preferredNotifChannel", "showThinkingSummaries", "disabledMcpjsonServers", "forceLoginOrgUUID",
+    "voice", "worktree", "viewMode", "fastMode", "teammateMode", "claudeMdExcludes",
 ];
 
 /// `background.config.import`: `env` is the login environment, the only source of folders (`HOME` among them).
@@ -77,7 +82,9 @@ pub fn import(env: &[(String, String)]) -> Value {
     };
     let (mut clients, mut drafts, mut skipped) = (vec![], vec![], vec![]);
     for out in &mut all {
-        let result = if out.found { "found" } else if out.unknown { "format not recognised" } else { "nothing found" };
+        // "found": there is something to show. A file that configures no provider is "nothing found".
+        let found = !out.drafts.is_empty() || out.skipped.iter().any(|(_, why)| *why != NOT_KNOWN);
+        let result = if found { "found" } else if out.unknown { "format not recognised" } else { "nothing found" };
         clients.push(json!({"client": out.client, "result": result}));
         for draft in out.drafts.drain(..) {
             if leaks(&draft) {
@@ -101,7 +108,6 @@ struct Out {
     skipped: Vec<(String, &'static str)>,
     /// Literal secrets seen, only for the guard above.
     secrets: Vec<String>,
-    found: bool,
     unknown: bool,
 }
 
@@ -120,7 +126,7 @@ struct Entry {
 
 impl Out {
     fn new(client: &'static str) -> Self {
-        Self { client, drafts: vec![], skipped: vec![], secrets: vec![], found: false, unknown: false }
+        Self { client, drafts: vec![], skipped: vec![], secrets: vec![], unknown: false }
     }
 
     fn skip(&mut self, name: &str, reason: &'static str) {
@@ -139,11 +145,7 @@ impl Out {
         match read(path, roots) {
             Ok(text) => text,
             Err(reason) => {
-                if reason == NOT_KNOWN {
-                    self.unknown = true;
-                } else {
-                    self.found = true;
-                }
+                self.unknown |= reason == NOT_KNOWN;
                 self.skip(&name, reason);
                 None
             }
@@ -348,29 +350,41 @@ fn codex(home: &Path, env: &[(String, String)]) -> Out {
             out.unreadable_format(&path);
             continue;
         };
-        out.found = true;
         if at == 0 {
             base = parsed.clone();
         }
         files.push(parsed);
     }
-    let mut providers: Map<String, Value> = Map::new();
+    // What a provider is once a file lies over `config.toml`. A profile that changes one gives a second entry.
+    let in_effect = |file: &Value, id: &str| {
+        let mut p = base["model_providers"][id].clone();
+        if let Some(over) = file["model_providers"].get(id) {
+            merge(&mut p, over.clone());
+        }
+        p
+    };
+    let mut providers: Vec<(String, Value, Vec<Value>)> = vec![];
     for file in &files {
-        for (id, p) in table(&file["model_providers"]) {
-            providers.entry(id).or_insert(p);
+        for id in table(&file["model_providers"]).keys() {
+            let p = in_effect(file, id);
+            if !providers.iter().any(|(other, q, _)| other == id && *q == p) {
+                providers.push((id.clone(), p, vec![]));
+            }
         }
     }
-    let mut models: Vec<(String, Value)> = vec![];
     for file in &files {
         let Some(name) = text(&file["model"]) else { continue };
-        let Some(provider) = text(&file["model_provider"]).or_else(|| text(&base["model_provider"])) else { continue };
-        models.push((provider.into(), model(name, &file["model_context_window"], &Value::Null)));
+        let Some(id) = text(&file["model_provider"]).or_else(|| text(&base["model_provider"])) else { continue };
+        let p = in_effect(file, id);
+        if let Some((.., models)) = providers.iter_mut().find(|(other, q, _)| other == id && *q == p) {
+            models.push(model(name, &file["model_context_window"], &Value::Null));
+        }
     }
     // Bedrock needs no table of its own.
-    if let Some(id) = files.iter().filter_map(|f| text(&f["model_provider"])).find(|id| *id == "amazon-bedrock") {
-        providers.entry(id.to_string()).or_insert_with(|| json!({}));
+    if files.iter().any(|f| text(&f["model_provider"]) == Some("amazon-bedrock")) && !providers.iter().any(|(id, ..)| id == "amazon-bedrock") {
+        providers.push(("amazon-bedrock".into(), Value::Null, vec![]));
     }
-    for (id, p) in &providers {
+    for (id, p, models) in &providers {
         let name = text(&p["name"]).unwrap_or(id);
         let token = text(&p["experimental_bearer_token"]);
         let plain = table(&p["http_headers"]);
@@ -415,7 +429,7 @@ fn codex(home: &Path, env: &[(String, String)]) -> Out {
                 None if token.is_some() || !plain.is_empty() => Some("your Codex setup has it in the file".into()),
                 None => from_env.values().filter_map(Value::as_str).find(|n| usable_env_name(n)).map(|n| format!("your Codex setup reads it from {n}")),
             };
-            e.models = models.iter().filter(|(p, _)| p == id).map(|(_, m)| m.clone()).collect();
+            e.models = models.clone();
             out.add(e);
         }
     }
@@ -454,7 +468,6 @@ fn opencode(home: &Path, env: &[(String, String)]) -> Out {
             out.unreadable_format(&path);
             continue;
         };
-        out.found = true;
         merge(&mut merged, parsed);
     }
     // The newer layout wins where both name the same provider.
@@ -555,10 +568,7 @@ fn claude(home: &Path, env: &[(String, String)]) -> Out {
     let mut settings = Value::Null;
     if let Some(content) = out.file(&path, &roots) {
         match parse_jsonc(&content).filter(|v| known_layout(v, &CLAUDE_KEYS, &["env"])) {
-            Some(v) => {
-                out.found = true;
-                settings = v;
-            }
+            Some(v) => settings = v,
             None => out.unreadable_format(&path),
         }
     }
@@ -615,7 +625,6 @@ fn claude(home: &Path, env: &[(String, String)]) -> Out {
         }
         out.add(e);
     }
-    out.found |= !out.drafts.is_empty() || !out.skipped.is_empty() && !out.unknown;
     out
 }
 

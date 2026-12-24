@@ -282,6 +282,35 @@ fn a_key_in_the_wrong_field_does_not_come_back() {
 }
 
 #[test]
+fn ac37_a_file_that_configures_no_provider_is_nothing_found() {
+    let h = Home::new();
+    h.write(".codex/config.toml", "model = \"example-model\"\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n");
+    h.write(".config/opencode/opencode.json", r#"{"$schema": "https://opencode.ai/config.json", "model": "a/b"}"#);
+    h.write(".claude/settings.json", r#"{"permissions": {"allow": []}, "env": {"ANTHROPIC_MODEL": "claude-example"}}"#);
+    let got = h.import(&[]);
+    for client in ["codex", "opencode", "claude"] {
+        assert_eq!(result(&got, client), "nothing found", "{got}");
+    }
+    assert_eq!((drafts(&got), skipped(&got)), (vec![], vec![]));
+}
+
+#[test]
+fn a_profile_that_changes_a_provider_gives_its_own_draft() {
+    let h = Home::new();
+    h.write(".codex/config.toml", "model_provider = \"p\"\nmodel = \"first\"\n[model_providers.p]\nbase_url = \"https://one.example.test/v1\"\nenv_key = \"ONE_KEY\"\n");
+    h.write(".codex/two.config.toml", "model = \"second\"\n[model_providers.p]\nbase_url = \"https://two.example.test/v1\"\n");
+    h.write(".codex/same.config.toml", "model = \"third\"\n");
+    let got: Vec<_> = drafts(&h.import(&[])).iter().map(|d| json!([d["provider"]["baseUrl"], d["provider"]["envNames"], d["provider"]["models"]])).collect();
+    assert_eq!(
+        got,
+        [
+            json!(["https://one.example.test/v1", ["ONE_KEY"], [{"id": "first"}, {"id": "third"}]]),
+            json!(["https://two.example.test/v1", ["ONE_KEY"], [{"id": "second"}]]),
+        ]
+    );
+}
+
+#[test]
 fn ac37_what_is_no_known_layout() {
     let h = Home::new();
     h.write(".codex/config.toml", format!("this is not toml = = {KEY}"));
