@@ -754,7 +754,9 @@ impl Providers {
             let mut next = g.saved.clone();
             next.keys_to_delete.extend(next.providers.iter().filter(|p| old(p) && p.key_stored).map(|p| p.id.clone()));
             next.providers.retain(|p| !old(p));
-            let _ = self.commit(g, next);
+            if self.commit(g, next).is_ok() {
+                self.delete_left_keys_if_unlocked(g);
+            }
         }
     }
 
@@ -1103,7 +1105,9 @@ impl Providers {
                     // Kept in memory too: this file could not be written a moment ago.
                     g.saved.keys_to_delete.push(new.id.clone());
                     let next = g.saved.clone();
-                    let _ = self.commit(&mut g, next);
+                    if self.commit(&mut g, next).is_ok() {
+                        self.delete_left_keys_if_unlocked(&mut g);
+                    }
                 }
             }
             return Err(e);
@@ -1261,6 +1265,13 @@ impl Providers {
         self.scan(&mut g, &env);
         drop(g);
         self.done();
+    }
+
+    /// Right after a commit that queued deletions: an open vault need not wait for the next unlock.
+    fn delete_left_keys_if_unlocked(&self, g: &mut Inner) {
+        if self.vault_state() == Vault::Unlocked {
+            self.delete_left_keys(g);
+        }
     }
 
     /// The entries of removed providers. An id that has a record again is only taken off the list: an entry is never

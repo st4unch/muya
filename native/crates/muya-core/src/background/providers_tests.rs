@@ -978,3 +978,19 @@ fn only_well_formed_ids_and_no_more_than_the_providers_are_queued_for_deletion()
     let saved: Value = serde_json::from_slice(&std::fs::read(f.file()).unwrap()).unwrap();
     assert_eq!(saved["keysToDelete"], json!((0..MAX_PROVIDERS).map(id).collect::<Vec<_>>()));
 }
+
+#[test]
+fn a_queued_deletion_is_done_at_once_while_the_vault_is_open() {
+    let mut f = fx();
+    let id = f.add("https://models.example.test/v1", false);
+    // Long expired, so the next look at the file drops it and queues its entry.
+    f.edit_on_disk(|p| {
+        p["approval"] = json!("pending");
+        p["createdAt"] = json!(1);
+    });
+    let _ = std::fs::remove_file(f.state().join("model.sock"));
+    f.providers = open(f.dir.path(), &f.vault, &f.runtime);
+    assert!(f.view(&id).is_null());
+    assert!(credstore::model_secret(&f.vault, &id).unwrap().is_none(), "the entry stayed until an unlock");
+    assert!(!std::fs::read_to_string(f.file()).unwrap().contains("keysToDelete"));
+}
