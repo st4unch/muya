@@ -543,7 +543,7 @@ impl Rpc {
     }
 
     fn vault_unlock(&self, params: &str) -> Result<Value, String> {
-        let p: VaultUnlockParams = parse_or_default(params)?;
+        let p: VaultUnlockParams = crate::rpc_vault::parse(if params.trim().is_empty() { "{}" } else { params })?;
         let status = credstore::credstore_status(&self.vault)?;
         if !status.initialized {
             return Err("There is no password store on this Mac yet (~/.claude/muya-ssh-vault.enc).".into());
@@ -1099,6 +1099,8 @@ impl Rpc {
             "metrics.get" => self.on_muyad(|m| Ok(self.metrics.get(&m.session_sids()))),
             "vault.status" => {
                 let s = credstore::credstore_status(&self.vault)?;
+                // First, so that an ended change is already in `lastChange`.
+                let changing = self.changing.now();
                 let file = credstore::credstore_file_facts();
                 Ok(json!({
                     "initialized": s.initialized,
@@ -1109,7 +1111,8 @@ impl Rpc {
                     "touchidReenableNeeded": credstore::touchid_reenable_needed(),
                     "saltDigest": file.salt_digest,
                     "earlierPassword": file.earlier_password,
-                    "changing": self.changing.now(),
+                    "changing": changing,
+                    "lastChange": self.changing.last(),
                 }))
             }
             // The master password (or the Touch ID request) arrives over the owner-only, peer-checked daemon
@@ -1122,7 +1125,7 @@ impl Rpc {
                 Ok(Value::Null)
             }
             "vault.init" => {
-                let p: VaultMasterParams = parse(params)?;
+                let p: VaultMasterParams = crate::rpc_vault::parse(params)?;
                 let master = zeroize::Zeroizing::new(p.master);
                 if master.trim().is_empty() {
                     return Err("Choose a master password.".into());
@@ -1150,7 +1153,7 @@ impl Rpc {
                 Err(_) => Err(LOCKED.into()),
             },
             "vault.add" => {
-                let p: VaultAddParams = parse(params)?;
+                let p: VaultAddParams = crate::rpc_vault::parse(params)?;
                 let secret = zeroize::Zeroizing::new(p.secret);
                 if !credstore::valid_secret_kind(&p.secret_kind) {
                     return Err("unknown secret kind".into());
@@ -1182,11 +1185,11 @@ impl Rpc {
             // The operator's own Password Store tab (eye / edit / delete), as in classic. The reveal goes to the
             // app over this socket only; agents never get a value (their broker returns placeholders).
             "vault.reveal" => {
-                let p: VaultIdParams = parse(params)?;
+                let p: VaultIdParams = crate::rpc_vault::parse(params)?;
                 credstore::reveal_cred(&self.vault, &p.id).map(Value::String).map_err(locked_or)
             }
             "vault.save" => {
-                let p: VaultSaveParams = parse(params)?;
+                let p: VaultSaveParams = crate::rpc_vault::parse(params)?;
                 if p.label.trim().is_empty() {
                     return Err("a name is required".into());
                 }
@@ -1208,35 +1211,35 @@ impl Rpc {
             }
             // Classic's "Export encrypted store backup": a copy of the sealed file (still needs the master password).
             "vault.export_backup" => {
-                let p: VaultDestParams = parse(params)?;
+                let p: VaultDestParams = crate::rpc_vault::parse(params)?;
                 credstore::credstore_export(p.dest).map(|_| Value::Null)
             }
             // Classic's "Export master password" on the create screen: the typed master as plain text in the picked file
             // (0600), by explicit operator request. The value is never logged and never leaves this process otherwise.
             "vault.export_master" => {
-                let p: VaultExportMasterParams = parse(params)?;
+                let p: VaultExportMasterParams = crate::rpc_vault::parse(params)?;
                 let master = zeroize::Zeroizing::new(p.master);
                 credstore::credstore_export_master(p.dest, master.to_string()).map(|_| Value::Null)
             }
             // Classic's per-card Export: the secret written as plain text to the file the operator picked (0600).
             "vault.export_cred" => {
-                let p: VaultExportCredParams = parse(params)?;
+                let p: VaultExportCredParams = crate::rpc_vault::parse(params)?;
                 credstore::credstore_export_cred(p.id, p.dest, &self.vault).map(|_| Value::Null).map_err(locked_or)
             }
             "vault.import_key" => {
-                let p: VaultImportParams = parse(params)?;
+                let p: VaultImportParams = crate::rpc_vault::parse(params)?;
                 credstore::credstore_import_key(p.label, p.username, p.src_path, &self.vault).map(Value::String).map_err(locked_or)
             }
             "vault.import_secret" => {
-                let p: VaultImportParams = parse(params)?;
+                let p: VaultImportParams = crate::rpc_vault::parse(params)?;
                 credstore::credstore_import_secret(p.label, p.username, p.secret_kind, p.description, p.group, p.src_path, &self.vault).map(Value::String).map_err(locked_or)
             }
             "vault.remove" => {
-                let p: VaultIdParams = parse(params)?;
+                let p: VaultIdParams = crate::rpc_vault::parse(params)?;
                 credstore::credstore_cred_remove(p.id, &self.vault).map(|_| Value::Null).map_err(locked_or)
             }
             "vault.update" => {
-                let p: VaultUpdateParams = parse(params)?;
+                let p: VaultUpdateParams = crate::rpc_vault::parse(params)?;
                 let secret = zeroize::Zeroizing::new(p.secret);
                 credstore::update_credential(&self.vault, &p.reference, secret.to_string()).map_err(locked_or).and_then(|m| to_value(&m))
             }

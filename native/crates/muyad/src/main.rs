@@ -49,6 +49,8 @@ fn on_sigterm_record_teardown(muyad: &std::sync::Arc<muyad::Muyad>) {
             m.record_teardown();
         }
         eprintln!("muyad: SIGTERM: teardown recorded");
+        // launchd ends a process that waits here for too long.
+        muya_core::credstore::finish_changes_before_exit();
         unsafe {
             libc::signal(libc::SIGTERM, libc::SIG_DFL);
             libc::raise(libc::SIGTERM);

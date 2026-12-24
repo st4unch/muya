@@ -310,6 +310,82 @@ fn killing_or_upgrading_muyad_mid_change_never_leaves_a_mix() {
     assert_eq!(f.labels(), ["web"]);
 }
 
+/// "Restart sessions now", launchd's signal, and a terminal service that ends: none of them cuts a change off.
+#[test]
+fn every_exit_of_muyad_waits_for_the_commit_of_a_change() {
+    for exit in ["restart sessions", "SIGTERM", "ptyd ended"] {
+        let mut f = Fx::new();
+        let before = f.bytes();
+        let running = f.change_until("P2");
+        match exit {
+            "restart sessions" => {
+                let mut s = UnixStream::connect(f.d.path("m.sock")).unwrap();
+                s.write_all(&Frame::Control(muya_proto::hello(Role::App, "vault-test")).encode()).unwrap();
+                s.write_all(&Frame::Control(Control::Upgrade).encode()).unwrap();
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            "SIGTERM" => assert_eq!(unsafe { libc::kill(f.d.pid(), libc::SIGTERM) }, 0),
+            _ => f.d.end_ptyd(),
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(UnixStream::connect(f.d.path("m.sock")).is_ok() && f.bytes() == before, "{exit}: it still waits for the commit");
+        f.off("pause-P2");
+        let _ = running.join().unwrap();
+        wait_until("the exit", SOON, || UnixStream::connect(f.d.path("m.sock")).is_err());
+        assert!(f.bytes() != before, "{exit}: the commit came first");
+        f.d.kill();
+        f.d.start_ptyd();
+        f.d.run();
+        f.unlock(NEW).unwrap();
+        assert_eq!(f.labels(), ["web"], "{exit}");
+    }
+}
+
+/// For an app that lost the answer: it can still tell this change from one of another copy of Muya.
+#[test]
+fn status_keeps_the_answer_of_the_last_change_with_its_salt() {
+    let f = Fx::new();
+    assert!(f.status()["lastChange"].is_null());
+    f.on("fail-folder-sync");
+    let mut answer = f.change().unwrap();
+    f.off("fail-folder-sync");
+    let status = f.status();
+    answer["saltDigest"] = status["saltDigest"].clone();
+    assert_eq!((&status["lastChange"], answer["notes"].as_array().unwrap().len()), (&answer, 1));
+    // A refused change leaves it.
+    f.change().unwrap_err();
+    assert_eq!(f.status()["lastChange"], answer);
+}
+
+#[test]
+fn no_vault_call_quotes_a_parameter_it_did_not_understand() {
+    let f = Fx::new();
+    let secret = json!("SENTINEL s3cret");
+    for (method, params) in [
+        ("vault.unlock", json!({ "master": OLD, "enableTouchId": secret })),
+        ("vault.unlock", secret.clone()),
+        ("vault.init", secret.clone()),
+        ("vault.init", json!([[secret]])),
+        ("vault.add", json!({ "label": "l", "secretKind": "token", "secret": "s", "group": { "SENTINEL": 1 } })),
+        ("vault.add", secret.clone()),
+        ("vault.save", json!([{ "x": secret }])),
+        ("vault.save", secret.clone()),
+        ("vault.update", secret.clone()),
+        ("vault.export_master", secret.clone()),
+        ("vault.export_cred", secret.clone()),
+        ("vault.import_secret", secret.clone()),
+        ("vault.import_key", secret.clone()),
+        ("vault.reveal", secret.clone()),
+        ("vault.remove", secret.clone()),
+        ("vault.export_backup", secret.clone()),
+    ] {
+        assert_eq!(f.rpc(method, params).unwrap_err(), "The request was not understood.", "{method}");
+    }
+    assert_eq!(f.labels(), ["web"]);
+    f.lock();
+    assert_eq!(call(f.d.path("m.sock"), Role::App, "vault.unlock", String::new()).unwrap_err(), "Type the master password.");
+}
+
 // AC16
 #[test]
 fn a_stale_touch_id_key_is_explained() {
