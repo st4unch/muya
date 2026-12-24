@@ -8,7 +8,8 @@ mod oauth;
 mod oauth_protocol;
 mod policy;
 mod process;
-mod remote;
+// The model proxy of the background agents shares its address and header rules.
+pub(crate) mod remote;
 #[cfg(test)]
 mod policy_tests;
 #[cfg(test)]
