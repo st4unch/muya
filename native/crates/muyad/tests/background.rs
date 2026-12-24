@@ -459,39 +459,23 @@ fn claude_on_path() -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("claude")).find(|p| p.is_file()).expect("claude on PATH")
 }
 
-/// The session that handed work over goes on with its own and is told when it is over, unless it waits for the answer anyway.
+/// This test process is in no tab of Muya, so it is told nothing, also not through a channel, and its agent starts all the same. Sessions
+/// in a tab: `notice.rs`.
 #[test]
-fn the_session_is_told_when_its_agent_or_crew_is_finished() {
+fn a_session_outside_every_tab_is_told_nothing_and_knows_it() {
     let env = verified("told");
     let mut sub = connect(&env.dir.join("b.sock"));
     writeln!(sub, "{}", json!({"op": "subscribe", "sessionId": "sess-S"})).unwrap();
-    let mut lines = BufReader::new(sub);
-    let mut line = || {
-        let mut l = String::new();
-        lines.read_line(&mut l).unwrap();
-        serde_json::from_str::<Value>(&l).unwrap_or_else(|_| panic!("nothing was told: {l:?}"))
-    };
-    assert_eq!(line()["ok"], true);
-
-    // One whose answer is awaited is not announced: the next event is about the second one.
-    raw(&env, json!({"op": "start_background_agent", "name": "awaited", "task": "SLOW hello", "cwd": env.dir}));
-    let r = raw(&env, json!({"op": "read_background_agents", "target": "awaited", "waitSeconds": 20}));
-    assert_eq!(r["agent"]["state"], "idle", "{r}");
+    let mut lines = BufReader::new(sub.try_clone().unwrap());
+    let mut l = String::new();
+    lines.read_line(&mut l).unwrap();
+    assert!(l.contains("\"ok\":true"), "{l}");
     let r = raw(&env, json!({"op": "start_background_agent", "name": "alone", "task": "hello", "cwd": env.dir}));
-    assert_eq!(r["ok"], true, "{r}");
-    let e = line();
-    assert_eq!((&e["meta"]["kind"], &e["meta"]["from"]), (&json!("agent"), &json!("alone")), "{e}");
-    assert!(e["content"].as_str().unwrap().contains("read_background_agents"), "{e}");
-
-    let work = env.dir.join("work");
-    std::fs::create_dir(&work).unwrap();
-    let r = raw(&env, json!({"op": "save_crew", "crew": serde_json::from_str::<Value>(&small_crew("Counters").to_string()).unwrap()}));
-    assert_eq!(r["ok"], true, "{r}");
-    let r = raw(&env, json!({"op": "run_crew", "name": "Counters", "goal": "All is counted", "cwd": work}));
-    assert_eq!(r["ok"], true, "{r}");
-    let e = line();
-    assert_eq!((&e["meta"]["kind"], &e["meta"]["from"]), (&json!("crew"), &json!("Counters")), "{e}");
-    assert!(e["content"].as_str().unwrap().contains(r["run"]["id"].as_str().unwrap()), "{e}");
+    assert!(r["ok"] == true && r["notify"] == false && r["notifyReason"].as_str().unwrap().contains("No Muya tab"), "{r}");
+    let r = raw(&env, json!({"op": "read_background_agents", "target": "alone", "waitSeconds": 20}));
+    assert_eq!(r["agent"]["state"], "idle", "{r}");
+    sub.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert!(lines.read_line(&mut l).is_err(), "{l}");
 }
 
 /// Whether the program finds Muya's agents by itself: neither question names Muya. The agents themselves are stand-ins.
