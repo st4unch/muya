@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "readOnly": null,
+  "vault": "unlocked",
+  "piDefaultModel": "",
+  "defaultState": "ok",
+  "rolesWithBuiltinModel": [],
+  "claude": {
+    "signedIn": true,
+    "source": "account",
+    "useUserSignIn": false
+  },
+  "providers": [
+    {
+      "id": "muya-example-7f3a91c04b2d",
+      "name": "Example proxy",
+      "approval": "pending",
+      "enabled": true,
+      "api": "openai-completions",
+      "baseUrl": "https://models.example.test/v1",
+      "auth": "bearer",
+      "headerNames": [
+        "x-team"
+      ],
+      "network": "auto",
+      "plainHttp": false,
+      "models": [
+        {
+          "id": "example-model",
+          "name": "example-model",
+          "contextWindow": 128000,
+          "maxTokens": 16384,
+          "reasoning": false,
+          "images": false
+        }
+      ],
+      "compat": {},
+      "envNames": [],
+      "source": "agent",
+      "proposedBy": {
+        "session": "docs tab",
+        "at": 1798070400000,
+        "note": "The proxy this tab uses"
+      },
+      "createdAt": 1798070400000,
+      "changedAt": 1798070400000,
+      "rev": "b1946ac92492d234",
+      "state": "pending",
+      "usedBy": [],
+      "keepWhileLocked": false
+    }
+  ]
+}

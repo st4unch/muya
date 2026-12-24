@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 
 /// `mcp_add_server`, `mcp_update_server`, `mcp_list_servers`, `mcp_remove_server`, `list_terminals`, the four
-/// background agent tools and the three for installed skills and agents.
+/// background agent tools, the three for installed skills and agents and the two for model providers.
 pub fn native_tools_json() -> Value {
     json!({
         "tools": [
@@ -75,8 +75,8 @@ pub fn native_tools_json() -> Value {
                         "task": { "type": "string", "description": "The whole task, with the context and the result you expect." },
                         "cwd": { "type": "string", "description": "Full path of the existing folder it works in." },
                         "role": { "type": "string", "enum": ["planner", "worker", "verifier", "recheck"], "description": "A ready-made agent: planner (plan only), worker (does one task), verifier (tests the result against the task), recheck (independent look for mistakes). It brings its instructions, engine and model. planner and recheck cannot change files. Give verifier the original task and recheck the change itself, without your conclusions." },
-                        "engine": { "type": "string", "enum": ["claude", "pi"], "description": "Default: the role's choice, else claude. claude uses the operator's Claude Code sign-in. pi uses OpenAI models through the operator's ChatGPT plan; the operator sets it up once on Muya's Agents page." },
-                        "model": { "type": "string", "description": "claude: e.g. sonnet, opus, haiku. pi: provider/model, e.g. openai/gpt-6.2-sol. Default: the engine's own default." },
+                        "engine": { "type": "string", "enum": ["claude", "pi"], "description": "Default: the role's choice, else claude, or pi when the operator set a custom default model. claude uses the operator's Claude Code sign-in. pi uses OpenAI models through the operator's ChatGPT plan, or a model the operator added under Agents › Configuration (model_provider_list names them); the operator sets Pi up once on Muya's Agents page." },
+                        "model": { "type": "string", "description": "claude: e.g. sonnet, opus, haiku. pi: provider/model, e.g. openai/gpt-6.2-sol, or a name from model_provider_list. Default: the engine's own default." },
                         "projectRules": { "type": "boolean", "description": "Also load that folder's CLAUDE.md (pi: AGENTS.md and CLAUDE.md) and, for claude, its project settings. Default false." },
                         "tools": { "type": "array", "items": { "type": "string" }, "description": "Muya tools to attach. Groups: ssh, secrets (used by name, the values stay hidden), mcp (the servers connected to Muya), skills (find and load installed skills), sessions, operations, schedules, bridge, misc; all; or single tool names such as ssh_run. Each costs it tokens, so attach what the task needs. They run outside its sandbox. planner and recheck get only the ones that read. More can be attached later with send_to_background_agent." }
                     },
@@ -163,6 +163,29 @@ pub fn native_tools_json() -> Value {
                     "required": ["skill_ids"],
                     "additionalProperties": false
                 }
+            },
+            {
+                "name": "model_provider_propose",
+                "description": "Propose a model provider for Muya's background agents (an OpenAI- or Anthropic-compatible server). It only waits: the operator reviews the address in Muya › Agents › Configuration, enters the key there and approves it. Never send a key, token or header value: a proposal that holds one is refused. You cannot edit, approve, enable or remove a provider. Proposing the same name again replaces your waiting proposal. At most 3 of yours and 8 in all wait at once.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Short name of the provider (1-64 characters)." },
+                        "api": { "type": "string", "enum": ["openai-completions", "openai-responses", "anthropic-messages"], "description": "The API the server speaks." },
+                        "url": { "type": "string", "description": "Base address, https://… (http:// only on this Mac or inside the network). No user name, password or key in it." },
+                        "models": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "contextWindow": { "type": "integer" }, "maxTokens": { "type": "integer" } }, "required": ["id"], "additionalProperties": false }, "description": "The model ids the server offers, at least one." },
+                        "auth": { "type": "string", "enum": ["bearer", "x-api-key", "none"], "description": "How the key is sent; default bearer. none for a server without a key." },
+                        "headerNames": { "type": "array", "items": { "type": "string" }, "description": "Names of extra headers the server needs. The operator enters their values." },
+                        "note": { "type": "string", "description": "Why, in a sentence; the operator reads it (200 characters)." }
+                    },
+                    "required": ["name", "api", "url", "models"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "model_provider_list",
+                "description": "The model providers of Muya's background agents: the model names as start_background_agent takes them, and the state of each provider (ready, pending, disabled, needs_key, changed_outside, locked). No address and no key.",
+                "inputSchema": { "type": "object", "additionalProperties": false }
             }
         ]
     })

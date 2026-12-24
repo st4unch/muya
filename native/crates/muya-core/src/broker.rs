@@ -1580,6 +1580,27 @@ fn redact_resp<H: BrokerHost>(host: &H, resp: String) -> String {
     }
 }
 
+/// An agent that runs in a tab this daemon has open.
+struct LiveTab {
+    session: String,
+    owner: i32,
+    tab: TerminalInfo,
+    chain: Vec<i32>,
+}
+
+/// The tab the peer runs in. Claude's registry also lists sessions outside Muya, so a live tab is required for all providers.
+async fn live_tab<H: BrokerHost>(host: &H, peer: i32) -> Option<LiveTab> {
+    let (session, owner) = resolve_by_ancestry(host, peer).await?;
+    let chain = ancestors_via(peer, parent_of);
+    let tabs = blocking(|| host.terminal_list()).unwrap_or_default();
+    let tab = tabs.into_iter().find(|t| {
+        t.pid.is_some_and(|p| p > 1 && chain.contains(&p))
+            && (t.claude_session_id.as_ref() == Some(&session)
+                || tab_by_ancestry(std::slice::from_ref(t), &chain) == Some((session.clone(), owner)))
+    })?;
+    Some(LiveTab { session, owner, tab, chain })
+}
+
 async fn handle_resource_load<H: BrokerHost>(host: &H, req: BrokerReq, pid: Option<i32>, guest: Option<crate::background::tools::Guest>) -> String {
     use crate::inventory::load::{error, Caller, Loads};
     static LOADS: LazyLock<Loads> = LazyLock::new(Loads::default);
@@ -1597,18 +1618,7 @@ async fn handle_resource_load<H: BrokerHost>(host: &H, req: BrokerReq, pid: Opti
         let Some(peer) = pid.filter(|p| *p > 1) else {
             return unverified();
         };
-        let Some((session, owner)) = resolve_by_ancestry(host, peer).await else {
-            return unverified();
-        };
-        // Claude's registry also lists sessions outside Muya. Require a live tab for all providers.
-        let chain = ancestors_via(peer, parent_of);
-        let tabs = blocking(|| host.terminal_list()).unwrap_or_default();
-        let Some(tab) = tabs.iter().find(|t| {
-            t.pid.is_some_and(|p| p > 1 && chain.contains(&p))
-                && (t.claude_session_id.as_ref() == Some(&session)
-                    || tab_by_ancestry(std::slice::from_ref(t), &chain)
-                        == Some((session.clone(), owner)))
-        }) else {
+        let Some(LiveTab { session, owner, tab, chain }) = live_tab(host, peer).await else {
             return unverified();
         };
         let cwd = std::path::PathBuf::from(&tab.cwd);
@@ -1647,6 +1657,9 @@ async fn handle_resource_load<H: BrokerHost>(host: &H, req: BrokerReq, pid: Opti
     }
 }
 
+#[path = "broker_providers.rs"]
+mod providers_ops;
+
 /// Handle one broker request line → one JSON response string (no trailing NL).
 pub async fn handle_request<H: BrokerHost>(host: &H, line: &str) -> String {
     handle_request_from(host, line, None).await
@@ -1671,6 +1684,9 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
         if let Err(e) = g.allows(&req.op, reads) {
             return err_resp(e);
         }
+    }
+    if matches!(req.op.as_str(), "model_provider_propose" | "model_provider_list") {
+        return providers_ops::handle(host, &req.op, line, pid).await;
     }
     let scoped_read = req.op == "read_resource" && req.resource_args.as_ref()
         .is_some_and(|a| a.get("load_id").is_some() || a.get("relative_path").is_some());

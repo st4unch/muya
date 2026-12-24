@@ -61,8 +61,8 @@ fn version_line_is_app_version_plus_the_phase_1_hash() {
     let home = throwaway("b");
     let out = run(&home.join("no-such.sock"), &home, &["--version"], "");
     // Phase 2 (AC-4, AC-17): the list grew by the three meta-tools, so the Phase 1 value 865da32e (printed by the
-    // The hash covers the complete 61-tool list, including the agent MCP and reply format tools.
-    assert_eq!(out.trim_end(), format!("muya-mcp {}+tools-45b23588", app_version()));
+    // The hash covers the complete 63-tool list, including the agent MCP and reply format tools.
+    assert_eq!(out.trim_end(), format!("muya-mcp {}+tools-0ee031c8", app_version()));
 }
 
 #[test]

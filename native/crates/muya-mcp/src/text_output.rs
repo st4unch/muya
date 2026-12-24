@@ -121,6 +121,7 @@ pub(crate) fn render_result(
                 | "ssh_add_server"
                 | "add_secret"
                 | "update_secret"
+                | "model_provider_propose"
         )
         || (name == "ssh_session_exec" && data["timedOut"] == true)
         || (matches!(name, "mcp_add_server" | "mcp_update_server")

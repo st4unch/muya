@@ -1,6 +1,6 @@
 ---
 name: muya-mcp
-description: How to use the `muya-mcp` MCP server's tools well — SSH (ssh_open/ssh_run/ssh_scp/ssh_session_*/ssh_add_server/ssh_update_server/ssh_list_psmp_profiles), cross-session messaging (list_sessions/read_session/send_to_session), opening/closing local sessions (open_session/close_session), agents that work in the background without a tab (start_background_agent/read_background_agents/send_to_background_agent/stop_background_agent), shell tabs and raw typing (list_terminals/open_terminal/send_terminal/broadcast), secrets (add_secret/get_secret/update_secret/list_secrets), operator-pinned operations (list_operations/run_operation), MCP servers in Muya's gateway (mcp_add_server/mcp_update_server/mcp_list_servers/mcp_remove_server), Kanban tracking (track_plan), and scheduled headless Claude prompts (schedules_list/schedule_create/schedule_update/schedule_set_enabled/schedule_delete/schedule_run_now/schedule_history). Use whenever the muya-mcp server is connected and the task involves SSH, another running Claude session, spinning up a parallel session, a stored credential, or an operator-approved operation — or when unsure which muya-mcp tool fits.
+description: How to use the `muya-mcp` MCP server's tools well — SSH (ssh_open/ssh_run/ssh_scp/ssh_session_*/ssh_add_server/ssh_update_server/ssh_list_psmp_profiles), cross-session messaging (list_sessions/read_session/send_to_session), opening/closing local sessions (open_session/close_session), agents that work in the background without a tab (start_background_agent/read_background_agents/send_to_background_agent/stop_background_agent), shell tabs and raw typing (list_terminals/open_terminal/send_terminal/broadcast), secrets (add_secret/get_secret/update_secret/list_secrets), operator-pinned operations (list_operations/run_operation), MCP servers in Muya's gateway (mcp_add_server/mcp_update_server/mcp_list_servers/mcp_remove_server), model providers for background agents (model_provider_propose/model_provider_list), Kanban tracking (track_plan), and scheduled headless Claude prompts (schedules_list/schedule_create/schedule_update/schedule_set_enabled/schedule_delete/schedule_run_now/schedule_history). Use whenever the muya-mcp server is connected and the task involves SSH, another running Claude session, spinning up a parallel session, a stored credential, or an operator-approved operation — or when unsure which muya-mcp tool fits.
 ---
 
 # muya-mcp — Muya's agent tool surface
@@ -45,6 +45,7 @@ a group** — you need real names/aliases, and guessing is never allowed (see be
 | Use a secret inside a script you wrote | `run_with_secrets` (or `muyactl secret exec --env VAR=name -- cmd` in a session shell) |
 | Run an operator-pinned command (aws/kubectl/git...) that uses a secret I never see | `list_operations` → `run_operation` |
 | Put an MCP server in Muya's gateway (remote https or local command) so every agent can use it | `mcp_add_server` — a credential is a vault secret NAME + `sendAs` (`bearer`, `header:<Name>`, `query:<param>`), never a value; then `mcp_update_server` / `mcp_list_servers` / `mcp_remove_server` |
+| Add a model server (company proxy, OpenAI/Anthropic-compatible) for Muya's background agents, or see which models exist | `model_provider_propose` (waits for the operator, never a key) / `model_provider_list` |
 | Put a plan/PRD on the operator's Kanban board | `track_plan` |
 | Run a Claude prompt on a timer (daily / weekdays / every N min), or check how a scheduled one went | `schedules_list` → `schedule_create` / `schedule_history` |
 
@@ -268,6 +269,25 @@ Muya's gateway (`search_tools` / `run_tool`). Check `mcp_list_servers` first.
 - `mcp_remove_server(name)` removes servers **you or another agent added**. Servers the operator added are refused for
   update and remove, and `mcp_list_servers` shows them by name only: the operator manages those in Settings > MCP.
 - All four need a verified Muya agent session or tab (Claude, Codex, opencode); every add, edit and removal is audited.
+
+## Model providers for background agents (model_provider_propose / model_provider_list)
+
+Use these when the operator wants Muya's background agents to use a model server, for example "add our proxy to
+Muya" or "use the model you are using for Muya's agents too". Check `model_provider_list` first.
+
+- `model_provider_propose(name, api, url, models, auth?, headerNames?, note?)` — `api` is `openai-completions`,
+  `openai-responses` or `anthropic-messages`; `url` is the base address; `models` is `[{id, contextWindow?,
+  maxTokens?}]`; `auth` is `bearer` (default), `x-api-key` or `none`; `headerNames` are names only.
+- **Never send a key, token or header value**, in any argument. A proposal that holds one is refused and not kept.
+  Do not read a key from a config file to pass it on: the operator types it in Muya.
+- **It only waits.** Tell the operator to approve it in Muya › Agents › Configuration and enter the key there. Until then
+  no agent can be started with it, and Muya contacts nothing. You cannot edit, approve, enable or remove a provider.
+- Proposing the same name again replaces your waiting proposal. A name another provider has is refused. At most 3 of
+  your proposals and 8 in all wait at once; one that is not reviewed is dropped after 7 days.
+- `model_provider_list` gives the model names as `start_background_agent` takes them (`engine: "pi"`, `model`) and each
+  provider's state: `ready` can be used; `pending` waits for approval; `disabled`, `needs_key`, `changed_outside` and
+  `locked` need the operator.
+- Both need a verified agent in a Muya tab. Background agents cannot use them.
 
 ## track_plan
 

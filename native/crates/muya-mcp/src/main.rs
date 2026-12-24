@@ -243,12 +243,17 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
         .cloned()
         .unwrap_or_else(|| json!({}));
 
+    let provider_tool = name.starts_with("model_provider_");
+    if provider_tool && gateway::attached().is_some() {
+        return Ok(tool_error("FORBIDDEN: a background agent cannot propose or list model providers."));
+    }
     if gateway::attached().is_some_and(|a| !a.iter().any(|t| t == name)) {
         return Ok(tool_error(format!("\"{name}\" is not attached to this background agent. Name it in your answer: whoever started you can attach it.")));
     }
     // A tool must refuse an argument its schema does not declare: one that is accepted and ignored is worse than
     // an error (`open_session kind:"shell"` used to open a Claude session without a word).
-    if let Err(e) = reject_unknown_args(name, &args) {
+    // The broker refuses them for the provider tools: it must first see whether one is a key, which no reply may name.
+    if let Err(e) = reject_unknown_args(name, &args).or_else(|e| if provider_tool { Ok(()) } else { Err(e) }) {
         let code = match name {
             "load_resources" => Some("INCOMPATIBLE_RESOURCE"),
             "read_resource" if args.get("load_id").is_some() || args.get("relative_path").is_some() => Some("INVALID_REFERENCE"),
@@ -787,6 +792,23 @@ fn handle_local_tool(name: &str, args: Value) -> Result<Value, (i64, String)> {
                 Ok(tool_ok(text, Some(resp)))
             } else {
                 Ok(tool_error(resp.get("error").and_then(Value::as_str).unwrap_or("background agent call failed").to_string()))
+            }
+        }
+        "model_provider_propose" | "model_provider_list" => {
+            // Nested, so no argument can choose the operation; the broker checks who asks and what is in them.
+            let resp = app_call(&json!({ "op": name, "arguments": args })).map_err(|e| (-32000, e))?;
+            if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Ok(tool_error(resp.get("error").and_then(Value::as_str).unwrap_or("model provider call failed").to_string()));
+            }
+            if name == "model_provider_list" {
+                let providers = resp.get("providers").cloned().unwrap_or_else(|| json!([]));
+                Ok(tool_ok(text_output::data(&providers), Some(json!({ "providers": providers }))))
+            } else {
+                let id = resp.get("id").and_then(Value::as_str).unwrap_or_default();
+                Ok(tool_ok(
+                    format!("Proposed model provider '{id}' (pending). The operator must approve it in Muya › Agents › Configuration and enter the key there; until then it cannot be used."),
+                    Some(json!({ "id": id, "status": "pending" })),
+                ))
             }
         }
         "close_session" => {

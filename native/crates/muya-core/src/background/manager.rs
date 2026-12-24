@@ -562,6 +562,10 @@ impl Manager {
         Some(super::tools::Guest { id: id.clone(), pid: run.worker.pid(), cwd: r.cwd.clone(), files: r.files, given: r.tools.clone() })
     }
 
+    pub fn providers(&self) -> Option<&Arc<Providers>> {
+        self.cfg.providers.as_ref()
+    }
+
     pub fn roles(&self) -> &Roles {
         &self.roles
     }

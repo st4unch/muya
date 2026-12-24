@@ -1,0 +1,94 @@
+{
+  "clients": [
+    {
+      "client": "codex",
+      "result": "found"
+    },
+    {
+      "client": "opencode",
+      "result": "found"
+    },
+    {
+      "client": "claude",
+      "result": "found"
+    }
+  ],
+  "drafts": [
+    {
+      "client": "codex",
+      "provider": {
+        "name": "Example",
+        "api": "openai-responses",
+        "baseUrl": "https://models.example.test/v1",
+        "auth": "bearer",
+        "headerNames": [],
+        "models": [
+          {
+            "id": "example-model",
+            "contextWindow": 128000
+          }
+        ],
+        "envNames": [
+          "EXAMPLE_KEY"
+        ],
+        "source": "codex"
+      },
+      "needsKey": true,
+      "keyHint": "your Codex setup reads it from EXAMPLE_KEY"
+    },
+    {
+      "client": "opencode",
+      "provider": {
+        "name": "Example gateway",
+        "api": "openai-completions",
+        "baseUrl": "https://gateway.example.test/v1",
+        "auth": "bearer",
+        "headerNames": [
+          "x-org",
+          "x-team"
+        ],
+        "models": [
+          {
+            "id": "example-chat",
+            "contextWindow": 64000,
+            "maxTokens": 8000
+          }
+        ],
+        "envNames": [
+          "EXAMPLE_TEAM"
+        ],
+        "source": "opencode"
+      },
+      "needsKey": true,
+      "keyHint": "your opencode setup has it in the file"
+    },
+    {
+      "client": "claude",
+      "provider": {
+        "name": "Claude Code gateway",
+        "api": "anthropic-messages",
+        "baseUrl": "https://anthropic.example.test",
+        "auth": "bearer",
+        "headerNames": [],
+        "models": [
+          {
+            "id": "claude-example"
+          }
+        ],
+        "envNames": [
+          "ANTHROPIC_AUTH_TOKEN"
+        ],
+        "source": "claude"
+      },
+      "needsKey": true,
+      "keyHint": "your Claude Code setup has it in the file"
+    }
+  ],
+  "skipped": [
+    {
+      "client": "codex",
+      "name": "corp",
+      "reason": "It signs in with a helper program."
+    }
+  ]
+}

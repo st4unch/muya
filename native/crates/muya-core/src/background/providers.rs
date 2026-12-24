@@ -20,6 +20,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use zeroize::Zeroizing;
 
+#[path = "providers_agent.rs"]
+mod agent;
+pub use agent::{Proposed, MAX_WAITING, MAX_WAITING_PER_SESSION};
+
 const SCHEMA: u64 = 1;
 const MAX_PROVIDERS: usize = 64;
 const MAX_MODELS: usize = 64;
@@ -79,6 +83,15 @@ pub struct ProposedBy {
     pub at: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// The verified identity of that session; `session` is only its tab's name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub by: String,
+}
+
+impl ProposedBy {
+    fn audit_session(&self) -> &str {
+        if self.by.is_empty() { &self.session } else { &self.by }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -567,6 +580,12 @@ fn draft(old: Option<&Provider>, patch: &Patch) -> Result<Provider, String> {
     Ok(p)
 }
 
+/// The rules of `save` for the record of an import draft; a list of models may still be empty.
+pub(super) fn draft_check(provider: &Value) -> Result<(), ()> {
+    let patch: Patch = serde_json::from_value(provider.clone()).map_err(|_| ())?;
+    draft(None, &patch).map(|_| ()).map_err(|_| ())
+}
+
 /// The key and header values of a request, with `keyFrom` copied, as `save`, `approve` and the test take them.
 fn typed_secrets(
     vault: &CredStore,
@@ -787,6 +806,9 @@ impl Providers {
         if let Some(fields) = v.as_object_mut() {
             fields.remove("keyStored");
         }
+        if let Some(by) = v.get_mut("proposedBy").and_then(Value::as_object_mut) {
+            by.remove("by");
+        }
         if state == "needs_key" && p.key_stored && self.entry(&p.id).is_none() {
             v["keyLost"] = json!(true);
         }
@@ -877,6 +899,13 @@ impl Providers {
 
     fn place_of(&self, address: &str) -> &'static str {
         self.addresses(address).map_or("unknown", |found| network_here(&found))
+    }
+
+    /// `background.config.import`: drafts from the other clients' settings; nothing is saved.
+    pub fn import(&self) -> Value {
+        let found = super::provider_import::import(&(self.cfg.login)());
+        self.audit("import", "", &[], "", false);
+        found
     }
 
     /// `background.config.place`.
@@ -1080,7 +1109,7 @@ impl Providers {
         let new = self.find(&g, &new.id)?.clone();
 
         let fields = changed_fields(old.as_ref(), &new, key_given || key_from, secret_given);
-        let session = new.proposed_by.as_ref().map(|b| b.session.as_str()).unwrap_or_default();
+        let session = new.proposed_by.as_ref().map(|b| b.audit_session()).unwrap_or_default();
         let action = if approve { "approve" } else if old.is_some() { "edit" } else { "add" };
         self.audit(action, &new.id, &fields, session, key_from);
         let mut view = self.view_of(&g, &new);
@@ -1144,7 +1173,7 @@ impl Providers {
             return Err(e);
         }
         g.held.remove(id);
-        self.audit(action, id, &[], old.proposed_by.as_ref().map(|b| b.session.as_str()).unwrap_or_default(), false);
+        self.audit(action, id, &[], old.proposed_by.as_ref().map(|b| b.audit_session()).unwrap_or_default(), false);
         drop(g);
         if !users.is_empty() {
             self.close_agents(id);
