@@ -334,7 +334,7 @@ fn ac42_a_start_with_a_model_of_a_pending_provider_is_refused() {
     let id = id_of(&tab.propose(with(draft("Example proxy", "http://127.0.0.1:9/v1"), json!({"auth": "none"}))));
     let model = format!("{id}/{MODEL}");
     let e = w.d.start_agent("one", "hello", json!({"engine": "pi", "model": model})).unwrap_err();
-    assert!(e.contains("Example proxy waits for your approval"), "{e}");
+    assert!(e.contains(&format!("{id} waits for your approval")) && !e.contains("Example proxy"), "{e}");
     let (said, failed) = tab.tool("start_background_agent", json!({"name": "two", "task": "hello", "cwd": w.d.work(), "engine": "pi", "model": model}));
     assert!(failed && said.contains("waits for your approval"), "{said}");
     assert!(w.d.starts().is_empty() && w.d.claude_starts() == 0, "nothing was started, on no other engine either");

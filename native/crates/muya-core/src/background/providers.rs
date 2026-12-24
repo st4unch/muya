@@ -1306,7 +1306,8 @@ impl Providers {
             let text = match state {
                 Refused::Locked => LOCKED_MSG.into(),
                 Refused::Disabled => format!("{name} is switched off under Agents › Configuration."),
-                Refused::Pending => format!("{name} waits for your approval under Agents › Configuration."),
+                // An agent chose the name of a waiting provider, so only its id goes into a text an agent gets.
+                Refused::Pending => format!("{provider} waits for your approval under Agents › Configuration."),
                 Refused::NeedsKey => format!("{name} has no key. Enter it under Agents › Configuration."),
                 _ => format!("{name} was changed outside Muya. Review it under Agents › Configuration."),
             };

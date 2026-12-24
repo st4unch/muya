@@ -388,7 +388,7 @@ fn ac50_ac30_a_custom_model_that_cannot_run_is_refused_and_nothing_else_takes_it
         p["approval"] = json!("pending");
         p["createdAt"] = json!(rig::now_ms());
     });
-    refused(&d, "Example proxy waits for your approval under Agents › Configuration.", "pending");
+    refused(&d, &format!("{id} waits for your approval under Agents › Configuration."), "pending");
     planted(&mut d, &|p| p["baseUrl"] = json!("http://127.0.0.1:9/v1"));
     refused(&d, "Example proxy was changed outside Muya. Review it under Agents › Configuration.", "changed outside");
     planted(&mut d, &|p| p["id"] = json!("muya-planted-000000000009"));

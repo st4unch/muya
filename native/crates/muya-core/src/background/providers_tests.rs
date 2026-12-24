@@ -741,7 +741,7 @@ fn a_proposal_waits_is_refused_and_goes_after_seven_days() {
     assert!(f.view(old).is_null());
     assert_eq!(f.view(new)["state"], "pending");
     let r = f.refused(new);
-    assert_eq!((r.state, r.text.as_str()), (Refused::Pending, "Example proxy waits for your approval under Agents › Configuration."));
+    assert_eq!((r.state, r.text.as_str()), (Refused::Pending, format!("{new} waits for your approval under Agents › Configuration.").as_str()));
     assert_eq!(code(f.edit(new, json!({"key": "k"}))), "CHANGED");
     assert!(f.providers.reject("muya-none-000000000000").unwrap_err().starts_with("NOT_FOUND"));
     f.providers.reject(new).unwrap();
