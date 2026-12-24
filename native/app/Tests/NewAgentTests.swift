@@ -72,7 +72,14 @@ func runNewAgentTests() {
         check(NewAgentCommand.build(kind: 1, mode: "bypass", agentsManager: false, branch: "", prompt: "", files: [], opencodeStandalone: true) == "opencode --standalone --auto", "the New agent sheet passes the probe result")
         check(NewAgentCommand.opencodeBase(mode: "ask", resume: "ses_abc") == "env OPENCODE_PERMISSION='{\"edit\":\"ask\",\"bash\":\"ask\"}' OPENCODE_CONFIG_CONTENT='{\"permission\":{\"edit\":\"ask\",\"bash\":\"ask\"}}' opencode --session 'ses_abc'", "resume")
         check(NewAgentCommand.build(kind: 0, mode: "plan", agentsManager: false, branch: "", prompt: "", files: []) == "claude --permission-mode plan", "claude unchanged")
-        check(NewAgentCommand.codexBase(mode: "bypass") == "codex --dangerously-bypass-approvals-and-sandbox", "codex unchanged")
+        check(NewAgentCommand.codexBase(mode: "bypass", noDaemon: false) == "codex --dangerously-bypass-approvals-and-sandbox", "a Codex without --no-daemon gets exactly today's command")
+        check(NewAgentCommand.codexBase(mode: "bypass", noDaemon: true) == "codex --no-daemon --dangerously-bypass-approvals-and-sandbox", "a newer Codex keeps its MCP servers in the tab")
+        check(NewAgentCommand.codexBase(subcommand: "resume", noDaemon: true) == "codex resume --no-daemon", "the flag follows the subcommand")
+        check(NewAgentCommand.build(kind: 3, mode: "default", agentsManager: false, branch: "", prompt: "hi", files: [], codexNoDaemon: true) == "codex --no-daemon -- 'hi'", "the New agent sheet passes it")
+        check(NewAgentCommand.build(kind: 3, mode: "default", agentsManager: true, branch: "", prompt: "", files: [], codexNoDaemon: true) == "codex agents", "the manager needs the shared server")
+        let fork = "0198f0a2-0000-7000-8000-000000000001"
+        check(SplitLogic.cloneSpec(name: "n", agent: "codex", sessionId: nil, sessionCwd: nil, codexNoDaemon: true).command == "codex --no-daemon" && SplitLogic.cloneSpec(name: "n", agent: "codex", sessionId: fork, sessionCwd: nil, codexNoDaemon: true).command == "codex fork --no-daemon '\(fork)'", "split clones")
+        check(OpenAgentSession(payload: "{\"name\":\"w\",\"agent\":\"codex\",\"initialMessage\":\"hi\"}")!.command(openerName: nil, codexNoDaemon: true) == "codex --no-daemon -- 'hi'", "a Codex tab opened by an agent")
         let p = RestoreLogic.annotateParams(uuid: "u", launch: .opencode(mode: "plan", resume: "ses_abc"))!
         check((p["kind"] as? String) == "opencode" && (p["permission_mode"] as? String) == "plan" && (p["agent_session_id"] as? String) == "ses_abc" && (p["resume_argv"] as? [String]) == ["opencode", "--session", "ses_abc"], "annotate facts")
         let q = RestoreLogic.annotateParams(uuid: "u", launch: .opencode(mode: "bypass"))!

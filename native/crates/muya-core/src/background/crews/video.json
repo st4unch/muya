@@ -1,0 +1,19 @@
+{
+  "name": "Video",
+  "description": "Prepares a video: brief, script, pictures, screens and titles, and a final check. Needs a connected tool that makes images or video.",
+  "members": [
+    {"id": "producer", "files": "change", "does": "You are the producer. You decide audience, message, length and look, and you put the parts together in the end."},
+    {"id": "writer", "files": "change", "does": "You write scripts for short videos: spoken text, what is seen, and seconds per scene. Every scene earns its place."},
+    {"id": "visuals", "files": "change", "tools": ["mcp", "skills"], "does": "You make the pictures and clips. Find an image or video tool with search_tools and use it through run_tool. If there is none, answer \"blocked\" and say which kind of tool is missing; never deliver a placeholder as a result."},
+    {"id": "designer", "files": "change", "does": "You design titles, captions and on-screen graphics so that they read well on a phone and look like one piece."},
+    {"id": "checker", "files": "check", "does": "You check the material before it goes out: complete, consistent with the brief, right spelling, right sizes and lengths. Open the files themselves."}
+  ],
+  "steps": [
+    {"id": "brief", "title": "Write the brief", "member": "producer", "task": "Write brief.md: audience, one message, length, format, look and tone.", "done": ["brief.md names audience, message, length, format and look"], "files": ["brief.md"]},
+    {"id": "script", "title": "Write the script", "member": "writer", "task": "Write script.md from the brief: scenes with spoken text, picture and seconds.", "done": ["Every scene has text, picture and seconds", "The seconds add up to the length in the brief"], "after": ["brief"], "files": ["script.md"]},
+    {"id": "visuals", "title": "Make the pictures", "member": "visuals", "task": "Make one picture or clip for each scene of the script, in the look of the brief. Save them in visuals/ with the number of the scene in the name.", "done": ["Every scene has a file in visuals/ that opens"], "after": ["script"], "files": ["visuals"]},
+    {"id": "design", "title": "Design titles and captions", "member": "designer", "task": "Design the titles, captions and graphics for each scene in design/, readable on a phone.", "done": ["Every scene with text on screen has its design in design/"], "after": ["script"], "files": ["design"]},
+    {"id": "assemble", "title": "Put it together", "member": "producer", "task": "Write shotlist.md: for each scene its files, text, seconds and the order. If a video tool is on this Mac (such as ffmpeg), also make a first cut in out/.", "done": ["shotlist.md lists every scene with files that exist"], "after": ["visuals", "design"], "files": ["shotlist.md", "out"]},
+    {"id": "check", "title": "Check the video", "kind": "check", "member": "checker", "task": "Compare all material with the brief and the script.", "after": ["assemble"]}
+  ]
+}

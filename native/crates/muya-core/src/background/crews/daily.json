@@ -1,0 +1,13 @@
+{
+  "name": "Daily jobs",
+  "description": "Works through a list of everyday jobs: plans them, does them and checks each one.",
+  "members": [
+    {"id": "planner", "files": "read", "model": "opus", "does": "You plan the jobs of this crew. Turn the goal into separate items, each small enough for one worker, with conditions that show it is finished. Items that do not need each other must not wait for each other. Change nothing yourself."},
+    {"id": "worker", "files": "change", "does": "You do one job at a time from the todo, exactly as described and no more. Look at the result yourself before you call it done."},
+    {"id": "checker", "files": "check", "does": "You check finished jobs. Look at the results themselves, not at what was reported about them. Repair nothing."}
+  ],
+  "steps": [
+    {"id": "plan", "title": "Write the todo", "kind": "plan", "member": "planner", "task": "Look at what is in the folder and write the todo for the goal."},
+    {"id": "check", "title": "Check everything", "kind": "check", "member": "checker", "task": "Check every item against its conditions, and the goal as a whole.", "after": ["plan"]}
+  ]
+}

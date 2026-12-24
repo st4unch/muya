@@ -469,16 +469,21 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     func resumeCodex(_ row: AgentRow) {
         guard UUID(uuidString: row.sessionId) != nil else { return }
         let cwd = FileManager.default.fileExists(atPath: row.cwd) ? row.cwd : store.home
-        store.call("agents.codex_bin") { [weak self] result in
+        openCodex(row.sessionId, name: row.name, cwd: cwd) { [weak self] in self?.onClose?() }
+    }
+
+    /// Continues a Codex conversation with the program muyad found, the stored permission mode, and its tools inside the tab.
+    private func openCodex(_ id: String, name: String, cwd: String, then done: @escaping () -> Void) {
+        store.codexCLI { [weak self] bin in
             guard let self else { return }
-            guard case let .success(value) = result, let bin = value as? String else {
+            guard let bin else {
                 self.status.stringValue = "Codex CLI was not found."
                 return
             }
             let mode = self.store.prefs.string("codexPermissionMode")
-            let base = NewAgentCommand.codexBase(path: bin, mode: mode, subcommand: "resume")
-            self.store.openShell(cwd: cwd, name: row.name, typing: "\(base) \(NewAgentCommand.singleQuote(row.sessionId))", agent: "codex", launch: .codex(mode: mode, resume: row.sessionId))
-            self.onClose?()
+            let base = NewAgentCommand.codexBase(path: bin, mode: mode, subcommand: "resume", noDaemon: self.store.codexNoDaemon)
+            self.store.openShell(cwd: cwd, name: name, typing: "\(base) \(NewAgentCommand.singleQuote(id))", agent: "codex", launch: .codex(mode: mode, resume: id))
+            done()
         }
     }
 
@@ -542,7 +547,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         return FileManager.default.fileExists(atPath: path, isDirectory: &dir) && dir.boolValue
     }
 
-    /// The command a terminal runs to continue this session: Claude's with the stored permission mode, the others' from the CLI itself.
+    /// The command to copy, for any terminal: Claude's with the stored permission mode, the others' from the CLI itself.
     func resumeCommandText(_ e: HistoryEntry) -> String? {
         if e.isClaude { return SessionsLogic.resumeCommand(e.sessionId, mode: store.permissionMode, claude: store.claudeProgram) }
         guard let cmd = e.resumeCommand, AgentsLogic.isSafeId(e.sessionId), cmd.contains(e.sessionId) else { return nil }
@@ -558,9 +563,20 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         if case let .folder(path) = place { cwd = path }
         else if !inHome { warnFolderGone(e, place); return }
         resumeNotice = nil
-        store.openShell(cwd: cwd, name: "↻ \(e.displayName)", typing: cmd, agent: e.isClaude ? nil : e.agent,
-                        launch: e.isClaude ? .claude(mode: store.permissionMode, resume: e.sessionId) : nil)
-        onResume?(e)
+        let name = "↻ \(e.displayName)"
+        switch e.agent {
+        case "codex": openCodex(e.sessionId, name: name, cwd: cwd) { [weak self] in self?.onResume?(e) }
+        case "opencode":
+            store.whenAgentBinsKnown { [weak self] in
+                guard let self else { return }
+                let mode = self.store.prefs.string("opencodePermissionMode")
+                self.store.openShell(cwd: cwd, name: name, typing: NewAgentCommand.opencodeBase(path: self.store.opencodeBin, mode: mode, resume: e.sessionId, standalone: self.store.opencodeStandalone), agent: "opencode", launch: .opencode(mode: mode, resume: e.sessionId))
+                self.onResume?(e)
+            }
+        default:
+            store.openShell(cwd: cwd, name: name, typing: cmd, launch: .claude(mode: store.permissionMode, resume: e.sessionId))
+            onResume?(e)
+        }
     }
 
     private func warnFolderGone(_ e: HistoryEntry, _ place: SessionsLogic.ResumePlace) {

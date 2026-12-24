@@ -750,7 +750,8 @@ fn a_start_does_not_wait_for_a_slow_list() {
     mode(&w, "slow");
     let before = std::time::Instant::now();
     let a = started(&w, "slow", json!({"model": "claude-example-9"}));
-    assert!(before.elapsed() < Duration::from_secs(5), "{:?}", before.elapsed());
+    // The look itself takes 8 s here; the start gives it 1 s.
+    assert!(before.elapsed() < Duration::from_secs(7), "{:?}", before.elapsed());
     assert_eq!(a["agent"]["note"], "", "{a}");
 }
 

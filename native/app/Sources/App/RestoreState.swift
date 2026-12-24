@@ -217,10 +217,13 @@ extension Store {
     // muyad overwrites every annotated field, so a pass works on full facts only: launched here, taken back or seen.
     private func annotatePass() {
         guard connected else { return }
-        for s in sessions {
+        // A tab that is being restarted keeps its stored facts: its shell alone on the terminal is not the agent's exit.
+        let now = ProcessInfo.processInfo.systemUptime
+        let free = sessions.filter { s in s.uuid.map { !refresh.hold.held($0, now: now) } ?? true }
+        for s in free {
             if let k = s.screen?.agentKind, let id = s.screen?.agentSessionId { noteAgentSeen(s, kind: k, id: id) }
         }
-        let mine = sessions.filter { $0.exited == nil && $0.agentLaunch != nil }
+        let mine = free.filter { $0.exited == nil && $0.agentLaunch != nil }
         guard !mine.isEmpty else { return }
         // The facts would otherwise outlive the agent: a tab back at its shell prompt would restore as that agent.
         for s in mine where s.agentLaunch?.kind != "shell" {

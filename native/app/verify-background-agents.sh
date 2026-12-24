@@ -40,6 +40,10 @@ while IFS= read -r line; do
     *'"behavior":"allow"'*) result 'All 12 tests passed. Nothing is left.' false;;
     *'"behavior":"deny"'*) result 'I was not allowed to run the tests.' false;;
     *'"interrupt"'*) result 'Stopped.' false;;
+    *'Your item: '*'(write)'*) cat "$HOME/crew-write";;
+    *'Your item: '*'(count)'*'The answer to that: Apples'*) sleep 1; cat "$HOME/crew-done";;
+    *'Your item: '*'(count)'*) cat "$HOME/crew-asks";;
+    *'Your item: '*'(check)'*) cat "$HOME/crew-done";;
     *TASK-ASK*) ask 'npm test -- --run';;
     *TASK-LONG-ASK*) ask 'cd project \n npm ci \n npm test -- --run';;
     *TASK-WORK*) ;;
@@ -48,6 +52,20 @@ while IFS= read -r line; do
   esac
 done
 CLI
+# What the members of a crew answer.
+python3 -I - "$H" <<'PY'
+import json, sys
+def reply(name, answer):
+    text = "Done.\n```json\n" + json.dumps(answer) + "\n```"
+    open(sys.argv[1] + "/crew-" + name, "w").write(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": text, "session_id": "s", "usage": {"input_tokens": 1000, "output_tokens": 50}}) + "\n")
+crew = {"name": "Counters", "description": "Counts what you name and checks the number.",
+        "members": [{"id": "counter", "does": "Count", "files": "change", "tools": ["misc"]}, {"id": "judge", "does": "Judge", "files": "check"}],
+        "steps": [{"id": "count", "title": "Count them", "member": "counter", "task": "Count", "done": ["The number is in total.txt"]},
+                  {"id": "check", "title": "Check the number", "kind": "check", "member": "judge", "task": "Look", "after": ["count"]}]}
+reply("write", {"status": "done", "summary": "A crew of two: one counts, one checks.", "crew": crew})
+reply("asks", {"status": "blocked", "question": "Apples or pears?"})
+reply("done", {"status": "done", "summary": "There are 42.", "proof": ["total.txt says 42"], "passed": True, "failed": []})
+PY
 # Pi without a download: `node` runs shell scripts, `npm ci` checks Muya's lock file and writes a stand-in Pi, `open` records the page.
 cat > "$H/bin/node" <<'CLI'
 #!/bin/sh

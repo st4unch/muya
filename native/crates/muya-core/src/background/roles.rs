@@ -344,6 +344,48 @@ pub fn head(cwd: &str) -> Option<String> {
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
+/// The files in `cwd` that `wanted` takes, relative to it, each with a mark of its content. Git says what is not worth a look; without
+/// git, hidden folders and the usual build products are left out. The home folder itself, and a folder with too many files, are
+/// not looked through: nothing is reported then (macOS asks the user before a program reads Documents, Downloads or Library).
+pub fn files(cwd: &str, home: Option<&std::path::Path>, wanted: impl Fn(&str) -> bool) -> BTreeMap<String, u64> {
+    use std::hash::{Hash, Hasher};
+    let git = std::process::Command::new("/usr/bin/git").args(["-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]).current_dir(cwd).env("GIT_OPTIONAL_LOCKS", "0").output();
+    let names: Vec<String> = match git {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).split('\0').filter(|n| !n.is_empty()).map(String::from).collect(),
+        _ if home.is_some_and(|h| h.starts_with(cwd)) => vec![],
+        _ => {
+            let (mut out, mut open) = (vec![], vec![std::path::PathBuf::new()]);
+            while let Some(dir) = open.pop() {
+                for e in std::fs::read_dir(std::path::Path::new(cwd).join(&dir)).into_iter().flatten().flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let skip = name.starts_with('.') || ["node_modules", "target", "build", "dist", "__pycache__"].contains(&name.as_str());
+                    match e.file_type() {
+                        Ok(t) if t.is_dir() && !skip => open.push(dir.join(name)),
+                        Ok(t) if t.is_file() && name != ".DS_Store" => out.push(dir.join(name).to_string_lossy().into_owned()),
+                        _ => {}
+                    }
+                }
+                if out.len() > 50_000 {
+                    return BTreeMap::new();
+                }
+            }
+            out
+        }
+    };
+    let mark = |n: &str| {
+        let path = std::path::Path::new(cwd).join(n);
+        let m = std::fs::symlink_metadata(&path).ok()?;
+        let mut h = std::hash::DefaultHasher::new();
+        // Of a large file size and time have to do.
+        match (m.is_file() && m.len() < 4 << 20).then(|| std::fs::read(&path)) {
+            Some(Ok(b)) => b.hash(&mut h),
+            _ => (m.len(), m.modified().ok()).hash(&mut h),
+        }
+        Some(h.finish())
+    };
+    names.into_iter().filter(|n| wanted(n)).filter_map(|n| mark(&n).map(|h| (n, h))).collect()
+}
+
 /// The files git tracks in `cwd` that differ from commit `base`, each with a mark of its content.
 pub fn tracked(cwd: &str, base: &str) -> Option<BTreeMap<String, u64>> {
     use std::hash::{Hash, Hasher};

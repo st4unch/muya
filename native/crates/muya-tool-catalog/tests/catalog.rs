@@ -106,7 +106,7 @@ fn tools_without_required_are_the_known_13() {
 #[test]
 fn entries_carry_the_catalog_shape() {
     let e = entries();
-    assert_eq!(e.len(), 59, "the 45 classic tools and the fourteen Muya 5 ones");
+    assert_eq!(e.len(), 66, "the 45 classic tools and the twenty-one Muya 5 ones");
     assert!(e.iter().all(|x| x.id == format!("muya.{}", x.name) && x.server == "muya"));
     let run = e.iter().find(|x| x.name == "ssh_run").unwrap();
     let j = run.to_json(false);
@@ -118,8 +118,8 @@ fn entries_carry_the_catalog_shape() {
 fn digest_is_short_and_names_server_count_and_groups() {
     let d = digest();
     assert!(d.len() <= 600, "{} bytes", d.len());
-    assert!(d.contains("muya") && d.contains("59"));
-    for g in ["ssh 12", "sessions 16", "secrets 6", "operations 2", "schedules 7", "bridge 7", "misc 2", "mcp 4", "resources 3"] {
+    assert!(d.contains("muya") && d.contains("66"));
+    for g in ["ssh 12", "sessions 17", "secrets 6", "operations 2", "schedules 7", "bridge 7", "misc 2", "mcp 4", "resources 3", "crews 6"] {
         assert!(d.contains(g), "digest lacks {g}: {d}");
     }
     assert_eq!(d, digest());
@@ -187,7 +187,10 @@ fn the_muya_5_tools_follow_the_45_and_carry_their_meta() {
     let background = ["start_background_agent", "read_background_agents", "send_to_background_agent", "stop_background_agent"];
     assert_eq!(native[..5], ["mcp_add_server", "mcp_update_server", "mcp_list_servers", "mcp_remove_server", "list_terminals"]);
     assert_eq!(native[5..9], background);
-    assert_eq!(native[9..], ["search_resources", "read_resource", "load_resources", "model_provider_propose", "background_agent_models"]);
+    let crews = ["list_crews", "save_crew", "run_crew", "read_crew_run", "continue_crew_run", "stop_crew_run"];
+    assert_eq!(native[9..15], crews);
+    assert!(NATIVE_TOOL_META[9..15].iter().all(|m| m.group == "crews"));
+    assert_eq!(native[15..], ["search_resources", "read_resource", "load_resources", "muya_agent", "model_provider_propose", "background_agent_models"]);
     assert_eq!(native, NATIVE_TOOL_META.iter().map(|m| m.name).collect::<Vec<_>>());
     let all: Vec<String> = entries().into_iter().map(|e| e.name).collect();
     assert_eq!(&all[45..], native.as_slice(), "appended after the frozen 45, in order");
@@ -243,6 +246,17 @@ fn no_tool_description_names_a_model_version() {
             serde_json::Value::Array(a) => a.iter().for_each(|v| texts(v, out)),
             _ => {}
         }
+    }
+    // What else an agent reads about starting agents: the guides, the built-in crews and the crew writer's guide.
+    for (at, text) in [
+        ("muya-mcp skill", include_str!("../../../../claude-plugin/muya-mcp/skills/muya-mcp/SKILL.md")),
+        ("muya-agents skill", include_str!("../../../../claude-plugin/muya-mcp/skills/muya-agents/SKILL.md")),
+        ("crew.rs", include_str!("../../muya-core/src/background/crew.rs")),
+        ("developer crew", include_str!("../../muya-core/src/background/crews/developer.json")),
+        ("daily crew", include_str!("../../muya-core/src/background/crews/daily.json")),
+        ("video crew", include_str!("../../muya-core/src/background/crews/video.json")),
+    ] {
+        assert!(!versioned(text), "{at}");
     }
     for list in [muya_tools_json(), native_tools_json()] {
         let mut all = vec![];

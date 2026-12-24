@@ -11,9 +11,9 @@ pub struct ToolMeta {
 }
 
 /// The groups in digest order, with the one phrase the digest shows for each.
-pub const GROUPS: [(&str, &str); 9] = [
+pub const GROUPS: [(&str, &str); 10] = [
     ("ssh", "servers, remote commands, file copy"),
-    ("sessions", "agent sessions and terminal tabs"),
+    ("sessions", "agents, their sessions and terminal tabs"),
     ("secrets", "stored secrets, authenticated requests"),
     ("operations", "operator-defined operations"),
     ("schedules", "scheduled prompts"),
@@ -21,6 +21,7 @@ pub const GROUPS: [(&str, &str); 9] = [
     ("misc", "usage limits, plan board"),
     ("mcp", "servers in Muya's MCP gateway"),
     ("resources", "installed agents, skills, hooks, plugins"),
+    ("crews", "teams of agents"),
 ];
 
 const fn m(name: &'static str, read_only: bool, destructive: Option<bool>, group: &'static str) -> ToolMeta {
@@ -77,7 +78,7 @@ pub const MUYA_TOOL_META: [ToolMeta; 45] = [
 ];
 
 /// The Muya 5 tools after the 45, in the order of `native_tools_json`.
-pub const NATIVE_TOOL_META: [ToolMeta; 14] = [
+pub const NATIVE_TOOL_META: [ToolMeta; 21] = [
     m("mcp_add_server", false, Some(false), "mcp"),
     m("mcp_update_server", false, Some(true), "mcp"),
     m("mcp_list_servers", true, Some(false), "mcp"),
@@ -87,9 +88,16 @@ pub const NATIVE_TOOL_META: [ToolMeta; 14] = [
     m("read_background_agents", true, Some(false), "sessions"),
     m("send_to_background_agent", false, Some(false), "sessions"),
     m("stop_background_agent", false, Some(true), "sessions"),
+    m("list_crews", true, Some(false), "crews"),
+    m("save_crew", false, Some(true), "crews"),
+    m("run_crew", false, Some(false), "crews"),
+    m("read_crew_run", true, Some(false), "crews"),
+    m("continue_crew_run", false, Some(false), "crews"),
+    m("stop_crew_run", false, Some(true), "crews"),
     m("search_resources", true, Some(false), "resources"),
     m("read_resource", true, Some(false), "resources"),
     m("load_resources", true, Some(false), "resources"),
+    m("muya_agent", false, Some(false), "sessions"),
     m("model_provider_propose", false, Some(false), "sessions"),
     m("background_agent_models", true, Some(false), "sessions"),
 ];

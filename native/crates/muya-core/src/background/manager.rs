@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 /// The broker operations agents reach over MCP. Answering a permission question is not among them.
 pub const OPS: [&str; 4] = ["start_background_agent", "read_background_agents", "send_to_background_agent", "stop_background_agent"];
 
+/// In the message of a start that was refused because all places are taken.
+pub(super) const NO_ROOM: &str = "background agents are already running. Close one first.";
 const MAX_RECORDS: usize = 100;
 const MAX_WAIT: u64 = 50;
 const MAX_TASK: usize = 4000;
@@ -30,6 +32,18 @@ const SIGN_IN_FILES: &str = "claude-settings";
 pub(super) const ONLY_PI: &str = "This model works only with Pi.";
 const OWN_FOLDER: &str = "Pi cannot work in this folder, because Muya's own files are in it. Choose a project folder.";
 const INTERRUPTED: &str = "Interrupted by a Muya restart. Send a message to continue.";
+
+/// The place of an agent in a crew (`crew_run`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Seat {
+    pub run: String,
+    pub crew: String,
+    /// Its instructions, beside those of the role.
+    pub text: String,
+    /// Used without a role.
+    pub files: Files,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +61,8 @@ pub struct Record {
     pub role: String,
     #[serde(default)]
     pub files: Files,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<Seat>,
     /// Muya's tools attached to it.
     #[serde(default)]
     pub tools: Vec<String>,
@@ -56,6 +72,9 @@ pub struct Record {
     /// Tracked files that changed in the last turn of an agent that should only check.
     #[serde(default)]
     pub touched: Vec<String>,
+    /// Its last turn was ended with `stop`, and nothing was sent since.
+    #[serde(default)]
+    pub halted: bool,
     /// The session that started it; empty = the operator.
     pub owner: String,
     /// That session's name when it started this agent; empty if not known.
@@ -90,6 +109,9 @@ pub struct StartReq {
     pub project_rules: bool,
     pub permission: Permission,
     pub role: String,
+    /// Only Muya itself gives one.
+    #[serde(skip)]
+    pub seat: Option<Seat>,
     /// Muya's tools to attach (`tools::check`).
     pub tools: Vec<String>,
 }
@@ -223,6 +245,7 @@ pub struct Manager {
     me: Weak<Manager>,
     changed: Box<dyn Fn() + Send + Sync>,
     inner: Mutex<Inner>,
+    awaited: super::Awaited,
 }
 
 fn now_ms() -> u64 {
@@ -265,6 +288,7 @@ impl Manager {
             me: me.clone(),
             changed: Box::new(changed),
             inner: Mutex::new(Inner { records, running: HashMap::new(), first: None }),
+            awaited: Default::default(),
         });
         let _ = m.save(&m.lock());
         if let Some(providers) = &m.cfg.providers {
@@ -302,7 +326,7 @@ impl Manager {
         // Asked without the lock: it can start Claude Code.
         let refused = self.lock().running.get(id).map(|r| r.worker.snapshot()).is_some_and(|s| s.state == State::Failed && s.refused_model);
         let hint = refused.then(|| super::models::refused_hint(self.claude_switch()));
-        let mut counted = None;
+        let (mut counted, mut over_for) = (None, None);
         let ended = {
             let mut g = self.lock();
             let Some(run) = g.running.get_mut(id) else { return };
@@ -327,6 +351,11 @@ impl Manager {
                 if over {
                     r.pid = None;
                 }
+                let worked = matches!(was, State::Starting | State::Working | State::Waiting);
+                // Asked under the lock: a caller that waits stops waiting as soon as it sees the new state.
+                if worked && !self.awaited.has(id) && matches!(r.state, State::Idle | State::Failed) && !r.halted && r.seat.is_none() && !r.owner.is_empty() {
+                    over_for = Some((r.owner.clone(), r.name.clone(), if r.state == State::Failed { "stopped with an error" } else { "has finished its turn" }));
+                }
             }
             let _ = self.save(&g);
             ended
@@ -334,6 +363,9 @@ impl Manager {
         drop(ended);
         if let Some((role, more, failed)) = counted {
             self.roles.used(&role, more, failed);
+        }
+        if let Some((owner, name, how)) = over_for {
+            super::tell(&owner, "agent", &name, &format!("Your background agent \"{name}\" {how}. Read it with read_background_agents(target: \"{name}\")."));
         }
         (self.changed)();
     }
@@ -410,7 +442,7 @@ impl Manager {
     /// Starts the process of an existing record. The caller holds the lock.
     fn launch(&self, g: &mut Inner, id: &str, ready: &Prepared) -> Result<(), String> {
         if g.running.len() >= self.cfg.max_running {
-            return Err(format!("{} background agents are already running. Close one first.", self.cfg.max_running));
+            return Err(format!("{} {NO_ROOM}", self.cfg.max_running));
         }
         let (me, key) = (self.me.clone(), id.to_string());
         let r = g.records.iter_mut().find(|r| r.id == id).ok_or("That agent no longer exists.")?;
@@ -455,9 +487,11 @@ impl Manager {
         if !["", "claude", "pi"].contains(&q.engine.trim()) {
             return Err("The engine is claude or pi.".into());
         }
-        let chosen = self.roles.choose(role, q.engine.trim(), model, &self.default_model(), &self.cfg.ready)?;
+        // A member without a role gets an engine and a model like a worker, and keeps its own instructions.
+        let like = role.or_else(|| q.seat.as_ref().and_then(|_| roles::find("worker").ok()));
+        let chosen = self.roles.choose(like, q.engine.trim(), model, &self.default_model(), &self.cfg.ready)?;
         let (model, note) = (chosen.model.as_str(), chosen.note);
-        let files = role.map(|r| r.files).unwrap_or_default();
+        let files = role.map(|r| r.files).or(q.seat.as_ref().map(|s| s.files)).unwrap_or_default();
         let permission = if files == Files::Read { Permission::Auto } else { permission };
         let tools = super::tools::check(&q.tools, files)?;
         let engine = match chosen.engine.as_str() {
@@ -481,8 +515,8 @@ impl Manager {
         let cwd = cwd.to_string_lossy().into_owned();
         let id = new_id();
         let wanted = Wanted { engine: engine.into(), cwd: cwd.clone(), model: model.into(), project_rules: q.project_rules, permission, files, tools: !tools.is_empty(), ..Default::default() };
-        let ready = self.prepare(&id, self.with_role(role, wanted))?;
-        let unlisted = (named && engine == "claude").then(|| super::models::unlisted_note(self.claude_switch(), model)).flatten();
+        let ready = self.prepare(&id, self.with_role(role, q.seat.as_ref(), wanted))?;
+        let unlisted = (named && engine == "claude" && q.seat.is_none()).then(|| super::models::unlisted_note(self.claude_switch(), model)).flatten();
         let note = [note, unlisted.unwrap_or_default()].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" ");
         {
             let mut g = self.lock();
@@ -504,9 +538,11 @@ impl Manager {
                 permission,
                 role: role.map(|r| r.id.to_string()).unwrap_or_default(),
                 files,
+                seat: q.seat.clone(),
                 tools,
                 note,
                 touched: vec![],
+                halted: false,
                 owner,
                 owner_name: String::new(),
                 task: super::worker::cut(q.task.trim(), MAX_TASK),
@@ -525,7 +561,9 @@ impl Manager {
                 return Err(e);
             }
             while g.records.len() > MAX_RECORDS {
-                let Some(i) = g.records.iter().position(|r| !g.running.contains_key(&r.id)) else { break };
+                let old = |crew: bool| g.records.iter().position(|r| !g.running.contains_key(&r.id) && (!crew || r.seat.is_some()));
+                // Those of crews first: their results are in the run.
+                let Some(i) = old(true).or_else(|| old(false)) else { break };
                 g.records.remove(i);
             }
             // The pid must be on disk before the worker does anything, or a crash could orphan it.
@@ -548,10 +586,13 @@ impl Manager {
         self.view(who, &id)
     }
 
-    fn with_role(&self, role: Option<&roles::Role>, mut w: Wanted) -> Wanted {
+    fn with_role(&self, role: Option<&roles::Role>, seat: Option<&Seat>, mut w: Wanted) -> Wanted {
         if let Some(r) = role {
             w.role_text = self.roles.text(r);
             w.thinking = if r.strong { "high" } else { "medium" }.into();
+        }
+        if let Some(s) = seat {
+            w.role_text = format!("{}\n\n{}", w.role_text, s.text).trim().into();
         }
         w
     }
@@ -608,6 +649,27 @@ impl Manager {
         self.cfg.providers.as_ref()
     }
 
+    pub fn engine(&self, engine: &str) -> Ready {
+        (self.cfg.ready)(engine)
+    }
+
+    /// No engine that could take this has anything left of its plan, though one is there.
+    pub fn is_full(&self, role: &str, engine: &str, model: &str) -> bool {
+        // A model of the operator's providers uses neither plan.
+        let like = roles::find(role).or_else(|_| roles::find("worker")).ok();
+        if self.roles.choose(like, engine, model, &self.default_model(), &self.cfg.ready).is_ok_and(|s| s.model.starts_with("muya-")) {
+            return false;
+        }
+        let own = roles::find(role).map(|r| self.roles.start(r, engine, "", &self.cfg.ready).engine).unwrap_or_else(|_| engine.into());
+        let all: &[&str] = match own.as_str() {
+            "pi" => &["pi"],
+            "claude" => &["claude"],
+            _ => &["claude", "pi"],
+        };
+        let now: Vec<Ready> = all.iter().map(|e| self.engine(e)).collect();
+        now.contains(&Ready::Full) && !now.contains(&Ready::Yes)
+    }
+
     pub fn roles(&self) -> &Roles {
         &self.roles
     }
@@ -650,15 +712,16 @@ impl Manager {
         let (mut ready, mut opened): (Option<Prepared>, bool) = (None, false);
         loop {
             let wanted = {
-                let mut g = self.lock();
-                let id = self.find(&g, who, target)?;
+                let mut guard = self.lock();
+                let g = &mut *guard;
+                let id = self.find(g, who, target)?;
                 if !g.running.contains_key(&id) {
                     if let Some(s) = &ready {
                         if std::mem::replace(&mut opened, true) {
                             let why = g.records.iter().find(|r| r.id == id).and_then(|r| r.error.clone());
                             return Err(why.unwrap_or_else(|| "The agent closed again right away.".into()));
                         }
-                        self.launch(&mut g, &id, s)?;
+                        self.launch(g, &id, s)?;
                     }
                 }
                 match g.running.get_mut(&id) {
@@ -666,8 +729,13 @@ impl Manager {
                         if r.before.is_none() {
                             r.before = before.take();
                         }
+                        if let Some(old) = g.records.iter_mut().find(|r| r.id == id && r.seat.is_some()) {
+                            old.last_reply.clear();
+                            old.halted = false;
+                            r.worker.forget_reply();
+                        }
                         r.worker.send(text)?;
-                        drop(g);
+                        drop(guard);
                         self.sync(&id);
                         return Ok(());
                     }
@@ -676,7 +744,7 @@ impl Manager {
                     None => {
                         let r = g.records.iter().find(|r| r.id == id).ok_or("That agent no longer exists.")?;
                         let w = Wanted { engine: r.engine.clone(), cwd: r.cwd.clone(), model: r.model.clone(), project_rules: r.project_rules, permission: r.permission, files: r.files, tools: !r.tools.is_empty(), ..Default::default() };
-                        Some((id.clone(), self.with_role(roles::find(&r.role).ok(), w)))
+                        Some((id.clone(), self.with_role(roles::find(&r.role).ok(), r.seat.as_ref(), w)))
                     }
                 }
             };
@@ -704,6 +772,9 @@ impl Manager {
                 None if close => {}
                 Some(r) if r.worker.snapshot().state != State::Idle => r.worker.stop()?,
                 _ => return Err("The agent is not working right now.".into()),
+            }
+            if let Some(r) = g.records.iter_mut().find(|r| r.id == id) {
+                r.halted = true;
             }
             id
         };
@@ -793,7 +864,10 @@ impl Manager {
                 }
                 "read_background_agents" if target.trim().is_empty() => Ok(json!({"agents": self.list(who)})),
                 "read_background_agents" => {
-                    let end = Instant::now() + Duration::from_secs(v["waitSeconds"].as_u64().unwrap_or(0).min(MAX_WAIT));
+                    let wait = v["waitSeconds"].as_u64().unwrap_or(0).min(MAX_WAIT);
+                    let end = Instant::now() + Duration::from_secs(wait);
+                    let id = self.find(&self.lock(), who, target)?;
+                    let _waiter = (wait > 0).then(|| self.awaited.wait(&id));
                     loop {
                         let a = self.view(who, target)?;
                         // A permission question ends the wait too: only the operator can move it on.
@@ -828,6 +902,7 @@ impl Manager {
                 // The caller wrote the task and knows who it is: repeating both would only cost it tokens.
                 let brief = |a: &mut Value| {
                     if let Some(o) = a.as_object_mut() {
+                        o.remove("seat");
                         o.remove("task");
                         o.remove("ownerName");
                     }

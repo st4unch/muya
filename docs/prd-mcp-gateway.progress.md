@@ -432,3 +432,9 @@ Corrected run: `verify-mcp-gateway.sh` **38 PASS**. The v5.0.15 debug baseline R
 - Missing/stalled broker and open pipe took **3.3/403.7/4,039.2 ms**. Keyword p95 **0.182/0.189 ms**, Muya-tool median overhead **+0.167 ms**. Idle RSS **22,832/19,856 KiB** (+2,976), **0 wakeups**, **0.0% CPU**. Rerank busy/idle **1/0** child. Stdio fan-out **4** children and **0** after shortened idle. Config/catalog **3,197/1,721 bytes**.
 - Astra's findings were addressed in ownership, consent, scoped health, config preservation and isolated client proof. The legacy audit test now checks denied consent. The RSS verifier builds in its own target directory to preserve the workspace's test binaries.
 - The clean Rust workspace run passed **1,097 tests**, with **0 failures and 28 ignored**. All local acceptance checks passed. The branch is based on origin/main 7609b0d.
+
+## Compact list without `bridge_send` (2026-12-24)
+
+- The operator took `bridge_send` out of the compact list; this replaces D9, D19 and AS4 of the PRD. Most users have no second Mac, and the
+  tool took a permanent place. The reason it was kept (the server instructions name it) is met another way: the instructions now say to
+  use `run_tool` with `muya.bridge_send` when it is not listed. The full list is unchanged.

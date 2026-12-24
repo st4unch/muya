@@ -9,6 +9,7 @@ pub mod discovery;
 pub mod load;
 pub mod skills;
 pub mod names;
+pub mod own;
 pub mod opencode_src;
 pub mod plugins;
 pub mod read;

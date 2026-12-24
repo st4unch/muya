@@ -244,7 +244,15 @@ fn main() {
             }
         })
     });
-    if let (Some(b), Some(dir)) = (&background, muyad.state_dir()) {
+    let crews = background.as_ref().zip(muyad.state_dir()).map(|(b, dir)| {
+        let weak = std::sync::Arc::downgrade(&muyad);
+        muya_core::background::crew_run::Crews::open(muya_core::background::crew_run::Config::standard(&dir), b.clone(), move || {
+            if let Some(m) = weak.upgrade() {
+                let _ = m.emit_event("background-crews-changed", &serde_json::Value::Null);
+            }
+        })
+    });
+    if let (Some(b), Some(c), Some(dir)) = (&background, &crews, muyad.state_dir()) {
         let weak = std::sync::Arc::downgrade(&muyad);
         let pi = muya_core::background::pi_setup::PiHome::new(&dir.join("pi"));
         let pi = muya_core::background::pi_setup::PiSetup::new(pi, move || {
@@ -252,7 +260,7 @@ fn main() {
                 let _ = m.emit_event("background-pi-changed", &serde_json::Value::Null);
             }
         });
-        rpc = rpc.with_background(b.clone(), pi);
+        rpc = rpc.with_background(b.clone(), c.clone(), pi);
     }
     // A test-hooks build can make the two inventory methods unknown, to exercise the app's fallback.
     let no_inventory = cfg!(feature = "test-hooks") && std::env::var_os("MUYA_TEST_NO_INVENTORY").is_some();
@@ -282,7 +290,7 @@ fn main() {
     // Opt-in during the transition: serve the MCP broker (muya_core::broker) from here. A live
     // broker socket (the Tauri app's) is left alone; muyad then runs without one.
     if args.iter().any(|a| a == "--broker") {
-        match muyad::broker_host::MuyadBrokerHost::new(muyad.clone(), schedules).with_vault(vault).with_cyberark(cyberark).with_bridge(bridge).with_background(background).spawn() {
+        match muyad::broker_host::MuyadBrokerHost::new(muyad.clone(), schedules).with_vault(vault).with_cyberark(cyberark).with_bridge(bridge).with_background(background, crews).spawn() {
             Ok(()) => eprintln!("muyad: serving the MCP broker"),
             Err(e) => eprintln!("muyad: broker not started: {e}"),
         }

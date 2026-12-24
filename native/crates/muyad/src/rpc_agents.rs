@@ -116,6 +116,8 @@ pub fn call(
             Ok(json!(std::path::Path::new(&wt).join(rel).to_string_lossy()))
         }),
         "agents.codex_bin" => Some(Ok(json!(muya_core::codex::usable()))),
+        // Whether that Codex lists `--no-daemon`: the app then starts its TUI with it.
+        "agents.codex_no_daemon" => Some(Ok(json!(muya_core::codex::no_daemon()))),
         "agents.codex_transcript" => from(&|v| {
             let id = v["sessionId"].as_str().ok_or("Missing Codex conversation id.")?;
             Ok(json!(muya_core::codex::transcript(id)?))

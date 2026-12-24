@@ -5,7 +5,7 @@
 
 use super::model_proxy::Grant;
 use super::pi_setup::{own_node, PiHome};
-use super::worker::{cut, instructions, uuid, Core, Engine, Launch, OnSpawn, Protocol, MAX_REPLY};
+use super::worker::{cut, cut_middle, instructions, uuid, Core, Engine, Launch, OnSpawn, Protocol, MAX_REPLY};
 use super::manager::Wanted;
 use super::roles::Files;
 use super::{Ask, Permission, State, Tokens};
@@ -363,7 +363,7 @@ impl Protocol for Rpc {
                 let m = &v["message"];
                 let text: Vec<&str> = m["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect();
                 if !text.is_empty() {
-                    core.snap.last_reply = cut(&text.join("\n"), MAX_REPLY);
+                    core.snap.last_reply = cut_middle(&text.join("\n"), MAX_REPLY);
                 }
                 let n = |k: &str| m["usage"][k].as_u64().unwrap_or(0);
                 core.snap.tokens = core.snap.tokens + Tokens { read: n("input") + n("cacheRead") + n("cacheWrite"), cached: n("cacheRead"), written: n("output") };

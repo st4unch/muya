@@ -59,7 +59,7 @@ fn bytes(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// The YAML head of a SKILL.md, as it was written.
-fn frontmatter(text: &str) -> Option<Map<String, Value>> {
+pub(super) fn frontmatter(text: &str) -> Option<Map<String, Value>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text).replace("\r\n", "\n");
     let (head, _) = text.strip_prefix("---\n")?.split_once("\n---")?;
     let v: Map<String, Value> = serde_saphyr::from_str(head).ok()?;
@@ -73,9 +73,14 @@ fn dir(item: &Item) -> Option<&Path> {
     (p.file_name()? == "SKILL.md").then_some(p.parent()?)
 }
 
+/// Whether the client has a skill of this name itself. That of a plugin is called `plugin:skill`.
+fn has(s: &Snapshot, client: &str, name: &str) -> bool {
+    s.items.iter().any(|o| o.tool == client && o.kind == "skill" && o.state == "active" && o.name.rsplit(':').next() == Some(name))
+}
+
 /// What the client does not have by itself (`client`: its provider name).
 fn served<'a>(s: &'a Snapshot, client: &'a str) -> impl Iterator<Item = &'a Item> {
-    s.items.iter().filter(move |i| i.kind == "skill" && i.state == "active" && !i.stale && i.root.is_empty() && i.tool != client)
+    s.items.iter().filter(move |i| i.kind == "skill" && i.state == "active" && !i.stale && i.root.is_empty() && i.tool != client && !(i.tool == super::own::TOOL && has(s, client, &i.name)))
 }
 
 /// A skill that does not follow the format of the extension has no entry.

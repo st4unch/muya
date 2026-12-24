@@ -26,3 +26,16 @@ Second review (11 findings, all fixed):
 - A message to `background:<id>` through `send_to_session` reaches the agent. Sessions it opens and answers from other Macs are not
   promised to it, and it does not take a paired Mac away from the operator's session.
 - A malformed `tools` is an error; a name is resolved once per call.
+
+## 5.0.27: agents find Muya's agents by themselves
+
+- `inventory/own.rs`: Muya's guides (`muya:skill:muya-agents`, `muya:skill:muya-mcp`) come from the server through the same two tools and the Skills
+  extension. A client with Muya's plugin does not get them twice; a background agent gets only `muya-mcp`.
+- `muya_agent` is one door to `run_crew` and `start_background_agent`; the intro text of the server names it before the client's own subagents.
+  The server keeps the name `muya-mcp`: permission rules and hooks of users name it.
+- `background::tell`: the owner session gets a channel event when its agent finished or failed, or its crew run is done or needs an answer. Not when it is
+  waiting in a read. Only Claude sessions that Muya started listen; nothing is typed into Codex or OpenCode, because that could end up in a half-written prompt.
+- Restored tabs and "Create with Claude" use `agents::claude_usable()`. `bin_via_login_shell` first looks where an interactive shell would, since version
+  managers set PATH in `.zshrc`.
+- Asked without naming Muya, the real Claude, Codex and OpenCode each started a crew for a team task and nothing for a small question
+  (`live_the_real_*_finds_muyas_agents`).

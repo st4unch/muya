@@ -59,6 +59,8 @@ public struct BackgroundAgent: Equatable, Sendable {
     public let state: State, lastReply: String, error: String?, unread: Int, changedMs: Int64, ownerName: String, task: String, read: Int, cached: Int, written: Int, hasHistory: Bool, projectRules: Bool
     public let asks: [BackgroundAsk]
     public let role: String, note: String, touched: [String], tools: [String]
+    /// The crew it works for; empty = none.
+    public let crew: String
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String, let name = json["name"] as? String, let state = State(rawValue: json["state"] as? String ?? "") else { return nil }
@@ -71,6 +73,7 @@ public struct BackgroundAgent: Equatable, Sendable {
         read = t["read"] as? Int ?? 0; cached = t["cached"] as? Int ?? 0; written = t["written"] as? Int ?? 0
         hasHistory = json["hasHistory"] as? Bool ?? false; projectRules = json["projectRules"] as? Bool ?? false
         role = json["role"] as? String ?? ""; note = json["note"] as? String ?? ""; touched = json["touched"] as? [String] ?? []; tools = json["tools"] as? [String] ?? []
+        crew = (json["seat"] as? [String: Any])?["crew"] as? String ?? ""
         let cwd = self.cwd
         asks = (json["asks"] as? [[String: Any]] ?? []).compactMap { BackgroundAsk(agentID: id, agentName: name, cwd: cwd, json: $0) }
     }
@@ -79,13 +82,9 @@ public struct BackgroundAgent: Equatable, Sendable {
         ((reply as? [String: Any])?["agents"] as? [[String: Any]] ?? []).compactMap(BackgroundAgent.init(json:))
     }
 
-    public var startedBy: String { owner.isEmpty ? "started by you" : ownerName.isEmpty ? "started by session \(owner.prefix(8))" : "started by \(ownerName)" }
+    public var startedBy: String { !crew.isEmpty ? "works for the crew \(crew)" : owner.isEmpty ? "started by you" : ownerName.isEmpty ? "started by session \(owner.prefix(8))" : "started by \(ownerName)" }
     /// What it used so far, or nil before the first answer.
-    public var spent: String? {
-        guard read + written > 0 else { return nil }
-        func n(_ v: Int) -> String { v < 1000 ? "\(v)" : v < 999_950 ? String(format: "%.1fk", Double(v) / 1000) : String(format: "%.1fM", Double(v) / 1_000_000) }
-        return "\(n(read)) tokens read" + (cached > 0 ? " (\(n(cached)) from cache)" : "") + ", \(n(written)) written"
-    }
+    public var spent: String? { BackgroundAgentsLogic.spent(read: read, cached: cached, written: written) }
 
     public var isOpen: Bool { state != .closed && state != .failed }
     /// Stop ends a turn, so there must be one.
@@ -169,6 +168,12 @@ public struct BackgroundRole: Equatable, Sendable {
 }
 
 public enum BackgroundAgentsLogic {
+    static func spent(read: Int, cached: Int, written: Int) -> String? {
+        guard read + written > 0 else { return nil }
+        func n(_ v: Int) -> String { v < 1000 ? "\(v)" : v < 999_950 ? String(format: "%.1fk", Double(v) / 1000) : String(format: "%.1fM", Double(v) / 1_000_000) }
+        return "\(n(read)) tokens read" + (cached > 0 ? " (\(n(cached)) from cache)" : "") + ", \(n(written)) written"
+    }
+
     public struct PermissionChoice: Equatable, Sendable { public let id: String, title: String, helper: String }
     /// The first one is what an agent gets when nothing is chosen (muya-core background `Permission`).
     public static func permissions(engine: String) -> [PermissionChoice] {

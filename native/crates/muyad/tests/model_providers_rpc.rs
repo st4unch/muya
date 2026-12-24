@@ -73,11 +73,12 @@ fn fixture(records: Option<Value>) -> Fixture {
     });
     let manager = Manager::open(Agents::standard(&state), || {});
     let pi = PiSetup::new(PiHome::new(&state.join("pi")), || {});
+    let crews = muya_core::background::crew_run::Crews::open(muya_core::background::crew_run::Config::standard(&state), manager.clone(), || {});
     m.set_rpc(
         muyad::rpc::Rpc::new(muya_core::schedules::ScheduleState::client())
             .with_muyad(Arc::downgrade(&m))
             .with_vault(vault.clone())
-            .with_background(manager.clone(), pi)
+            .with_background(manager.clone(), crews, pi)
             .with_providers(providers.clone()),
     );
     let app = App::connect(&m, muya_proto::PROTO_MINOR);
