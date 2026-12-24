@@ -4,6 +4,29 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.29] - Unreleased
+
+### Added
+
+- **Your own model providers for background agents.** Agents → Configuration takes any OpenAI-compatible address with its key, such as OSIRIS.
+  Test it there, choose its models, and Pi agents can run on them. The key stays in the password store: an agent never gets to see it.
+- **Take over providers you already use.** Muya finds them in the settings of Claude Code, Codex and OpenCode and shows what it would copy before it does.
+- **An agent can propose a provider,** and only you can accept it. It cannot turn one on or change an address by itself.
+- **The session that started a background agent hears when it is over.** Claude, Codex and OpenCode get one line in their tab when the agent has
+  finished, failed or needs you. It is never typed over something you are writing, or into a question on the screen: it waits until the line is free.
+- **Change the master password** of the password store: SSH → Password Store → More → Change master password. All entries stay. Backups and
+  other copies of the store still open with the old password.
+- **Agents ask Muya which models exist** instead of guessing a name that may be out of date.
+
+### Changed
+
+- **Short cards on the Agents page.** A card shows what the agent does and its state, no longer its whole output. The session that gave the work reads that.
+- **A model that is refused is a clear error:** the agent shows as failed and names the models that work, instead of standing idle.
+
+### Fixed
+
+- **Two copies of Muya that save to the password store** no longer overwrite each other's new entries.
+
 ## [5.0.27] - 2026-12-24
 
 ### Added
