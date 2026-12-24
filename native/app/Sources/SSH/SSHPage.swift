@@ -405,7 +405,7 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
     private let importKeyButton = ModalButton("Import SSH key", icon: .upload, height: 32, label: "Import an SSH private key from a file")
     private let importCredButton = ModalButton("Import credential", icon: .upload, height: 32, label: "Import a credential value from a file")
     private let exportBackupButton = ModalButton("Export backup", height: 32, label: "Export the encrypted store as a backup file")
-    private let moreButton = ModalButton("More", icon: .chevronDown, height: 32, label: "Import and export")
+    private let moreButton = ModalButton("More", icon: .chevronDown, height: 32, label: "More for the Password Store")
     private let statusIcon = GlyphView(.unlock, size: 16, token: .success)
     private let scroll = NSScrollView()
     private let doc = CredCardsDocument()
@@ -423,6 +423,8 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
     /// False on a Mac with no store yet: there is no password to type, so the create flow keeps its "Unlock…" button.
     private var storeInitialized = true
     let unlockCard = UnlockCard()
+    var notice = VaultNotice() { didSet { noticeView.text = notice.text } }
+    private let noticeView = VaultNoticeView()
     private static let collapsedKey = "muya.vault.collapsed"
     private var collapsed: Set<String> {
         get { Set(UserDefaults.standard.stringArray(forKey: Self.collapsedKey) ?? []) }
@@ -445,7 +447,6 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
         importCredButton.onClick = { [weak self] in self?.beginImport(key: false) }
         exportBackupButton.onClick = { [weak self] in self?.exportBackup() }
         moreButton.onClick = { [weak self] in self?.showMore() }
-        moreButton.isHidden = true
         // Row 1: status on the left, actions on the right (classic). Row 2: the search field, full width. Below 760 px the
         // two ghost buttons drop their words and keep their icon / tooltip so the row never overflows.
         toolbar.orientation = .vertical; toolbar.alignment = .leading; toolbar.spacing = 12
@@ -455,8 +456,8 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
         let row1 = NSStackView(views: [statusBox, spacer, addButton, importKeyButton, importCredButton, exportBackupButton, moreButton, touchButton, lockButton])
         row1.orientation = .horizontal; row1.spacing = 8; row1.alignment = .centerY
         let box = FieldBox(search, height: 32)
-        toolbar.addArrangedSubview(row1); toolbar.addArrangedSubview(box)
-        for v in [row1, box] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalTo: toolbar.widthAnchor).isActive = true }
+        toolbar.addArrangedSubview(row1); toolbar.addArrangedSubview(noticeView); toolbar.addArrangedSubview(box)
+        for v in [row1, noticeView, box] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalTo: toolbar.widthAnchor).isActive = true }
         // The cards replace the table: same place, same states (locked / loading / failed use the shared overlay).
         scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = false
         scroll.scrollerStyle = .overlay; scroll.automaticallyAdjustsContentInsets = false
@@ -480,6 +481,7 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
         ])
         unlockCard.onSubmit = { [weak self] typed in self?.unlockWithMaster(typed) }
         unlockCard.onTouchID = { [weak self] in self?.unlockWithTouchID() }
+        unlockCard.onChangePassword = { [weak self] in self?.hub.changeMasterPassword() }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -487,10 +489,9 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
     override func layout() {
         super.layout()
         doc.setFrameSize(NSSize(width: scroll.contentSize.width, height: doc.frame.height))
-        // Classic's six buttons fit from ~900 px; below that the import / export ones move into a "More" menu.
-        let compact = bounds.width < 900
+        // Classic's six buttons and "More" fit from ~980 px; below that the import / export ones move into that menu.
+        let compact = bounds.width < 980
         for b in [importKeyButton, importCredButton, exportBackupButton] { b.isHidden = compact }
-        moreButton.isHidden = !compact
         let narrow = bounds.width < 760
         touchButton.title = narrow ? "Touch ID" : (touchOn ? "Disable Touch ID" : "Enable Touch ID")
         lockButton.title = narrow ? "" : "Lock"; lockButton.toolTip = "Lock the Password Store"; touchButton.toolTip = touchOn ? "Stop offering Touch ID unlock" : "Unlock with Touch ID next time, without the master password"
@@ -511,6 +512,7 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
             guard let self else { return }
             self.touchOn = st.biometricAvailable
             self.storeInitialized = st.initialized
+            self.notice.read(st)
             self.syncUnlockCard()
             self.needsLayout = true
         }
@@ -711,7 +713,9 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
 
     private func showMore() {
         let menu = NSMenu()
-        for (title, act) in [("Import SSH key…", #selector(menuImportKey)), ("Import credential…", #selector(menuImportCred)), ("Export backup…", #selector(menuExportBackup))] {
+        // The three of the toolbar are here only while it has no room for them.
+        let moved: [(String, Selector)] = exportBackupButton.isHidden ? [("Import SSH key…", #selector(menuImportKey)), ("Import credential…", #selector(menuImportCred)), ("Export backup…", #selector(menuExportBackup))] : []
+        for (title, act) in moved + [(ChangeMasterPassword.menuTitle, #selector(menuChangePassword))] {
             let i = NSMenuItem(title: title, action: act, keyEquivalent: ""); i.target = self; menu.addItem(i)
         }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: moreButton.bounds.height + 2), in: moreButton)
@@ -719,6 +723,7 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
     @objc private func menuImportKey() { beginImport(key: true) }
     @objc private func menuImportCred() { beginImport(key: false) }
     @objc private func menuExportBackup() { exportBackup() }
+    @objc private func menuChangePassword() { hub.changeMasterPassword() }
 
     /// Classic: "Export encrypted store backup" -> muya-ssh-vault.enc.bak; the file stays sealed under the master password.
     func exportBackup() {
@@ -780,6 +785,8 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
             let bar = "toolbar=\(touchButton.title)|\(lockButton.title) width=\(Int(bounds.width))"
             return lines.joined(separator: "\n") + "\n" + bar
         case "lock": lockTapped(); return "ok"
+        case "changepw": if unlockCard.isHidden { hub.changeMasterPassword() } else { unlockCard.onChangePassword?() }; return "ok"
+        case "notice": return notice.text ?? "none"
         case "new": beginNew(); return "ok"
         case "import": beginImport(key: p.count == 2 && p[1] == "key"); return "ok"
         case "formset":   // formset <id> <value>
@@ -798,7 +805,7 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
             guard p.count == 2, let s = rows.first(where: { $0.label == p[1] }) else { return "error: no such secret" }
             switch act { case "show": toggleReveal(s); case "copy": copy(s); case "edit": beginEdit(s); default: hub.service.remove(id: s.id) { [weak self] _ in self?.hub.reloadAll() } }   // no confirmation sheet from the debug socket
             return "ok"
-        default: return "error: ssh-secret show|copy|edit|delete <label> | lock | collapse <group> | rows | layout"
+        default: return "error: ssh-secret show|copy|edit|delete <label> | lock | collapse <group> | rows | layout | changepw | notice"
         }
     }
     #endif
@@ -863,7 +870,13 @@ final class SSHHubPage: PageView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func didShow() { reloadAll(); focusList() }
-    override func didHide() { form?.close(); form = nil }
+    override func didHide() { closeForm() }
+
+    /// Leaves a form alone whose call is still running: its answer closes it.
+    func closeForm() {
+        guard form?.busyText == nil else { return }
+        form?.close(); form = nil
+    }
 
     func focusList() { if let p = panes[section] { window?.makeFirstResponder(p.table) } }
 
@@ -912,7 +925,7 @@ final class SSHHubPage: PageView {
     }
 
     /// The daemon locked the store (idle limit or Lock): close an open sheet and show the locked state.
-    func vaultWasLocked() { form?.close(); form = nil; reloadAll() }
+    func vaultWasLocked() { closeForm(); reloadAll() }
 
     /// Touch ID first when it is set up, else (or after it fails / is cancelled) the master-password sheet.
     func unlockStore() {
@@ -994,7 +1007,8 @@ final class SSHHubPage: PageView {
 
     // MARK: Editors
 
-    private func present(_ f: FormSheet) {
+    func present(_ f: FormSheet) {
+        guard form?.busyText == nil else { return }
         form?.close()
         form = f
         guard let w = window else { return }

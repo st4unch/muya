@@ -35,6 +35,15 @@ final class FormSheet: NSObject, NSComboBoxDelegate {
     /// Called with valid values; the form stays open until it calls `close()` (so a daemon error can be shown).
     var onSubmit: (([String: String]) -> Void)?
     var onChange: ((String, FormSheet) -> Void)?
+    /// What runs now, for a call that must not be left alone: nothing can be typed, sent or closed until it is nil again.
+    var busyText: String? {
+        didSet {
+            let idle = busyText == nil
+            for c in controls.values { c.isEnabled = idle }
+            primaryButton.isEnabled = idle; cancelButton.isEnabled = idle
+            footerHint.stringValue = busyText ?? " "
+        }
+    }
 
     init(title: String, subtitle: String? = nil, fields: [FormField], primary primaryTitle: String, extraButton: (title: String, action: (FormSheet) -> Void)? = nil) {
         window = EditorPanel(contentRect: NSRect(x: 0, y: 0, width: 540, height: 200), styleMask: [.titled], backing: .buffered, defer: true)
@@ -45,7 +54,8 @@ final class FormSheet: NSObject, NSComboBoxDelegate {
         window.onSubmit = { [weak self] in self?.submitTapped() }
         window.onCancel = { [weak self] in self?.cancelTapped() }
         primaryButton.onClick = { [weak self] in self?.submitTapped() }
-        let cancel = ModalButton("Cancel", height: 32, label: "Cancel \(title)"); cancel.onClick = { [weak self] in self?.cancelTapped() }
+        let cancel = cancelButton
+        cancel.setAccessibilityLabel("Cancel \(title)"); cancel.onClick = { [weak self] in self?.cancelTapped() }
         var views: [NSView] = []
         if let subtitle { views.append(ThemedText.helper(subtitle)) }
         for f in fields {
@@ -79,8 +89,7 @@ final class FormSheet: NSObject, NSComboBoxDelegate {
         summary.isHidden = true
         summary.font = ThemeFont.sans(12); summary.textColor = Theme.dynamic(.dangerText)
         views.append(summary)
-        let hint = ThemedText.helper(" ")
-        let frame = ModalFrame.make(title: title, footerLeft: hint, footerRight: (extraButton.map { e in let b = ModalButton(e.title, height: 32, label: e.title); b.onClick = { [weak self] in if let self { e.action(self) } }; return [b] } ?? []) + [cancel, primaryButton], width: 540, height: 200)
+        let frame = ModalFrame.make(title: title, footerLeft: footerHint, footerRight: (extraButton.map { e in let b = ModalButton(e.title, height: 32, label: e.title); b.onClick = { [weak self] in if let self { e.action(self) } }; return [b] } ?? []) + [cancel, primaryButton], width: 540, height: 200)
         for v in views { frame.add(v) }
         // The sheet is as tall as its form (up to what the screen allows).
         frame.root.layoutSubtreeIfNeeded()
@@ -92,6 +101,8 @@ final class FormSheet: NSObject, NSComboBoxDelegate {
     }
 
     private let primaryButton: ModalButton
+    private let cancelButton = ModalButton("Cancel", height: 32)
+    private let footerHint = Kit.label(" ", size: 12, color: Theme.dynamic(.textFaint))
     private var heightConstraint: NSLayoutConstraint?
     private var bodyStack: NSStackView?
 
@@ -197,13 +208,14 @@ final class FormSheet: NSObject, NSComboBoxDelegate {
     // MARK: Actions
 
     @objc func submitTapped() {
+        guard busyText == nil else { return }
         let errs = validate(values)
         showErrors(errs)
         guard errs.isEmpty else { return }
         onSubmit?(values)
     }
 
-    @objc func cancelTapped() { close() }
+    @objc func cancelTapped() { if busyText == nil { close() } }
 
     @objc private func controlChanged(_ sender: NSControl) { if let id = sender.identifier?.rawValue { onChange?(id, self) } }
 
@@ -216,6 +228,6 @@ final class FormSheet: NSObject, NSComboBoxDelegate {
     func debugState() -> String {
         order.map { "\($0)=\(controls[$0] is NSSecureTextField ? "•" : value($0))\(rows[$0]?.isHidden == true ? " (hidden)" : "")" }.joined(separator: "\n")
             + "\nerrors: " + errors.compactMap { $0.value.isHidden ? nil : "\($0.key): \($0.value.stringValue)" }.sorted().joined(separator: " | ")
-            + (summary.isHidden ? "" : "\nsummary: " + summary.stringValue)
+            + (summary.isHidden ? "" : "\nsummary: " + summary.stringValue) + (busyText.map { "\nbusy: " + $0 } ?? "")
     }
 }
