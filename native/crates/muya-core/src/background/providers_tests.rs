@@ -479,6 +479,24 @@ fn ac69_without_an_entry_there_is_no_key_to_protect() {
 }
 
 #[test]
+fn ac69_the_key_of_a_needs_key_provider_is_entered_through_the_review() {
+    let (f, fake) = (fx(), Fake::start(false));
+    let v = f.save(json!({"provider": {"name": "Example proxy", "api": "openai-completions", "baseUrl": fake.url(), "headerNames": ["x-team"], "models": [{"id": "example-model"}]}})).unwrap();
+    let id = v["id"].as_str().unwrap();
+    let before = f.disk();
+    for request in [json!({"key": KEY}), json!({"headers": {"x-team": TEAM}}), json!({"key": KEY, "headers": {"x-team": TEAM}, "provider": {"name": "New name"}})] {
+        let answer = f.edit(id, request.clone());
+        assert_eq!(code(answer), "KEY_REQUIRED", "{request}");
+    }
+    assert_eq!(f.disk(), before);
+    let shown = f.view(id)["rev"].clone();
+    let v = f.approve(json!({"id": id, "shown": shown, "place": "this Mac", "key": KEY, "headers": {"x-team": TEAM}})).unwrap();
+    assert_eq!(v["state"], "ready");
+    // With its key stored, a save replaces it as before.
+    assert!(f.edit(id, json!({"key": "new"})).is_ok());
+}
+
+#[test]
 fn ac71_a_locked_vault_refuses_every_change_of_destination_and_key() {
     let (f, fake, other) = (fx(), Fake::start(false), Fake::start(false));
     let id = f.add(&fake.url(), false);

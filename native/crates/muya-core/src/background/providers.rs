@@ -843,6 +843,11 @@ impl Providers {
                         return Err(fail("KEY_REQUIRED", "The address changed. Enter the key and the header values again."));
                     }
                 }
+                // The key of a provider that needs one is entered through the review, never by a bare save (§6, §7.1).
+                let lacks = old.as_ref().is_some_and(|o| needs_secret(o)) && !entry.as_ref().is_some_and(complete);
+                if !approve && lacks && (key_given || headers_given) {
+                    return Err(fail("KEY_REQUIRED", "This provider has no key yet. Review it and enter the key there."));
+                }
                 // Only an approval or a whole new set of secrets may take over a destination that was changed outside.
                 let outside = !approve && entry.as_ref().is_some_and(|e| old_dest.as_ref() != Some(&e.destination));
                 if outside && (dest_changed || secret_given) && !(full && needs_secret(&new)) {
