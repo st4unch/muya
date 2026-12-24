@@ -464,6 +464,16 @@ fn needs_key_tells_a_lost_vault_entry_from_a_key_never_entered() {
 }
 
 #[test]
+fn without_pi_the_fourth_check_is_skipped() {
+    let r = plain();
+    std::fs::remove_dir_all(r.d.pi_folder().join("app-1.11.0")).unwrap();
+    let fake = Provider::start(r.d.dir.path(), "model", Some(passing(Some(1024))));
+    let events = r.test(draft(&url(&fake), json!({})));
+    assert_eq!(numbered(&events), example("test-events-no-pi.json"));
+    assert_eq!(fake.of("request").len(), 4);
+}
+
+#[test]
 #[ignore = "needs MUYA_TEST_PI, an installed Pi 1.11.0"]
 fn ac58_check_4_with_the_real_pi_writes_the_file_from_its_sandbox() {
     let app = std::env::var("MUYA_TEST_PI").expect("MUYA_TEST_PI");
