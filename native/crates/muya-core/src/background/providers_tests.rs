@@ -964,3 +964,17 @@ fn a_copied_entry_is_not_used_after_the_operator_locked_again() {
     let refused = tested.join().unwrap().unwrap_err();
     assert!(refused.starts_with("VAULT_LOCKED"), "{refused}");
 }
+
+#[test]
+fn only_well_formed_ids_and_no_more_than_the_providers_are_queued_for_deletion() {
+    let mut f = fx();
+    let id = |n: usize| format!("muya-gone-{n:012x}");
+    let mut list = vec!["".into(), "other-entry".into(), "muya-gone-XYZ".into(), id(0), id(0)];
+    list.extend((1..MAX_PROVIDERS + 8).map(id));
+    std::fs::write(f.file(), json!({"schema": 1, "keysToDelete": list}).to_string()).unwrap();
+    f.restart();
+    // Locked, so nothing is deleted yet; any change writes what was kept.
+    f.providers.claude_sign_in(true).unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(f.file()).unwrap()).unwrap();
+    assert_eq!(saved["keysToDelete"], json!((0..MAX_PROVIDERS).map(id).collect::<Vec<_>>()));
+}

@@ -14,7 +14,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -683,7 +683,12 @@ impl Providers {
                         && s.providers.iter().enumerate().all(|(i, p)| s.providers[..i].iter().all(|o| o.id != p.id))
                 });
                 match parsed {
-                    Some(saved) => saved,
+                    Some(mut saved) => {
+                        // The list leads to deletions in the vault: only ids of Muya, and no more than there can be providers.
+                        let mut seen = HashSet::new();
+                        saved.keys_to_delete.retain(|id| id_form(id) && seen.len() < MAX_PROVIDERS && seen.insert(id.clone()));
+                        saved
+                    }
                     None if schema.is_some_and(|n| n > SCHEMA) => {
                         read_only = Some(NEWER);
                         Saved { default_lost: true, ..empty() }
