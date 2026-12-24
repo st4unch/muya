@@ -3,7 +3,7 @@
 //! The install is a pinned `npm ci` from the lock file in `pi/`: every package is checked against its hash and no install script
 //! runs. The sign-in is Pi's own "Sign in with ChatGPT"; Pi keeps the result in Muya's private folder, and Muya never passes it on.
 
-use crate::fsutil::atomic_write;
+use crate::fsutil::{atomic_write, atomic_write_mode};
 use crate::schedules::{kill_group, login_env};
 use crate::spawn::{pipe_cloexec, spawn_cloexec, wait_timeout, Stdio};
 use serde_json::{json, Value};
@@ -19,6 +19,7 @@ const NODE_MIN: (u32, u32) = (22, 19);
 const PACKAGE: &str = include_str!("pi/package.json");
 const LOCK: &str = include_str!("pi/package-lock.json");
 const GATE: &str = include_str!("pi/gate.js");
+const SEARCH: &str = include_str!("pi/search.sh");
 const CLI: &str = "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
 const NO_NODE: &str = "Pi needs Node.js 22.19 or newer, which was not found. Install it from nodejs.org, then try again.";
 const PROVIDER: &str = "openai";
@@ -87,6 +88,12 @@ impl PiHome {
             private_dir(&d)?;
         }
         atomic_write(&self.gate(), GATE.as_bytes())?;
+        // Under the names Pi starts; the gate puts this folder first for an agent in the sandbox.
+        let search = self.0.join("search");
+        private_dir(&search)?;
+        for bin in ["rg", "fd"].map(|b| search.join(b)) {
+            atomic_write_mode(&bin, SEARCH.as_bytes(), 0o700)?;
+        }
         atomic_write(&self.agent().join("settings.json"), json!({"defaultProvider": PROVIDER}).to_string().as_bytes())
     }
 

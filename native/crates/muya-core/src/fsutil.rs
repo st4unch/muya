@@ -7,6 +7,11 @@ use std::path::Path;
 /// The original file (if any) stays valid until the rename succeeds (PM3/PM4).
 /// Shared with `ssh.rs` for the (non-secret) config file.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_mode(path, bytes, 0o600)
+}
+
+/// The same with another file mode, which the file has from the moment it appears under its name.
+pub fn atomic_write_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     use std::io::Write;
     let parent = path.parent().ok_or("store path has no parent")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -20,7 +25,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(mode);
     }
     let write_res = (|| -> Result<(), String> {
         let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;

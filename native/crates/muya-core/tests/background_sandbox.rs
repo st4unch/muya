@@ -53,6 +53,26 @@ fn folders_with_sign_ins_are_known_also_behind_links() {
     }
 }
 
+/// macOS shows the same folders under more than one name.
+#[test]
+fn another_name_of_a_folder_changes_nothing() {
+    use muya_core::background::sandbox::{holds_secrets, in_secrets};
+    let r = rig();
+    let home = r.root.join("home");
+    std::fs::create_dir_all(home.join(".ssh/below")).unwrap();
+    for alias in ["/System/Volumes/Data", "/system/volumes/data", "/.nofollow", "/.nofollow/System/Volumes/Data"] {
+        let at = |p: &str| PathBuf::from(format!("{alias}{}", r.root.join(p).display()));
+        assert!(at("home").is_dir(), "{alias}");
+        assert!(holds_secrets(&home, &at("home")) && holds_secrets(&at("home"), &home), "{alias}");
+        assert!(in_secrets(&home, &at("home/.ssh/below")) && !holds_secrets(&home, &at("home/project")) && !in_secrets(&home, &at("home/project")), "{alias}");
+        let of = |cwd: PathBuf| profile(&home, &cwd, &r.root.join("private"), &r.root.join("private/tmp"), true);
+        assert_eq!(of(at("home/project")), of(home.join("project")), "{alias}");
+    }
+    for above in ["/", "/System", "/System/Volumes", "/System/Volumes/Data"] {
+        assert!(holds_secrets(&home, above.as_ref()), "{above}");
+    }
+}
+
 #[test]
 fn ordinary_work_in_the_folder_succeeds() {
     let r = rig();
@@ -109,8 +129,13 @@ fn the_home_folder_and_a_folder_below_a_secret_one() {
     }
     assert!(!r.run("home", "cat .ssh/key"));
     std::fs::create_dir_all(r.root.join("home/.claude-two/work")).unwrap();
-    assert!(r.run("home/.claude-two/work", "echo x > a && cat a"));
-    assert!(!r.run("home/.claude-two/work", "cat ../x"));
+    for bad in ["echo x > a", "ls .", "cat ../x"] {
+        assert!(!r.run("home/.claude-two/work", bad), "{bad}");
+    }
+    std::os::unix::fs::symlink(home.join(".claude-two/work"), home.join("other/link")).unwrap();
+    for (dir, inside) in [("home/.claude-two/work", true), ("home/.ssh", true), ("home/other/link", true), ("home/project", false), ("home", false)] {
+        assert_eq!(muya_core::background::sandbox::in_secrets(&home, &r.root.join(dir)), inside, "{dir}");
+    }
 }
 
 #[test]
@@ -137,5 +162,5 @@ fn a_folder_that_is_only_read() {
         assert!(!r.run_as("home/project", bad, false), "{bad}");
     }
     std::fs::create_dir_all(r.root.join("home/.claude-two/work")).unwrap();
-    assert!(r.run_as("home/.claude-two/work", "ls", false) && !r.run_as("home/.claude-two/work", "echo x > a", false));
+    assert!(!r.run_as("home/.claude-two/work", "ls .", false) && !r.run_as("home/.claude-two/work", "echo x > a", false));
 }

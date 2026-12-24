@@ -1,11 +1,11 @@
-//! The macOS sandbox around the shell commands of a Pi agent that works without asking (docs/prd-background-agents.md, rule 6).
+//! The macOS sandbox around the shell commands and the file tools of a Pi agent that works without asking (docs/prd-background-agents.md, rule 6).
 //!
 //! A command may read the Mac except for secrets, write only in the agent's folder and its own temporary folder, and has no
 //! network. Claude does not need this: its automatic mode judges every action itself.
 
 use std::path::{Path, PathBuf};
 
-/// Under the home folder: sign-ins, keys and private data. Never readable, unless the agent's own folder lies inside.
+/// Under the home folder: sign-ins, keys and private data. Never readable.
 const SECRETS: [&str; 24] = [
     ".ssh", ".aws", ".gnupg", ".codex", ".pi", ".azure", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".password-store",
     ".config/gh", ".config/gcloud", ".config/op", ".config/opencode", ".local/share/opencode",
@@ -16,8 +16,21 @@ fn quote(p: &Path) -> String {
     format!("\"{}\"", p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+const DATA: &str = "/System/Volumes/Data";
+
+/// `p` with links followed, under the one name that the sandbox uses: macOS also shows every folder below these two.
 fn real(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.into())
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let mut at = std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    for alias in ["/.nofollow", DATA] {
+        if let Some(short) = at.strip_prefix(alias).ok().map(|rest| Path::new("/").join(rest)) {
+            if id(&short).is_some_and(|i| id(&at) == Some(i)) {
+                at = short;
+            }
+        }
+    }
+    at
 }
 
 /// The shared git folder when `cwd` is a linked worktree: committing writes there.
@@ -51,7 +64,14 @@ fn secrets(home: &Path) -> Vec<PathBuf> {
 /// tools and change what starts with the next login.
 pub fn holds_secrets(home: &Path, cwd: &Path) -> bool {
     let (home, cwd) = (real(home), real(cwd));
-    secrets(&home).iter().any(|s| s.starts_with(&cwd))
+    // What lies above the second name of everything holds it as well.
+    secrets(&home).iter().any(|s| s.starts_with(&cwd)) || Path::new(DATA).starts_with(&cwd)
+}
+
+/// True for a folder inside a secret one: the profile closes it.
+pub fn in_secrets(home: &Path, cwd: &Path) -> bool {
+    let cwd = real(cwd);
+    secrets(&real(home)).iter().any(|s| cwd.starts_with(s))
 }
 
 /// Without `write` the folder can only be read. `private` is Muya's Pi folder with the sign-in; `tmp` lies in it and is the only part a command may use.
@@ -73,12 +93,8 @@ pub fn profile(home: &Path, cwd: &Path, private: &Path, tmp: &Path, write: bool)
         rule("allow", "file-write*", "subpath", &g);
         gits.push(g);
     }
-    let secrets = secrets(&home);
-    for s in &secrets {
-        rule("deny", "file-read* file-write*", "subpath", s);
-    }
-    if secrets.iter().any(|s| cwd.starts_with(s)) {
-        rule("allow", if write { "file-read* file-write*" } else { "file-read*" }, "subpath", &cwd);
+    for s in secrets(&home) {
+        rule("deny", "file-read* file-write*", "subpath", &s);
     }
     // What git runs later, outside this sandbox, for whoever works here next. A `.git` file could be pointed elsewhere.
     for g in gits {

@@ -10,6 +10,7 @@ use super::roles::Files;
 use super::{Ask, Permission, State, Tokens};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 
 const LIMITS: &str = "Shell commands run in a sandbox: they can write only in the current folder and $TMPDIR, and they have no network. \
@@ -45,10 +46,7 @@ impl Spec {
         if w.model.trim().is_empty() && !home.signed_in() {
             return Err("Pi is not signed in. Sign in with ChatGPT on the Agents page first.".into());
         }
-        let user = std::env::var("HOME").unwrap_or_default();
-        if w.permission != Permission::Bypass && super::sandbox::holds_secrets(user.as_ref(), w.cwd.as_ref()) {
-            return Err("Pi cannot work in this folder, because your sign-ins are in it. Choose a project folder.".into());
-        }
+        check_folder(std::env::var("HOME").unwrap_or_default().as_ref(), w)?;
         home.write_config()?;
         if w.tools {
             home.write_mcp(&super::worker::muya_server()?)?;
@@ -62,6 +60,17 @@ impl Spec {
     fn mode(&self) -> Permission {
         if self.files == Files::Read { Permission::Auto } else { self.permission }
     }
+}
+
+/// Why an agent like `w` cannot work in its folder.
+pub fn check_folder(user: &Path, w: &Wanted) -> Result<(), String> {
+    if w.permission != Permission::Bypass && super::sandbox::holds_secrets(user, w.cwd.as_ref()) {
+        return Err("Pi cannot work in this folder, because your sign-ins are in it. Choose a project folder.".into());
+    }
+    if (w.permission == Permission::Auto || w.files == Files::Read) && super::sandbox::in_secrets(user, w.cwd.as_ref()) {
+        return Err("Pi cannot work in this folder, because its sandbox closes places with sign-ins and private data. Choose a project folder.".into());
+    }
+    Ok(())
 }
 
 /// The argv after the binary. The task is never here: it goes over stdin.
