@@ -87,7 +87,8 @@ fn fixture() -> Fixture {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let m = muyad::Muyad::offline(&dir.path().join("p.sock"), "test");
     m.set_claude_ids(|_| Default::default());
-    let login = vec![("HOME".to_string(), home.to_string_lossy().into_owned())];
+    // EXAMPLE_TEAM is a header variable with no word for a secret, so it counts as a name only because it is set.
+    let login = vec![("HOME".to_string(), home.to_string_lossy().into_owned()), ("EXAMPLE_TEAM".to_string(), "docs".to_string())];
     let providers = Providers::open(Config {
         state_dir: state.clone(),
         audit_dir: dir.path().join("audit"),
