@@ -241,7 +241,10 @@ extension DebugServer {
                 case "set" where p.count == 3: f.set(p[1], p[2]); return "ok"
                 case "submit": f.submitTapped(); return "ok"
                 case "cancel": f.cancelTapped(); return "ok"
-                default: return "error: ssh-form set <id> <value> | submit | cancel"
+                case "escape": // what AppKit sends to the focused field for the Escape key
+                    f.window.firstResponder?.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+                    return f.window.sheetParent == nil ? "closed" : "open"
+                default: return "error: ssh-form set <id> <value> | submit | cancel | escape"
                 }
             }
         case "resources-tab":   // resources-tab skills|agents|hooks|mcps|marketplace

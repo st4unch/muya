@@ -18,6 +18,9 @@ enum ChangeMasterPassword {
     static let blankNew = "Choose a new master password."
     static let sameAsCurrent = "The new password is the same as the current one."
     static let done = "Master password changed."
+    /// The file has another password, and it is not known whose change that was.
+    static let changedWithoutAnswer = "The master password of this store was changed, but Muya did not get the answer to your change. If the new password does not open the store, another copy of Muya changed it."
+    static let touchIdIsOff = "Touch ID unlock is off now. Turn it on again in the Password Store."
     static let changing = "Changing the master password…"
     static let stillChanging = "Still changing…"
     static let unconfirmed = "Muya could not confirm the change. Lock the store, then try the new password; if it fails, use the old one."
@@ -50,6 +53,17 @@ enum ChangeMasterPassword {
         case unconfirmed
     }
 
+    /// Without an answer, but with another password in the file: the daemon's record of its own change, else only what is known.
+    static func changed(before: SSHService.VaultStatus, now: SSHService.VaultStatus) -> Outcome {
+        switch now.lastChange {
+        case let .ended(outcome): return outcome
+        case nil: return .changed(done, warning: false)
+        case .some(.none):
+            let touch = before.biometricAvailable && !now.biometricAvailable
+            return .changed(changedWithoutAnswer + (touch ? " " + touchIdIsOff : ""), warning: true)
+        }
+    }
+
     static func changed(_ reply: Any) -> Outcome {
         let o = reply as? [String: Any] ?? [:]
         var text = done
@@ -72,7 +86,8 @@ final class MasterPasswordChange {
     private let after: After
     private var done: (@MainActor (ChangeMasterPassword.Outcome) -> Void)?
     private var still: @MainActor () -> Void = {}
-    private var before: String?
+    private var late: (@MainActor (ChangeMasterPassword.Outcome) -> Void)?
+    private var before = SSHService.VaultStatus()
     private var settling = false
     /// The connection is gone, so no late answer can come.
     private var lost = false
@@ -84,16 +99,18 @@ final class MasterPasswordChange {
         self.service = service; self.after = after
     }
 
-    /// `still` runs whenever the app keeps waiting after its time limit. The buffers are wiped once the call is on its way.
-    func run(current: SecretBuffer, new: SecretBuffer, still: @escaping @MainActor () -> Void, done: @escaping @MainActor (ChangeMasterPassword.Outcome) -> Void) {
-        self.still = still; self.done = done
+    /// `still` runs whenever the app keeps waiting after its time limit; `late` when the answer comes after all, once `done` had
+    /// to say that nothing is confirmed. The buffers are wiped once the call is on its way.
+    func run(current: SecretBuffer, new: SecretBuffer, still: @escaping @MainActor () -> Void, late: (@MainActor (ChangeMasterPassword.Outcome) -> Void)? = nil,
+             done: @escaping @MainActor (ChangeMasterPassword.Outcome) -> Void) {
+        self.still = still; self.done = done; self.late = late
         status { r in
             switch r {
             case let .failure(e):
                 current.wipe(); new.wipe()
                 self.finish(.notChanged(e.message))
             case let .success(st):
-                self.before = st.saltDigest
+                self.before = st
                 self.service.changePassword(current: current, new: new) { self.answered($0) }
                 self.after(ChangeMasterPassword.limit) { self.settle() }
             }
@@ -124,8 +141,8 @@ final class MasterPasswordChange {
                 self.still()
                 self.after(1) { self.look(tries: Self.unreadableTries) }
             case let .success(st):
-                let differs = self.before != nil && st.saltDigest != nil && st.saltDigest != self.before
-                let end = { @MainActor in self.finish(differs ? .changed(ChangeMasterPassword.done, warning: false) : .unconfirmed) }
+                let differs = self.before.saltDigest != nil && st.saltDigest != nil && st.saltDigest != self.before.saltDigest
+                let end = { @MainActor in self.finish(differs ? ChangeMasterPassword.changed(before: self.before, now: st) : .unconfirmed) }
                 // A slow answer that is on its way says more (Touch ID, notes, a refusal) than the salt does.
                 if self.lost { end() } else { self.after(1, end) }
             case .failure where tries > 1: self.after(1) { self.look(tries: tries - 1) }
@@ -147,8 +164,12 @@ final class MasterPasswordChange {
     }
 
     private func finish(_ o: ChangeMasterPassword.Outcome) {
-        guard let done else { return }
+        guard let done else {
+            if o != .unconfirmed { late?(o); late = nil }
+            return
+        }
         self.done = nil
+        if o != .unconfirmed { late = nil }
         done(o)
     }
 }
@@ -166,6 +187,9 @@ struct VaultNotice {
         case .notChanged: break
         }
     }
+
+    /// The answer came after all, so there is nothing left to confirm.
+    mutating func answered() { unconfirmed = false }
 
     mutating func read(_ st: SSHService.VaultStatus) {
         earlier = st.earlierPassword
