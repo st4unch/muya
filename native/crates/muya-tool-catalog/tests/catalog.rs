@@ -210,3 +210,13 @@ fn the_muya_5_tools_follow_the_45_and_carry_their_meta() {
     let props: Vec<&str> = add["inputSchema"]["properties"].as_object().unwrap().keys().map(String::as_str).collect();
     assert!(props.iter().all(|p| !matches!(*p, "value" | "token" | "password" | "key" | "headers")), "{props:?}");
 }
+
+#[test]
+fn ac46_the_provider_tools_are_the_last_of_muyas_own() {
+    use muya_tool_catalog::{native_tools_json, NATIVE_TOOL_META};
+    let meta: Vec<_> = NATIVE_TOOL_META.iter().rev().take(2).rev().map(|m| (m.name, m.read_only, m.destructive, m.group)).collect();
+    assert_eq!(meta, [("model_provider_propose", false, Some(false), "sessions"), ("model_provider_list", true, Some(false), "sessions")]);
+    let tools = native_tools_json()["tools"].as_array().unwrap().clone();
+    let last: Vec<_> = tools[tools.len() - 2..].iter().map(|t| (t["name"].as_str().unwrap(), t["inputSchema"]["additionalProperties"] == json!(false))).collect();
+    assert_eq!(last, [("model_provider_propose", true), ("model_provider_list", true)]);
+}

@@ -85,6 +85,8 @@ struct World {
     app: UnixStream,
     spawned: std::sync::mpsc::Receiver<u64>,
     registry: std::cell::RefCell<Vec<Value>>,
+    /// Holds the lookup file of the daemon; removed with the test.
+    _names: tempfile::TempDir,
 }
 
 fn entry(session: &str, pid: i32, name: &str) -> Value {
@@ -92,9 +94,13 @@ fn entry(session: &str, pid: i32, name: &str) -> Value {
 }
 
 fn world() -> World {
-    let names = rig::short_dir().keep();
-    let dns = rig::dns_file(&names, json!({ HOST: ["127.0.0.1"] }));
-    let d = Daemon::start(Options { env: vec![("MUYA_TEST_MODEL_DNS", dns.display().to_string())], ..Default::default() });
+    let names = rig::short_dir();
+    let dns = rig::dns_file(names.path(), json!({ HOST: ["127.0.0.1"] }));
+    let mut d = Daemon::start(Options { env: vec![("MUYA_TEST_MODEL_DNS", dns.display().to_string())], ..Default::default() });
+    // Everything runs with the debug log switched on, so that "in no log" covers it.
+    std::fs::create_dir_all(d.home().join(".claude")).unwrap();
+    std::fs::write(d.home().join(".claude/muya-settings.json"), r#"{"debugLogging":true}"#).unwrap();
+    d.restart();
     let claude = d.home().join("bin/claude");
     std::fs::write(&claude, CLAUDE.replace("SIDECAR", sidecar().to_str().unwrap())).unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -127,7 +133,7 @@ fn world() -> World {
         }
     });
     is_ready.recv_timeout(SOON).expect("welcome");
-    let w = World { d, dns, events, app, spawned, registry: registry.into() };
+    let w = World { d, dns, events, app, spawned, registry: registry.into(), _names: names };
     w.write_registry();
     w
 }
@@ -479,11 +485,16 @@ fn ac45_a_key_in_any_argument_is_refused_and_kept_nowhere() {
         let (said, failed) = tab.tool(name, args);
         assert!(failed && said.contains("Never send a key") && !said.contains(MARK), "{said}");
     }
+    // Typing into a tab writes to the debug log: it shows that the log is on.
+    for (tool, args) in [("open_terminal", json!({"name": "logged"})), ("send_terminal", json!({"target": "logged", "command": "true"}))] {
+        let (said, failed) = w.d.tool(tool, args);
+        assert!(!failed, "{said}");
+    }
     std::thread::sleep(Duration::from_secs(1));
     assert!(w.stored().is_empty() && w.proposed_events().is_empty());
     let mut files = vec![];
     every_file(w.d.dir.path(), &mut files);
-    assert!(files.iter().any(|f| f.ends_with("muyad.log")));
+    assert!(["muyad.log", "muya-debug.log"].iter().all(|log| files.iter().any(|f| f.ends_with(log))), "{files:?}");
     for f in files {
         let bytes = std::fs::read(&f).unwrap_or_default();
         assert!(!bytes.windows(MARK.len()).any(|b| b == MARK.as_bytes()), "{}", f.display());
