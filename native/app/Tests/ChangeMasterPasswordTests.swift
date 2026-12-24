@@ -155,6 +155,15 @@ private func ChangeMasterPasswordOutcomeTests() {
         check(f.outcome == .unconfirmed, "\(String(describing: f.outcome))")
     }
 
+    each("a vault file the daemon cannot read cannot be confirmed") { f in
+        f.start([Fixture.status("a"), Fixture.status("")])
+        f.rpc.waiting?(Fixture.gone)
+        check(f.outcome == .unconfirmed, "\(String(describing: f.outcome))")
+        let g = Fixture()
+        g.start([Fixture.status(""), Fixture.status("b")]); g.rpc.waiting?(Fixture.gone)
+        check(g.outcome == .unconfirmed, "nor one it could not read before")
+    }
+
     each("an answer that comes late still counts") { f in
         f.start([Fixture.status("a"), Fixture.status("a", changing: true)])
         f.fire(C.limit)

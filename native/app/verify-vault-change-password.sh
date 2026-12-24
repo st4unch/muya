@@ -110,6 +110,7 @@ echo "--- another copy brings the old file back"
 lock; cp "$TMPDIR/backup.enc" "$VAULT"; unlock "$OLD"; waitfor "rows=2"; sleep 1
 expect "the page says that this is an earlier password" "$(dbg "ssh-secret notice")" "This store opened with an earlier master password. Another copy of Muya replaced the file; entries added since the change may be missing. Quit other copies and change the password again."
 both "earlier-password"
+dbg "window 900 760" >/dev/null; sleep 0.6; both "earlier-password-narrow"; dbg "window 1280 860" >/dev/null
 
 echo "--- a Keychain that refuses"
 mkdir "$HOOKS/keychain"; expect "Touch ID is on" "$(rpc vault.touchid.enable)" "ok"; rm -rf "$HOOKS/keychain"
@@ -118,12 +119,14 @@ S=$(dbg ssh-state); expect "the change worked, Touch ID is off with a reason" "$
 expect "and how to turn it on again" "$S" "Turn it on again in the Password Store."
 sleep 1; expect "the earlier-password notice is gone" "$(dbg "ssh-secret notice")" "none"
 both "touch-id-note"
+dbg "window 900 760" >/dev/null; sleep 0.6; both "touch-id-note-narrow"; dbg "window 1280 860" >/dev/null
 
 echo "--- an answer that never comes"
 touch "$HOOKS/panic-P1"; change "$NEW" "$THIRD"
 for _ in $(seq 60); do [[ "$(dbg "ssh-secret notice")" == none ]] || break; sleep 0.5; done
 expect "the page says that it could not confirm the change" "$(dbg "ssh-secret notice")" "Muya could not confirm the change. Lock the store, then try the new password; if it fails, use the old one."
 both "could-not-confirm"
+dbg "window 900 760" >/dev/null; sleep 0.6; both "could-not-confirm-narrow"; dbg "window 1280 860" >/dev/null
 rm -f "$HOOKS/panic-P1"; lock; expect "the advice stays while the store is closed" "$(dbg "ssh-secret notice")" "Muya could not confirm the change."
 shot "could-not-confirm-card-dark"
 unlock "$NEW"; waitfor "rows=2"; sleep 1; expect "and goes when a password opened it" "$(dbg "ssh-secret notice")" "none"

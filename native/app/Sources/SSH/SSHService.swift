@@ -104,7 +104,8 @@ final class SSHService {
             initialized = o["initialized"] as? Bool ?? true
             unlocked = o["unlocked"] as? Bool ?? false
             biometricAvailable = o["biometricAvailable"] as? Bool ?? false
-            saltDigest = o["saltDigest"] as? String
+            // Empty: the daemon could not read the file, which says nothing about its password.
+            saltDigest = (o["saltDigest"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             earlierPassword = o["earlierPassword"] as? Bool ?? false
             changing = o["changing"] as? Bool ?? false
         }
