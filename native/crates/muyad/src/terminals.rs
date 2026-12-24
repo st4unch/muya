@@ -107,6 +107,11 @@ impl Muyad {
         self.ask(id, |reply| Cmd::Lines { reply })
     }
 
+    /// The visible screen of session `id` with its attributes, and the agent state parsed from it last.
+    pub fn screen_cells(&self, id: u64) -> Option<(crate::ready::Screen, String)> {
+        self.ask(id, |reply| Cmd::Cells { reply })
+    }
+
     /// Ends session `id`: the same as the app's close. An unknown id is not an error.
     pub fn close_terminal(self: &Arc<Self>, id: u64) -> Result<(), String> {
         if self.forget_closed(id) {

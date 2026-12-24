@@ -1,0 +1,21 @@
+[2;1H ▐▛███▛█   Claude Code v2.1.317
+[3;1H▝▜██████▀  Opus 5.5 · API Usage Billing
+[4;1H ▝▝   ▝▝   /private/tmp/muya-corpus/j44/project
+[7;1H❯ run a bash command
+[9;1H⏺ Creating a marker file
+[10;1H  ⎿  $ mkdir -p corpus-out && touch corpus-out/marker.txt
+[12;1H────────────────────────────────────────────────────────────────────────────────────────────────────
+[13;1H Bash command
+[14;1H Tip: auto mode handles these prompts for you — choose "switch to auto mode" below
+[15;1H Create a marker file
+[16;1H╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[17;1H mkdir -p corpus-out && touch corpus-out/marker.txt
+[18;1H╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[19;1H Do you want to proceed?
+[20;1H ❯ 1. Yes
+[21;1H   2. Yes, and don't ask again for mkdir -p corpus-out and touch corpus-out/marker.txt commands in
+[22;1H      /private/tmp/muya-corpus/j44/project
+[23;1H   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+[24;1H   4. No
+[26;1H Esc to cancel · Tab to amend
+[?25l

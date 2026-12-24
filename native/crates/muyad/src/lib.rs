@@ -13,6 +13,7 @@ pub mod handoff;
 pub mod handoff_policy;
 pub mod inventory_host;
 pub mod prompt_watch;
+pub mod ready;
 pub mod registry;
 pub mod refresh;
 pub mod restore;

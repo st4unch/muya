@@ -1,0 +1,5 @@
+[1;1H  Implement this plan?
+[3;1H[0;38;5;6m› 1. Yes, implement this plan[0m
+[4;1H  2. No, stay in Plan mode
+[6;1H  Press enter to confirm or esc to go back
+[?25l
