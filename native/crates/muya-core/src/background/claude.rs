@@ -196,8 +196,16 @@ impl SettingsFile {
         if let Some(dir) = self.0.parent() {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         }
-        let _ = std::fs::remove_file(&self.0);
-        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.0)?.write_all(settings.to_string().as_bytes())
+        // Written beside it and renamed, so that the name never holds a part of a file.
+        let part = self.0.with_extension("part");
+        let _ = std::fs::remove_file(&part);
+        let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part)
+            .and_then(|mut file| file.write_all(settings.to_string().as_bytes()))
+            .and_then(|()| std::fs::rename(&part, &self.0));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        written
     }
 }
 
@@ -237,9 +245,9 @@ impl Engine for SignedIn {
             settings["apiKeyHelper"] = helper.clone().into();
         }
         let file = SettingsFile(self.file.clone());
+        // A run never starts without its settings: the sandbox of a role that only reads is in them.
         if let Err(e) = file.write(&settings) {
-            // Claude then refuses the missing file and does not start without it.
-            crate::debuglog::log(&format!("[background] settings of a run not written: {e}"));
+            launch.refused = Some(format!("The settings file of this run could not be written ({e}), so it was not started."));
         }
         launch.argv.extend(["--settings".into(), self.file.to_string_lossy().into_owned()]);
         launch.keep = Some(Arc::new(file));
@@ -250,6 +258,8 @@ impl Engine for SignedIn {
 fn look(bin: &str, env: Vec<(String, String)>, lead: Vec<String>, limit: Duration) -> Value {
     let failed = |why: &str| json!({"found": true, "signedIn": Value::Null, "error": why});
     let child = std::process::Command::new(bin)
+        // No project's settings count for the sign-in.
+        .current_dir("/")
         .args(lead)
         .args(["auth", "status"])
         .env_clear()
@@ -318,6 +328,7 @@ impl Engine for Spec {
             must_be_ready: None,
             on_spawn: None,
             keep: None,
+            refused: None,
         }
     }
 }

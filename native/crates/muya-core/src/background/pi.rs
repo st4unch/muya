@@ -253,6 +253,7 @@ impl Engine for Spec {
                 Box::new(move |pid| grant.bind(pid)) as OnSpawn
             }),
             keep: None,
+            refused: None,
         }
     }
 }
