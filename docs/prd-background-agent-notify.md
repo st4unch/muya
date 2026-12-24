@@ -91,7 +91,3 @@ owner anything today, whichever program runs in the tab.
 
 ## 9. Open Questions
 1. Does Codex take a submitted line while it works? — Owner: `prd-run-impl` — Status: open; default: hold the line until its turn is over.
-
-## 10. Phases
-### Phase 1 — all of it
-Acceptance criteria: AC-1 to AC-14.
