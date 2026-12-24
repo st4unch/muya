@@ -1331,4 +1331,27 @@ mod operator_only_tests {
             assert!(!e.contains("app-only"), "{m}: {e}");
         }
     }
+
+    #[test]
+    fn an_agent_caller_is_refused_the_model_providers_and_a_single_agent() {
+        let rpc = Rpc::new(schedules::ScheduleState::client());
+        let cancel = AtomicBool::new(false);
+        let calls = [
+            "background.get", "background.config.get", "background.config.import", "background.config.save", "background.config.approve",
+            "background.config.remove", "background.config.enable", "background.config.setDefault", "background.config.place",
+            "background.config.reject", "background.config.endAccess", "background.config.claudeSignIn", "background.config.test",
+            "background.config.models", "background.config.testCancel", "background.config.testStatus",
+        ];
+        // A call that is added must be added above.
+        let routed = include_str!("rpc.rs").lines().filter_map(|l| l.trim().strip_prefix('"')?.split_once("\" =>").map(|(m, _)| m));
+        for m in routed.filter(|m| m.starts_with("background.config.")) {
+            assert!(calls.contains(&m), "{m} is not in this test");
+        }
+        for m in calls {
+            let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, "{}", &cancel).unwrap_err();
+            assert_eq!(e, format!("BadRequest: {m} is app-only"));
+            let e = rpc.call_as(crate::rpc_bridge::Caller::Operator, m, "{}", &cancel).unwrap_err();
+            assert!(!e.contains("app-only"), "{m}: {e}");
+        }
+    }
 }
