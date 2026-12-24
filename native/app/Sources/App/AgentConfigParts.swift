@@ -47,10 +47,11 @@ class ConfigSheet: NSObject {
 final class AskSheet: ConfigSheet {
     let message: String
     let confirm: ModalButton
+    let accessory: NSView?
     private let cancel = ModalButton("Cancel", height: 32)
 
     init(title: String, message: String, accessory: NSView? = nil, confirm name: String, danger: Bool = false, onConfirm: @escaping () -> Void) {
-        self.message = message
+        self.message = message; self.accessory = accessory
         confirm = ModalButton(name, style: danger ? .danger : .primary, height: 32)
         super.init(title: title, width: 440)
         let text = BackgroundAskParts.text(message, ThemeFont.sans(13), .text)

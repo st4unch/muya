@@ -13,6 +13,7 @@ MODEL = "example-model"
 KEY = "dummy-key-sentinel-4711"
 HEADER = "dummy-header-sentinel-4711"
 MASTER = "dummy-master-sentinel-4711"
+STORED = "dummy-store-sentinel-4711"
 APP = WORK + "/app.sock"
 RULES = "The project's rules cannot be combined with the sign-in from your Claude Code settings. Start without them, or sign in to Claude."
 fails = 0
@@ -531,6 +532,31 @@ def outside_checks():
     check(until(lambda: row("Renamed proxy").get("state") == "ready"), "approved with key and header values, it is used again", cfg().get("review") or row("Renamed proxy"))
     dbg("window 1200 800")
 
+    # Copy from Password Store: the daemon copies the value, the app never has it.
+    stored = Fake("stored", [listing()])
+    dbg("cfg-secret Team-key " + STORED)
+    fill("Stored proxy", stored.url(), key="")
+    until(lambda: dbg("cfg-form copy") == "ok" and until(lambda: "ask" in cfg(), 2))
+    shots("copy-from-store")
+    dbg("cfg-ask confirm")
+    check(until(lambda: form().get("key") == "from-store" and not form()["keyEnabled"]), "an entry of the Password Store is chosen; the key field stays empty", form())
+    dbg("cfg-form save")
+    check(until(lambda: row("Stored proxy").get("state") == "ready"), "saved with the entry", cfg())
+    dbg("cfg-press test Stored proxy")
+    check(until(lambda: stored.of("request") and stored.of("request")[0]["headers"].get("authorization") == "Bearer " + STORED), "the stored value reaches the server", len(stored.of("request")))
+
+    # Removing the default offers another one.
+    dbg("cfg-press remove Renamed proxy")
+    until(lambda: "ask" in cfg())
+    offered = dbg("cfg-ask pick 2")
+    check("default for Pi" in cfg()["ask"]["message"] and offered == f"Keep it, shown as model missing|Use ChatGPT default|Use Stored proxy · {MODEL}", "removing the default says so and offers another", offered)
+    shots("remove-default")
+    dbg("cfg-ask confirm")
+    until(lambda: cfg().get("ask") or not row("Renamed proxy"), 5)
+    if cfg().get("ask"):
+        dbg("cfg-ask confirm")
+    check(until(lambda: not row("Renamed proxy") and cfg()["default"].startswith(f"Stored proxy · {MODEL}|")), "and the chosen one is the default", cfg()["default"])
+
 
 def idle_checks():
     """AC-68: an idle lock while an agent is in the middle of a stream."""
@@ -587,7 +613,7 @@ try:
     logs = "".join(open(f"{WORK}/{n}.log", errors="replace").read() for n in ("app", "muyad", "ptyd"))
     with open(STATE + "/agent-config.json") as fh:
         stored = fh.read()
-    check(not any(s in "".join(seen) + logs + stored for s in (KEY, HEADER, MASTER)), "no key, header value or password in the page's answers, the logs or the settings file")
+    check(not any(s in "".join(seen) + logs + stored for s in (KEY, HEADER, MASTER, STORED)), "no key, header value, store entry or password in the page's answers, the logs or the settings file")
 except AssertionError as e:
     check(False, f"the run stopped: {e}")
 finally:

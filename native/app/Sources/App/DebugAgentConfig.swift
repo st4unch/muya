@@ -76,6 +76,7 @@ extension DebugServer {
             case "save": return press(f.save)
             case "cancel": return press(f.cancel)
             case "unlock": return press(f.unlock)
+            case "copy": return press(f.secrets.copy)
             case "scroll": f.debugScroll(rest)
             default: return "error: cfg-form"
             }
@@ -91,6 +92,7 @@ extension DebugServer {
         case "cfg-ask":   // cfg-ask <confirm|cancel>
             guard let a = view.ask ?? (view.form?.childSheet as? AskSheet) ?? (view.review?.childSheet as? AskSheet) else { return "error: no question" }
             if first == "cancel" { a.panel.onCancel?(); return "ok" }
+            if first == "pick" { guard let s = a.accessory as? ThemedSelect, s.titles.indices.contains(Int(rest) ?? -1) else { return "error: nothing to pick" }; s.selected = Int(rest) ?? 0; return s.titles.joined(separator: "|") }
             return press(a.confirm)
         case "cfg-default":   // cfg-default <title of the entry>
             guard let i = view.defaultModel.titles.firstIndex(of: arg), !view.defaultModel.disabled.contains(i), view.defaultModel.isEnabled else { return "error: not offered" }
@@ -98,6 +100,8 @@ extension DebugServer {
         case "cfg-claude":
             guard view.claudeSwitch.isEnabled else { return "error: switch disabled" }
             view.claudeSwitch.isOn = first == "on"; view.claudeSwitch.onChange?(view.claudeSwitch.isOn); return "ok"
+        case "cfg-secret":   // cfg-secret <label> <value>: an entry of the Password Store (test builds only)
+            c.store.call("vault.add", ["label": first, "secretKind": "api_key", "secret": rest]) { _ in }; return "ok"
         case "cfg-end": return press(view.endAccess)
         case "cfg-unlock": return press(view.unlock)
         case "cfg-lock": c.store.call("vault.lock") { _ in c.backgroundPage.configView.show(); c.store.background.loadConfig() }; return "ok"
