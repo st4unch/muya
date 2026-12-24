@@ -38,7 +38,13 @@ fn plain() -> Rig {
 
 /// One app connection that stays and collects the events.
 fn listen(d: &Daemon) -> Arc<Mutex<Vec<(String, Value)>>> {
-    let mut s = UnixStream::connect(d.path("m.sock")).unwrap();
+    // The socket file can be there a moment before the daemon listens on it.
+    let mut s = None;
+    wait_until("the event socket", SOON, || {
+        s = UnixStream::connect(d.path("m.sock")).ok();
+        s.is_some()
+    });
+    let mut s = s.unwrap();
     s.write_all(&Frame::Control(muya_proto::hello(Role::App, "model-events")).encode()).unwrap();
     let got = Arc::new(Mutex::new(Vec::new()));
     let (sink, welcomed) = (got.clone(), Arc::new(Mutex::new(false)));
