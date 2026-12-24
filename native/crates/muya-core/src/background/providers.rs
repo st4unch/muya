@@ -562,6 +562,12 @@ fn draft(old: Option<&Provider>, patch: &Patch) -> Result<Provider, String> {
     Ok(p)
 }
 
+/// The rules of `save` for the record of an import draft; a list of models may still be empty.
+pub(super) fn draft_check(provider: &Value) -> Result<(), ()> {
+    let patch: Patch = serde_json::from_value(provider.clone()).map_err(|_| ())?;
+    draft(None, &patch).map(|_| ()).map_err(|_| ())
+}
+
 /// The key and header values of a request, with `keyFrom` copied, as `save`, `approve` and the test take them.
 fn typed_secrets(
     vault: &CredStore,
@@ -871,6 +877,13 @@ impl Providers {
 
     fn place_of(&self, address: &str) -> &'static str {
         self.addresses(address).map_or("unknown", |found| network_here(&found))
+    }
+
+    /// `background.config.import`: drafts from the other clients' settings; nothing is saved.
+    pub fn import(&self) -> Value {
+        let found = super::provider_import::import(&(self.cfg.login)());
+        self.audit("import", "", &[], "", false);
+        found
     }
 
     /// `background.config.place`.

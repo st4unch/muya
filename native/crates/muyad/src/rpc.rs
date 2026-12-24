@@ -405,6 +405,7 @@ impl Rpc {
                 Ok(json!({}))
             }
             "background.config.get" => Ok(p.get(self.background.as_ref().map(|m| m.roles().builtin_pi_models()).unwrap_or_default())),
+            "background.config.import" => Ok(p.import()),
             "background.config.save" => p.save(read::<SaveReq>(params)?),
             "background.config.approve" => p.approve(read::<SaveReq>(params)?),
             "background.config.remove" => {
