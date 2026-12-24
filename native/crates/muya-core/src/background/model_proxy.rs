@@ -215,15 +215,30 @@ impl Limits {
 }
 
 struct Live {
+    /// Without key and header values: those are in `secrets`. Here the header names and an empty key stand for them.
     target: Target,
     url: Url,
     run: String,
     /// Process id and the kernel's process number.
     bound: OnceLock<(i32, u64)>,
     ended: CancellationToken,
+    why: OnceLock<End>,
     running: AtomicUsize,
+    /// Emptied the moment the grant ends, whoever still holds the grant.
+    secrets: Mutex<Option<Secrets>>,
+}
+
+struct Secrets {
+    key: Option<Zeroizing<String>>,
+    headers: Vec<(String, Zeroizing<String>)>,
     /// The client of the last connect, kept while the name still gives the same addresses.
-    client: Mutex<Option<(Vec<SocketAddr>, gateway_http::Client)>>,
+    client: Option<(Vec<SocketAddr>, gateway_http::Client)>,
+}
+
+impl Live {
+    fn secrets(&self) -> MutexGuard<'_, Option<Secrets>> {
+        self.secrets.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// What is left of an ended grant, until its process is gone: no key.
@@ -252,7 +267,9 @@ impl State {
             let t = &live.target;
             self.gone.push(Gone { caller, reason, provider: t.provider.clone(), name: t.name.clone(), api: t.api, run: live.run.clone() });
         }
+        let _ = live.why.set(reason);
         live.ended.cancel();
+        *live.secrets() = None;
     }
 
     fn prune(&mut self) {
@@ -295,6 +312,20 @@ impl Grant {
 
     pub fn end(self, reason: End) {
         self.proxy.lock().end(&self.live, reason);
+    }
+
+    /// What is in memory of it: a key, the number of header values, a client.
+    #[cfg(feature = "test-hooks")]
+    pub fn memory(&self) -> (bool, usize, bool) {
+        let t = &self.live.target;
+        let filled = |headers: &[(String, Zeroizing<String>)]| headers.iter().filter(|(_, v)| !v.is_empty()).count();
+        let held = self.live.secrets();
+        let held = held.as_ref();
+        (
+            t.key.as_ref().is_some_and(|k| !k.is_empty()) || held.is_some_and(|s| s.key.is_some()),
+            filled(&t.headers) + held.map_or(0, |s| filled(&s.headers)),
+            held.is_some_and(|s| s.client.is_some()),
+        )
     }
 }
 
@@ -367,24 +398,29 @@ impl ModelProxy {
     }
 
     /// The socket is opened with the first grant. `run` names it in the log.
-    pub fn grant(self: &Arc<Self>, target: Target, run: &str) -> Result<Grant, String> {
+    pub fn grant(self: &Arc<Self>, mut target: Target, run: &str) -> Result<Grant, String> {
         let url = endpoint(&target)?;
         // Refused now rather than at the first request.
-        own_headers(&target)?;
+        own_headers(target.auth, target.key.as_ref(), &target.headers)?;
         let mut s = self.lock();
         if !s.listening {
             self.listen().map_err(|_| UNAVAILABLE)?;
             s.listening = true;
         }
         s.prune();
+        let names = target.headers.iter().map(|(n, _)| (n.clone(), Zeroizing::new(String::new()))).collect();
+        let key = target.key.take();
+        target.key = key.as_ref().map(|_| Zeroizing::new(String::new()));
+        let secrets = Secrets { key, headers: std::mem::replace(&mut target.headers, names), client: None };
         let live = Arc::new(Live {
             target,
             url,
             run: run.into(),
             bound: OnceLock::new(),
             ended: CancellationToken::new(),
+            why: OnceLock::new(),
             running: AtomicUsize::new(0),
-            client: Mutex::default(),
+            secrets: Mutex::new(Some(secrets)),
         });
         s.grants.push(live.clone());
         Ok(Grant { proxy: self.clone(), live })
@@ -504,7 +540,10 @@ impl ModelProxy {
         }
         let mut headers = only(&parts.headers, |n, _| PASSED_ON.contains(&n));
         // Built for this request only: between requests the values exist only where they are erased when dropped.
-        let Ok(own) = own_headers(t) else { return Err(ErrorKind::InvalidData.into()) };
+        let taken = live.secrets().as_ref().map(|s| (own_headers(t.auth, s.key.as_ref(), &s.headers), echoes(t.auth, s)));
+        // Ended just now: its values are gone.
+        let Some((own, secrets)) = taken else { return Err(ErrorKind::PermissionDenied.into()) };
+        let Ok(own) = own else { return Err(ErrorKind::InvalidData.into()) };
         headers.extend(own);
         let deadline = tokio::time::Instant::now() + self.limits.first_byte;
         let late = || Refusal(504, "timeout", format!("{} did not answer in time.", t.name));
@@ -523,7 +562,6 @@ impl ModelProxy {
             let sentence = format!("{} redirects to another address. Enter the final address.", t.name);
             return Ok(record.refuse(t.api, Refusal(502, "redirect", sentence)));
         }
-        let secrets = secrets(t);
         let kept = only(res.headers(), |n, v| {
             (matches!(n, "content-type" | "retry-after" | "retry-after-ms" | "request-id" | "x-request-id") || n.starts_with("x-ratelimit-") || n.starts_with("anthropic-ratelimit-"))
                 && !secrets.iter().any(|s| find(v.as_bytes(), s).is_some())
@@ -665,7 +703,9 @@ impl ModelProxy {
                 addresses = found;
             }
         }
-        let mut cache = live.client.lock().unwrap_or_else(|e| e.into_inner());
+        let ended = || Refusal(401, "run_ended", "This run has ended.".into());
+        let mut held = live.secrets();
+        let cache = &mut held.as_mut().ok_or_else(ended)?.client;
         if let Some((_, client)) = cache.as_ref().filter(|(at, _)| *at == addresses) {
             return Ok(client.clone());
         }
@@ -771,7 +811,7 @@ fn endpoint(t: &Target) -> Result<Url, String> {
 }
 
 /// The headers that are set after the passed-on ones: the provider's own, then the key.
-fn own_headers(t: &Target) -> Result<HeaderMap, String> {
+fn own_headers(auth: Auth, key: Option<&Zeroizing<String>>, headers: &[(String, Zeroizing<String>)]) -> Result<HeaderMap, String> {
     let mut set = HeaderMap::new();
     let mut add = |name: HeaderName, value: &str| {
         let mut value = HeaderValue::from_str(value).map_err(|_| "A header value of this provider is not valid.")?;
@@ -779,15 +819,15 @@ fn own_headers(t: &Target) -> Result<HeaderMap, String> {
         set.insert(name, value);
         Ok::<(), String>(())
     };
-    for (name, value) in &t.headers {
+    for (name, value) in headers {
         if !header_allowed(name, value) {
             return Err("A header of this provider is not allowed.".into());
         }
         add(HeaderName::from_bytes(name.as_bytes()).map_err(|_| UNAVAILABLE)?, value)?;
     }
-    if t.auth != Auth::None {
-        let key = t.key.as_ref().filter(|k| !k.is_empty()).ok_or("This provider needs its key.")?;
-        match t.auth {
+    if auth != Auth::None {
+        let key = key.filter(|k| !k.is_empty()).ok_or("This provider needs its key.")?;
+        match auth {
             Auth::Bearer => add(HeaderName::from_static("authorization"), &Zeroizing::new(format!("Bearer {}", key.as_str())))?,
             _ => add(HeaderName::from_static("x-api-key"), key)?,
         }
@@ -796,9 +836,9 @@ fn own_headers(t: &Target) -> Result<HeaderMap, String> {
 }
 
 /// The key and header values as they may come back, plain and inside a JSON string, the longest first.
-fn secrets(t: &Target) -> Vec<Zeroizing<Vec<u8>>> {
+fn echoes(auth: Auth, s: &Secrets) -> Vec<Zeroizing<Vec<u8>>> {
     let mut all = Vec::new();
-    let values = t.headers.iter().map(|(_, v)| v).chain(t.key.as_ref().filter(|_| t.auth != Auth::None));
+    let values = s.headers.iter().map(|(_, v)| v).chain(s.key.as_ref().filter(|_| auth != Auth::None));
     for value in values.filter(|v| !v.is_empty()) {
         let quoted = Zeroizing::new(serde_json::to_string(value.as_str()).unwrap_or_default());
         let inner = quoted.get(1..quoted.len().saturating_sub(1)).unwrap_or_default();

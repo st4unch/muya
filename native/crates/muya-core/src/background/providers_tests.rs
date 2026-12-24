@@ -806,3 +806,27 @@ fn a_socket_another_daemon_holds_is_named_as_such() {
     let r = f.refused(&id);
     assert_eq!((r.state, r.text.as_str()), (Refused::Unavailable, "Muya could not open its model connection."));
 }
+
+#[test]
+fn a_grant_that_ends_keeps_no_key_header_value_or_client() {
+    type Ending = fn(&Fx, &str);
+    let endings: [(&str, Ending); 5] = [
+        ("the operator's Lock", |f, _| {
+            f.lock();
+            f.providers.operator_locked();
+        }),
+        ("end access", |f, _| f.providers.end_access()),
+        ("switch off", |f, id| f.providers.enable(id, false).unwrap()),
+        ("edit", |f, id| drop(f.edit(id, json!({"key": "another-key-value"})).unwrap())),
+        ("removal", |f, id| f.providers.remove(id, false).unwrap()),
+    ];
+    for (what, end) in endings {
+        let (f, fake) = (fx(), Fake::start(false));
+        let id = f.add(&fake.url(), false);
+        let grant = f.grant(&id).unwrap();
+        f.ask(&id);
+        assert_eq!(grant.memory(), (true, 1, true), "{what}: before");
+        end(&f, &id);
+        assert_eq!(grant.memory(), (false, 0, false), "{what}");
+    }
+}
