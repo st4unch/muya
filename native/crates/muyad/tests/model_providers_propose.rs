@@ -714,7 +714,7 @@ fn an_engine_that_cannot_answer_says_why_and_hides_nothing_else() {
     let pid: i32 = std::fs::read_to_string(w.d.home().join("looks")).unwrap().lines().last().unwrap().parse().unwrap();
     // SAFETY: signal 0 only asks whether the process is there.
     wait_until("the slow look to be ended and reaped", SOON, || unsafe { libc::kill(pid, 0) } != 0);
-    // No failure is kept.
+    // This world keeps no failure, so the next call looks again.
     mode(&w, "");
     let looked = lines(&w, "looks");
     assert!(list(&tab, json!({}))["claude"]["models"].is_array());
@@ -763,7 +763,8 @@ fn callers_share_the_looks_and_a_good_or_failed_one_is_kept() {
     assert_eq!(starts(&w), (1, 1, 2), "after Pi's sign-in changed");
     w.d.provider("Operator proxy", "https://operator.example.test/v1", json!({"auth": "none"}), json!({}));
     list(&tab, json!({}));
-    assert_eq!(starts(&w), (1, 1, 3), "after a provider changed");
+    list(&tab, json!({}));
+    assert_eq!(starts(&w), (1, 1, 3), "after a provider changed, and only once");
 
     // An empty Pi list counts as a failure and is kept for a while too.
     pi_has(&w, json!([]));

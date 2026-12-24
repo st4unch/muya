@@ -1136,8 +1136,8 @@ fn a_host_with_letters_outside_ascii_is_shown_as_punycode() {
             changed: Box::new(|| {}),
         })
     };
-    // The first letter is Cyrillic.
-    let (lookalike, ascii) = ("https://\u{430}pple.example.test/v1", "https://xn--pple-43d.example.test/v1");
+    // The third letter is Cyrillic.
+    let (lookalike, ascii) = ("https://ex\u{430}mple.example.test/v1", "https://xn--exmple-4nf.example.test/v1");
     let providers = open_again();
     let id = providers.propose(&json!({"name": "Example proxy", "api": "openai-completions", "url": lookalike, "models": [{"id": "example-model"}]}), "sess-A", "tab").unwrap().id;
     let shown = |p: &Providers| p.get(vec![])["providers"].as_array().unwrap().iter().find(|v| v["id"] == id.as_str()).unwrap()["baseUrl"].clone();
