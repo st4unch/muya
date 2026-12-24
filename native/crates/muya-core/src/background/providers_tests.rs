@@ -915,3 +915,29 @@ fn lock_and_end_access_do_not_wait_for_the_manager() {
         assert!(took < Duration::from_secs(2), "{hold}: Lock waited {took:?}");
     }
 }
+
+#[test]
+fn a_key_that_could_not_be_deleted_is_deleted_at_the_next_unlock() {
+    let entry = |f: &Fx, id: &str| credstore::model_secret(&f.vault, id).unwrap();
+    // `returns`: the record is put back from outside before the unlock.
+    for returns in [false, true] {
+        let mut f = fx();
+        let id = f.add("https://models.example.test/v1", false);
+        assert!(!std::fs::read_to_string(f.file()).unwrap().contains("keysToDelete"));
+        f.edit_on_disk(|p| p["approval"] = json!("pending"));
+        let pending: Value = serde_json::from_slice(&std::fs::read(f.file()).unwrap()).unwrap();
+        f.restart();
+        // Removed while the store is locked, so its entry stays for now.
+        f.providers.reject(&id).unwrap();
+        let mut left: Value = serde_json::from_slice(&std::fs::read(f.file()).unwrap()).unwrap();
+        assert_eq!(left["keysToDelete"], json!([id]));
+        if returns {
+            left["providers"] = pending["providers"].clone();
+            std::fs::write(f.file(), left.to_string()).unwrap();
+            f.restart();
+        }
+        f.unlock();
+        assert_eq!(entry(&f, &id).is_some(), returns);
+        assert!(!std::fs::read_to_string(f.file()).unwrap().contains("keysToDelete"));
+    }
+}

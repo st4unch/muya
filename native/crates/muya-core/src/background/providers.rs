@@ -132,6 +132,9 @@ struct Saved {
     pi_default_model: String,
     default_lost: bool,
     claude_user_sign_in: bool,
+    /// Removed providers whose vault entry could not be deleted then; done at the next unlock.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    keys_to_delete: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -723,6 +726,7 @@ impl Providers {
         let old = |p: &Provider| p.approval == Approval::Pending && now_ms().saturating_sub(p.proposed_by.as_ref().map_or(p.created_at, |b| b.at)) > PROPOSAL_MS;
         if g.read_only.is_none() && g.saved.providers.iter().any(old) {
             let mut next = g.saved.clone();
+            next.keys_to_delete.extend(next.providers.iter().filter(|p| old(p) && p.key_stored).map(|p| p.id.clone()));
             next.providers.retain(|p| !old(p));
             let _ = self.commit(g, next);
         }
@@ -1060,6 +1064,10 @@ impl Providers {
             if let Some(previous) = previous {
                 if let Err(undo) = credstore::model_secret_set(&self.cfg.vault, &new.id, previous) {
                     crate::debuglog::log(&format!("[background] a vault entry without a provider was left: {undo}"));
+                    // Kept in memory too: this file could not be written a moment ago.
+                    g.saved.keys_to_delete.push(new.id.clone());
+                    let next = g.saved.clone();
+                    let _ = self.commit(&mut g, next);
                 }
             }
             return Err(e);
@@ -1124,6 +1132,9 @@ impl Providers {
         };
         let mut next = g.saved.clone();
         next.providers.retain(|p| p.id != id);
+        if vault == Vault::Locked {
+            next.keys_to_delete.push(id.into());
+        }
         if let Err(e) = self.commit(&mut g, next) {
             if previous.is_some() {
                 let _ = credstore::model_secret_set(&self.cfg.vault, id, previous);
@@ -1194,6 +1205,7 @@ impl Providers {
     pub fn unlocked(&self) {
         let env = (self.cfg.login)();
         let mut g = self.lock();
+        self.delete_left_keys(&mut g);
         let ids: Vec<String> = g.saved.providers.iter().map(|p| p.id.clone()).collect();
         for id in ids {
             self.hold(&mut g, &id);
@@ -1213,6 +1225,19 @@ impl Providers {
         self.scan(&mut g, &env);
         drop(g);
         self.done();
+    }
+
+    /// The entries of removed providers. An id that has a record again is only taken off the list: an entry is never
+    /// deleted while a record names it, and the destination check still guards its key.
+    fn delete_left_keys(&self, g: &mut Inner) {
+        if g.read_only.is_some() || g.saved.keys_to_delete.is_empty() {
+            return;
+        }
+        let mut next = g.saved.clone();
+        next.keys_to_delete.retain(|id| !g.saved.providers.iter().any(|p| &p.id == id) && credstore::model_secret_set(&self.cfg.vault, id, None).is_err());
+        if let Err(e) = self.commit(g, next) {
+            crate::debuglog::log(&format!("[background] provider settings not updated: {e}"));
+        }
     }
 
     /// The operator pressed Lock: access with a secret ends at once and no key stays in memory. A lock after idle time
