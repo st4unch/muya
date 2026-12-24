@@ -201,11 +201,36 @@ fn main() {
         Ok(sync) => rpc = rpc.with_sync(sync),
         Err(e) => eprintln!("muyad: notes vault sync not started: {e}"),
     }
+    // Custom model providers. The proxy's requests run on their own threads for the life of the daemon.
+    let models = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap_or_else(|e| fail(format!("runtime: {e}")));
+    let providers = muyad.state_dir().and_then(|dir| {
+        use muya_core::background::{claude, model_proxy, providers};
+        let proxy = model_proxy::ModelProxy::new(&dir, models.handle().clone()).map_err(|e| eprintln!("muyad: model providers not started: {e}")).ok()?;
+        let weak = std::sync::Arc::downgrade(&muyad);
+        Some(providers::Providers::open(providers::Config {
+            state_dir: dir,
+            audit_dir: muya_core::gateway::audit::audit_dir(),
+            vault: vault.clone(),
+            proxy,
+            shell: Box::new(|| model_proxy::ShellProxy::from_env(muya_core::schedules::login_env())),
+            login: Box::new(|| muya_core::schedules::login_env().iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+            claude: Box::new(claude::connection),
+            changed: Box::new(move || {
+                if let Some(m) = weak.upgrade() {
+                    let _ = m.emit_event("background-config-changed", &serde_json::Value::Null);
+                }
+            }),
+        }))
+    });
+    if let Some(providers) = &providers {
+        rpc = rpc.with_providers(providers.clone());
+    }
     // Agents without a terminal, for the app and for the MCP tools.
     // Off without a private state folder: their records could not be kept.
     let background = muyad.state_dir().map(|dir| {
         let weak = std::sync::Arc::downgrade(&muyad);
-        muya_core::background::manager::Manager::open(muya_core::background::manager::Config::standard(&dir), move || {
+        let config = muya_core::background::manager::Config { providers: providers.clone(), ..muya_core::background::manager::Config::standard(&dir) };
+        muya_core::background::manager::Manager::open(config, move || {
             if let Some(m) = weak.upgrade() {
                 let _ = m.emit_event("background-changed", &serde_json::Value::Null);
             }
@@ -220,30 +245,6 @@ fn main() {
             }
         });
         rpc = rpc.with_background(b.clone(), pi);
-    }
-    // Custom model providers. The proxy's requests run on their own threads for the life of the daemon.
-    let models = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap_or_else(|e| fail(format!("runtime: {e}")));
-    if let Some(dir) = muyad.state_dir() {
-        use muya_core::background::{claude, model_proxy, providers};
-        match model_proxy::ModelProxy::new(&dir, models.handle().clone()) {
-            Ok(proxy) => {
-                let weak = std::sync::Arc::downgrade(&muyad);
-                rpc = rpc.with_providers(providers::Providers::open(providers::Config {
-                    state_dir: dir,
-                    audit_dir: muya_core::gateway::audit::audit_dir(),
-                    vault: vault.clone(),
-                    proxy,
-                    shell: Box::new(|| model_proxy::ShellProxy::from_env(muya_core::schedules::login_env())),
-                    claude: Box::new(claude::connection),
-                    changed: Box::new(move || {
-                        if let Some(m) = weak.upgrade() {
-                            let _ = m.emit_event("background-config-changed", &serde_json::Value::Null);
-                        }
-                    }),
-                }));
-            }
-            Err(e) => eprintln!("muyad: model providers not started: {e}"),
-        }
     }
     // A test-hooks build can make the two inventory methods unknown, to exercise the app's fallback.
     let no_inventory = cfg!(feature = "test-hooks") && std::env::var_os("MUYA_TEST_NO_INVENTORY").is_some();

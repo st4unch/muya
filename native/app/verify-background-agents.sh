@@ -100,8 +100,9 @@ CLI
 printf '#!/bin/sh\necho "[]"\n' > "$H/bin/opencode"; chmod +x "$H/bin/"*
 env -i HOME="$H" TMPDIR="$WORK" PATH=/usr/bin:/bin MUYA_PTYD_EXIT_WITH_PARENT=1 target/debug/muya-ptyd --socket "$WORK/p.sock" >"$WORK/ptyd.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 100); do [ -S "$WORK/p.sock" ] && break; sleep 0.1; done
+mkdir -m 700 "$WORK/state"
 env -i HOME="$H" TMPDIR="$WORK" PATH="$H/bin:/usr/bin:/bin" SHELL=/bin/sh MUYA_SSH_BROKER_SOCK="$WORK/b.sock" \
-  target/debug/muyad --socket "$WORK/m.sock" --ptyd "$WORK/p.sock" --broker --state-dir "$WORK" >"$WORK/muyad.log" 2>&1 & PIDS+=($!); DAEMON=$!
+  target/debug/muyad --socket "$WORK/m.sock" --ptyd "$WORK/p.sock" --broker --state-dir "$WORK/state" >"$WORK/muyad.log" 2>&1 & PIDS+=($!); DAEMON=$!
 for _ in $(seq 150); do [ -S "$WORK/m.sock" ] && break; sleep 0.1; done
 env HOME="$H" TMPDIR="$WORK" PATH="$H/bin:/usr/bin:/bin" MUYA_SOCKET="$WORK/m.sock" MUYA_DEBUG_SOCKET="$WORK/app.sock" "$APP" >"$WORK/app.log" 2>&1 & PIDS+=($!); APPPID=$!
 for _ in $(seq 100); do [ -S "$WORK/app.sock" ] && break; sleep 0.1; done

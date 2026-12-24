@@ -3,20 +3,97 @@
 //! Pi never asks by itself. So no task is sent before the gate has reported in, and an agent whose gate stays silent is ended.
 //! Its settings, sign-in and conversations live in Muya's own folder; the user's `~/.pi` and `~/.codex` are not read.
 
-use super::pi_setup::PiHome;
-use super::worker::{cut, instructions, uuid, Core, Engine, Launch, Protocol, MAX_REPLY};
+use super::model_proxy::Grant;
+use super::pi_setup::{own_node, PiHome};
+use super::worker::{cut, instructions, uuid, Core, Engine, Launch, OnSpawn, Protocol, MAX_REPLY};
 use super::manager::Wanted;
 use super::roles::Files;
 use super::{Ask, Permission, State, Tokens};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const LIMITS: &str = "Shell commands run in a sandbox: they can write only in the current folder and $TMPDIR, and they have no network. \
 If a command the task needs fails for that reason, run that one command with bash_outside; the operator may have to allow it.";
 const CLOSED: &str = "Shell commands run in a sandbox: they can read the folder but write only in $TMPDIR, and they have no network.";
 const NO_GATE: &str = "Pi started without Muya's permission check, so Muya ended it.";
+const OTHER_MODEL: &str = "Pi chose another model than the one asked for.";
+const NO_STATE: &str = "Pi did not say which model it uses.";
+
+/// The access of one run. Revoking takes the grant, so every holder sees it gone.
+pub struct RunGrant(Mutex<Option<Grant>>);
+
+impl RunGrant {
+    /// A process that cannot be bound, because it is gone already, gets no access.
+    fn bind(&self, pid: i32) {
+        if let Some(grant) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = grant.bind(pid);
+        }
+    }
+
+    pub fn revoke(&self) {
+        let grant = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(grant);
+    }
+}
+
+/// What a run of a custom model is given (docs/prd-agent-model-providers.md §7.3, §7.7).
+#[derive(Clone)]
+pub struct ModelAccess {
+    pub grant: Arc<RunGrant>,
+    socket: PathBuf,
+    /// What `get_state` must answer: the provider, the model and its format.
+    provider: String,
+    model: String,
+    api: String,
+    state_limit: Duration,
+    /// Set for the start: Node takes `--disable-sigusr1`.
+    no_debugger: bool,
+}
+
+impl std::fmt::Debug for ModelAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "ModelAccess({}/{})", self.provider, self.model)
+    }
+}
+
+impl ModelAccess {
+    pub fn new(grant: Grant, socket: &Path, provider: &str, model: &str, api: &str) -> Self {
+        #[allow(unused_mut)]
+        let mut state_limit = Duration::from_secs(10);
+        #[cfg(feature = "test-hooks")]
+        for part in std::env::var("MUYA_TEST_MODEL_LIMITS").unwrap_or_default().split(',') {
+            if let Some(ms) = part.trim().strip_prefix("state_ms=").and_then(|v| v.parse().ok()) {
+                state_limit = Duration::from_millis(ms);
+            }
+        }
+        Self {
+            grant: Arc::new(RunGrant(Mutex::new(Some(grant)))),
+            socket: socket.into(),
+            provider: provider.into(),
+            model: model.into(),
+            api: api.into(),
+            state_limit,
+            no_debugger: false,
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("https://muya.invalid/m/{}", self.provider)
+    }
+}
+
+/// Pi reads `no_proxy` and, only if that is missing, `NO_PROXY`: the list that counts, with Muya's name, in both.
+fn except_model_host(env: &mut Vec<(String, String)>) {
+    let of = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    let list = of("no_proxy").or_else(|| of("NO_PROXY")).unwrap_or_default();
+    let list = if list.trim().is_empty() { "muya.invalid".into() } else { format!("{list},muya.invalid") };
+    env.retain(|(k, _)| k != "no_proxy" && k != "NO_PROXY");
+    env.push(("no_proxy".into(), list.clone()));
+    env.push(("NO_PROXY".into(), list));
+}
 
 #[derive(Debug, Clone)]
 pub struct Spec {
@@ -38,11 +115,13 @@ pub struct Spec {
     pub gate_limit: Duration,
     /// Some of Muya's tools are attached.
     pub tools: bool,
+    /// For a run of a custom model.
+    pub access: Option<ModelAccess>,
 }
 
 impl Spec {
     pub fn for_user(home: PiHome, w: &Wanted) -> Result<Self, String> {
-        let command = home.command()?;
+        let mut command = home.command()?;
         if w.model.trim().is_empty() && !home.signed_in() {
             return Err("Pi is not signed in. Sign in with ChatGPT on the Agents page first.".into());
         }
@@ -51,9 +130,27 @@ impl Spec {
         if w.tools {
             home.write_mcp(&super::worker::muya_server()?)?;
         }
-        let env = home.env(&command[0]);
+        let mut env = home.env(&command[0]);
+        let mut access = w.access.clone();
+        if let Some(providers) = &w.providers {
+            // A file that cannot be read stops only a run that needs it.
+            let kept = home.write_models(|| providers.pi_models());
+            if access.is_some() {
+                kept?;
+            }
+            let hidden = providers.hidden_env();
+            env.retain(|(k, _)| !hidden.contains(k));
+        }
+        if let Some(access) = &mut access {
+            (command[0], access.no_debugger) = own_node(&command[0], &env);
+            home.write_model_fetch()?;
+            env.retain(|(k, _)| k != "MUYA_MODEL_SOCKET" && k != "MUYA_MODEL_RUN");
+            env.push(("MUYA_MODEL_SOCKET".into(), access.socket.to_string_lossy().into_owned()));
+            env.push(("MUYA_MODEL_RUN".into(), "1".into()));
+            except_model_host(&mut env);
+        }
         let w = w.clone();
-        Ok(Self { tools: w.tools, command, home, cwd: w.cwd, env, model: w.model, project_rules: w.project_rules, permission: w.permission, role_text: w.role_text, files: w.files, thinking: w.thinking, gate_limit: Duration::from_secs(30) })
+        Ok(Self { access, tools: w.tools, command, home, cwd: w.cwd, env, model: w.model, project_rules: w.project_rules, permission: w.permission, role_text: w.role_text, files: w.files, thinking: w.thinking, gate_limit: Duration::from_secs(30) })
     }
 
     /// An agent that only reads always runs in the sandbox.
@@ -98,6 +195,9 @@ pub fn args(spec: &Spec, session_id: &str) -> Vec<String> {
     if !spec.tools {
         a.extend(["--no-extensions", "--no-mcp"].map(String::from));
     }
+    if spec.access.is_some() {
+        a.extend(["--extension".into(), path(spec.home.model_fetch())]);
+    }
     a.extend(["--extension".into(), path(spec.home.gate())]);
     a.extend(["--session-dir".into(), path(spec.home.sessions()), "--session-id".into(), session_id.into()]);
     a.extend(["--tools".into(), tools.join(",")]);
@@ -122,6 +222,9 @@ impl Engine for Spec {
     /// Pi opens an existing conversation and creates a new one with the same flag.
     fn launch(&self, session_id: &str, _resume: bool) -> Launch {
         let mut argv = self.command.clone();
+        if self.access.as_ref().is_some_and(|a| a.no_debugger) {
+            argv.insert(1, "--disable-sigusr1".into());
+        }
         argv.extend(args(self, session_id));
         let mut env = self.env.clone();
         env.retain(|(k, _)| !k.starts_with("MUYA_SANDBOX"));
@@ -139,14 +242,20 @@ impl Engine for Spec {
             argv,
             cwd: self.cwd.clone(),
             env,
-            protocol: Box::new(Rpc::default()),
+            protocol: Box::new(Rpc { expect: self.access.clone(), ..Default::default() }),
             must_be_ready: Some((self.gate_limit, NO_GATE)),
+            on_spawn: self.access.as_ref().map(|a| {
+                let grant = a.grant.clone();
+                Box::new(move |pid| grant.bind(pid)) as OnSpawn
+            }),
         }
     }
 }
 
 #[derive(Default)]
 struct Rpc {
+    /// For a custom model: asked after the gate and before the first task.
+    expect: Option<ModelAccess>,
     /// Messages that wait for the gate.
     held: Vec<String>,
     /// Messages Pi has not acknowledged.
@@ -166,6 +275,25 @@ impl Rpc {
         Ok(())
     }
 
+    fn begin(&mut self, core: &mut Core) {
+        core.ready = true;
+        for text in std::mem::take(&mut self.held) {
+            let _ = self.prompt(core, &text);
+        }
+    }
+
+    /// Whether Pi's answer names exactly what Muya wrote for it.
+    fn on_state(&mut self, core: &mut Core, v: &Value) {
+        let Some(e) = &self.expect else { return };
+        let m = &v["data"]["model"];
+        let same = v["success"] == true && m["provider"] == e.provider && m["id"] == e.model && m["api"] == e.api && m["baseUrl"] == e.base_url();
+        if same {
+            self.begin(core);
+        } else {
+            core.fail(OTHER_MODEL);
+        }
+    }
+
     fn update(&self, core: &mut Core) {
         core.snap.unread = self.held.len() + self.sent.len() + self.queued;
         if core.ready {
@@ -180,12 +308,13 @@ impl Rpc {
     fn on_ui(&mut self, core: &mut Core, v: &Value) {
         let id = v["id"].as_str().unwrap_or_default();
         match v["method"].as_str().unwrap_or_default() {
-            "setStatus" if v["statusKey"] == "muya-gate" && v["statusText"] == "ready" => {
-                core.ready = true;
-                for text in std::mem::take(&mut self.held) {
-                    let _ = self.prompt(core, &text);
+            "setStatus" if v["statusKey"] == "muya-gate" && v["statusText"] == "ready" => match &self.expect {
+                Some(expect) if !core.ready => {
+                    core.next_step = Some((expect.state_limit, NO_STATE));
+                    let _ = core.write(&json!({"id": "muya-state", "type": "get_state"}));
                 }
-            }
+                _ => self.begin(core),
+            },
             "confirm" if v["title"] == "muya-ask" => {
                 let q: Value = v["message"].as_str().and_then(|m| serde_json::from_str(m).ok()).unwrap_or_default();
                 core.snap.asks.push(Ask {
@@ -221,6 +350,7 @@ impl Protocol for Rpc {
                     self.error = Some(if why.is_empty() { "Pi refused the message.".into() } else { cut(why, 500) });
                 }
             }
+            "response" if v["command"] == "get_state" && v["id"] == "muya-state" && !core.ready => self.on_state(core, v),
             "queue_update" => self.queued = v["steering"].as_array().map_or(0, Vec::len),
             "agent_start" => self.running = true,
             "message_end" if v["message"]["role"] == "assistant" => {

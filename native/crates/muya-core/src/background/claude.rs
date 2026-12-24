@@ -140,6 +140,7 @@ impl Engine for Spec {
             env: self.env.clone(),
             protocol: Box::new(StreamJson::default()),
             must_be_ready: None,
+            on_spawn: None,
         }
     }
 }

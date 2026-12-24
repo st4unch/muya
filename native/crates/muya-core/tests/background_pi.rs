@@ -81,6 +81,7 @@ fn rig(gate: &str) -> Rig {
         thinking: String::new(),
         tools: false,
         gate_limit: Duration::from_millis(if gate == "silent" { 700 } else { 20_000 }),
+        access: None,
     };
     Rig { dir, spec }
 }

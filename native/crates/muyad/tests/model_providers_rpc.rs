@@ -63,6 +63,7 @@ fn fixture(records: Option<Value>) -> Fixture {
         vault: vault.clone(),
         proxy: ModelProxy::with_seams(&state, runtime.handle().clone(), Seams { dns: Some(dir.path().join("dns.json")), ..Default::default() }).unwrap(),
         shell: Box::new(ShellProxy::default),
+        login: Box::new(Vec::new),
         claude: Box::new(|| json!({"signedIn": true})),
         changed: Box::new(move || {
             if let Some(m) = weak.upgrade() {

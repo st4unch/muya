@@ -65,6 +65,8 @@ fn start(tag: &str, sessions: &str) -> Env {
     let _ = std::fs::remove_dir_all(&dir);
     let home = dir.join("home");
     std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    std::fs::set_permissions(dir.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
     let ptyd = Command::new(Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name("muya-ptyd"))
         .env("MUYA_PTYD_EXIT_WITH_PARENT", "1")
         .arg("--socket")
@@ -98,6 +100,9 @@ fn run_muyad(env: &mut Env) {
         .arg(env.dir.join("m.sock"))
         .arg("--ptyd")
         .arg(&p)
+        // Apart from the folders the agents work in: Pi refuses Muya's state folder and what holds it.
+        .arg("--state-dir")
+        .arg(env.dir.join("state"))
         .arg("--broker")
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -414,7 +419,7 @@ fn an_agent_cannot_slip_out_of_its_limits_and_can_be_answered() {
 fn the_real_pi_uses_an_attached_tool() {
     let (pi, port) = (std::env::var("MUYA_TEST_PI").unwrap(), std::env::var("MUYA_TEST_AI").unwrap());
     let env = verified("pitools");
-    let home = env.dir.join("pi");
+    let home = env.dir.join("state/pi");
     std::fs::create_dir_all(home.join("agent")).unwrap();
     std::fs::create_dir_all(env.dir.join("work")).unwrap();
     let models = json!({"providers": {"fake": {"baseUrl": format!("http://127.0.0.1:{port}/v1"), "api": "openai-completions", "apiKey": "x", "models": [{"id": "m1"}]}}});
@@ -530,7 +535,7 @@ fn live_a_real_claude_uses_a_skill_attached_later() {
 #[ignore]
 fn live_an_agent_hands_work_to_a_real_pi() {
     let env = verified("livepi");
-    std::os::unix::fs::symlink(PathBuf::from(std::env::var("MUYA_TEST_SETUP").unwrap()).join("pi"), env.dir.join("pi")).unwrap();
+    std::os::unix::fs::symlink(PathBuf::from(std::env::var("MUYA_TEST_SETUP").unwrap()).join("pi"), env.dir.join("state/pi")).unwrap();
     let work = env.dir.join("work");
     std::fs::create_dir(&work).unwrap();
     std::fs::write(work.join("numbers.txt"), "4\n8\n30\n").unwrap();

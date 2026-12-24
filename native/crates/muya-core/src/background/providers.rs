@@ -188,6 +188,42 @@ pub struct DefaultReq {
     pub model: String,
 }
 
+/// The setting "Default model for Pi".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultModel {
+    /// `<provider id>/<model id>`, also when its provider or model is gone.
+    Custom(String),
+    ChatGpt,
+    /// The settings could not be read, so it is not known what the default was.
+    Lost,
+}
+
+/// Never removed from Pi's environment.
+const KEPT_ENV: [&str; 7] = ["PATH", "HOME", "TMPDIR", "USER", "SHELL", "LANG", "NODE_EXTRA_CA_CERTS"];
+const MIN_SECRET: usize = 8;
+
+impl std::fmt::Debug for Providers {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Providers")
+    }
+}
+
+/// Pi's `compat` of a provider: every setting of §7.5 written out, because Pi cannot guess from `muya.invalid`.
+fn compat_of(p: &Provider) -> Map<String, Value> {
+    let start = match p.api.as_str() {
+        "openai-responses" => json!({"supportsDeveloperRole": true, "supportsLongCacheRetention": false, "supportsMaxOutputTokens": true, "promptCacheKeyMode": "auto"}),
+        "anthropic-messages" => json!({"supportsLongCacheRetention": false, "supportsEagerToolInputStreaming": p.base_url.starts_with("https://api.anthropic.com"),
+            "supportsTemperature": true, "supportsCacheControlOnTools": true, "forceAdaptiveThinking": false}),
+        _ => json!({"supportsStore": false, "supportsDeveloperRole": false, "supportsReasoningEffort": false, "maxTokensField": "max_tokens",
+            "supportsUsageInStreaming": true, "supportsFinishReason": true, "supportsStrictMode": false, "requiresToolResultName": false,
+            "requiresAssistantAfterToolResult": false, "requiresNonNullAssistantContent": false, "requiresToolsWithToolHistory": false,
+            "requiresThinkingAsText": false, "requiresReasoningContentOnAssistantMessages": false, "thinkingFormat": "openai"}),
+    };
+    let mut all = start.as_object().cloned().unwrap_or_default();
+    all.extend(p.compat.clone());
+    all
+}
+
 /// The agents that use a provider. The manager implements it. Both are called with this module's lock held, so the
 /// manager must not hold its own lock when it calls `grant`, `resolve` or anything else here.
 pub trait Runs: Send + Sync {
@@ -222,6 +258,8 @@ pub struct Config {
     pub proxy: Arc<ModelProxy>,
     /// The HTTP proxy settings of the login shell, asked at each grant.
     pub shell: Box<dyn Fn() -> ShellProxy + Send + Sync>,
+    /// The login environment, which Pi's starts from.
+    pub login: Box<dyn Fn() -> Vec<(String, String)> + Send + Sync>,
     /// How Claude Code is signed in (`claude::connection`).
     pub claude: Box<dyn Fn() -> Value + Send + Sync>,
     /// Told after every change, with no lock held.
@@ -762,6 +800,7 @@ impl Providers {
         if approve && req.place.as_deref() != shown_place {
             return Err(changed_since());
         }
+        let env = (self.cfg.login)();
 
         let mut g = self.lock();
         let old = req.id.as_deref().map(|id| self.find(&g, id).cloned()).transpose()?;
@@ -912,6 +951,8 @@ impl Providers {
         }
         // An edit forgets the held key; with the vault open it is held again as it is now.
         self.hold(&mut g, &new.id);
+        self.scan(&mut g, &env);
+        let new = self.find(&g, &new.id)?.clone();
 
         let fields = changed_fields(old.as_ref(), &new, key_given || key_from, secret_given);
         let session = new.proposed_by.as_ref().map(|b| b.session.as_str()).unwrap_or_default();
@@ -1026,11 +1067,13 @@ impl Providers {
 
     /// The Password Store was unlocked.
     pub fn unlocked(&self) {
+        let env = (self.cfg.login)();
         let mut g = self.lock();
         let ids: Vec<String> = g.saved.providers.iter().map(|p| p.id.clone()).collect();
         for id in ids {
             self.hold(&mut g, &id);
         }
+        self.scan(&mut g, &env);
         drop(g);
         self.done();
     }
@@ -1109,6 +1152,70 @@ impl Providers {
         // Asked before the lock: the first time it starts the login shell.
         let shell = (self.cfg.shell)();
         self.target(&self.lock(), shell, provider, model)
+    }
+
+    pub fn default_model(&self) -> DefaultModel {
+        let g = self.lock();
+        match Self::default_state(&g) {
+            "lost" => DefaultModel::Lost,
+            _ if g.saved.pi_default_model.is_empty() => DefaultModel::ChatGpt,
+            _ => DefaultModel::Custom(g.saved.pi_default_model.clone()),
+        }
+    }
+
+    pub fn claude_user_sign_in(&self) -> bool {
+        self.lock().saved.claude_user_sign_in
+    }
+
+    /// The `muya-` entries of Pi's `models.json` (§7.6): no port, no secret, no text of anyone in a place Pi evaluates.
+    pub fn pi_models(&self) -> Map<String, Value> {
+        let g = self.lock();
+        let usable = g.saved.providers.iter().filter(|p| p.approval == Approval::Approved && p.enabled);
+        usable
+            .map(|p| {
+                let input = |m: &Model| if m.images { json!(["text", "image"]) } else { json!(["text"]) };
+                let models: Vec<Value> =
+                    p.models.iter().map(|m| json!({"id": m.id, "contextWindow": m.context_window, "maxTokens": m.max_tokens, "reasoning": m.reasoning, "input": input(m)})).collect();
+                let entry = json!({"name": p.id, "baseUrl": format!("https://muya.invalid/m/{}", p.id), "api": p.api, "apiKey": "$MUYA_MODEL_RUN", "compat": compat_of(p), "models": models});
+                (p.id.clone(), entry)
+            })
+            .collect()
+    }
+
+    /// The names that no Pi process gets (§7.6): those a provider names, and those whose value is a stored key or header
+    /// value. Names found by value are recorded. While the vault is locked only held keys can be compared.
+    pub fn hidden_env(&self) -> Vec<String> {
+        // Asked before the lock: the first time it starts the login shell.
+        let env = (self.cfg.login)();
+        let mut g = self.lock();
+        self.scan(&mut g, &env)
+    }
+
+    fn scan(&self, g: &mut Inner, env: &[(String, String)]) -> Vec<String> {
+        let unlocked = self.vault_state() == Vault::Unlocked;
+        let mut next = g.saved.clone();
+        let mut hidden: Vec<String> = Vec::new();
+        for p in &mut next.providers {
+            let entry = if unlocked { self.entry(&p.id) } else { g.held.get(&p.id).cloned() };
+            let secrets: Vec<&Zeroizing<String>> = entry.iter().flat_map(|e| e.key.iter().chain(e.headers.values())).filter(|v| v.len() >= MIN_SECRET).collect();
+            for (name, value) in env {
+                let found = secrets.iter().any(|s| s.as_str() == value);
+                if found && !p.env_names.contains(name) && env_name(name) && !KEPT_ENV.contains(&name.as_str()) && p.env_names.len() < MAX_ENV_NAMES {
+                    p.env_names.push(name.clone());
+                }
+                if found {
+                    hidden.push(name.clone());
+                }
+            }
+            hidden.extend(p.env_names.iter().cloned());
+        }
+        if next != g.saved && g.read_only.is_none() {
+            let _ = self.commit(g, next);
+        }
+        hidden.retain(|n| !KEPT_ENV.contains(&n.as_str()));
+        hidden.sort();
+        hidden.dedup();
+        hidden
     }
 
     /// The grant for one run. Made under the lock, so that a Lock of the operator cannot fall between key and grant.

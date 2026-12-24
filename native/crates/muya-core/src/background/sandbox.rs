@@ -68,6 +68,15 @@ pub fn holds_secrets(home: &Path, cwd: &Path) -> bool {
     secrets(&home).iter().any(|s| s.starts_with(&cwd)) || Path::new(DATA).starts_with(&cwd)
 }
 
+/// `cwd` is `own`, lies in it or lies above it. Compared as files, so no other spelling of a name gets past.
+pub fn overlaps(own: &Path, cwd: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let (own, cwd) = (real(own), real(cwd));
+    let holds = |above: &Path, below: &Path| id(above).is_some_and(|a| below.ancestors().any(|p| id(p) == Some(a)));
+    holds(&own, &cwd) || holds(&cwd, &own) || Path::new(DATA).starts_with(&cwd)
+}
+
 /// True for a folder inside a secret one: the profile closes it.
 pub fn in_secrets(home: &Path, cwd: &Path) -> bool {
     let cwd = real(cwd);

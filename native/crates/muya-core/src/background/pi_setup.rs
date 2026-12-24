@@ -6,7 +6,7 @@
 use crate::fsutil::{atomic_write, atomic_write_mode};
 use crate::schedules::{kill_group, login_env};
 use crate::spawn::{pipe_cloexec, spawn_cloexec, wait_timeout, Stdio};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -99,6 +99,42 @@ impl PiHome {
         atomic_write(&self.agent().join("settings.json"), json!({"defaultProvider": PROVIDER}).to_string().as_bytes())
     }
 
+    /// Writes the extension of a run with a grant and names it.
+    pub fn write_model_fetch(&self) -> Result<PathBuf, String> {
+        let at = self.model_fetch();
+        atomic_write(&at, MODEL_FETCH.as_bytes())?;
+        Ok(at)
+    }
+
+    pub fn model_fetch(&self) -> PathBuf {
+        self.0.join("model_fetch.js")
+    }
+
+    /// Keeps the `muya-` entries of `models.json`, which are Muya's own, and leaves every other one as it is. Without any it
+    /// neither creates the file nor writes when nothing changes. `entries` is asked under the lock, so no older list wins.
+    pub fn write_models(&self, entries: impl FnOnce() -> Map<String, Value>) -> Result<(), String> {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = entries();
+        let at = self.agent().join("models.json");
+        let old: Value = match std::fs::read(&at) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|_| "Pi's models.json could not be read.")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && entries.is_empty() => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut next = old.clone();
+        let providers = next.as_object_mut().ok_or("Pi's models.json could not be read.")?.entry("providers").or_insert_with(|| json!({}));
+        let providers = providers.as_object_mut().ok_or("Pi's models.json could not be read.")?;
+        providers.retain(|name, _| !name.starts_with("muya-"));
+        providers.extend(entries);
+        if next == old {
+            return Ok(());
+        }
+        private_dir(&self.agent())?;
+        atomic_write(&at, next.to_string().as_bytes())
+    }
+
     /// Muya's own MCP server, the only one an agent can reach. One file serves all agents: each asks for its own tools.
     pub fn write_mcp(&self, server: &Value) -> Result<(), String> {
         let mut s = server.clone();
@@ -129,6 +165,17 @@ pub fn env_from(login: impl Iterator<Item = (String, String)>, node: &str, agent
     env.push(("PI_CODING_AGENT_DIR".into(), agent_dir.to_string_lossy().into_owned()));
     env.push(("MUYA_BACKGROUND".into(), "1".into()));
     env
+}
+
+/// For a run with a grant: Node's own program rather than a wrapper, so that the started process is the one that
+/// calls, and whether it can be told to open no debugger.
+pub fn own_node(node: &str, env: &[(String, String)]) -> (String, bool) {
+    let ask = |argv: &[String]| run(argv, "/", env, Duration::from_secs(5), |_| {}).ok().filter(|(ok, _)| *ok).map(|(_, out)| out);
+    let said = ask(&[node.into(), "-p".into(), "process.execPath".into()]);
+    let real = said.as_deref().and_then(|out| out.lines().map(str::trim).find(|l| l.starts_with('/') && Path::new(l).is_file()));
+    let node = real.unwrap_or(node).to_string();
+    let quiet = ask(&[node.clone(), "--disable-sigusr1".into(), "--version".into()]).is_some();
+    (node, quiet)
 }
 
 /// The first `node` that is new enough: the login shell's PATH, then the usual places. Each one is run, not just looked at.
@@ -411,7 +458,8 @@ impl PiSetup {
         finish(pid, Duration::from_secs(3));
         let v = v.map_err(|_| "Pi did not list its models.")?;
         let text = |m: &Value, k: &str| m[k].as_str().unwrap_or_default().to_string();
-        Ok(v["data"]["models"].as_array().into_iter().flatten().map(|m| json!({"id": format!("{}/{}", text(m, "provider"), text(m, "id")), "name": text(m, "name")})).collect())
+        // Muya adds its own entries to the list itself.
+        Ok(v["data"]["models"].as_array().into_iter().flatten().filter(|m| !text(m, "provider").starts_with("muya-")).map(|m| json!({"id": format!("{}/{}", text(m, "provider"), text(m, "id")), "name": text(m, "name")})).collect())
     }
 }
 

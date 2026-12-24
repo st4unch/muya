@@ -84,6 +84,7 @@ fn open(dir: &Path, vault: &Arc<CredStore>, runtime: &tokio::runtime::Runtime) -
         vault: vault.clone(),
         proxy: ModelProxy::with_seams(&dir.join("state"), runtime.handle().clone(), seams).unwrap(),
         shell: Box::new(ShellProxy::default),
+        login: Box::new(Vec::new),
         claude: Box::new(|| json!({"signedIn": false})),
         changed: Box::new(|| {}),
     })
