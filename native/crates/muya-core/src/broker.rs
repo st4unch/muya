@@ -39,6 +39,7 @@ use tokio::net::UnixListener;
 use tokio::sync::{Mutex, Semaphore};
 use zeroize::Zeroizing;
 
+use crate::inject::{CommandOutput, PromptStop};
 use crate::ssh::Server;
 
 // ---------------------------------------------------------------------------
@@ -4457,6 +4458,8 @@ async fn handle_run<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
              non-interactive ssh_run does not support this; use ssh_open for an interactive \
              session instead.",
         ),
+        // Only the operator may decide to trust a new host.
+        Ok(Ok(CommandOutput { stopped: Some(stop @ PromptStop::HostKey(_)), .. })) => err_resp(stop.message(alias)),
         Ok(Ok(out)) => {
             let mut resp = json!({
                 "ok": true,
@@ -4492,6 +4495,9 @@ async fn handle_run<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
                      push notification awaiting out-of-band approval. Try ssh_open for an \
                      interactive session instead of retrying ssh_run."
                 );
+            }
+            if let Some(stop) = &out.stopped {
+                resp["message"] = json!(stop.message(alias));
             }
             if let (true, Some(who)) = (is_psmp && out.exit_code != Some(0), crate::inject::psmp_target_refusal(&out.stderr)) {
                 resp["message"] = json!(crate::inject::psmp_target_refusal_message(&who));
@@ -4675,6 +4681,8 @@ async fn handle_scp<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
              non-interactive ssh_scp does not support this; use ssh_open for an interactive \
              session instead.",
         ),
+        // Only the operator may decide to trust a new host.
+        Ok(Ok(CommandOutput { stopped: Some(stop @ PromptStop::HostKey(_)), .. })) => err_resp(stop.message(alias)),
         Ok(Ok(out)) => {
             let transfer_ok = out.exit_code == Some(0) && !out.timed_out;
             let mut resp = json!({
@@ -4692,6 +4700,9 @@ async fn handle_scp<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
                 } else {
                     "scp exited unsuccessfully; see exitCode and stderr"
                 });
+            }
+            if let Some(stop) = &out.stopped {
+                resp["error"] = json!(stop.message(alias));
             }
             if let (true, Some(who)) = (is_psmp && !transfer_ok, crate::inject::psmp_target_refusal(&out.stderr)) {
                 resp["error"] = json!(crate::inject::psmp_target_refusal_message(&who));

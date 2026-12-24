@@ -89,5 +89,7 @@ pub fn profile(home: &Path, cwd: &Path, private: &Path, tmp: &Path, write: bool)
     }
     rule("deny", "file-read* file-write*", "subpath", &private);
     rule("allow", "file-read* file-write*", "subpath", &tmp);
+    // Last, so no folder the agent was given opens it: where ssh_run and ssh_scp hand over a password.
+    rule("deny", "file-read* file-write*", "prefix", &crate::askpass::dir_prefix());
     p
 }
