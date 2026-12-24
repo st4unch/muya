@@ -29,6 +29,7 @@ const SEARCH_TABLE: &[(&str, &str)] = &[
     ("list cyberark psmp profiles", "muya.ssh_list_psmp_profiles"),
     ("close an ssh session", "muya.ssh_session_close"),
     ("change a schedule", "muya.schedule_update"),
+    ("start a subagent", "muya.muya_agent"),
 ];
 
 fn index() -> (Vec<CatalogEntry>, Index) {

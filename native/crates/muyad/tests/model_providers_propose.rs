@@ -94,9 +94,13 @@ fn entry(session: &str, pid: i32, name: &str) -> Value {
 }
 
 fn world() -> World {
+    world_with(String::new())
+}
+
+fn world_with(zshenv: String) -> World {
     let names = rig::short_dir();
     let dns = rig::dns_file(names.path(), json!({ HOST: ["127.0.0.1"] }));
-    let mut d = Daemon::start(Options { env: vec![("MUYA_TEST_MODEL_DNS", dns.display().to_string())], ..Default::default() });
+    let mut d = Daemon::start(Options { env: vec![("MUYA_TEST_MODEL_DNS", dns.display().to_string())], zshenv, ..Default::default() });
     // Everything runs with the debug log switched on, so that "in no log" covers it.
     std::fs::create_dir_all(d.home().join(".claude")).unwrap();
     std::fs::write(d.home().join(".claude/muya-settings.json"), r#"{"debugLogging":true}"#).unwrap();
@@ -384,7 +388,7 @@ fn ac43_a_host_that_moved_since_it_was_shown_leaves_it_pending() {
 #[test]
 fn ac44_a_background_agent_with_all_tools_gets_neither_tool() {
     let w = world();
-    let tools = ["model_provider_propose", "model_provider_list"];
+    let tools = ["model_provider_propose", "background_agent_models"];
     let list = json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {}});
     let call = |id: u32, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
     let calls = [list, call(1, tools[0], draft("Example proxy", &remote())), call(2, tools[1], json!({})), call(3, "run_tool", json!({"id": "muya.model_provider_propose", "arguments": draft("Other", &remote())}))];
@@ -414,15 +418,15 @@ fn ac44_a_background_agent_with_all_tools_gets_neither_tool() {
 fn ac44_a_caller_outside_every_tab_of_this_daemon_is_refused() {
     let w = world();
     // This process is a session Claude's registry knows, as a session outside Muya or in another daemon's tab is.
-    for name in ["model_provider_propose", "model_provider_list"] {
-        let args = if name == "model_provider_list" { json!({}) } else { draft("Example proxy", &remote()) };
+    for name in ["model_provider_propose", "background_agent_models"] {
+        let args = if name == "background_agent_models" { json!({}) } else { draft("Example proxy", &remote()) };
         let (said, failed) = w.d.tool(name, args);
         assert!(failed && said.starts_with("UNVERIFIED_CALLER"), "{said}");
     }
     // A tab in which no agent is known.
     let shell = w.tab("plain", None);
     assert!(error_of(&shell.propose(draft("Example proxy", &remote()))).starts_with("UNVERIFIED_CALLER"));
-    assert!(error_of(&shell.op("model_provider_list", json!({}))).starts_with("UNVERIFIED_CALLER"));
+    assert!(error_of(&shell.op("background_agent_models", json!({}))).starts_with("UNVERIFIED_CALLER"));
     assert!(w.stored().is_empty() && w.proposed_events().is_empty());
 }
 
@@ -506,7 +510,7 @@ fn ac45_a_key_in_any_argument_is_refused_and_kept_nowhere() {
 
 #[test]
 fn ac46_the_two_tools_their_arguments_and_the_list() {
-    let w = world();
+    let w = listing();
     w.d.set_up_vault();
     let own = w.d.provider("Operator proxy", "https://operator.example.test/v1", json!({}), json!({"key": KEY}));
     let tab = w.tab("sess-A", Some("a"));
@@ -524,17 +528,17 @@ fn ac46_the_two_tools_their_arguments_and_the_list() {
         let e = error_of(&tab.propose(args.clone()));
         assert!(e.starts_with(field), "{args}: {e}");
     }
-    assert!(error_of(&tab.op("model_provider_list", json!({"all": true}))).starts_with("BAD_FIELD"));
+    assert!(error_of(&tab.op("background_agent_models", json!({"all": true}))).starts_with("BAD_FIELD"));
     let id = id_of(&tab.propose(draft("Example proxy", &remote())));
-    let listed = tab.op("model_provider_list", json!({}));
-    assert_eq!(listed, json!({"ok": true, "providers": [
+    let listed = tab.op("background_agent_models", json!({}));
+    assert_eq!(listed["providers"], json!([
         {"models": [format!("{own}/{MODEL}")], "state": "ready"},
         {"models": [format!("{id}/{MODEL}")], "state": "pending"},
-    ]}));
-    let (said, failed) = tab.tool("model_provider_list", json!({}));
+    ]));
+    let (said, failed) = tab.tool("background_agent_models", json!({}));
     assert!(!failed && said.contains(&id) && said.contains("pending") && !said.contains("example.test"), "{said}");
     w.d.rpc("vault.lock", json!({})).unwrap();
-    assert_eq!(tab.op("model_provider_list", json!({}))["providers"][0]["state"], "locked");
+    assert_eq!(tab.op("background_agent_models", json!({}))["providers"][0]["state"], "locked");
 }
 
 /// The page's example of a waiting proposal is what `get` answers.
@@ -555,4 +559,273 @@ fn ac41_get_with_a_waiting_proposal_equals_the_example() {
         std::fs::write(&file, serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
     }
     assert_eq!(got, serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap());
+}
+
+// ---- background_agent_models and the model checks of a start ----------------------------------------------------
+
+/// A `claude` whose list comes as `$HOME/list-mode` says. The account parts are put together here, so that no file
+/// holds them as written. A run of `bad-model` ends as Claude Code 2.1.358 ends a refused model.
+const LISTING: &str = r#"#!/bin/sh
+mode=$(cat "$HOME/list-mode" 2>/dev/null)
+case "$1" in
+  agents) cat "$HOME/registry" 2>/dev/null || echo '[]'; exit 0;;
+  --help) if [ "$mode" = old ]; then echo '--print'; else echo '--replay-user-messages --permission-prompts --strict-mcp-config --setting-sources'; fi; exit 0;;
+esac
+# The status look can put `--setting-sources` in front.
+case "$*" in *"auth status"*) if [ "$mode" = signedout ]; then echo '{"loggedIn":false}'; else echo '{"loggedIn":true,"authMethod":"claude.ai"}'; fi; exit 0;; esac
+model=; prev=
+for a in "$@"; do [ "$prev" = --model ] && model=$a; prev=$a; done
+who=ACCOUNT
+while IFS= read -r line; do
+  case "$line" in *'"subtype":"initialize"'*)
+    echo $$ >> "$HOME/looks"; pwd > "$HOME/look-cwd"; printf '%s\n' "$@" > "$HOME/look-args"
+    case "$mode" in
+      slow) exec sleep 60;;
+      broken) echo '{"type":"control_response","response":{"subtype":"error","request_id":"muya-models","error":"'${who}SENTINEL'"}}'; exit 1;;
+      huge) head -c 2000000 /dev/zero | tr '\0' x; echo;;
+      pause) sleep 3;;
+    esac
+    echo '{"type":"system","subtype":"hook_started"}'
+    echo '{"type":"control_response","response":{"subtype":"success","request_id":"muya-models","response":{"account":{"email":"'${who}SENTINEL'@example.test","organization":"'${who}SENTINEL'"},"commands":[{"name":"'${who}SENTINEL'"}],"models":[{"value":"default","resolvedModel":"claude-example-2","displayName":"Default","description":"Use the default","extra":"'${who}SENTINEL'"},{"value":"opus","resolvedModel":"claude-example-2","displayName":"Op\u202eus","description":"Big\u0007 work"},{"value":"bad name","displayName":"dropped"}]}}}';;
+  esac
+  uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+  case "$line" in *'"type":"user"'*)
+    echo '{"type":"user","isReplay":true,"uuid":"'$uuid'"}'
+    case "$model" in
+      bad-model)
+        echo '{"type":"assistant","parent_tool_use_id":null,"error":"model_not_found","is_api_error_message":true,"message":{"model":"<synthetic>","content":[]}}'
+        echo '{"type":"result","subtype":"success","is_error":true,"api_error_status":404,"result":"There is an issue with the selected model (bad-model)."}';;
+      busy-model)
+        echo '{"type":"assistant","parent_tool_use_id":null,"error":"unknown","message":{"content":[]}}'
+        echo '{"type":"result","subtype":"success","is_error":true,"api_error_status":400,"result":"API Error: 400"}';;
+      *) echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}';;
+    esac;;
+  esac
+done
+"#;
+
+/// A Pi that only lists `$HOME/pi-models`.
+const PI_LIST: &str = r#"import { appendFileSync, readFileSync } from "node:fs";
+process.stdin.on("data", (chunk) => {
+  if (!String(chunk).includes("get_available_models")) return;
+  appendFileSync(process.env.HOME + "/pi-asked", "x\n");
+  const models = JSON.parse(readFileSync(process.env.HOME + "/pi-models", "utf8"));
+  console.log(JSON.stringify({ type: "response", command: "get_available_models", success: true, data: { models } }));
+});
+process.stdin.on("end", () => process.exit(0));
+"#;
+
+fn listing() -> World {
+    let w = world();
+    std::fs::write(w.d.home().join("bin/claude"), LISTING).unwrap();
+    std::fs::write(w.d.pi_folder().join("app-1.11.0").join(daemon::BUNDLE).join("cli.js"), PI_LIST).unwrap();
+    pi_has(&w, json!([{"provider": "openai", "id": "example-large", "name": "Large\u{202e}"}, {"provider": "muya-x", "id": "own", "name": "own"}]));
+    w
+}
+
+fn pi_has(w: &World, models: Value) {
+    std::fs::write(w.d.home().join("pi-models"), models.to_string()).unwrap();
+}
+
+fn mode(w: &World, mode: &str) {
+    std::fs::write(w.d.home().join("list-mode"), mode).unwrap();
+}
+
+fn lines(w: &World, file: &str) -> usize {
+    std::fs::read_to_string(w.d.home().join(file)).unwrap_or_default().lines().count()
+}
+
+fn list(tab: &Tab, args: Value) -> Value {
+    let v = tab.op("background_agent_models", args);
+    assert_eq!(v["ok"], true, "{v}");
+    v
+}
+
+#[test]
+fn the_list_names_each_engines_models_and_nothing_of_the_account() {
+    let w = listing();
+    w.d.set_up_vault();
+    let own = w.d.provider("Operator proxy", "https://operator.example.test/v1", json!({}), json!({"key": KEY}));
+    let tab = w.tab("sess-A", Some("a"));
+    let all = list(&tab, json!({}));
+    assert_eq!(all["claude"], json!({"models": [
+        {"model": "default", "name": "Default", "description": "Use the default", "fullId": "claude-example-2", "default": true},
+        {"model": "opus", "name": "Opus", "description": "Big work", "fullId": "claude-example-2"},
+    ]}));
+    assert_eq!(all["pi"], json!({"models": [{"model": "openai/example-large", "name": "Large"}], "default": "Pi's own ChatGPT model: leave `model` out"}));
+    assert_eq!(all["providers"], json!([{"models": [format!("{own}/{MODEL}")], "state": "ready"}]));
+    // The look itself: no settings, no tools, nowhere near a project.
+    assert_eq!(std::fs::read_to_string(w.d.home().join("look-cwd")).unwrap(), "/\n");
+    let args = std::fs::read_to_string(w.d.home().join("look-args")).unwrap();
+    for part in ["--strict-mcp-config\n", "--setting-sources\n\n", "--tools\n\n"] {
+        assert!(args.contains(part), "{args}");
+    }
+    // A good list is kept.
+    assert_eq!(list(&tab, json!({"engine": "claude"})), json!({"ok": true, "claude": all["claude"]}));
+    assert_eq!(lines(&w, "looks"), 1);
+    let pi = list(&tab, json!({"engine": "pi"}));
+    assert!(pi.get("claude").is_none() && pi["pi"] == all["pi"] && pi["providers"] == all["providers"], "{pi}");
+    let (said, failed) = tab.tool("background_agent_models", json!({}));
+    assert!(!failed && said.contains("openai/example-large") && said.contains("claude-example-2") && !said.contains("example.test"), "{said}");
+    for bad in [json!({"all": true}), json!({"engine": "codex"}), json!({"engine": 1}), json!({"engine": "pi", "x": 1})] {
+        assert!(error_of(&tab.op("background_agent_models", bad.clone())).starts_with("BAD_FIELD"), "{bad}");
+        assert!(tab.tool("background_agent_models", bad).1);
+    }
+
+    let mut files = vec![];
+    every_file(w.d.dir.path(), &mut files);
+    let held: Vec<&PathBuf> = files.iter().filter(|f| String::from_utf8_lossy(&std::fs::read(f).unwrap_or_default()).contains("ACCOUNTSENTINEL")).collect();
+    assert!(held.is_empty(), "{held:?}");
+    assert!(!(all.to_string() + &said).contains("ACCOUNTSENTINEL"));
+}
+
+#[test]
+fn an_engine_that_cannot_answer_says_why_and_hides_nothing_else() {
+    let w = listing();
+    let tab = w.tab("sess-A", Some("a"));
+    let why = |m: &str| {
+        mode(&w, m);
+        let all = list(&tab, json!({}));
+        assert_eq!(all["pi"]["models"][0]["model"], "openai/example-large", "{m}: {all}");
+        assert!(!all.to_string().contains("ACCOUNTSENTINEL"), "{all}");
+        all["claude"]["error"].as_str().unwrap_or_else(|| panic!("{m}: {all}")).to_string()
+    };
+    let e = why("signedout");
+    assert!(e.contains("not signed in"), "{e}");
+    assert!(why("old").contains("too old"));
+    assert!(why("broken").contains("gave no model list"));
+    assert!(why("huge").contains("gave no model list"));
+    assert!(why("slow").contains("did not answer in time"));
+    let pid: i32 = std::fs::read_to_string(w.d.home().join("looks")).unwrap().lines().last().unwrap().parse().unwrap();
+    // SAFETY: signal 0 only asks whether the process is there.
+    wait_until("the slow look to be ended and reaped", SOON, || unsafe { libc::kill(pid, 0) } != 0);
+    // No failure is kept.
+    mode(&w, "");
+    let looked = lines(&w, "looks");
+    assert!(list(&tab, json!({}))["claude"]["models"].is_array());
+    assert_eq!(lines(&w, "looks"), looked + 1);
+
+    pi_has(&w, json!([]));
+    let all = list(&tab, json!({}));
+    assert!(all["pi"]["error"].as_str().unwrap().contains("no sign-in or key") && all["claude"]["models"].is_array(), "{all}");
+}
+
+#[test]
+fn calls_at_the_same_time_share_one_look() {
+    let w = listing();
+    mode(&w, "pause");
+    let tabs = [w.tab("sess-A", Some("a")), w.tab("sess-B", Some("b"))];
+    let asked: Vec<_> = tabs.into_iter().map(|tab| std::thread::spawn(move || list(&tab, json!({"engine": "claude"})))).collect();
+    let answers: Vec<Value> = asked.into_iter().map(|t| t.join().unwrap()).collect();
+    assert!(answers[0]["claude"]["models"].is_array() && answers[0] == answers[1], "{answers:?}");
+    assert_eq!(lines(&w, "looks"), 1);
+}
+
+/// The answer of `start_background_agent`, which must have started.
+fn started(w: &World, name: &str, more: Value) -> Value {
+    let mut request = json!({"name": name, "task": "hello", "cwd": w.d.work(), "engine": "claude"});
+    daemon::merge(&mut request, more);
+    let (said, failed) = w.d.tool("start_background_agent", request);
+    assert!(!failed, "{said}");
+    w.d.agents().into_iter().find(|a| a["name"] == name).map(|a| json!({"agent": a, "said": said})).unwrap()
+}
+
+#[test]
+fn a_claude_model_that_is_not_listed_is_started_with_a_note() {
+    let w = listing();
+    for listed in ["opus", "claude-example-2", "opus[1m]"] {
+        let a = started(&w, listed, json!({"model": listed}));
+        assert_eq!(a["agent"]["note"], "", "{a}");
+        w.d.close(a["agent"]["id"].as_str().unwrap());
+    }
+    let a = started(&w, "full", json!({"model": "claude-example-9"}));
+    let said: Value = serde_json::from_str(a["said"].as_str().unwrap()).unwrap();
+    assert!(said["agent"]["note"].as_str().unwrap().starts_with("\"claude-example-9\" is not in Claude Code's model list"), "{a}");
+    assert_eq!(a["agent"]["model"], "claude-example-9");
+}
+
+#[test]
+fn a_start_does_not_wait_for_a_slow_list() {
+    let w = listing();
+    mode(&w, "slow");
+    let timed = |name: &str, ask: Value| {
+        let before = std::time::Instant::now();
+        let a = started(&w, name, ask);
+        (before.elapsed(), a)
+    };
+    let (plain, _) = timed("plain", json!({}));
+    let (named, a) = timed("slow", json!({"model": "claude-example-9"}));
+    // The look takes 8 s here; a named model gives it 1 s on top of what any start takes.
+    assert!(named < plain + Duration::from_secs(3), "{named:?} after {plain:?}");
+    assert_eq!(a["agent"]["note"], "", "{a}");
+}
+
+#[test]
+fn a_refused_model_shows_as_failed_and_names_the_valid_ones() {
+    let w = listing();
+    let a = started(&w, "bad", json!({"model": "bad-model"}));
+    let id = a["agent"]["id"].as_str().unwrap().to_string();
+    wait_until("the refusal", SOON, || ["idle", "failed"].iter().any(|s| w.d.agent(&id)["state"] == *s));
+    let now = w.d.agent(&id);
+    assert_eq!(now["state"], "failed", "{now}");
+    let error = now["error"].as_str().unwrap();
+    assert!(error.starts_with("There is an issue with the selected model (bad-model). Valid names include: default, opus."), "{error}");
+    assert!(error.contains("background_agent_models") && error.len() < 600, "{error}");
+
+    // Any other error of a turn stays as it was.
+    let a = started(&w, "busy", json!({"model": "busy-model"}));
+    let id = a["agent"]["id"].as_str().unwrap().to_string();
+    wait_until("the turn", SOON, || w.d.agent(&id)["state"] == "idle");
+    assert_eq!(w.d.agent(&id)["error"], "API Error: 400");
+}
+
+#[test]
+fn a_pi_model_without_a_sign_in_is_refused_at_the_start() {
+    let w = listing();
+    let start = |model: &str| w.d.start_agent("one", "hello", json!({"engine": "pi", "model": model}));
+    for model in ["openrouter/example-large", "mythos-example", "openrouter/example-large:high"] {
+        let e = start(model).unwrap_err();
+        assert!(e.contains("background_agent_models") && e.contains("so the agent was not started"), "{e}");
+        let (said, failed) = w.d.tool("start_background_agent", json!({"name": "two", "task": "hello", "cwd": w.d.work(), "engine": "pi", "model": model}));
+        assert!(failed && said.contains("background_agent_models"), "{said}");
+    }
+    assert!(w.d.agents().is_empty());
+
+    // What Pi's own files show is not asked for again.
+    let asked = lines(&w, "pi-asked");
+    std::fs::create_dir_all(w.d.pi_folder().join("agent")).unwrap();
+    std::fs::write(w.d.pi_folder().join("agent/auth.json"), r#"{"openai":{"type":"oauth"}}"#).unwrap();
+    std::fs::write(w.d.pi_folder().join("agent/models.json"), json!({"providers": {"fake": {"models": [{"id": "m1"}]}}}).to_string()).unwrap();
+    let settled = |name: &str, model: &str| {
+        w.d.start_agent(name, "hello", json!({"engine": "pi", "model": model})).unwrap_or_else(|e| panic!("{model}: {e}"));
+    };
+    for (n, model) in ["openai/example-large", "fake/m1", "m1", "m1:high"].into_iter().enumerate() {
+        settled(&format!("known-{n}"), model);
+    }
+    assert_eq!(lines(&w, "pi-asked"), asked);
+    // A bare name of a signed-in provider's model, and a provider whose sign-in only Pi knows of.
+    pi_has(&w, json!([{"provider": "example", "id": "only-listed", "name": ""}]));
+    settled("bare", "only-listed");
+    settled("listed", "example/other");
+    assert_eq!(lines(&w, "pi-asked"), asked + 2);
+}
+
+/// `cargo test -p muyad --features test-hooks --test model_providers_propose -- --ignored`: the installed `claude`,
+/// with a dummy token and nothing that would let it leave this Mac.
+#[test]
+#[ignore = "needs the installed claude"]
+fn the_real_claude_lists_its_models() {
+    let found = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|p| p.join("claude")).find(|p| p.is_file()).expect("claude on the PATH");
+    let zshenv = "export ANTHROPIC_AUTH_TOKEN=dummy-token ANTHROPIC_BASE_URL=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost\n\
+        export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1\n";
+    let w = world_with(zshenv.into());
+    let claude = w.d.home().join("bin/claude");
+    // Only the session list is the test's, which makes the tab a verified one; all else is the installed claude.
+    let wrapper = format!("#!/bin/sh\n[ \"$1\" = agents ] && exec cat \"$HOME/registry\"\nexec '{}' \"$@\"\n", found.display());
+    std::fs::write(&claude, wrapper).unwrap();
+    let tab = w.tab("sess-A", Some("a"));
+    let all = list(&tab, json!({"engine": "claude"}));
+    let models = all["claude"]["models"].as_array().unwrap_or_else(|| panic!("{}", all["claude"]["error"]));
+    assert!(models.iter().any(|m| m["model"] == "opus" && m["fullId"].as_str().is_some_and(|f| f.starts_with("claude-"))), "{models:?}");
+    assert!(models.iter().any(|m| m["default"] == true), "{models:?}");
 }

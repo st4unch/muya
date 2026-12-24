@@ -84,10 +84,19 @@ pub fn claude_bin_supporting(probe: &[&str]) -> Option<String> {
     })
 }
 
-/// The first `claude` whose `--help` lists every one of `flags`. The exit code proves nothing here:
-/// `claude --unknown-flag --help` also ends with 0.
+/// The newest `claude` whose `--help` lists every one of `flags`, chosen as the one tabs get. The exit code proves
+/// nothing here: `claude --unknown-flag --help` also ends with 0.
 pub fn claude_bin_with_flags(flags: &[&str]) -> Option<String> {
-    claude_candidates().into_iter().find(|c| help_lists_flags(c, flags))
+    pick_with_flags(claude_candidates(), flags)
+}
+
+fn pick_with_flags(candidates: Vec<String>, flags: &[&str]) -> Option<String> {
+    let able: Vec<String> = candidates.into_iter().filter(|c| help_lists_flags(c, flags)).collect();
+    // A single one is not asked for its version.
+    if able.len() < 2 {
+        return able.into_iter().next();
+    }
+    pick_capable_claude(&able, |_| true)
 }
 
 /// The `claude` Muya would try first, whatever it can do: to tell "too old" from "not installed".
@@ -178,7 +187,7 @@ fn claude_version_of(bin: &str) -> Option<(u64, u64, u64)> {
 /// the Sessions tab went empty. Probing the capability, not the path, is what
 /// prevents silently binding to a too-old CLI.
 fn supports_agents_json(bin: &str) -> bool {
-    let Ok(out) = Command::new(bin).args(["agents", "--json"]).output() else {
+    let Ok(out) = Command::new(bin).args(["agents", "--json"]).stdin(std::process::Stdio::null()).output() else {
         return false;
     };
     out.status.success() && serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok()
@@ -200,6 +209,11 @@ fn claude_via_login_shell() -> Option<String> {
 /// actually configured — that is what makes resolution work on OTHER people's
 /// machines, which is the whole point (Golden Rule §9).
 pub fn bin_via_login_shell(name: &str) -> Option<String> {
+    // What a terminal tab would run: .zshrc is where most version managers set PATH, and only an interactive shell reads it.
+    let typed = crate::schedules::login_env().get("PATH").and_then(|p| std::env::split_paths(p).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|f| f.is_file()));
+    if let Some(p) = typed {
+        return Some(p.to_string_lossy().into_owned());
+    }
     let shell = std::env::var("SHELL")
         .ok()
         .filter(|s| !s.trim().is_empty())?;
@@ -465,7 +479,7 @@ fn disambiguate_names(sessions: &mut [AgentSession]) {
 const CHANNELS_MIN_VERSION: (u64, u64, u64) = (2, 1, 234);
 
 /// `"2.1.292 (Claude Code)"` → `(2, 1, 292)`.
-fn parse_cli_version(out: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_cli_version(out: &str) -> Option<(u64, u64, u64)> {
     let v = out.split_whitespace().next()?;
     let mut it = v.split('.').map(|p| p.parse::<u64>().ok());
     Some((it.next()??, it.next()??, it.next()??))
@@ -571,6 +585,15 @@ fn fetch_agent_sessions(include_all: Option<bool>) -> Result<Vec<AgentSession>, 
     disambiguate_names(&mut sessions);
     sort_newest_first(&mut sessions);
     Ok(sessions)
+}
+
+/// What Claude itself says about each running conversation, by process: "idle", "busy", ... in its own words. Empty when it cannot be asked.
+pub fn claude_statuses() -> std::collections::HashMap<i32, String> {
+    let ask = || -> Option<Vec<RawAgent>> {
+        let out = crate::opencode::output_capped(Command::new(claude_usable()?).args(["agents", "--json"]), crate::opencode::CLI_TIMEOUT).ok()?;
+        serde_json::from_slice(&out.stdout).ok()
+    };
+    ask().unwrap_or_default().into_iter().filter_map(|a| Some((a.pid?.try_into().ok()?, a.state.or(a.status)?.to_lowercase()))).collect()
 }
 
 fn fetch_claude_sessions(include_all: Option<bool>) -> Result<Vec<AgentSession>, String> {
@@ -958,6 +981,27 @@ mod tests {
         assert!(has(&["--alpha-two", "--beta"]));
         assert!(!has(&["--alpha"]) && !has(&["--beta", "--gamma"]));
         assert!(!help_lists_flags("/nope/claude", &[]));
+    }
+
+    #[test]
+    fn of_the_claudes_with_the_flags_the_newest_is_taken() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let cli = |dir: &str, version: &str, help: &str| {
+            let dir = d.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("claude");
+            std::fs::write(&p, format!("#!/bin/sh\ncase \"$1\" in --version) echo '{version} (Claude Code)';; --help) echo '{help}';; esac\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let older = cli("first", "2.0.0", "--alpha");
+        let newer = cli("second", "2.1.0", "--alpha");
+        let newest_without = cli("third", "3.0.0", "--beta");
+        let all = vec![older.clone(), newer.clone(), newest_without];
+        assert_eq!(pick_with_flags(all, &["--alpha"]), Some(newer));
+        assert_eq!(pick_with_flags(vec![older.clone()], &["--alpha"]), Some(older));
+        assert_eq!(pick_with_flags(Vec::new(), &["--alpha"]), None);
     }
 
     #[test]

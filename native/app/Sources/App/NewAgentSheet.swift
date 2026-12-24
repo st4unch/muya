@@ -140,9 +140,9 @@ final class NewAgentSheet: NSObject {
             self?.binsAnswered = true
             let w = self?.afterBins; self?.afterBins = nil; w?()
         }
-        store.call("agents.codex_bin") { [weak self] result in
+        store.codexCLI { [weak self] path in
             guard let self else { return }
-            if case let .success(value) = result { self.codexPath = value as? String }
+            self.codexPath = path
             self.checkedCodex = true
             self.kindChanged()
         }
@@ -211,7 +211,7 @@ final class NewAgentSheet: NSObject {
     /// The command Launch would type (empty for Terminal) — shown by the test hook.
     var command: String {
         let m = kind == 3 ? NewAgentCommand.codexModes[codexMode.selected] : kind == 1 ? NewAgentCommand.opencodeModes[ocMode.selected] : pickedMode
-        return NewAgentCommand.build(kind: kind, mode: m.value, agentsManager: (kind == 3 ? codexManager : manager).state == .on, branch: branch.stringValue, prompt: prompt.string, files: files, channels: channels.state == .on && channelsOk == true, claudePath: bins?.claude, opencodePath: bins?.opencode, codexPath: codexPath, codexWorktree: codexWorktree.state == .on, opencodeStandalone: opencodeStandalone)
+        return NewAgentCommand.build(kind: kind, mode: m.value, agentsManager: (kind == 3 ? codexManager : manager).state == .on, branch: branch.stringValue, prompt: prompt.string, files: files, channels: channels.state == .on && channelsOk == true, claudePath: bins?.claude, opencodePath: bins?.opencode, codexPath: codexPath, codexWorktree: codexWorktree.state == .on, opencodeStandalone: opencodeStandalone, codexNoDaemon: store.codexNoDaemon)
     }
 
     /// The facts of `command`, from the same selections (a manager line carries no mode flag).

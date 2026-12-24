@@ -12,7 +12,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-pub(super) const SYSTEM_PROMPT: &str = "You are a coding agent working in the background for another agent or a person. \
+pub(super) const SYSTEM_PROMPT: &str = "You are an agent working in the background for another agent or a person. \
 Work only on the task you are given, in the current folder. Read before you change, keep changes small, and check your work. \
 A permission may be refused: then say what you could not do instead of looking for a way around it. \
 End with a short report: what you did, what you checked, what is left. \
@@ -121,6 +121,15 @@ pub(super) fn cut(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
+/// Of a text that is too long the start and, above all, the end: that is where an answer says what came out.
+pub(super) fn cut_middle(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.into();
+    }
+    let from = (s.len() - max / 8 * 7..).find(|i| s.is_char_boundary(*i)).unwrap_or(s.len());
+    format!("{}\n{}", cut(s, max / 8 - 8), &s[from..])
+}
+
 pub(super) fn uuid() -> String {
     let mut b: [u8; 16] = rand::random();
     b[6] = b[6] & 0x0f | 0x40;
@@ -181,6 +190,7 @@ impl Worker {
             key_source: String::new(),
             has_history: resume.is_some(),
             error: None,
+            refused_model: false,
             tokens: Default::default(),
         };
         let core = Core { snap, ready: must_be_ready.is_none(), next_step: None, in_next_step: false, closing: false, exited: false, fatal: None, tx: Some(tx) };
@@ -310,6 +320,14 @@ impl Worker {
             core.snap.state = State::Working;
             Ok(())
         })
+    }
+
+    /// Without its last answer, nothing old can pass for the answer to the next message.
+    pub(super) fn forget_reply(&self) {
+        let _ = self.with(|_, core| {
+            core.snap.last_reply.clear();
+            Ok(())
+        });
     }
 
     /// Ends the current turn; the worker stays open.

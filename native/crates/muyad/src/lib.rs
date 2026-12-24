@@ -14,6 +14,7 @@ pub mod handoff_policy;
 pub mod inventory_host;
 pub mod prompt_watch;
 pub mod registry;
+pub mod refresh;
 pub mod restore;
 pub mod rpc;
 pub mod rpc_agents;
@@ -220,6 +221,7 @@ pub struct Muyad {
     instance: String,
     /// Permission prompts while no app is attached (AC12); unset = off.
     prompt_watch: std::sync::OnceLock<Arc<prompt_watch::PromptWatch>>,
+    refresh: refresh::Refresh,
     /// Names of the terminals the MCP broker opened (`open_terminal`), by session id.
     term_names: Mutex<std::collections::HashMap<u64, String>>,
     ptyd_verifier: std::sync::OnceLock<PtydVerifier>,
@@ -313,6 +315,7 @@ impl Muyad {
             begin_result: Mutex::new(None),
             instance: random_instance(),
             prompt_watch: std::sync::OnceLock::new(),
+            refresh: Default::default(),
             term_names: Mutex::new(Default::default()),
             ptyd_verifier: std::sync::OnceLock::new(),
             ptyd_unverified: std::sync::atomic::AtomicBool::new(false),
@@ -1035,6 +1038,7 @@ impl Muyad {
                 _ => Some(no_session()),
             },
             (Role::Muyactl, _) => Some(Control::Error { code: ErrorCode::BadRequest, message: "muyactl is read-only".into(), detail: None }),
+            (_, Frame::Input { session, .. }) if self.refresh.holds(session) => None,
             (_, Frame::Input { session, data }) => {
                 let bytes = data.len();
                 // Raw input has no reply; a refused frame is reported as an event to this client (P1.6 seam).
@@ -1142,6 +1146,9 @@ impl Muyad {
     }
 
     fn encode_and_send(&self, id: u64, make: impl FnOnce(Sender<Vec<u8>>) -> Cmd) -> Control {
+        if self.refresh.holds(id) {
+            return Control::Ok;
+        }
         match self.ask(id, make).map(|bytes| self.send_input(id, bytes)) {
             Some(true) => Control::Ok,
             Some(false) => Control::Error {

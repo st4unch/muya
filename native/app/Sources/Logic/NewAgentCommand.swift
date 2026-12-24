@@ -30,7 +30,10 @@ enum NewAgentCommand {
 
     static func codexMode(for stored: String?) -> Mode { codexModes.first { $0.value == stored } ?? codexModes[0] }
 
-    static func codexBase(path: String? = nil, mode: String = "default", subcommand: String? = nil) -> String {
+    /// `noDaemon` is true only when muyad found `--no-daemon` in the installed Codex's help (`agents.codex_no_daemon`). Newer
+    /// versions otherwise start the MCP servers in a shared background server outside the tab, and Muya, which tells a caller's
+    /// tab by process ancestry, refuses them. It has no default, so no command line can forget it.
+    static func codexBase(path: String? = nil, mode: String = "default", subcommand: String? = nil, noDaemon: Bool) -> String {
         let command: String
         if let path, path.hasPrefix("/") {
             // npm installs Codex as a Node launcher. A Finder-started terminal has a minimal PATH.
@@ -41,8 +44,7 @@ enum NewAgentCommand {
         }
         let bin = command + (subcommand.map { " " + $0 } ?? "")
         let flag = codexMode(for: mode).flag
-        guard !flag.isEmpty else { return bin }
-        return "\(bin) \(flag)"
+        return ([bin] + (noDaemon ? ["--no-daemon"] : []) + (flag.isEmpty ? [] : [flag])).joined(separator: " ")
     }
 
     /// opencode has no sandbox and no "ask outside the workspace" mode. What it really has: its own config (the default), the
@@ -92,14 +94,14 @@ enum NewAgentCommand {
     /// "" for Terminal (no command). kind: 0 Claude Code, 1 opencode, 2 Terminal, 3 Codex.
     static let channelFlag = "--dangerously-load-development-channels server:muya-mcp" // src/lib/statusline.ts CHANNEL_FLAG
 
-    static func build(kind: Int, mode: String, agentsManager: Bool, branch: String, prompt: String, files: [String], channels: Bool = false, claudePath: String? = nil, opencodePath: String? = nil, codexPath: String? = nil, codexWorktree: Bool = false, opencodeStandalone: Bool = false) -> String {
+    static func build(kind: Int, mode: String, agentsManager: Bool, branch: String, prompt: String, files: [String], channels: Bool = false, claudePath: String? = nil, opencodePath: String? = nil, codexPath: String? = nil, codexWorktree: Bool = false, opencodeStandalone: Bool = false, codexNoDaemon: Bool = false) -> String {
         let claudeCmd = claudePath.map(singleQuote) ?? "claude"
         if kind == 2 { return "" }
         if kind == 0 && agentsManager { return "\(claudeCmd) agents" }
         let arg = (files.map { "@\($0)" } + [prompt.trimmingCharacters(in: .whitespacesAndNewlines)]).filter { !$0.isEmpty }.joined(separator: " ")
         if kind == 3 {
-            if agentsManager { return codexBase(path: codexPath, subcommand: "agents") }
-            let base = codexBase(path: codexPath, mode: mode) + (codexWorktree ? " --worktree" : "")
+            if agentsManager { return codexBase(path: codexPath, subcommand: "agents", noDaemon: false) }
+            let base = codexBase(path: codexPath, mode: mode, noDaemon: codexNoDaemon) + (codexWorktree ? " --worktree" : "")
             return arg.isEmpty ? base : "\(base) -- \(singleQuote(arg))"
         }
         let flag = Self.flag(for: mode)

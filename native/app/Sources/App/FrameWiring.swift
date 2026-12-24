@@ -75,6 +75,8 @@ extension MainController {
             m.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 4), in: anchor)
         }
         agentsPanel.isPinned = { [unowned self] s in store.isPinned(s) }
+        agentsPanel.refreshOf = { [unowned self] s in store.refreshRow(s) }
+        agentsPanel.onRefreshMark = { [weak self] s in self?.refreshDialog(s) }
         Tile.sessionMenuProvider = { [weak self] s in self?.sessionMenu(for: s) ?? NSMenu() }
         f.footer.onAppearance = { [weak self] rect in self?.appearancePopover(rect) }
         f.footer.onComposer = { [weak self] in guard let self else { return }; self.store.prefs.set("muya.composerOpen", !(((self.store.prefs.get("muya.composerOpen") as? Bool) ?? true))); self.refreshFrame(); self.refreshTiles() }
@@ -326,6 +328,7 @@ extension MainController {
         item("Duplicate") { [weak self] in self?.store.spawn(cwd: s.cwd, name: "\(s.name) (copy)") }
         item("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: s.cwd)]) }
         item("Schedule…") { [weak self] in self?.openSessionSchedule(s) }
+        addRefreshItems(to: m, for: s)
         addTerminalGroupItems(to: m, for: s)
         m.addItem(.separator())
         item("Close agent", red: true) { [weak self] in self?.store.close(s) }

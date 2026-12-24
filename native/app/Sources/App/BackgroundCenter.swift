@@ -12,6 +12,7 @@ final class BackgroundCenter {
     nonisolated static let configChanged = Notification.Name("MuyaAgentConfigChanged"), testMoved = Notification.Name("MuyaProviderTestMoved")
     unowned let store: Store
     private(set) var agents: [BackgroundAgent] = []
+    private(set) var crews: [Crew] = [], runs: [CrewRun] = []
     /// Why the list could not be read, or nil.
     private(set) var problem: String?
     private(set) var loaded = false
@@ -38,6 +39,7 @@ final class BackgroundCenter {
             if n.userInfo?["name"] as? String == "background-config-test", let raw = n.userInfo?["payload"] as? String {
                 MainActor.assumeIsolated { self?.testEvent(raw) }
             }
+            if n.userInfo?["name"] as? String == "background-crews-changed" { MainActor.assumeIsolated { self?.loadCrews() } }
             guard n.userInfo?["name"] as? String == "background-changed" else { return }
             MainActor.assumeIsolated { self?.soon() }
         }
@@ -67,6 +69,22 @@ final class BackgroundCenter {
             case let .failure(e): self.apply([], problem: describe(e))
             }
             self.store.evaluateAutoAllow()
+        }
+        loadCrews()
+    }
+
+    private var crewRevision = 0, knowsRuns = false
+    func loadCrews() {
+        crewRevision += 1
+        let request = crewRevision
+        store.call("background.crews") { [weak self] r in
+            guard let self, self.crewRevision == request, case let .success(v) = r else { return }   // an older daemon has none
+            let crews = Crew.parse(v), runs = CrewRun.parse(v)
+            if self.knowsRuns { CrewsLogic.news(self.runs, runs).forEach(self.store.notifier.crewNews) }
+            self.knowsRuns = true
+            guard crews != self.crews || runs != self.runs else { return }
+            self.crews = crews; self.runs = runs
+            NotificationCenter.default.post(name: Self.changed, object: self)
         }
     }
 

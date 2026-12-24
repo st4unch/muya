@@ -29,7 +29,7 @@ fn fake_claude() -> PathBuf {
         let home = PathBuf::from(std::env::var("HOME").unwrap());
         std::fs::create_dir_all(home.join("bin")).unwrap();
         let bin = home.join("bin/claude");
-        std::fs::write(&bin, "#!/bin/sh\necho \"$*\" >> \"$HOME/claude-argv.log\"\nexec cat -v\n").unwrap();
+        std::fs::write(&bin, "#!/bin/sh\ncase \"$1\" in agents) echo '[]'; exit;; --version) echo '999.0.0 (Claude Code)'; exit;; esac\necho \"$*\" >> \"$HOME/claude-argv.log\"\nexec cat -v\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(home.join(".zshrc"), "export PATH=\"$HOME/bin:$PATH\"\n").unwrap();
         home.join("claude-argv.log")

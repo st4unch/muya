@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 use super::{handle_tools_call, reject_unknown_args, tool_ok};
 
 /// The tools `compact` mode lists, in this order (D36).
-const COMPACT_TOOLS: [&str; 9] = ["search_tools", "describe_tool", "run_tool", "list_sessions", "list_terminals", "send_to_session", "bridge_send", "usage", "set_reply_format"];
+const COMPACT_TOOLS: [&str; 9] = ["search_tools", "describe_tool", "run_tool", "muya_agent", "list_sessions", "list_terminals", "send_to_session", "usage", "set_reply_format"];
 
 const SEARCH_DESCRIPTION: &str = "Find Muya tools by what they do. Give a short plain-language query; the answer lists up to limit matching tools (default 5, at most 10) by id (muya.<tool>), with the input schema of the first three. A tool that is in your tool list is called directly by its name; use run_tool only for a tool that is not in your tool list. Catalog: ";
 const DESCRIBE_DESCRIPTION: &str = "Return the description and input schema of one Muya tool by its id (muya.<tool>), as found with search_tools. A tool that is in your tool list already shows its schema there.";

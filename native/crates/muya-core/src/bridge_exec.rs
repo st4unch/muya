@@ -934,6 +934,10 @@ fn claude_candidates() -> Vec<String> {
 /// that supports `--print` wins; if none proves it, the first existing one is used (its own error
 /// then surfaces), and with no file at all a bare `claude` is left to the OS.
 fn find_claude_bin() -> Option<String> {
+    // The same installation as everywhere else in Muya: an old one may come first on the PATH.
+    if let Some(p) = crate::agents::claude_usable().filter(|p| supports_print(p)) {
+        return Some(p);
+    }
     let all = claude_candidates();
     if let Some(ok) = all.iter().find(|p| supports_print(p)) {
         return Some(ok.clone());

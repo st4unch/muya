@@ -67,3 +67,40 @@ fn skills_are_listed_and_read_as_the_extension_wants_them() {
     assert_eq!((first["skills"].as_array().unwrap().len(), second["skills"].as_array().unwrap().len(), second.get("nextCursor")), (40, 5, None));
     assert_eq!(answer(&s, "", "skills/list", &json!({"cursor": "x"})).unwrap_err().0, -32602);
 }
+
+/// Muya's own guides reach every client: by the extension, and by the resource tools.
+#[test]
+fn muyas_own_guides_are_served_without_an_install() {
+    use muya_core::inventory::{discovery, own};
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().canonicalize().unwrap();
+    let found = Snapshot { items: vec![skill(&dir, "notes", "claude", "name: notes\ndescription: x")], ..Default::default() };
+    let s = own::added(&found, &dir.join("own"), false).unwrap();
+    let names = |client: &str, s: &Snapshot| -> Vec<String> {
+        answer(s, client, "skills/list", &json!({})).unwrap()["skills"].as_array().unwrap().iter().map(|e| e["frontmatter"]["name"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(names("codex", &s), ["muya-agents", "muya-mcp", "notes"]);
+    assert_eq!(names("claude", &s), ["muya-agents", "muya-mcp"]);
+
+    let hits = discovery::search(&s, json!({"query": "subagent", "provider": "muya"})).unwrap();
+    assert_eq!(hits["items"][0]["id"], "muya:skill:muya-agents", "{hits}");
+    let r = discovery::read(&s, json!({"id": "muya:skill:muya-agents"})).unwrap();
+    assert!(r["resource"]["document"].as_str().unwrap().contains("run_crew"));
+
+    // A changed copy is put right, and one that is right is left alone.
+    let file = dir.join("own/muya-agents/SKILL.md");
+    let good = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, "changed").unwrap();
+    own::added(&found, &dir.join("own"), false).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), good);
+    let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+    own::added(&found, &dir.join("own"), false).unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), written);
+
+    // Claude with Muya's plugin has the same guides already; a background agent cannot start agents.
+    let mut plugin = skill(&dir, "p", "claude", "name: muya-mcp\ndescription: x");
+    plugin.name = "muya-mcp:muya-mcp".into();
+    let with = own::added(&Snapshot { items: vec![plugin], ..Default::default() }, &dir.join("own"), false).unwrap();
+    assert_eq!(names("claude", &with), ["muya-agents"]);
+    assert_eq!(names("codex", &own::added(&found, &dir.join("own"), true).unwrap()), ["muya-mcp", "notes"]);
+}

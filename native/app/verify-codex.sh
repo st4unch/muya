@@ -24,6 +24,9 @@ from pathlib import Path
 import sys
 
 args = sys.argv[1:]
+if args == ["--help"]:
+    print("      --no-daemon")
+    sys.exit()
 if args[:2] == ["app-server", "--help"]:
     sys.exit()
 if args and args[0] == "app-server":
@@ -79,7 +82,7 @@ contains "Codex is selectable in New agent" "$(dbg 'newagent-set kind codex')" "
 dbg "newagent-set workspace $DEV/home/projects/api" >/dev/null
 dbg 'newagent-set name Codex verification' >/dev/null
 dbg 'newagent-set codex-mode Workspace write' >/dev/null
-await_debug "daemon resolves the Codex executable" newagent-state "codex' --sandbox"
+await_debug "daemon resolves the Codex executable" newagent-state "codex' --no-daemon --sandbox"
 if [ "${MUYA_CODEX_UX:-0}" = 1 ]; then
     mkdir -p build/verification-images
     dbg 'newagent-set workspace /tmp' >/dev/null
@@ -135,10 +138,10 @@ contains "the Codex session is selectable" "$(dbg 'sessions-select 55f00000-0000
 dbg 'sessions-resume 55f00000-0000-4000-8000-000000000001' >/dev/null
 await_debug "Sessions starts Codex with the selected thread id" sessions 'Codex fixture thread'
 for _ in $(seq 30); do
-    grep -Fq '"resume", "55f00000-0000-4000-8000-000000000001"' "$MUYA_CODEX_TEST_LOG" && break
+    grep -Fq '"resume", "--no-daemon", "55f00000-0000-4000-8000-000000000001"' "$MUYA_CODEX_TEST_LOG" && break
     sleep 0.2
 done
-contains "Resume uses Codex and the exact thread id" "$(cat "$MUYA_CODEX_TEST_LOG")" '"resume", "55f00000-0000-4000-8000-000000000001"'
+contains "Resume uses Codex and the exact thread id" "$(cat "$MUYA_CODEX_TEST_LOG")" '"resume", "--no-daemon", "55f00000-0000-4000-8000-000000000001"'
 dbg 'page schedules' >/dev/null
 await_debug "Schedules is connected to its runner" sched-view 'runner=service'
 dbg sched-new >/dev/null

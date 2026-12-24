@@ -2,6 +2,7 @@
 //! waits for the operator, and list what there is. A child of `providers`, so it shares the store's lock and file.
 
 use super::*;
+use crate::background::shown;
 use std::time::Duration;
 
 pub const MAX_WAITING: usize = 8;
@@ -125,21 +126,6 @@ fn any_key(v: &Value) -> bool {
         Value::Object(map) => map.iter().any(|(k, v)| bad(k) || any_key(v)),
         _ => false,
     }
-}
-
-/// Characters that show nothing or turn the reading order (Unicode "format", fillers and variation selectors).
-fn unseen(c: char) -> bool {
-    matches!(c, '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{890}'..='\u{891}' | '\u{8e2}'
-        | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{110bd}'
-        | '\u{110cd}' | '\u{13430}'..='\u{1345f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
-}
-
-/// Text of an agent as it is stored and shown: one line, no control or format characters, cut.
-pub(super) fn shown(text: &str, max: usize) -> String {
-    let visible: String = text.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control() && !unseen(*c)).collect();
-    let line = visible.split_whitespace().collect::<Vec<_>>().join(" ");
-    line.chars().take(max).collect::<String>().trim_end().to_string()
 }
 
 /// The arguments as a draft. No error repeats what was sent.
@@ -266,7 +252,7 @@ impl Providers {
         Ok(Proposed { id: new.id, name: new.name, session: label, news: true })
     }
 
-    /// `model_provider_list`: model names and states, no address and nothing about a key beyond the state.
+    /// The providers of `background_agent_models`: model names and states, no address and nothing about a key beyond the state.
     pub fn agent_list(&self) -> Value {
         let mut g = self.lock();
         self.prune(&mut g);

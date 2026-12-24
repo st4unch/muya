@@ -1,12 +1,12 @@
 ---
 name: muya-mcp
-description: How to use the `muya-mcp` MCP server's tools well — SSH (ssh_open/ssh_run/ssh_scp/ssh_session_*/ssh_add_server/ssh_update_server/ssh_list_psmp_profiles), cross-session messaging (list_sessions/read_session/send_to_session), opening/closing local sessions (open_session/close_session), agents that work in the background without a tab (start_background_agent/read_background_agents/send_to_background_agent/stop_background_agent), shell tabs and raw typing (list_terminals/open_terminal/send_terminal/broadcast), secrets (add_secret/get_secret/update_secret/list_secrets), operator-pinned operations (list_operations/run_operation), MCP servers in Muya's gateway (mcp_add_server/mcp_update_server/mcp_list_servers/mcp_remove_server), model providers for background agents (model_provider_propose/model_provider_list), Kanban tracking (track_plan), and scheduled headless Claude prompts (schedules_list/schedule_create/schedule_update/schedule_set_enabled/schedule_delete/schedule_run_now/schedule_history). Use whenever the muya-mcp server is connected and the task involves SSH, another running Claude session, spinning up a parallel session, a stored credential, or an operator-approved operation — or when unsure which muya-mcp tool fits.
+description: Explains which muya-mcp tool fits a task and how to use it well. Covers SSH and scp (ssh_run, ssh_session_open, ssh_open, CyberArk PSMP servers), messaging and opening or closing other Claude sessions (list_sessions, read_session, send_to_session, open_session), shell tabs (open_terminal, send_terminal), stored secrets, operator-approved operations (run_operation), MCP servers in Muya's gateway (mcp_add_server), models and model providers of background agents (background_agent_models, model_provider_propose), Kanban tracking (track_plan) and scheduled prompts (schedule_create). Use whenever the muya-mcp server is connected and the task involves a remote server, another running session, a stored credential, a schedule or an approved operation, or when unsure which muya-mcp tool fits.
 ---
 
 # muya-mcp — Muya's agent tool surface
 
 Muya is a desktop control plane for parallel Claude Code agents. When its `muya-mcp` MCP
-server is connected, you get 21 tools across five groups. This skill is the "which tool,
+server is connected, you get the tools below. This skill is the "which tool,
 and how" reference — the tools' own JSON-schema descriptions are accurate but terse;
 this fills in the workflow-level gotchas that span more than one tool.
 
@@ -33,7 +33,7 @@ a group** — you need real names/aliases, and guessing is never allowed (see be
 | Answer a permission/trust prompt another session is stuck on | `send_to_session(deliver: "keys")` |
 | Spin up a NEW parallel session and message it, without asking the operator | `open_session` |
 | Close a session I opened with `open_session` | `close_session` |
-| Hand off a self-contained task and get the result back, no tab needed | `start_background_agent`, then `read_background_agents` |
+| Hand off a task, or have a team plan, do and check it; "make me a crew for ..." | `muya_agent`: read the skill `muya-agents` first |
 | Shrink a long-running worker's context without closing it | `compact_session` (idle Claude sessions only) |
 | Check the account's 5-hour / weekly usage limits (what `/usage` shows) | `usage` |
 | Find the terminal tabs that exist (shells, codex/opencode tabs started by hand, Claude tabs) and their ids | `list_terminals` |
@@ -45,7 +45,7 @@ a group** — you need real names/aliases, and guessing is never allowed (see be
 | Use a secret inside a script you wrote | `run_with_secrets` (or `muyactl secret exec --env VAR=name -- cmd` in a session shell) |
 | Run an operator-pinned command (aws/kubectl/git...) that uses a secret I never see | `list_operations` → `run_operation` |
 | Put an MCP server in Muya's gateway (remote https or local command) so every agent can use it | `mcp_add_server` — a credential is a vault secret NAME + `sendAs` (`bearer`, `header:<Name>`, `query:<param>`), never a value; then `mcp_update_server` / `mcp_list_servers` / `mcp_remove_server` |
-| Add a model server (company proxy, OpenAI/Anthropic-compatible) for Muya's background agents, or see which models exist | `model_provider_propose` (waits for the operator, never a key) / `model_provider_list` |
+| Add a model server (company proxy, OpenAI/Anthropic-compatible) for Muya's background agents, or see which models exist | `model_provider_propose` (waits for the operator, never a key) / `background_agent_models` |
 | Put a plan/PRD on the operator's Kanban board | `track_plan` |
 | Run a Claude prompt on a timer (daily / weekdays / every N min), or check how a scheduled one went | `schedules_list` → `schedule_create` / `schedule_history` |
 
@@ -161,33 +161,10 @@ server** — read this before running anything:
 - `load_resources(skill_ids, profile_id?)` loads up to five skills and an agent profile for the task at hand. Files a skill
   refers to come with `read_resource(load_id, relative_path)`.
 
-## Background agents (start / read / send_to / stop, native Muya app only)
+## Agents and crews
 
-- `start_background_agent(name, task, cwd, role?, engine?, model?, projectRules?, tools?)` starts an agent without a tab. It sees only
-  `task` and the folder: none of this conversation, your MCP servers, skills or settings. Write the context, the paths
-  and the result you expect into `task`.
-- `role` picks a ready-made agent with its own instructions, engine and model; leave `engine` and `model` out unless the
-  operator wants a certain one. A `note` says when it runs on its second engine.
-  - `planner`: a plan in small steps, changes nothing. `worker`: does one described task.
-  - `verifier`: runs the checks and answers PASS / FAIL per point. Give it the original task, not your summary of it.
-  - `recheck`: an independent look for mistakes, changes nothing. Tell it where the change is, not what you think of it.
-  - For work that matters: `worker`, then `verifier`, then `recheck`. Small jobs need none of this. They cannot start each
-    other; you pass results on. "files changed while it was only checking" means a verifier touched tracked files: look.
-- `tools` attaches Muya tools: groups `ssh`, `secrets`, `mcp` (the servers connected to Muya), `skills`, `sessions`, `operations`,
-  `schedules`, `bridge`, `misc`; `all`; or single names such as `ssh_run`. Attach what the task needs, not `all`: each tool costs
-  the agent tokens in every request. They run outside its sandbox. `planner` and `recheck` get only the ones that read.
-  When its answer names a tool it lacks, attach it with `send_to_background_agent(target, text, tools)` while it is idle or
-  closed: it goes on with its conversation.
-- `engine`: `claude` (default) or `pi` (OpenAI models on the operator's ChatGPT plan). If `pi` is refused because it is
-  not installed or not signed in, tell the operator to set it up on Muya's Agents page; you cannot do it for them.
-- It works without asking: `claude` with permission checks bypassed, `pi` with a shell that writes only in `cwd` and has
-  no network; a command that needs more becomes a question to the operator (`waiting`). Hand over only what you would do yourself, and name what it must not touch.
-- `read_background_agents(target, waitSeconds)` waits up to 50 seconds. `idle` = the turn is over, read `lastReply`.
-  `waiting` = the operator must answer a permission question. You cannot answer it: say so and go on with other work.
-- `send_to_background_agent` reaches it while it works (read at its next step) and reopens a closed one with its memory.
-- Check the result yourself, then `stop_background_agent(target, close: true)`. An idle agent keeps a process open.
-- An error about a used-up plan does not pass by retrying. Report it with the reset time if you know it.
-- Use `open_session` instead when the operator wants to watch or take over the work in a tab.
+Handing work to Muya's background agents and crews (`muya_agent`) has a guide of its own: the skill `muya-agents`. When your client does
+not list it, `read_resource(id: "muya:skill:muya-agents")` returns it.
 
 ## list_terminals / open_terminal / send_terminal / broadcast (native Muya app only)
 
@@ -270,10 +247,10 @@ Muya's gateway (`search_tools` / `run_tool`). Check `mcp_list_servers` first.
   update and remove, and `mcp_list_servers` shows them by name only: the operator manages those in Settings > MCP.
 - All four need a verified Muya agent session or tab (Claude, Codex, opencode); every add, edit and removal is audited.
 
-## Model providers for background agents (model_provider_propose / model_provider_list)
+## Model providers for background agents (model_provider_propose / background_agent_models)
 
 Use these when the operator wants Muya's background agents to use a model server, for example "add our proxy to
-Muya" or "use the model you are using for Muya's agents too". Check `model_provider_list` first.
+Muya" or "use the model you are using for Muya's agents too". Check `background_agent_models` first.
 
 - `model_provider_propose(name, api, url, models, auth?, headerNames?, note?)` — `api` is `openai-completions`,
   `openai-responses` or `anthropic-messages`; `url` is the base address; `models` is `[{id, contextWindow?,
@@ -284,8 +261,8 @@ Muya" or "use the model you are using for Muya's agents too". Check `model_provi
   no agent can be started with it, and Muya contacts nothing. You cannot edit, approve, enable or remove a provider.
 - Proposing the same name again replaces your waiting proposal. A name another provider has is refused. At most 3 of
   your proposals and 8 in all wait at once; one that is not reviewed is dropped after 7 days.
-- `model_provider_list` gives the model names as `start_background_agent` takes them (`engine: "pi"`, `model`) and each
-  provider's state: `ready` can be used; `pending` waits for approval; `disabled`, `needs_key`, `changed_outside` and
+- Under `providers`, `background_agent_models` gives the model names as `start_background_agent` takes them
+  (`engine: "pi"`, `model`) and each provider's state: `ready` can be used; `pending` waits for approval; `disabled`, `needs_key`, `changed_outside` and
   `locked` need the operator.
 - Both need a verified agent in a Muya tab. Background agents cannot use them.
 
@@ -326,7 +303,7 @@ schema; `run_tool(id, arguments?)` runs a tool by id and returns exactly what th
 - **A tool that is in your tool list is called directly by its name**, never through `run_tool`. A client's permission rules and hooks
   are keyed on the tool name it sees: a rule for `mcp__muya-mcp__get_secret` does not fire for a call made through
   `mcp__muya-mcp__run_tool`, and an allow rule for `mcp__muya-mcp__run_tool` allows every Muya tool. Operators who write permission rules
-  should cover `mcp__muya-mcp__run_tool` too. Use `run_tool` only for a tool that is not listed (the operator can switch to Compact on the MCP Gateway card on Muya's MCP page (the MCP item in the rail), which lists only 7 tools).
+  should cover `mcp__muya-mcp__run_tool` too. Use `run_tool` only for a tool that is not listed (the operator can switch to Compact on the MCP Gateway card on Muya's MCP page (the MCP item in the rail), which lists only a few tools).
 - `run_tool` argument mistakes are the tool's own: `arguments` (not `args`) holds the tool's arguments; a missing required key gives the
   tool's own error text.
 - Calls of the three meta-tools are recorded (tool name, outcome, duration, argument names and sizes, never values) in `~/.claude/muya-audit/`; direct calls are not.

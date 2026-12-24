@@ -108,6 +108,12 @@ All in PRD §15.5 (D1 to D20). Not open to redesign: no Claude plan sign-in, bri
 - Reviews of the engine (proxy, records, provider test and Claude sign-in, import and proposals): 0 Critical, 0 High. Every Medium and Low
   finding is repaired. No negative control exists for two of them: the test folder's 0700 from the moment of creation, and a settings file
   whose write fails half way; the last review confirmed both by reading.
+- Addition approved by the operator on 2026-12-24: agents get model names from a live list, never from a tool description, because names go
+  out of date. Cause: an agent asked for `mythos-5.2` and got an idle agent with an error that named no valid model.
+  - `model_provider_list` (not released yet) becomes `background_agent_models`: the models of Claude Code, of Pi and of the operator's providers.
+  - Claude Code gives its list through the `initialize` control request, without a request to a model (0.3 s with 2.1.358).
+  - The list is no whitelist: Claude Code accepts full ids that it does not list. Such a name is tried, and the answer says so.
+  - A run whose model is refused is `failed`, and its error names the valid ones. A Pi model without a sign-in or key is refused at the start.
 
 ## Probes (2026-12-24, throwaway `HOME`, dummy values, local fake server)
 - Claude Code 2.1.358: without user settings neither `auth status` nor `-p` finds a sign-in from there. The fields of PRD §7.9 are enough

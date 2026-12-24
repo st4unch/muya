@@ -18,7 +18,7 @@ mod mcp_text;
 
 const SIDECAR: &str = env!("CARGO_BIN_EXE_muya-ssh-mcp");
 /// FNV-1a of the full advertised tool list.
-const TOOLS_HASH: &str = "0ee031c8";
+const TOOLS_HASH: &str = "4b108b87";
 const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes without anyone using this Mac";
 
 fn repo_file(rel: &str) -> PathBuf {
@@ -256,12 +256,14 @@ fn full_list_is_the_golden_prefix_plus_twelve() {
     assert!(line.starts_with(prefix), "the first 45 tools are not the golden's bytes");
     assert!(line[prefix.len()..].starts_with(",{\"name\":\"mcp_add_server\""), "the Muya 5 tools come straight after the golden's 45");
     let names = tool_names(&line);
-    assert_eq!(names.len(), 63);
+    assert_eq!(names.len(), 70);
     assert_eq!(names[45..50], ["mcp_add_server", "mcp_update_server", "mcp_list_servers", "mcp_remove_server", "list_terminals"]);
     assert_eq!(names[50..54], ["start_background_agent", "read_background_agents", "send_to_background_agent", "stop_background_agent"]);
-    assert_eq!(names[54..57], ["search_resources", "read_resource", "load_resources"]);
-    assert_eq!(names[57..59], ["model_provider_propose", "model_provider_list"]);
-    assert_eq!(names[59..], ["search_tools", "describe_tool", "run_tool", "set_reply_format"]);
+    assert_eq!(names[54..60], ["list_crews", "save_crew", "run_crew", "read_crew_run", "continue_crew_run", "stop_crew_run"]);
+    assert_eq!(names[60..63], ["search_resources", "read_resource", "load_resources"]);
+    assert_eq!(names[63], "muya_agent");
+    assert_eq!(names[64..66], ["model_provider_propose", "background_agent_models"]);
+    assert_eq!(names[66..], ["search_tools", "describe_tool", "run_tool", "set_reply_format"]);
     let snap = std::fs::read_to_string(repo_file("native/crates/muya-core/tests/snapshots/tools-list.json")).unwrap();
     assert_eq!(snap.strip_suffix('\n').unwrap(), line, "the regenerated snapshot is the line");
     let broker = Broker::start(&dir, Stub::Silent);
@@ -277,7 +279,7 @@ fn meta_tool_stray_key_is_ignored() {
     // Schemas first: none of the three carries additionalProperties.
     let dir = work("stray");
     let list = parsed(&tools_list_line(&dir));
-    for t in list["result"]["tools"].as_array().unwrap().iter().skip(59).take(3) {
+    for t in list["result"]["tools"].as_array().unwrap().iter().skip(66).take(3) {
         assert!(t["inputSchema"].get("additionalProperties").is_none(), "{}", t["name"]);
     }
     let direct = |name: &str, args: Value| one(Path::new(SIDECAR), script(), call(name, args));
@@ -629,7 +631,12 @@ fn compact_mode_lists_nine_and_dispatches_everything() {
     let full_dir = work("full");
     let full = parsed(&tools_list_line(&full_dir));
     let line = tools_list_line(&dir);
-    assert_eq!(tool_names(&line), ["search_tools", "describe_tool", "run_tool", "list_sessions", "list_terminals", "send_to_session", "bridge_send", "usage", "set_reply_format"]);
+    assert_eq!(tool_names(&line), ["search_tools", "describe_tool", "run_tool", "muya_agent", "list_sessions", "list_terminals", "send_to_session", "usage", "set_reply_format"]);
+    // Not listed, but a message from another Mac is still answered with it: the server says how to reach it.
+    let hello = session(Path::new(SIDECAR), &dir, &dir.join("none.sock"), &[rpc(1, "initialize", json!({}))]).remove(0);
+    assert!(hello.contains("run_tool") && hello.contains("muya.bridge_send"), "{hello}");
+    // Every agent hears of Muya's agents before it starts a subagent of its own, and where the guide is.
+    assert!(hello.contains("muya_agent") && hello.contains("muya:skill:muya-agents"), "{hello}");
     for t in parsed(&line)["result"]["tools"].as_array().unwrap() {
         let same = full["result"]["tools"].as_array().unwrap().iter().find(|f| f["name"] == t["name"]).unwrap();
         assert_eq!(t, same);
@@ -639,7 +646,7 @@ fn compact_mode_lists_nine_and_dispatches_everything() {
         if let Some(s) = off {
             write_mode(&d, s);
         }
-        assert_eq!(tool_names(&tools_list_line(&d)).len(), 63, "{off:?}");
+        assert_eq!(tool_names(&tools_list_line(&d)).len(), 70, "{off:?}");
     }
     let in_mode = |mode: Option<&str>, tool: &str, args: Value| {
         let d = work("cm");
@@ -679,7 +686,7 @@ fn tools_list_with_env(dir: &Path, extra: &[(&str, &str)]) -> String {
 #[test]
 fn a_scheduled_run_keeps_the_full_list_in_compact() {
     let full = tool_names(&tools_list_line(&work("schedfull")));
-    assert_eq!(full.len(), 63);
+    assert_eq!(full.len(), 70);
     let compact = work("schedc");
     write_mode(&compact, r#"{"mcpToolMode":"compact"}"#);
     assert_eq!(tool_names(&tools_list_with_env(&compact, &[("MUYA_SCHEDULE", "1")])), full);
@@ -687,7 +694,7 @@ fn a_scheduled_run_keeps_the_full_list_in_compact() {
     assert_eq!(tool_names(&tools_list_with_env(&compact, &[("MUYA_SCHEDULE", "0")])).len(), 9);
     let fulld = work("schedf");
     write_mode(&fulld, r#"{"mcpToolMode":"full"}"#);
-    assert_eq!(tool_names(&tools_list_with_env(&fulld, &[("MUYA_SCHEDULE", "1")])).len(), 63);
+    assert_eq!(tool_names(&tools_list_with_env(&fulld, &[("MUYA_SCHEDULE", "1")])).len(), 70);
 }
 
 #[test]
@@ -727,8 +734,8 @@ fn meta_tool_descriptions_are_final() {
     let s = d("search_tools");
     let head = "Find Muya tools by what they do. Give a short plain-language query; the answer lists up to limit matching tools (default 5, at most 10) by id (muya.<tool>), with the input schema of the first three. A tool that is in your tool list is called directly by its name; use run_tool only for a tool that is not in your tool list. Catalog: ";
     let digest = s.strip_prefix(head).expect("the search_tools text, then the digest");
-    assert!(digest.len() <= 600 && digest.contains("muya") && digest.contains("59"));
-    for g in ["ssh 12", "sessions 16", "secrets 6", "operations 2", "schedules 7", "bridge 7", "misc 2", "mcp 4", "resources 3"] {
+    assert!(digest.len() <= 600 && digest.contains("muya") && digest.contains("66"));
+    for g in ["ssh 12", "sessions 17", "secrets 6", "operations 2", "schedules 7", "bridge 7", "misc 2", "mcp 4", "resources 3"] {
         assert!(digest.contains(g), "{g}");
     }
     assert_eq!(digest, d_again(), "identical across two runs");
@@ -1110,4 +1117,24 @@ fn list_terminals_answers_toon_by_default_and_json_with_the_same_fields() {
     assert_eq!(json_mode["structuredContent"]["terminals"], rows, "JSON mode: every field of every row");
     assert!(json_mode["content"][0]["text"].as_str().unwrap().contains("[opencode] id=4"));
     assert_eq!(toon["isError"], json!(false));
+}
+
+/// One door for a single agent and a crew: the broker sees the operation that already exists, with its rights and limits.
+#[test]
+fn muya_agent_starts_an_agent_or_a_crew() {
+    let ask = |args: Value| one(Path::new(SIDECAR), script(), call("muya_agent", args));
+    let sent = |req: &[String]| parsed(req.last().expect("a request to the broker"));
+    let (_, req) = ask(json!({"task": "count", "cwd": "/w", "role": "worker", "tools": ["ssh"]}));
+    let r = sent(&req);
+    assert_eq!((&r["op"], &r["task"], &r["role"], &r["tools"]), (&json!("start_background_agent"), &json!("count"), &json!("worker"), &json!(["ssh"])), "{r}");
+    assert!(r["name"].as_str().unwrap().starts_with("worker-"), "{r}");
+    let (_, req) = ask(json!({"task": "count", "cwd": "/w", "name": "mine"}));
+    assert_eq!(sent(&req)["name"], "mine");
+    let (_, req) = ask(json!({"task": "ship it", "cwd": "/w", "crew": "Developer", "projectRules": true}));
+    let r = sent(&req);
+    assert_eq!((&r["op"], &r["name"], &r["goal"], &r["cwd"], &r["projectRules"]), (&json!("run_crew"), &json!("Developer"), &json!("ship it"), &json!("/w"), &json!(true)), "{r}");
+    for (args, why) in [(json!({"cwd": "/w"}), "'task'"), (json!({"task": "x"}), "'cwd'"), (json!({"task": "x", "cwd": "/w", "crew": "Developer", "role": "worker"}), "'role'")] {
+        let (r, req) = ask(args);
+        assert!(parsed(&r)["result"]["isError"] == true && r.contains(why) && req.is_empty(), "{r}");
+    }
 }

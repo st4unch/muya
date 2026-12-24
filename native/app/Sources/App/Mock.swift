@@ -29,6 +29,7 @@ enum MockData {
             let s = SessionModel(id: id, pid: Int32(51_000 + id), name: name, cwd: cwd, replica: r)
             s.screen = screen.flatMap { ScreenSummary(json: $0) }
             s.statusLine = status; s.elapsed = elapsed; s.kind = kind; s.progress = progress
+            s.uuid = uuid(Int(id))
             return s
         }
         let rule = "\u{1b}[2m" + String(repeating: "─", count: 62) + "\u{1b}[0m"
@@ -44,7 +45,10 @@ enum MockData {
         ]
         GridState.picked = [1, 2, 3]   // the web mock's grid: documents-44, muya-all, opencode-review + one empty panel
         store.installMock(list, selected: 1)
+        store.refreshKick()
     }
+
+    static func uuid(_ n: Int) -> String { "00000000-0000-4000-8000-00000000000\(n)" }
 
     // MARK: Sessions page data (same names as the web mock's agents + a few past transcripts)
 
@@ -114,6 +118,13 @@ enum MockData {
             return [["spki_hash": "9062814d4252b0ce", "label": "Work MacBook", "last_addr": "10.0.0.2:9876", "paired_at": 1_700_000_000, "capability": "messaging", "paired_by": "agent"],
                     ["spki_hash": "c41e07aa93b15d20", "label": "Home Mac mini", "paired_at": 1_700_100_000, "capability": "research", "paired_by": "operator"]] as [[String: Any]]
         case "bridge.set_peer_capability", "bridge.revoke_peer": return NSNull()
+        case "refresh.status":   // one tab each: ready, waiting, failed
+            func t(_ n: Int, _ kind: String, _ from: String, _ to: String, _ state: String, _ note: String, _ lost: [String] = []) -> [String: Any] {
+                ["uuid": uuid(n), "kind": kind, "from": from, "to": to, "reason": "cli", "lost": lost, "state": state, "note": note, "canWait": kind == "claude"]
+            }
+            return ["tabs": [t(1, "claude", "2.1.353", "2.1.358", "ready", "", ["--foo"]), t(2, "claude", "2.1.353", "2.1.358", "waiting", "Claude is working"),
+                             t(3, "opencode", "1.2.0", "1.3.0", "failed", "It did not stop. The tab was left as it was.")]]
+        case "refresh.now", "refresh.cancel": return ["ok": true]
         case "notes_sync.status":   // enabled, Local, one device direct, one offline with a pending mass delete, two conflicts
             return ["enabled": true, "mode": ["Interval": 10], "network": "Local", "lan_discovery": false, "lan_discovery_running": false, "device_label": "Studio Mac",
                     "state": "Idle", "active": "Work MacBook", "this_is_active": false, "claim_confirmed": true, "last_sync_ms": NSNumber(value: now - 5 * 60_000),
@@ -149,6 +160,22 @@ enum MockData {
                 a("b2", "Docs review", "working", "I read the six pages. Two links are broken; I am checking the rest.", ["owner": "c3d4e5f6-0001", "ownerName": "Release work", "tools": ["skills", "mcp"], "task": "Read every page under docs/ and list the links that no longer work.", "tokens": ["read": 143_200, "cached": 121_000, "written": 3_910]]),
                 a("b3", "Totals", "closed", "Wrote total.txt with 42. I checked the sum by hand. Nothing is left."),
             ] as [[String: Any]]] as [String: Any]
+        case "background.crews":
+            func s(_ id: String, _ title: String, _ who: String, _ state: String = "open", _ more: [String: Any] = [:]) -> [String: Any] { ["id": id, "title": title, "member": who, "state": state, "tries": state == "open" ? 0 : 1].merging(more) { $1 } }
+            func c(_ name: String, _ d: String, _ own: Bool, _ n: Int, _ steps: [[String: Any]]) -> [String: Any] { ["name": name, "description": d, "builtIn": !own, "members": Array(repeating: ["id": "x"], count: n), "steps": steps] }
+            func run(_ id: String, _ crew: String, _ state: String, _ goal: String, _ items: [[String: Any]], _ more: [String: Any] = [:]) -> [String: Any] {
+                ["id": id, "crew": crew, "state": state, "goal": goal, "cwd": "/home/someone/Projects/muya", "owner": "", "note": "", "items": items, "createdMs": NSNumber(value: now - h / 3), "tokens": ["read": 412_000, "cached": 380_000, "written": 18_400]].merging(more) { $1 }
+            }
+            return ["crews": [
+                c("Hospital round", "Goes through the patients of a ward: care, medication, examination and the final word.", true, 4, [s("care", "Write down the care", "carer"), s("medication", "Check the medication", "nurse"), s("exam", "Examine", "doctor"), s("review", "Decide", "head-doctor")]),
+                c("Developer", "Builds a change from a goal: plans it, codes it, reviews it and tests it.", false, 4, [s("plan", "Plan the work", "pm"), s("review", "Review the change", "reviewer"), s("test", "Test the result", "qa")]),
+                c("Daily jobs", "Works through a list of everyday jobs: plans them, does them and checks each one.", false, 3, [s("plan", "Write the todo", "planner"), s("check", "Check everything", "checker")]),
+            ], "runs": [
+                run("r1", "Developer", "running", "Add a dark theme to the settings page. It follows the system unless the user picks one, and every text stays readable.", [
+                    s("plan", "Plan the work", "pm", "done", ["summary": "Three items: the colours, the switch, and a test that compares contrast."]), s("plan.colours", "Add the dark colours", "coder", "done", ["tries": 2, "summary": "All colours are in theme.css. The page has no fixed colour left."]),
+                    s("plan.switch", "Add the switch", "coder", "working"), s("plan.contrast", "Test the contrast", "coder", "blocked", ["reason": "Which level should the test ask for, AA or AAA?"]), s("review", "Review the change", "reviewer"), s("test", "Test the result", "qa")]),
+                run("r2", "Daily jobs", "done", "Sort the invoices of November and write a list with the totals.", [s("plan", "Write the todo", "planner", "done", ["summary": "Two jobs."]), s("check", "Check everything", "checker", "done", ["summary": "Both jobs are right. The total is 4,212.80."])], ["owner": "codex-tab-4", "endedMs": NSNumber(value: now - h)]),
+            ]] as [String: Any]
         case "schedules.list":
             return ["runner": "here", "jobs": [
                 job("s1", "Nightly dependency audit", "/home/someone/Projects/muya", ["kind": "daily", "time": "02:30"], enabled: true, timeout: 30, bypass: true, chrome: true, model: "opus", effort: "high", next: tomorrow(4, 21), runs: 12, ok: 11,

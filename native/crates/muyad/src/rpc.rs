@@ -32,6 +32,8 @@ pub struct Rpc {
     schedules: schedules::ScheduleState,
     /// The agents without a terminal (`background.*`).
     background: Option<std::sync::Arc<muya_core::background::manager::Manager>>,
+    /// The crews they form (`background.crew.*`).
+    crews: Option<std::sync::Arc<muya_core::background::crew_run::Crews>>,
     /// Installing Pi and signing it in (`background.pi.*`).
     pi: Option<std::sync::Arc<muya_core::background::pi_setup::PiSetup>>,
     /// Custom model providers (`background.config.*`).
@@ -365,8 +367,9 @@ fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, String> {
 }
 
 impl Rpc {
-    pub fn with_background(mut self, background: std::sync::Arc<muya_core::background::manager::Manager>, pi: std::sync::Arc<muya_core::background::pi_setup::PiSetup>) -> Self {
+    pub fn with_background(mut self, background: std::sync::Arc<muya_core::background::manager::Manager>, crews: std::sync::Arc<muya_core::background::crew_run::Crews>, pi: std::sync::Arc<muya_core::background::pi_setup::PiSetup>) -> Self {
         self.background = Some(background);
+        self.crews = Some(crews);
         self.pi = Some(pi);
         self
     }
@@ -444,7 +447,15 @@ impl Rpc {
         let v: Value = serde_json::from_str(params).unwrap_or(Value::Null);
         let text = |k: &str| v[k].as_str().ok_or_else(|| format!("{k} missing"));
         let done = |()| Value::Null;
+        let crews = self.crews.as_ref().ok_or("crews are not available here")?;
         match method {
+            "background.crews" => Ok(json!({ "crews": crews.crews(), "runs": crews.runs(Operator) })),
+            "background.crew.run" => crews.run(Operator, serde_json::from_value(v.clone()).map_err(|e| e.to_string())?),
+            "background.crew.build" => crews.build(text("wish")?, v["change"].as_str().unwrap_or_default()),
+            "background.crew.delete" => crews.delete(text("name")?).map(done),
+            "background.crew.continue" => crews.go_on(Operator, text("id")?, v["item"].as_str().unwrap_or_default(), text("text")?).map(done),
+            "background.crew.stop" => crews.stop(Operator, text("id")?).map(done),
+            "background.crew.remove" => crews.remove(text("id")?).map(done),
             "background.pi.status" => Ok(pi.status()),
             "background.pi.models" => Ok(json!({ "models": pi.models()? })),
             "background.pi.install" => pi.install().map(done),
@@ -481,7 +492,7 @@ impl Rpc {
     }
 
     pub fn new(schedules: schedules::ScheduleState) -> Self {
-        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None, background: None, pi: None, providers: None, tester: None }
+        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None, background: None, crews: None, pi: None, providers: None, tester: None }
     }
 
     /// Lets the git/plan methods see the folders of the sessions this daemon spawned.
@@ -707,7 +718,7 @@ impl Rpc {
             return Err("the Password Store's reveal / edit / export / import are operator-only: use the Password Store tab".into());
         }
         // Resume facts decide what runs at the next login (D22): an agent must not set its own resume flags.
-        if matches!(method, "sessions.annotate" | "sessions.close" | "sessions.registry" | "restore.begin" | "restore.now" | "restore.status")
+        if matches!(method, "refresh.status" | "refresh.now" | "refresh.cancel" | "sessions.annotate" | "sessions.close" | "sessions.registry" | "restore.begin" | "restore.now" | "restore.status")
             && caller != crate::rpc_bridge::Caller::Operator
         {
             return Err(format!("BadRequest: {method} is app-only"));
@@ -921,6 +932,13 @@ impl Rpc {
                 self.on_muyad(|m| m.annotate(&p))
             }
             "sessions.registry" => self.on_muyad(|m| Ok(m.registry_wire())),
+            "refresh.status" => self.on_muyad(|m| Ok(m.refresh_status())),
+            "refresh.now" | "refresh.cancel" => {
+                let p: Value = parse_or_default(params)?;
+                let uuid = p["uuid"].as_str().ok_or("BadRequest: uuid is required")?;
+                let m = self.muyad.upgrade().ok_or("this muyad serves no sessions")?;
+                if method == "refresh.now" { m.refresh_now(uuid, p["whenIdle"] == true) } else { m.refresh_cancel(uuid) }
+            }
             "restore.status" => self.on_muyad(|m| Ok(m.restore_status())),
             "restore.begin" => self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.restore_begin(false),
             "restore.now" => self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.restore_begin(true),
@@ -1306,7 +1324,7 @@ mod operator_only_tests {
     fn an_agent_caller_cannot_read_or_change_tool_policies_or_answer_an_approval() {
         let rpc = Rpc::new(schedules::ScheduleState::client());
         let cancel = AtomicBool::new(false);
-        for m in ["gateway.tool_policies", "gateway.tool_policy_save", "gateway.tool_policy_reset", "gateway.tool_test", "gateway.calls_pending", "gateway.call_decide", "background.answer", "background.start", "background.list"] {
+        for m in ["gateway.tool_policies", "gateway.tool_policy_save", "gateway.tool_policy_reset", "gateway.tool_test", "gateway.calls_pending", "gateway.call_decide", "background.answer", "background.start", "background.list", "background.crews", "background.crew.run"] {
             let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, "{}", &cancel).unwrap_err();
             assert_eq!(e, format!("BadRequest: {m} is app-only"));
             let e = rpc.call_as(crate::rpc_bridge::Caller::Operator, m, "{}", &cancel).unwrap_err();

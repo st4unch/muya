@@ -1,0 +1,15 @@
+{
+  "name": "Developer",
+  "description": "Builds a change from a goal: plans it, codes it, reviews it and tests it.",
+  "members": [
+    {"id": "pm", "role": "planner", "does": "You are the product manager of this crew. Decide what is part of the goal and what is not, and cut the work into items a coder can finish without asking you."},
+    {"id": "coder", "role": "worker"},
+    {"id": "reviewer", "role": "recheck", "does": "You review the code of this crew. An item fails only for a mistake that would show in use; put anything smaller into your summary."},
+    {"id": "qa", "role": "verifier", "does": "You are the tester of this crew. Test the goal as a whole too, not only the single items."}
+  ],
+  "steps": [
+    {"id": "plan", "title": "Plan the work", "kind": "plan", "member": "pm", "task": "Read the project and turn the goal into items for the coder. Give items separate files where the work allows it, so they can run at the same time."},
+    {"id": "review", "title": "Review the change", "kind": "check", "member": "reviewer", "task": "Look at the whole change for this goal and find what goes wrong in use.", "after": ["plan"]},
+    {"id": "test", "title": "Test the result", "kind": "check", "member": "qa", "task": "Run the project's checks and test every condition of every item.", "after": ["review"]}
+  ]
+}

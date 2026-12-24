@@ -144,6 +144,7 @@ fn fx(dir: &Path, default: Default_) -> Fx {
     let (into, pi_home) = (made.clone(), PiHome::new(&state.join("pi")));
     let config = Config {
         providers: Some(providers),
+        unlisted: Box::new(|_, _| None),
         max_running: 10_000,
         ready: Box::new(|engine| if engine == "pi" { Ready::Full } else { Ready::Yes }),
         make_spec: Box::new(move |w| {

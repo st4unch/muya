@@ -179,6 +179,7 @@ final class Store: @unchecked Sendable {
 
     var connection: MuyadConnection? // AC19/AC21 (ServiceGate) reads it
     let restore = RestoreTracker()
+    let refresh = RefreshTracker()
     var claudeAgentRows: ((@escaping @MainActor ([AgentRow]) -> Void) -> Void)?
     /// The Claude `/rename` follow-up (ClaudeTitles.swift): when it last ran, and whether a run is still out.
     var titlePoll = (at: Date.distantPast, busy: false, misses: 0)
@@ -245,6 +246,19 @@ final class Store: @unchecked Sendable {
     func whenAgentBinsKnown(_ done: @escaping () -> Void) {
         if agentBinsAnswered || mockMode { done(); return }
         loadClaudeBin(done)
+    }
+    /// The installed Codex lists `--no-daemon`; `codexCLI` sets it, and every Codex command line is built after that answer.
+    private(set) var codexNoDaemon = false
+    /// The Codex muyad found (nil: none), with `codexNoDaemon` known. Async, like `whenAgentBinsKnown`.
+    func codexCLI(_ done: @escaping @MainActor (String?) -> Void) {
+        call("agents.codex_bin") { [weak self] r in
+            guard let self, case let .success(v) = r, let bin = v as? String else { done(nil); return }
+            // An older muyad does not know the question: the command stays as it was.
+            self.call("agents.codex_no_daemon") { [weak self] r in
+                if case let .success(v) = r { self?.codexNoDaemon = (v as? Bool) == true }
+                done(bin)
+            }
+        }
     }
     /// What a typed Claude command starts with: that CLI's quoted path, else the bare name until muyad has answered.
     var claudeProgram: String { NewAgentCommand.claudeProgram(claudeBin) }
@@ -332,6 +346,7 @@ final class Store: @unchecked Sendable {
             reapplySelection()
             serviceConnected()
             restoreKick()
+            refreshKick()
         } catch {
             connected = false
             connection?.close()
@@ -492,7 +507,7 @@ final class Store: @unchecked Sendable {
     static let recentKept = 3
     private var visibleIDs: [UInt64] = []
     private var recent: [UInt64] = []
-    private var windowActive = true
+    private(set) var windowActive = true
 
     /// The views show these sessions now; everything else is detached after the small recent list.
     func setVisible(_ sessions: [SessionModel]) {
@@ -579,6 +594,7 @@ final class Store: @unchecked Sendable {
                 self.eventsSeen += 1
                 self.adoptStartedTerminal(name, payload)
                 self.daemonEvent(name, payload)
+                if name == "refresh-changed" { self.refreshAsk() }
                 if name.hasPrefix("muya://gateway-") { self.notifier.gateway(name, payload: payload) }
                 if name == "muya://model-provider-proposed" { self.notifier.modelProvider(payload) }
                 NotificationCenter.default.post(name: Store.eventNotification, object: self, userInfo: ["name": name, "payload": payload])

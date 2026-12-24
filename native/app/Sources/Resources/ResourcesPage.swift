@@ -93,6 +93,8 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     var openOpencode: (String, String) -> Void = { _, _ in }
     /// Settings > Default permission mode (the stored value).
     var permissionMode: () -> String = { "" }
+    /// The Claude that Muya uses; another one may come first on the PATH of a shell.
+    var claudeProgram: () -> String = { "claude" }
     /// Asks the user (a sheet or alert text); tests and verify scripts replace it.
     var report: (String) -> Void = { _ in }
 
@@ -829,7 +831,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
             return
         }
         let mode = permissionMode()
-        openTerminal("Create \(kind)", ResourcesLogic.createCommand(prompt: ResourcesLogic.createPrompt(kind: kind, request: request), mode: mode), .claude(mode: mode))
+        openTerminal("Create \(kind)", ResourcesLogic.createCommand(prompt: ResourcesLogic.createPrompt(kind: kind, request: request), mode: mode, claude: claudeProgram()), .claude(mode: mode))
     }
 
     func showCreate() {

@@ -42,6 +42,21 @@ final class AgentCard: NSView, NSDraggingSource {
     nonisolated static let dragType = NSPasteboard.PasteboardType("com.staunch.muya.session-id")
     private let home: String
     var pinned = false
+    var onMark: (() -> Void)?
+    private(set) var mark: ThemedPill?
+    func show(_ r: RefreshRow?) {
+        mark?.removeFromSuperview(); mark = nil
+        guard let r else { return }
+        let failed = r.state == .failed
+        let p = ThemedPill(RefreshLogic.mark(r, short: oneLine), fg: Theme.dynamic(failed ? .dangerText : .warningText), bg: Theme.dynamic(failed ? .dangerPillBg : .warningBg))
+        p.toolTip = RefreshLogic.tooltip(r)
+        p.setAccessibilityElement(true); p.setAccessibilityRole(.button); p.setAccessibilityLabel(RefreshLogic.mark(r))
+        let w = p.intrinsicContentSize.width
+        p.frame = NSRect(x: bounds.width - (oneLine ? 32 : 10) - w, y: oneLine ? 9 : 29, width: w, height: 20)
+        addSubview(p); mark = p
+    }
+    /// What the mark takes from the text on its line.
+    private var markRoom: CGFloat { mark.map { $0.frame.width + 6 } ?? 0 }
 
     init(session: SessionModel, group: Group, selected: Bool, home: String, oneLine: Bool = false) {
         self.session = session; self.group = group; self.selected = selected; self.home = home
@@ -105,8 +120,9 @@ final class AgentCard: NSView, NSDraggingSource {
             // and only then truncates; the folder takes what is left, right-aligned, and is
             // the first thing to be cut (a long path used to eat the name — AgentList.tsx).
             let nf = ThemeFont.sans(13)
-            let nameW = min((session.name as NSString).size(withAttributes: [.font: nf]).width + 1, w * 0.7)
+            let nameW = min((session.name as NSString).size(withAttributes: [.font: nf]).width + 1, mark == nil ? w * 0.7 : max(0, bounds.width - 32 - markRoom - 48))
             text(session.name, 48, 11, nf, Theme.dynamic(.text), maxW: nameW)
+            if mark != nil { return }   // no room for the folder beside the mark
             let px = 48 + nameW + 8
             let ps = NSMutableParagraphStyle(); ps.lineBreakMode = .byTruncatingHead; ps.alignment = .right
             (folder as NSString).draw(in: NSRect(x: px, y: 12, width: max(0, bounds.width - 32 - px), height: 15),
@@ -115,13 +131,14 @@ final class AgentCard: NSView, NSDraggingSource {
         }
         text(session.name, 48, 11, ThemeFont.sans(13, .semibold), Theme.dynamic(.text), maxW: w)
         let sc: NSColor = group == .waiting ? Theme.dynamic(.warningText) : group == .working ? Theme.dynamic(.successText) : Theme.dynamic(.textMuted)
-        text(statusText, 13, 31, ThemeFont.sans(12), sc, maxW: bounds.width - 26)
+        text(statusText, 13, 31, ThemeFont.sans(12), sc, maxW: bounds.width - 26 - markRoom)
         text(folder, 13, 50, ThemeFont.mono(11), Theme.dynamic(.textFaint), maxW: bounds.width - 26, head: true)
     }
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         downAt = p
         if closeRect.contains(p) { onClose?() } else { onSelect?() }
+        if mark?.frame.contains(p) == true { downAt = nil; onMark?() }
     }
     override func mouseDragged(with event: NSEvent) {
         guard let d = downAt, !closeRect.contains(d) else { return }
@@ -170,6 +187,8 @@ final class AgentsPanel: FillView {
     var onRename: ((SessionModel) -> Void)?
     /// Builds the context menu of a session (shared with the header's "…" button); nil = the built-in Rename / Close pair.
     var isPinned: (SessionModel) -> Bool = { _ in false }
+    var refreshOf: (SessionModel) -> RefreshRow? = { _ in nil }
+    var onRefreshMark: ((SessionModel) -> Void)?
     var menuFor: ((SessionModel) -> NSMenu)?
     /// Split Control: the groups, the collapsed ones, and the actions on them.
     var splitGroups: () -> [SplitGroup] = { [] }
@@ -276,7 +295,7 @@ final class AgentsPanel: FillView {
         if segmented.selected != filter.rawValue { segmented.selected = filter.rawValue }
         // Selection is not part of the structure: a switch only repaints the old and the new card.
         let held = placeholders(), line = restoreLine(), offered = restoreOffered()
-        let sig = all.enumerated().map { i, s in "\(s.id)|\(s.name)|\(s.cwd)|\(s.state.text)|\(groups[i])|\(isPinned(s))|\(recent.contains(i))" }.joined(separator: "\n")
+        let sig = all.enumerated().map { i, s in "\(s.id)|\(s.name)|\(s.cwd)|\(s.state.text)|\(groups[i])|\(isPinned(s))|\(recent.contains(i))|\(refreshOf(s).map { "\($0)" } ?? "")" }.joined(separator: "\n")
             + "|r:\(line ?? "-")|\(offered)|" + held.map { "\($0.uuid)|\($0.state)" }.joined(separator: ",") + "|\(filter)|\(Int(bounds.width))|" + splitGroups().map { "\($0.id):\($0.keys.joined(separator: ","))" }.joined(separator: ";") + "|\(splitCollapsed().sorted())|" + tgroups().map { "\($0.id):\($0.name):\($0.collapsed):\($0.keys.joined(separator: ","))" }.joined(separator: ";")
         guard sig != signature else {
             if selectedID != sel?.id {
@@ -306,6 +325,8 @@ final class AgentsPanel: FillView {
             let c = AgentCard(session: s, group: g, selected: s === sel, home: home, oneLine: compactAll || g == .idle)
             c.pinned = isPinned(s)
             c.frame = NSRect(x: x, y: y, width: w, height: AgentCard.height(g, compact: compactAll))
+            c.show(refreshOf(s))
+            c.onMark = { [weak self] in self?.onRefreshMark?(s) }
             c.onSelect = { [weak self] in self?.onSelect?(s) }
             c.onClose = { [weak self] in self?.onClose?(s) }
             c.onMenu = { [weak self] e, v in self?.menu(for: s, event: e, in: v) }

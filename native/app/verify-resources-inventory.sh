@@ -457,7 +457,7 @@ step_gateway() {
   got=$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); base = {"keepRunningInBackground": True, "claudeStatusInFooter": True, "mcpToolMode": "compact"}; extra = {k: v for k, v in d.items() if k not in base}; print(all(d.get(k) == v for k, v in base.items()) and extra in ({}, {"mcpReplyFormat": "toon"}))' "$H/.claude/muya-app.json" 2>&1)
   eq "muya-app.json holds mcpToolMode compact and the other keys at their defaults (mcpReplyFormat may be written as toon)" "$got" "True"
   helper=$(dbg gw-card | sed -n 's/^helper //p')
-  has "the helper text names the 8 tools (7 meta tools + set_reply_format)" "$helper" "8 tools"
+  has "the helper text names the 9 tools" "$helper" "9 tools"
   has "the helper text names run_tool" "$helper" "run_tool"
   seed_audit; dbg inv-refresh >/dev/null
   wait_gw 20 rows=3 && pass "inv-refresh reloads the card: 3 rows" || fail "no 3 rows after inv-refresh: $(gw_line)"

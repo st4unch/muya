@@ -25,12 +25,12 @@ final class Dialogs {
 
     var isOpen: Bool { current != nil }
 
-    private func present(title: String, width: CGFloat, height: CGFloat, over host: NSWindow, body: (ModalFrame) -> Void, cancel: ThemedButton, action: ThemedButton, hint: String = "") {
+    private func present(title: String, width: CGFloat, height: CGFloat, over host: NSWindow, body: (ModalFrame) -> Void, cancel: ThemedButton, extra: [ThemedButton] = [], action: ThemedButton, hint: String = "") {
         let keepTF = textField, keepTV = field   // set by the caller just before; dismiss() clears the previous dialog's state
         dismiss()
         textField = keepTF; field = keepTV
         let hintLabel = Kit.label(hint, size: 11, color: Token.textTertiary)
-        let frame = ModalFrame.make(title: title, footerLeft: hintLabel, footerRight: [cancel, action], width: width, height: height, onClose: { [weak self] in self?.dismiss() })
+        let frame = ModalFrame.make(title: title, footerLeft: hintLabel, footerRight: [cancel] + extra + [action], width: width, height: height, onClose: { [weak self] in self?.dismiss() })
         body(frame)
         let panel = DialogPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: [.borderless], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false; panel.backgroundColor = .clear; panel.isOpaque = false; panel.hasShadow = true
@@ -103,12 +103,27 @@ final class Dialogs {
         let cancel = ThemedButton("Cancel"), go = ThemedButton(confirmTitle, style: danger ? .danger : .primary)
         cancel.onClick = { [weak self] in self?.dismiss() }
         go.onClick = { [weak self] in self?.dismiss(); onConfirm() }
+        ask(over: host, title: title, message: message, cancel: cancel, action: go)
+    }
+
+    /// A question with its own buttons, left to right (at least two, the last one is the primary): each closes the dialog, then acts.
+    func choose(over host: NSWindow, title: String, message: String, buttons: [(String, () -> Void)]) {
+        let all = buttons.enumerated().map { i, b in
+            let t = ThemedButton(b.0, style: i == buttons.count - 1 ? .primary : .ghost)
+            t.onClick = { [weak self] in self?.dismiss(); b.1() }
+            return t
+        }
+        ask(over: host, title: title, message: message, cancel: all[0], extra: Array(all.dropFirst().dropLast()), action: all[all.count - 1])
+    }
+
+    private func ask(over host: NSWindow, title: String, message: String, cancel: ThemedButton, extra: [ThemedButton] = [], action: ThemedButton) {
         // The height follows the message (about 50 characters a line at 13 pt in 370 pt): a long message must not be cut off.
         let lines = message.split(separator: "\n", omittingEmptySubsequences: false).reduce(0) { $0 + max(1, Int((Double($1.count) / 50).rounded(.up))) }
-        present(title: title, width: 420, height: CGFloat(min(460, max(190, 120 + lines * 19))), over: host, body: { f in
-            let m = Kit.label(message, size: 13, color: Token.textSecondary, lines: 0); m.preferredMaxLayoutWidth = 370
-            f.add(m)
-        }, cancel: cancel, action: go)
+        let m = Kit.label(message, size: 13, color: Token.textSecondary, lines: 0); m.preferredMaxLayoutWidth = 370
+        // Header, footer and body margins take 150 pt; the estimate alone cut a message of several paragraphs.
+        let text = m.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: 370, height: 10_000)).height ?? 0
+        present(title: title, width: 420, height: min(460, max(190, CGFloat(120 + lines * 19), ceil(text) + 150)), over: host, body: { f in f.add(m) },
+                cancel: cancel, extra: extra, action: action)
     }
 
     // MARK: Command (session header "Command", ⌘⇧K; docs/prd-command-broadcast.md)

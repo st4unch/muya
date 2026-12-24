@@ -55,6 +55,7 @@ The tab is the session: every agent tab keeps its own conversation. Each termina
 | Filter the list | The filter tabs above the agents list (they fit the column) |
 | Change terminal colours, font and size | The **Aa** popover: size, colour scheme, font family, line and letter spacing |
 | Resume a session later | **Sessions** → Resume (or reopen Muya: sessions come back in their folders) |
+| Move an open session to a newly installed Claude, Codex or OpenCode | Click **Update** on its card: the agent restarts in the same tab with the same conversation. **When idle** (Claude) waits until it has nothing to do |
 | Run a prompt on a timer | **Schedules** — pick a folder, a prompt and a time |
 
 ### 4. Close the window, keep working
@@ -160,7 +161,7 @@ Theme, terminal look, open at login, keep running when the window is closed, res
 
 ## For agents — the `muya-mcp` server
 
-Muya ships an MCP server so a Claude Code, Codex or opencode agent can drive it: **48 tools** — 45 domain tools plus three discovery tools.
+Muya ships an MCP server so a Claude Code, Codex or opencode agent can drive it: **68 tools**. The ones used most:
 
 | Group | Tools |
 |---|---|
@@ -170,10 +171,12 @@ Muya ships an MCP server so a Claude Code, Codex or opencode agent can drive it:
 | **Operations** | `list_operations`, `run_operation` — operator-pinned commands that use a secret the agent never sees |
 | **Schedules** | `schedules_list`, `schedule_create`, `schedule_update`, `schedule_set_enabled`, `schedule_delete`, `schedule_run_now`, `schedule_history` |
 | **Bridge** | `bridge_listen`, `bridge_invite`, `bridge_connect`, `bridge_confirm`, `bridge_peers`, `bridge_send`, `bridge_revoke` |
+| **Agents and crews** | `muya_agent` — hand a task to a background agent or a crew; `start_background_agent`, `read_background_agents`, `send_to_background_agent`, `stop_background_agent`, `list_crews`, `save_crew`, `run_crew`, `read_crew_run`, `continue_crew_run`, `stop_crew_run` |
+| **Guides, skills and agents** | `search_resources`, `read_resource`, `load_resources` — also hold Muya's own guides, so an agent can look up how to use these tools |
 | **Planning** | `track_plan` |
 | **Discovery** | `search_tools`, `describe_tool`, `run_tool` — find a tool by what it does, read its schema, run it by id |
 
-`"mcpToolMode": "compact"` in `~/.claude/muya-app.json` (or the MCP Gateway card) lists only seven tools (`search_tools`, `describe_tool`, `run_tool`, `list_sessions`, `send_to_session`, `bridge_send`, `usage`) and leaves the rest to search. The default is the full list. If you keep permission rules for Muya tools, add one for `mcp__muya-mcp__run_tool` too, because a rule for one tool does not cover it when called through `run_tool`.
+`"mcpToolMode": "compact"` in `~/.claude/muya-app.json` (or the MCP Gateway card) lists only nine tools (`search_tools`, `describe_tool`, `run_tool`, `muya_agent`, `list_sessions`, `list_terminals`, `send_to_session`, `usage`, `set_reply_format`) and leaves the rest to search. The default is the full list. If you keep permission rules for Muya tools, add one for `mcp__muya-mcp__run_tool` too, because a rule for one tool does not cover it when called through `run_tool`.
 
 An agent can open a parallel session (`agent: "claude" | "codex" | "opencode"`), hand it a task, read what another session is doing, answer a permission prompt it is stuck on, and close it when done. Credentials are resolved inside Rust; agents reference secrets **by name only**. An agent may close only sessions **it** opened.
 

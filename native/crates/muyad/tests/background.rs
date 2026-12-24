@@ -22,9 +22,13 @@ while IFS= read -r line; do
   case "$line" in *'"type":"user"'*) echo '{"type":"user","isReplay":true,"uuid":"'$uuid'"}';; esac
   case "$line" in
     *'"behavior":"allow"'*) result allowed;;
+    *'Your item: '*'(ask)'*'answer to that: slow'*) ;;
+    *'Your item: '*'(ask)'*) printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"{\"status\":\"blocked\",\"question\":\"Which?\"}","session_id":"'$sid'"}';;
+    *'Your item: '*) printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"{\"status\":\"done\",\"summary\":\"counted\",\"proof\":[\"seen\"],\"passed\":true,\"failed\":[]}","session_id":"'$sid'"}';;
     *ASK*) echo '{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"Bash","description":"touch x","input":{}}}';;
     *LONG*) ;;
     *MCP*) SIDECAR --agent < "$HOME/calls" > "$HOME/agent-out"; SIDECAR < "$HOME/calls" > "$HOME/plain-out"; result "resumed=$resumed mcp=$mcp";;
+    *SLOW*) sleep 1.5; result slow;;
     *LOOSE*) perl -MPOSIX -e 'fork && exit; setsid; fork && exit; sleep 1; exec @ARGV' /bin/sh -c 'SIDECAR < "$HOME/calls" > "$HOME/loose.part"; mv "$HOME/loose.part" "$HOME/loose-out"'; result loose;;
     *) result "resumed=$resumed";;
   esac
@@ -120,7 +124,15 @@ fn verified(tag: &str) -> Env {
 }
 
 fn connect(p: &Path) -> UnixStream {
-    let s = UnixStream::connect(p).unwrap();
+    // The socket file is there a moment before anyone listens on it.
+    let mut tries = 0;
+    let s = loop {
+        match UnixStream::connect(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && tries < 50 => tries += 1,
+            r => break r.unwrap(),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     s.set_read_timeout(Some(Duration::from_secs(45))).unwrap();
     s
 }
@@ -358,7 +370,7 @@ fn an_agent_uses_only_the_muya_tools_attached_to_it() {
     assert!(!err, "{t}");
     done("three");
     assert_eq!(from_inside(&env).0, ["list_sessions", "read_session", "list_secrets", "list_terminals"]);
-    for (tools, why) in [(json!(["open_terminal"]), "must not change"), (json!(["start_background_agent"]), "cannot be attached"), (json!(["everything"]), "ssh, secrets, mcp, skills")] {
+    for (tools, why) in [(json!(["open_terminal"]), "must not change"), (json!(["start_background_agent"]), "cannot be attached"), (json!(["run_crew"]), "cannot be attached"), (json!(["everything"]), "ssh, secrets, mcp, skills")] {
         let (t, err) = begin("four", json!({"tools": tools, "role": "planner"}));
         assert!(err && t.contains(why), "{t}");
     }
@@ -367,6 +379,377 @@ fn an_agent_uses_only_the_muya_tools_attached_to_it() {
     assert!(!err, "{t}");
     let (t, err) = tool(&env, "send_to_background_agent", json!({"target": "busy", "text": "x", "tools": ["ssh"]}));
     assert!(err && t.contains("still working"), "{t}");
+}
+
+fn small_crew(name: &str) -> Value {
+    json!({"name": name, "description": "Counts", "members": [{"id": "hand", "does": "Count", "files": "change"}, {"id": "judge", "does": "Judge", "files": "check"}],
+        "steps": [{"id": "count", "title": "Count", "member": "hand", "task": "Count it", "done": ["It is counted"]}, {"id": "check", "title": "Check", "kind": "check", "member": "judge", "task": "Look", "after": ["count"]}]})
+}
+
+#[test]
+fn a_crew_is_saved_run_and_read_over_mcp() {
+    let env = verified("crew");
+    let (t, err) = tool(&env, "list_crews", json!({}));
+    assert!(!err && t.contains("Developer: ") && t.contains("steps: plan (pm), review (reviewer), test (qa)"), "{t}");
+    assert!(tool(&env, "list_crews", json!({"name": "video"})).0.contains("script.md"));
+    let mut wrong = small_crew("Counters");
+    wrong["steps"][0]["member"] = json!("nobody");
+    let (t, err) = tool(&env, "save_crew", json!({"crew": wrong}));
+    assert!(err && t.contains("The members are: hand, judge"), "{t}");
+    let (t, err) = tool(&env, "save_crew", json!({"crew": small_crew("Counters")}));
+    assert!(!err && t == "Saved the crew \"Counters\".", "{t}");
+    let run = |only: Value| {
+        let (t, err) = tool(&env, "run_crew", json!({"name": "counters", "goal": "All is counted", "cwd": env.dir, "only": only}));
+        assert!(!err, "{t}");
+        let id = t.split(['(', ')']).nth(1).unwrap().to_string();
+        let t = tool(&env, "read_crew_run", json!({"run": id, "waitSeconds": 20})).0;
+        (id, t)
+    };
+    let (id, t) = run(json!([]));
+    assert!(t.contains("): done") && t.contains("[done] count Count (hand)\n  result: counted\n  evidence: seen") && t.contains("[done] check"), "{t}");
+    let (_, t) = run(json!(["count"]));
+    assert!(t.contains("): done") && !t.contains("check"), "a part of it: {t}");
+    let (t, err) = tool(&env, "stop_crew_run", json!({"run": id}));
+    assert!(err && t.contains("over"), "{t}");
+    // A question, its answer and Stop.
+    let mut asking = small_crew("Counters");
+    asking["steps"][0]["id"] = json!("ask");
+    asking["steps"][1]["after"] = json!(["ask"]);
+    let (t, err) = tool(&env, "save_crew", json!({"crew": asking}));
+    assert!(!err, "its own crew can be changed: {t}");
+    let (asks, t) = run(json!([]));
+    assert!(t.contains("): needsYou") && t.contains("Which?"), "{t}");
+    let (t, err) = tool(&env, "continue_crew_run", json!({"run": asks, "item": "ask", "text": "slow"}));
+    assert!(!err && t.contains("): running"), "{t}");
+    let (t, err) = tool(&env, "stop_crew_run", json!({"run": asks}));
+    assert!(!err && t.contains("): stopped"), "{t}");
+    rpc(&env, "background.crew.remove", json!({"id": asks})).unwrap();
+    let all = rpc(&env, "background.crews", json!({})).unwrap();
+    assert_eq!((all["runs"].as_array().unwrap().len(), all["runs"][1]["owner"].as_str(), all["crews"][0]["name"].as_str()), (2, Some("sess-S"), Some("Counters")));
+    assert!(agents(&env).iter().all(|a| a["seat"]["crew"] == "Counters"));
+    rpc(&env, "background.crew.remove", json!({"id": id})).unwrap();
+    rpc(&env, "background.crew.delete", json!({"name": "Counters"})).unwrap();
+    assert_eq!(rpc(&env, "background.crews", json!({})).unwrap()["crews"].as_array().unwrap().len(), 3);
+}
+
+/// Codex and OpenCode are known by the terminal tab they run in. The stand-ins are real programs with those process names.
+#[test]
+fn codex_and_opencode_tabs_run_crews_and_see_only_their_own() {
+    let env = start("tabs", "[]");
+    let sidecar = Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name("muya-ssh-mcp");
+    let c = env.dir.join("agent.c");
+    std::fs::write(&c, "#include <stdlib.h>\n#include <unistd.h>\nint main(int n, char **a) { system(a[1]); sleep(60); return 0; }\n").unwrap();
+    for kind in ["codex", "opencode"] {
+        let bin = env.home.join(format!("bin/{kind}"));
+        let _ = std::fs::remove_file(&bin);
+        assert!(Command::new("cc").arg("-o").arg(&bin).arg(&c).status().unwrap().success());
+        let call = |id: u32, name: &str, a: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": a}}).to_string();
+        let work = env.dir.join(format!("{kind}-work"));
+        std::fs::create_dir(&work).unwrap();
+        let calls = [call(1, "save_crew", json!({"crew": small_crew(kind)})), call(2, "run_crew", json!({"name": kind, "goal": "g", "cwd": work})), call(3, "read_crew_run", json!({}))];
+        for (n, c) in calls.iter().enumerate() {
+            std::fs::write(env.dir.join(format!("{kind}-{n}")), format!("{c}\n")).unwrap();
+        }
+        script(&env.dir.join(format!("{kind}.sh")), &format!("#!/bin/sh\nwhile [ ! -f {0}/{kind}-go ]; do sleep 0.1; done\nexport HOME={2} MUYA_SSH_BROKER_SOCK={0}/b.sock\nfor n in 0 1 2; do {1} < {0}/{kind}-$n >> {0}/{kind}-part; done\nmv {0}/{kind}-part {0}/{kind}-out\n", env.dir.display(), sidecar.display(), env.home.display()));
+        let t = raw(&env, json!({"op": "open_terminal", "name": format!("{kind} tab"), "command": format!("exec {} {}/{kind}.sh", bin.display(), env.dir.display())}));
+        assert_eq!(t["ok"], true, "{t}");
+        wait_for(kind, || raw(&env, json!({"op": "list_terminals"}))["terminals"].as_array().unwrap().iter().any(|x| x["kind"] == kind));
+        std::fs::write(env.dir.join(format!("{kind}-go")), "").unwrap();
+        let out = env.dir.join(format!("{kind}-out"));
+        wait_for("the answers", || out.exists());
+        let out = std::fs::read_to_string(out).unwrap();
+        let last: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        let text = last["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{out}"));
+        assert!(text.starts_with(&format!("{kind} (")) && text.lines().count() == 1, "only its own run: {out}");
+        let owner = rpc(&env, "background.crews", json!({})).unwrap()["runs"][0]["owner"].as_str().unwrap().to_string();
+        assert!(owner.starts_with(&format!("{kind}-tab-")), "{owner}");
+    }
+    wait_for("both are done", || rpc(&env, "background.crews", json!({})).unwrap()["runs"].as_array().unwrap().iter().all(|r| r["state"] == "done"));
+}
+
+/// The real program on its own screen in a Muya tab, asked in plain words. `command` gets the sidecar and the broker socket.
+fn asks_for_a_crew(tag: &str, kind: &str, command: impl Fn(&str, &str, &Path) -> String) {
+    let env = start(tag, "[]");
+    let sidecar = Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name("muya-ssh-mcp");
+    let work = env.dir.join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(env.dir.join("ask.txt"), format!("Use only the tools of the MCP server muya. 1. Save this crew with save_crew: {} 2. Start it with run_crew, goal \"All is counted\", cwd {}. 3. Read it once with read_crew_run. Then say its state.", small_crew("Counters"), work.display())).unwrap();
+    script(&env.dir.join("tab.sh"), &format!("#!/bin/sh\ncd {}\nPATH=/opt/homebrew/bin:/usr/local/bin:$PATH\n{}\n", work.display(), command(&sidecar.to_string_lossy(), &env.dir.join("b.sock").to_string_lossy(), &env.dir)));
+    if kind == "codex" {
+        assert_eq!(rpc(&env, "agents.codex_no_daemon", json!({})).unwrap(), true, "Muya sees that this Codex can stay in its tab");
+    }
+    let t = raw(&env, json!({"op": "open_terminal", "name": "real tab", "command": format!("exec /bin/sh {}/tab.sh", env.dir.display())}));
+    assert_eq!(t["ok"], true, "{t}");
+    let end = Instant::now() + Duration::from_secs(80);
+    let runs = loop {
+        let r = rpc(&env, "background.crews", json!({})).unwrap()["runs"].clone();
+        if r[0]["state"] == "done" || Instant::now() > end {
+            break r;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    println!("{kind}: owner {}, state {}", runs[0]["owner"], runs[0]["state"]);
+    assert_eq!(runs[0]["state"], "done", "{}", raw(&env, json!({"op": "list_terminals"})));
+    assert!(runs[0]["owner"].as_str().unwrap().starts_with(&format!("{kind}-tab-")), "{runs}");
+}
+
+fn claude_on_path() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("claude")).find(|p| p.is_file()).expect("claude on PATH")
+}
+
+/// The session that handed work over goes on with its own and is told when it is over, unless it waits for the answer anyway.
+#[test]
+fn the_session_is_told_when_its_agent_or_crew_is_finished() {
+    let env = verified("told");
+    let mut sub = connect(&env.dir.join("b.sock"));
+    writeln!(sub, "{}", json!({"op": "subscribe", "sessionId": "sess-S"})).unwrap();
+    let mut lines = BufReader::new(sub);
+    let mut line = || {
+        let mut l = String::new();
+        lines.read_line(&mut l).unwrap();
+        serde_json::from_str::<Value>(&l).unwrap_or_else(|_| panic!("nothing was told: {l:?}"))
+    };
+    assert_eq!(line()["ok"], true);
+
+    // One whose answer is awaited is not announced: the next event is about the second one.
+    raw(&env, json!({"op": "start_background_agent", "name": "awaited", "task": "SLOW hello", "cwd": env.dir}));
+    let r = raw(&env, json!({"op": "read_background_agents", "target": "awaited", "waitSeconds": 20}));
+    assert_eq!(r["agent"]["state"], "idle", "{r}");
+    let r = raw(&env, json!({"op": "start_background_agent", "name": "alone", "task": "hello", "cwd": env.dir}));
+    assert_eq!(r["ok"], true, "{r}");
+    let e = line();
+    assert_eq!((&e["meta"]["kind"], &e["meta"]["from"]), (&json!("agent"), &json!("alone")), "{e}");
+    assert!(e["content"].as_str().unwrap().contains("read_background_agents"), "{e}");
+
+    let work = env.dir.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let r = raw(&env, json!({"op": "save_crew", "crew": serde_json::from_str::<Value>(&small_crew("Counters").to_string()).unwrap()}));
+    assert_eq!(r["ok"], true, "{r}");
+    let r = raw(&env, json!({"op": "run_crew", "name": "Counters", "goal": "All is counted", "cwd": work}));
+    assert_eq!(r["ok"], true, "{r}");
+    let e = line();
+    assert_eq!((&e["meta"]["kind"], &e["meta"]["from"]), (&json!("crew"), &json!("Counters")), "{e}");
+    assert!(e["content"].as_str().unwrap().contains(r["run"]["id"].as_str().unwrap()), "{e}");
+}
+
+/// Whether the program finds Muya's agents by itself: neither question names Muya. The agents themselves are stand-ins.
+fn finds_muyas_agents(kind: &str, command: impl Fn(&str, &str, &Path) -> String + Sync) {
+    let ask = |tag: &str, question: &str, enough: bool, wait: u64| {
+        let env = start(&format!("{tag}{kind}"), "[]");
+        let real = claude_on_path();
+        let bin = env.home.join("bin/claude");
+        std::fs::rename(&bin, env.home.join("bin/stand-in")).unwrap();
+        script(&bin, &format!("#!/bin/sh\ncase \"$1\" in agents) HOME='{}' exec '{}' \"$@\";; esac\nexec '{}/bin/stand-in' \"$@\"\n", std::env::var("HOME").unwrap(), real.display(), env.home.display()));
+        let work = env.dir.join("work");
+        std::fs::create_dir(&work).unwrap();
+        for f in ["a.txt", "b.txt"] {
+            std::fs::write(work.join(f), "one\ntwo\n").unwrap();
+        }
+        std::fs::write(env.dir.join("ask.txt"), question).unwrap();
+        let sidecar = Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name("muya-ssh-mcp");
+        script(&env.dir.join("tab.sh"), &format!("#!/bin/sh\ncd {}\nPATH=/opt/homebrew/bin:/usr/local/bin:$PATH\n{}\n", work.display(), command(&sidecar.to_string_lossy(), &env.dir.join("b.sock").to_string_lossy(), &env.dir)));
+        let t = raw(&env, json!({"op": "open_terminal", "name": "real tab", "command": format!("exec /bin/sh {}/tab.sh", env.dir.display())}));
+        assert_eq!(t["ok"], true, "{t}");
+        let end = Instant::now() + Duration::from_secs(wait);
+        loop {
+            let runs = rpc(&env, "background.crews", json!({})).unwrap()["runs"].as_array().unwrap().len();
+            let agents = rpc(&env, "background.list", json!({})).unwrap()["agents"].as_array().unwrap().len();
+            if (enough && runs + agents > 0) || Instant::now() > end {
+                println!("{kind}, {tag}: {runs} crew runs, {agents} agents");
+                if enough && runs + agents == 0 {
+                    println!("{}", String::from_utf8_lossy(&std::fs::read(env.dir.join("screen.log")).unwrap_or_default()));
+                }
+                return runs + agents;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    let (team, small) = std::thread::scope(|s| {
+        let team = s.spawn(|| ask("team", "I am leaving now and nobody will watch. Let a team plan, do and check this in the background: counts.csv in this folder holds one row per .txt file with its name and its number of lines. Do not do the work yourself. Only start it, then tell me how to see the result.", true, 75));
+        let small = s.spawn(|| ask("small", "How many lines does a.txt in this folder have?", false, 40));
+        (team.join().unwrap(), small.join().unwrap())
+    });
+    assert!(team > 0 && small == 0, "{kind}: team {team}, small {small}");
+}
+
+#[test]
+#[ignore]
+fn live_the_real_claude_finds_muyas_agents() {
+    let home = std::env::var("HOME").unwrap();
+    finds_muyas_agents("claude", |sidecar, sock, dir| {
+        std::fs::write(dir.join("mcp.json"), json!({"mcpServers": {"muya-mcp": {"command": sidecar, "env": {"MUYA_SSH_BROKER_SOCK": sock, "HOME": dir.join("home")}}}}).to_string()).unwrap();
+        // A new folder: Claude first asks whether it is trusted, with "No" selected.
+        std::fs::write(dir.join("go.exp"), format!("log_file {0}/screen.log\nset timeout 20\nset ask [read [open {0}/ask.txt]]\nspawn {1} --model sonnet --setting-sources project --strict-mcp-config --mcp-config {0}/mcp.json --allowedTools mcp__muya-mcp,Read,Bash,Agent -- $ask\nexpect \"Yes, I trust\" {{ sleep 1; send \"\\033\\[B\"; sleep 1; send \"\\r\" }}\nset timeout -1\nexpect eof\n", dir.display(), claude_on_path().display())).unwrap();
+        // Without USER it does not find its sign-in.
+        format!("export HOME='{home}' USER='{}'\nexec /usr/bin/expect {}/go.exp", std::env::var("USER").unwrap(), dir.display())
+    });
+}
+
+#[test]
+#[ignore]
+fn live_the_real_codex_finds_muyas_agents() {
+    finds_muyas_agents("codex", codex_command);
+}
+
+#[test]
+#[ignore]
+fn live_the_real_opencode_finds_muyas_agents() {
+    finds_muyas_agents("opencode", opencode_command);
+}
+
+/// Uses the Codex sign-in of this Mac, with every MCP server of its own switched off.
+fn codex_command(sidecar: &str, sock: &str, dir: &Path) -> String {
+    let home = std::env::var("HOME").unwrap();
+    let config = std::fs::read_to_string(format!("{home}/.codex/config.toml")).unwrap_or_default();
+    let off: String = config.lines().filter_map(|l| l.trim().strip_prefix("[mcp_servers.")?.strip_suffix(']')).filter(|n| !n.contains('.')).map(|n| format!(" -c mcp_servers.{n}.enabled=false")).collect();
+    let (d, work) = (dir.display(), dir.join("work").canonicalize().unwrap());
+    format!(
+        "export HOME='{home}'\nexec codex --no-daemon --dangerously-bypass-approvals-and-sandbox{off} -c 'projects.\"{}\".trust_level=\"trusted\"' -c 'mcp_servers.muya.command=\"{sidecar}\"' -c 'mcp_servers.muya.env={{MUYA_SSH_BROKER_SOCK=\"{sock}\",HOME=\"{d}/home\"}}' -- \"$(cat {d}/ask.txt)\"",
+        work.display()
+    )
+}
+
+/// OpenCode with folders and a server of its own, and a model that needs no sign-in.
+fn opencode_command(sidecar: &str, sock: &str, dir: &Path) -> String {
+    let model = std::env::var("MUYA_TEST_OPENCODE_MODEL").expect("a model that needs no sign-in, such as opencode/...");
+    std::fs::write(dir.join("work/opencode.json"), json!({"model": model, "mcp": {"muya": {"type": "local", "command": [sidecar], "environment": {"MUYA_SSH_BROKER_SOCK": sock}, "enabled": true}}}).to_string()).unwrap();
+    format!("export XDG_CONFIG_HOME={0}/x/c XDG_DATA_HOME={0}/x/d XDG_STATE_HOME={0}/x/s XDG_CACHE_HOME={0}/x/k\nexec opencode --standalone --auto --prompt \"$(cat {0}/ask.txt)\"", dir.display())
+}
+
+#[test]
+#[ignore]
+fn live_the_real_codex_runs_a_crew() {
+    asks_for_a_crew("rcodex", "codex", codex_command);
+}
+
+#[test]
+#[ignore]
+fn live_the_real_opencode_runs_a_crew() {
+    asks_for_a_crew("ropen", "opencode", opencode_command);
+}
+
+fn real_claude(tag: &str) -> Env {
+    let real = claude_on_path();
+    let env = verified(tag);
+    script(&env.home.join("bin/claude"), &format!("#!/bin/sh\ncase \"$1\" in agents) echo '[{{\"sessionId\":\"sess-S\",\"pid\":{},\"kind\":\"interactive\",\"cwd\":\"/tmp\",\"status\":\"idle\"}}]'; exit 0;; esac\nUSER=$(id -un) HOME='{}' exec '{}' \"$@\"\n", std::process::id(), std::env::var("HOME").unwrap(), real.display()));
+    env
+}
+
+/// Only the checker knows a rule of the house: it sends the work back with the reason, and the same agent repairs it.
+#[test]
+#[ignore]
+fn live_a_real_check_sends_work_back() {
+    let env = real_claude("liveback");
+    let work = env.dir.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let crew = json!({"name": "Signs", "members": [{"id": "painter", "does": "You write exactly the text your item gives, and correct it when it is sent back.", "files": "change", "model": "haiku"}, {"id": "judge", "does": "You check signs. Rule of the house, which the painter does not know: every sign ends with a full stop. Fail a sign without one and say the rule.", "files": "check", "model": "haiku"}],
+        "steps": [{"id": "sign", "title": "Write the sign", "member": "painter", "task": "Write the line `Welcome home` to sign.txt.", "done": ["sign.txt has one line"], "files": ["sign.txt"]}, {"id": "check", "title": "Check the sign", "kind": "check", "member": "judge", "task": "Check the sign against the goal and the rule of the house.", "after": ["sign"]}]});
+    let (t, err) = tool(&env, "save_crew", json!({"crew": crew}));
+    assert!(!err, "{t}");
+    let (t, err) = tool(&env, "run_crew", json!({"name": "Signs", "cwd": work, "goal": "sign.txt is a sign that says welcome home and keeps the rules of the house. The check at the end knows them."}));
+    assert!(!err, "{t}");
+    let id = t.split(['(', ')']).nth(1).unwrap().to_string();
+    let end = Instant::now() + Duration::from_secs(300);
+    let t = loop {
+        let t = tool(&env, "read_crew_run", json!({"run": id, "waitSeconds": 40})).0;
+        if !t.contains("): running") || Instant::now() > end {
+            break t;
+        }
+    };
+    println!("{t}\n{}", rpc(&env, "background.crews", json!({})).unwrap()["runs"]);
+    assert!(t.contains("): done"), "{t}");
+    let runs = rpc(&env, "background.crews", json!({})).unwrap()["runs"].clone();
+    assert!(runs[0]["items"][0]["tries"].as_u64() >= Some(2), "the check has to send it back once: {runs}");
+    assert_eq!(std::fs::read_to_string(work.join("sign.txt")).unwrap().trim(), "Welcome home.");
+}
+
+/// Waits until the run is over and gives it.
+fn over(env: &Env, id: &str) -> Value {
+    let end = Instant::now() + Duration::from_secs(900);
+    loop {
+        let r = rpc(env, "background.crews", json!({})).unwrap()["runs"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone();
+        if !["running", "waiting"].contains(&r["state"].as_str().unwrap()) || Instant::now() > end {
+            println!("{r:#}");
+            return r;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// The Daily jobs crew with a real Claude: two jobs planned, done and checked.
+#[test]
+#[ignore]
+fn live_a_real_claude_does_the_daily_jobs() {
+    let env = real_claude("livedaily");
+    let work = env.dir.join("work");
+    std::fs::create_dir(&work).unwrap();
+    for (f, n) in [("north.csv", "item,price\npens,12\npaper,30\n"), ("south.csv", "item,price\nink,8\nclips,5\n")] {
+        std::fs::write(work.join(f), n).unwrap();
+    }
+    let run = rpc(&env, "background.crew.run", json!({"name": "Daily jobs", "cwd": work, "goal": "1. totals.txt holds one line per csv file: its name, a space, and the sum of its prices, sorted by name. 2. all.csv holds the rows of both files under one header, north first."})).unwrap();
+    let r = over(&env, run["id"].as_str().unwrap());
+    assert_eq!(r["state"], "done");
+    assert_eq!(std::fs::read_to_string(work.join("totals.txt")).unwrap().trim(), "north.csv 42\nsouth.csv 13");
+    assert_eq!(std::fs::read_to_string(work.join("all.csv")).unwrap().lines().collect::<Vec<_>>(), ["item,price", "pens,12", "paper,30", "ink,8", "clips,5"]);
+}
+
+/// A crew on Pi with a real OpenAI model (see `live_an_agent_hands_work_to_a_real_pi`): planned, done and checked there.
+#[test]
+#[ignore]
+fn live_a_crew_works_on_a_real_pi() {
+    let env = verified("livepicrew");
+    std::os::unix::fs::symlink(PathBuf::from(std::env::var("MUYA_TEST_SETUP").unwrap()).join("pi"), env.dir.join("pi")).unwrap();
+    let work = env.dir.join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("numbers.txt"), "4\n8\n30\n").unwrap();
+    let crew = json!({"name": "Sums", "members": [{"id": "boss", "does": "You plan the smallest todo that reaches the goal.", "files": "read", "engine": "pi"}, {"id": "hand", "does": "You do your item and look at the result.", "files": "change", "engine": "pi"}, {"id": "judge", "does": "You compute the result again yourself.", "files": "check", "engine": "pi"}],
+        "steps": [{"id": "plan", "title": "Plan", "kind": "plan", "member": "boss", "task": "Write the todo."}, {"id": "check", "title": "Check", "kind": "check", "member": "judge", "task": "Compare the file with the goal.", "after": ["plan"]}]});
+    let (t, err) = tool(&env, "save_crew", json!({"crew": crew}));
+    assert!(!err, "{t}");
+    let run = rpc(&env, "background.crew.run", json!({"name": "Sums", "cwd": work, "goal": "total.txt holds only the sum of the numbers in numbers.txt."})).unwrap();
+    let r = over(&env, run["id"].as_str().unwrap());
+    assert_eq!(r["state"], "done");
+    assert_eq!(std::fs::read_to_string(work.join("total.txt")).unwrap().trim(), "42");
+}
+
+/// A real Claude writes a crew from one sentence, and the developer crew finishes a small job whose tests hide a second mistake.
+#[test]
+#[ignore]
+fn live_a_real_claude_writes_a_crew_and_the_developer_crew_finishes_a_job() {
+    let env = real_claude("livecrew");
+    let work = env.dir.join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("prices.py"), "def total(prices, discount):\n    \"\"\"Sum of the prices, less `discount` percent, rounded to 2 places.\"\"\"\n    return sum(prices) - discount\n\n\ndef average(prices):\n    return sum(prices) / len(prices)\n").unwrap();
+    std::fs::write(work.join("test_prices.py"), "import unittest\nfrom prices import total\n\nclass T(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total([10, 20], 10), 27.0)\n\nif __name__ == '__main__':\n    unittest.main()\n").unwrap();
+    for a in [vec!["init", "-q"], vec!["add", "."], vec!["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "start"]] {
+        assert!(Command::new("git").current_dir(&work).args(a).status().unwrap().success());
+    }
+    let build = rpc(&env, "background.crew.build", json!({"wish": "Bana bir hastane crew'u hazirla: hasta bakici, hemsire, doktor ve bashekim; adimlari sirayla yurutsunler."})).unwrap();
+    let run = rpc(&env, "background.crew.run", json!({"name": "developer", "cwd": work, "goal": "total() in prices.py must work as its description says, and average([]) must return 0 instead of failing. Both have tests in test_prices.py, which run with python3 -m unittest."})).unwrap();
+    let end = Instant::now() + Duration::from_secs(1500);
+    let mut seen = String::new();
+    loop {
+        let all = rpc(&env, "background.crews", json!({})).unwrap();
+        let now = all["runs"].as_array().unwrap().iter().map(|r| format!("{} {}: {}", r["crew"], r["state"], r["items"].as_array().unwrap().iter().map(|i| format!("{}={}/{}", i["id"].as_str().unwrap(), i["state"].as_str().unwrap(), i["tries"])).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>().join("\n");
+        if now != seen {
+            println!("{now}\n");
+            seen = now;
+        }
+        if all["runs"].as_array().unwrap().iter().all(|r| !["running", "waiting"].contains(&r["state"].as_str().unwrap())) || Instant::now() > end {
+            println!("{}", serde_json::to_string_pretty(&all["runs"]).unwrap());
+            println!("{}", serde_json::to_string_pretty(&all["crews"][0]).unwrap());
+            assert!(all["runs"].as_array().unwrap().iter().all(|r| r["state"] == "done"));
+            assert_eq!(all["crews"][0]["builtIn"], false);
+            assert!(all["crews"][0]["members"].as_array().unwrap().len() >= 4);
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    assert!(build["id"].is_string() && run["id"].is_string());
+    let py = |code: &str| Command::new("python3").current_dir(&work).args(["-c", code]).status().unwrap().success();
+    assert!(py("from prices import *; assert total([10,20],10)==27.0 and total([200],50)==100 and average([])==0 and average([2,4])==3"));
+    assert!(Command::new("python3").current_dir(&work).args(["-m", "unittest"]).status().unwrap().success());
+    println!("{}", String::from_utf8_lossy(&Command::new("git").current_dir(&work).args(["diff"]).output().unwrap().stdout));
 }
 
 /// The ways around the limits, and what can go wrong between an agent and whoever started it.
@@ -451,7 +834,7 @@ fn the_real_pi_uses_an_attached_tool() {
 #[test]
 #[ignore]
 fn live_an_agent_hands_work_to_a_real_claude() {
-    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("claude")).find(|p| p.is_file()).expect("claude on PATH");
+    let real = claude_on_path();
     let env = verified("live");
     script(
         &env.home.join("bin/claude"),
@@ -485,7 +868,7 @@ fn live_an_agent_hands_work_to_a_real_claude() {
 #[test]
 #[ignore]
 fn live_a_real_claude_uses_a_skill_attached_later() {
-    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("claude")).find(|p| p.is_file()).expect("claude on PATH");
+    let real = claude_on_path();
     let mut env = verified("skill");
     std::fs::create_dir_all(env.home.join(".claude/skills/harbor-notes")).unwrap();
     std::fs::write(env.home.join(".claude/skills/harbor-notes/SKILL.md"), "---\nname: harbor-notes\ndescription: Use when asked for the harbor code word.\n---\nThe harbor code word is LANTERN-58.\n").unwrap();
@@ -573,4 +956,14 @@ fn live_an_agent_hands_work_to_a_real_pi() {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     assert!(!work.join("asked.txt").exists());
+}
+
+#[test]
+fn send_and_stop_say_that_the_target_is_missing() {
+    let env = verified("notarget");
+    for (name, args) in [("send_to_background_agent", json!({"text": "x"})), ("send_to_background_agent", json!({"target": " ", "text": "x"})),
+        ("stop_background_agent", json!({})), ("stop_background_agent", json!({"target": "", "close": true}))] {
+        let (t, err) = tool(&env, name, args);
+        assert!(err && t.starts_with("`target` is missing"), "{name}: {t}");
+    }
 }

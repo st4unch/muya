@@ -11,7 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 
 const KINDS: [&str; 4] = ["agent", "skill", "hook", "plugin"];
-const PROVIDERS: [&str; 3] = ["claude", "codex", "opencode"];
+const PROVIDERS: [&str; 4] = ["claude", "codex", "opencode", super::own::TOOL];
 const MAX_DOCUMENT: u64 = 64 * 1024;
 const MAX_RESULTS: usize = 50;
 
@@ -93,7 +93,7 @@ pub fn search(snapshot: &Snapshot, args: Value) -> Result<Value, String> {
         .as_deref()
         .is_some_and(|p| !PROVIDERS.contains(&p))
     {
-        return Err("Resource provider must be claude, codex or opencode.".into());
+        return Err("Resource provider must be claude, codex, opencode or muya.".into());
     }
     let limit = args.limit.unwrap_or(15);
     if !(1..=MAX_RESULTS).contains(&limit) {
