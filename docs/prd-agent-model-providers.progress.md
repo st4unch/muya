@@ -14,22 +14,25 @@ phases:
     checkpoint: "b2dc0a8"
     retries: 0
   phase-3:
-    status: pending
+    status: in_progress
+    checkpoint: "2299f1c"
     retries: 0
   phase-4:
-    status: pending
+    status: in_progress
+    checkpoint: "92892b3"
     retries: 0
 ---
 <!-- Created by Claude — Classification: INTERNAL -->
 
 ## State
-PRD v0.6 of 2026-12-24 on `feat/agent-model-providers`, base `09f0462` (Muya 5.0.26). No code exists.
+PRD v0.6 of 2026-12-24 on `feat/agent-model-providers`, base `09f0462` (Muya 5.0.26). The engine of all four phases is written; the page parts of Phase 3 and 4 are open.
 Review round 1: 66/100, 8 P0. Round 2: 82/100, 4 P0. Round 3: 88/100, 1 P0. Round 4: 92/100, 1 P0.
 Confirmation of round 4: APPROVE, 96/100, 0 P0, 0 P1, 1 P2 (adopted as AC-71). The review is done.
 Phase 1 engine (AC-1 to AC-24, AC-49 to AC-57, AC-60 to AC-62, AC-64, AC-65, AC-69 to AC-71), Phase 2 Configuration area (AC-25 to AC-36,
 AC-58, AC-59, AC-63, AC-66 to AC-68), Phase 3 import (AC-37 to AC-40), Phase 4 proposals (AC-41 to AC-46). Retired: 47, 48.
 
-Phase 1 is done (2026-12-24). Next: Phase 2, engine side first (test, model list, Claude switch), then the page. Approved by the operator.
+Phase 1 is done (2026-12-24). Engine of Phase 2 to 4 and the Configuration page are done; import sheet and proposal review follow, then the
+full run and the review of the page code.
 
 ## Entry condition for Phase 1
 The separate file-tool containment fix has landed on this branch, with its tests. Commit: `4945026`.
@@ -93,6 +96,18 @@ was walked for all 108 combinations in v0.4: each had a row.
 - Slice A: `model_fetch.js` opens a connection of its own for each request (`agent: false`), so no HTTP proxy setting of Node applies.
 - Slice A: `muyad` has `tokio-rustls` as an optional dependency of `test-hooks`, for the fake provider's HTTPS. Not in release builds.
 All in PRD §15.5 (D1 to D20). Not open to redesign: no Claude plan sign-in, bridge or relay in Pi (§1.5).
+- Deviations accepted on 2026-12-24, all without a change of the operator's intent:
+  - AC-36: one line in the stand-in `claude` of `verify-background-agents.sh`, so that it takes `--setting-sources` in front of `auth`. No check changed.
+  - `muya-mcp/tests/connect.rs` holds the hash of the tool list as a literal; it was updated for the two new tools (`0ee031c8`, 63 tools).
+  - `proposedBy` has one more stored field, the verified session; `get` hides it.
+  - `keysToDelete` in `agent-config.json` holds ids of vault entries whose deletion had to wait for an unlock. An outside edit of the file can
+    make Muya delete a provider key that no record uses. It cannot touch other vault entries, or a provider that still has a record.
+  - An imported variable name is taken only if it is conventional (upper case, digits, `_`) and does not look like a key; otherwise the hint
+    says "from a variable".
+  - An identical repeated proposal changes nothing (no new `rev`); a changed one is taken at most every 10 seconds.
+- Reviews of the engine (proxy, records, provider test and Claude sign-in, import and proposals): 0 Critical, 0 High. Every Medium and Low
+  finding is repaired. No negative control exists for two of them: the test folder's 0700 from the moment of creation, and a settings file
+  whose write fails half way; the last review confirmed both by reading.
 
 ## Probes (2026-12-24, throwaway `HOME`, dummy values, local fake server)
 - Claude Code 2.1.358: without user settings neither `auth status` nor `-p` finds a sign-in from there. The fields of PRD §7.9 are enough

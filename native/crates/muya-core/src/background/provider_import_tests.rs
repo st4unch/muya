@@ -498,7 +498,7 @@ fn a_rejected_name_does_not_come_back_in_another_field() {
 
 #[test]
 fn conventional_names_work_and_a_word_of_a_field_name_drops_nothing() {
-    for name in ["OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "EXAMPLE_KEY", "_KEY", "KEY2"] {
+    for name in ["OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "EXAMPLE_KEY", "_KEY", "KEY2", "HF_TOKEN"] {
         assert!(usable_env_name(name), "{name}");
     }
     let h = Home::new();
