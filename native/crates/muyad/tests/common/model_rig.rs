@@ -1,7 +1,8 @@
 //! What the model provider tests share: the fake provider, the proxy and an RPC line to Pi or to its stand-in.
 #![allow(dead_code)]
 
-use muya_core::background::model_proxy::{Api, Grant, ModelProxy, Target, FETCH_EXTENSION};
+use muya_core::background::model_proxy::{Api, Grant, ModelProxy, Target};
+use muya_core::background::pi_setup::MODEL_FETCH;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -95,7 +96,7 @@ impl Proxy {
     /// The extension, as `muyad` will write it for a run with a grant.
     pub fn extension(&self) -> PathBuf {
         let at = self.proxy.socket().with_file_name("model_fetch.js");
-        std::fs::write(&at, FETCH_EXTENSION).unwrap();
+        std::fs::write(&at, MODEL_FETCH).unwrap();
         at
     }
 }

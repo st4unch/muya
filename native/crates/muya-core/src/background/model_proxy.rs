@@ -18,9 +18,6 @@ use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 use tokio_util::sync::CancellationToken;
 
-/// The Pi extension that leads requests here.
-pub const FETCH_EXTENSION: &str = include_str!("pi/model_fetch.js");
-
 const SOCKET: &str = "model.sock";
 const MAX_BODY: usize = 32 << 20;
 /// What may wait for Pi to read it, per request. The provider is read no faster.

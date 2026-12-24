@@ -141,6 +141,7 @@ fn stopping_an_unread_stream_closes_the_connection_to_the_provider() {
         let now = total();
         std::mem::replace(&mut before, now) == now && now > 0
     });
+    println!("{before} bytes had left the provider when the unread stream stood still");
     assert!(before < 16 << 20, "{before} bytes left the provider although Pi stopped reading");
     assert!(provider.of("close").is_empty());
     let at = now_ms();
@@ -152,4 +153,37 @@ fn stopping_an_unread_stream_closes_the_connection_to_the_provider() {
     assert_eq!(pi.ask("ENV MUYA_MODEL_RUN"), "set");
     assert_eq!(pi.ask("ENV MUYA_NOT_SET"), "not set");
     assert!(std::fs::read_to_string(pi.folder.join("standin.log")).unwrap().contains(r#""word":"READ","kind":"first-byte","status":200"#));
+}
+
+#[test]
+fn a_scripted_step_answers_once_and_the_proxy_keeps_back_what_it_should() {
+    let dir = short_dir();
+    let proxy = Proxy::new(dir.path());
+    let step = |extra: Value| {
+        let mut s = json!({"path": "/v1/chat/completions", "model": MODEL});
+        s.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        s
+    };
+    let script = json!([
+        step(json!({"model": "another-model", "body": "not for this request"})),
+        step(json!({"status": 429, "headers": {"retry-after": "7", "set-cookie": "a=b"}, "body": "slow down"})),
+        step(json!({"status": 302, "headers": {"location": "http://127.0.0.1:9/"}, "body": ""})),
+        step(json!({"events": ["one", "two"], "repeat": 2, "delayMs": 20, "then": "close"})),
+    ]);
+    let provider = Provider::start(dir.path(), "model", Some(script));
+    let grant = proxy.grant(PROVIDER, FORMATS[0], provider.port);
+    let mut pi = stand_in(&dir, &proxy, FORMATS[0]).bound(&grant);
+    let ask = format!("RAW {}", request("/chat/completions"));
+
+    assert_eq!(pi.ask(&ask), "status=429 slow down");
+    let said = pi.ask(&ask);
+    assert!(said.starts_with("status=502 ") && said.contains("redirects to another address"), "{said}");
+    // Cut off in the middle: no whole answer arrives.
+    assert_eq!(pi.ask(&ask), "closed");
+    assert_eq!((provider.of("event").len(), provider.of("close")[0]["by"].as_str()), (4, Some("self")));
+    assert!(pi.ask(&ask).starts_with("status=599"), "every step is used once");
+
+    let log = std::fs::read_to_string(pi.folder.join("standin.log")).unwrap();
+    let first: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert!(first["headers"]["retry-after"] == "7" && first["headers"]["set-cookie"].is_null(), "{first}");
 }

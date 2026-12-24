@@ -180,8 +180,16 @@ fn four_steps(dir: &tempfile::TempDir, format: (Api, &str, &str), proxy: Option<
     }
     let at = now_ms();
     rpc.send(json!({"type": "abort"}));
-    wait_until("the provider's connection to close", Duration::from_secs(10), || !silent.of("close").is_empty());
-    let close = silent.of("close").remove(0);
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    let close = loop {
+        if let Some(close) = silent.of("close").into_iter().next() {
+            break close;
+        }
+        if std::time::Instant::now() > end {
+            return Err(("stop", "the provider's connection stayed open".into()));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     let after = close["t"].as_u64().unwrap_or(0).saturating_sub(at);
     if close["by"] != "peer" || after > 1000 {
         return Err(("stop", format!("closed by {} after {after} ms", close["by"])));

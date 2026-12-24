@@ -20,6 +20,8 @@ const PACKAGE: &str = include_str!("pi/package.json");
 const LOCK: &str = include_str!("pi/package-lock.json");
 const GATE: &str = include_str!("pi/gate.js");
 const SEARCH: &str = include_str!("pi/search.sh");
+/// Leads Pi's requests to the model proxy; only for a run with a grant.
+pub const MODEL_FETCH: &str = include_str!("pi/model_fetch.js");
 const CLI: &str = "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
 const NO_NODE: &str = "Pi needs Node.js 22.19 or newer, which was not found. Install it from nodejs.org, then try again.";
 const PROVIDER: &str = "openai";
