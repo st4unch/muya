@@ -1033,3 +1033,40 @@ fn a_repeated_proposal_changes_nothing_and_a_changed_one_waits_ten_seconds() {
     providers.lock().skew = CHANGE_EVERY_TEST;
     assert!(propose("third", "sess-A").unwrap().news);
 }
+
+#[test]
+fn a_key_is_known_in_any_case_and_after_a_mark() {
+    let f = fx();
+    let draft = |note: &str| json!({"name": "Example proxy", "api": "openai-completions", "url": "https://asia-southeast1-aiplatform.example.test/v1", "models": [{"id": "example-model"}], "note": note});
+    // Made up, and put together here so that no scanner takes them for real.
+    let body = ["Qa7Lm2Zx9", "Kd4Tn8Vb3Rw"].concat();
+    let aws = ["IOSFODNN", "7EXAMPLE"].concat();
+    let mut keys: Vec<String> = ["sk-", "sk_", "rk_", "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AIza", "hf_"]
+        .iter()
+        .flat_map(|p| [format!("{}{body}", p.to_lowercase()), format!("{}{body}", p.to_uppercase())])
+        .collect();
+    keys.extend(["AKIA", "ASIA", "akia", "asia"].iter().map(|p| format!("{p}{aws}")));
+    keys.extend(["bearer ", "BASIC ", "Basic  "].iter().map(|p| format!("{p}{body}")));
+    keys.push(["-----begin", " private key"].concat());
+    keys.push(["eyJhbGci", "eyJzdWIi", "c2ln"].join("."));
+    for (at, key) in keys.iter().enumerate() {
+        for mark in ["", "x ", ".", "-", "_", "*", "!", "%", "+", "~", "\\", "/", "="] {
+            // Written as §7.2 has it at the start of a value: refused by the old rule already.
+            let note = format!("see {mark}{key}.");
+            let got = f.providers.propose(&draft(&note), "sess-A", "a");
+            assert!(got.as_ref().is_err_and(|e| e.starts_with("LOOKS_LIKE_A_KEY")), "key {at} after {mark:?}: {got:?}");
+        }
+    }
+    assert!(!f.file().exists());
+    let ids = [
+        "gpt-4o-mini-2024-07-18", "claude-3-5-sonnet-20241022", "anthropic.claude-3-5-sonnet-20241022-v2:0", "us.meta.llama3-2-90b-instruct-v1:0",
+        "meta-llama/Llama-3.3-70B-Instruct-Turbo", "hf.co/bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M", "hf:mistralai/Mistral-7B-Instruct-v0.3",
+        "accounts/fireworks/models/llama-v3p1-405b-instruct", "deepseek/deepseek-r1-distill-llama-70b", "qwen2.5-coder:32b-instruct-q4_K_M",
+        "gemini-2.0-flash-thinking-exp-01-21", "@cf/meta/llama-3.1-8b-instruct", "ft:gpt-4o-mini-2024-07-18:org::abc123", "asia-pacific-model",
+        "vendor/asia-southeast1-model", "x-hf_transformers-v4", "nvidia/llama-3.1-nemotron-70b-instruct", "Qwen/Qwen2.5-72B-Instruct",
+    ];
+    let mut plain = draft("A basic llama3.1-70b-instruct model on asia-northeast1-aiplatform.googleapis.com, task-runner and risk_free");
+    plain["name"] = json!("Asia basic reasoning");
+    plain["models"] = ids.iter().map(|id| json!({ "id": id })).collect();
+    f.providers.propose(&plain, "sess-A", "a").unwrap();
+}

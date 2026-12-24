@@ -17,6 +17,10 @@ const KEY_STARTS: [&str; 17] =
     ["sk-", "sk_", "rk_", "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AKIA", "ASIA", "AIza", "hf_", "Bearer ", "Basic ", "-----BEGIN"];
 /// Inside a longer text a word counts only when it is long enough to be a key, so that ordinary words pass.
 const WORD_KEY: usize = 12;
+/// What parts two words; a key may stand after any of these.
+const BREAKS: &str = "\"'`=,;:()[]{}<>?&/#@|";
+/// Also parts of names and keys, so a key after one is known by its body only.
+const JOINS: &str = ".-_*!%+~\\";
 const NEVER: &str = "LOOKS_LIKE_A_KEY: Never send a key. A proposal holds no key, header value or other secret; the operator enters it in Muya when approving.";
 
 /// A proposal that was stored.
@@ -54,13 +58,54 @@ fn signed_token(word: &str) -> bool {
     parts.len() == 3 && parts[0].starts_with("eyJ") && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'='))
 }
 
+/// Whether what follows a prefix, written in any case, could be the rest of a key. Model ids and host names that
+/// only begin alike have shorter parts than a key has.
+fn key_body(prefix: &str, after: &str) -> bool {
+    let run = |extra: &str| -> String { after.trim_start().chars().take_while(|c| c.is_ascii_alphanumeric() || extra.contains(*c)).collect() };
+    let digit = |s: &str| s.bytes().any(|b| b.is_ascii_digit());
+    let upper = |s: &str| s.bytes().any(|b| b.is_ascii_uppercase());
+    let lower = |s: &str| s.bytes().any(|b| b.is_ascii_lowercase());
+    match prefix {
+        "-----BEGIN" => true,
+        "Bearer " | "Basic " => {
+            let token = run(if prefix == "Basic " { "+/=" } else { "+/=-._~" });
+            token.len() >= WORD_KEY && digit(&token)
+        }
+        // An AWS key id has exactly 16 more.
+        "AKIA" | "ASIA" => {
+            let id = run("");
+            id.len() == 16 && (digit(&id) || !lower(&id))
+        }
+        _ => {
+            let body = run("-_");
+            body.split(['-', '_']).any(|part| part.len() >= 16 && (digit(part) || (upper(part) && lower(part))))
+                || (body.len() >= 32 && digit(&body) && upper(&body) && lower(&body))
+        }
+    }
+}
+
+/// A prefix or a signed token at the start of the text or after a mark, whatever the case of the prefix.
+fn key_inside(text: &str) -> bool {
+    let mut before = None;
+    text.char_indices().any(|(at, c)| {
+        let starts = before.replace(c).is_none_or(|b: char| b.is_whitespace() || BREAKS.contains(b) || JOINS.contains(b));
+        if !starts {
+            return false;
+        }
+        let rest = &text[at..];
+        let token: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || "-_=.".contains(*c)).collect();
+        signed_token(token.trim_end_matches('.'))
+            || KEY_STARTS.iter().any(|p| rest.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p)) && key_body(p, &rest[p.len()..]))
+    })
+}
+
 /// Whether a text holds something with the form of a key, as a whole or as a word of it.
 fn holds_key(text: &str) -> bool {
     let whole = text.trim_start();
-    if KEY_STARTS.iter().any(|p| whole.starts_with(p)) || signed_token(whole.trim_end()) || text.contains("-----BEGIN") {
+    if KEY_STARTS.iter().any(|p| whole.starts_with(p)) || signed_token(whole.trim_end()) || key_inside(text) {
         return true;
     }
-    let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || "\"'`=,;:()[]{}<>?&/#@|".contains(c)).filter(|w| !w.is_empty()).collect();
+    let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || BREAKS.contains(c)).filter(|w| !w.is_empty()).collect();
     words.iter().any(|w| (w.len() >= WORD_KEY && KEY_STARTS.iter().any(|p| w.starts_with(p))) || signed_token(w))
         // "Bearer <token>" is two words.
         || words.windows(2).any(|w| matches!(w[0], "Bearer" | "Basic") && w[1].len() >= WORD_KEY && w[1].bytes().any(|b| b.is_ascii_digit()))
