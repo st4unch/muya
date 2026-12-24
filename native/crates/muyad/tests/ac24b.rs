@@ -41,7 +41,15 @@ fn start(tag: &str) -> Daemons {
     let ptyd = Command::new(bin("muya-ptyd"))
             .env("MUYA_PTYD_EXIT_WITH_PARENT", "1").arg("--socket").arg(dir.join("p.sock")).spawn().unwrap();
     wait_for(&dir.join("p.sock"));
-    let muyad = Command::new(env!("CARGO_BIN_EXE_muyad")).arg("--socket").arg(dir.join("m.sock")).arg("--ptyd").arg(dir.join("p.sock")).spawn().unwrap();
+    // An own HOME with a stand-in: the host's opencode takes a second or more, and a session waits for it.
+    let home = dir.join("home");
+    let opencode = home.join(".opencode/bin/opencode");
+    std::fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+    std::fs::write(&opencode, "#!/bin/sh\necho '[]'\n").unwrap();
+    std::fs::set_permissions(&opencode, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", opencode.parent().unwrap().display());
+    let muyad = Command::new(env!("CARGO_BIN_EXE_muyad")).env("HOME", &home).env("PATH", path).env("MUYA_TEST_NO_SCROLLBACK_KEY", "1")
+        .arg("--socket").arg(dir.join("m.sock")).arg("--ptyd").arg(dir.join("p.sock")).spawn().unwrap();
     wait_for(&dir.join("m.sock"));
     Daemons { dir, children: vec![ptyd, muyad] }
 }
@@ -89,11 +97,7 @@ fn detach_stops_output_and_reattach_resumes_with_snapshot() {
     }
     let id = id.expect("spawned");
     s.write_all(&Frame::Control(Control::Attach { id }).encode()).unwrap();
-    // The first answer can take a second on a busy machine; what counts is that output arrives.
-    let (mut got, end) = (Vec::new(), Instant::now() + Duration::from_secs(5));
-    while got.iter().filter(|f| is_out(f)).count() < 2 && Instant::now() < end {
-        got.extend(frames(&mut s, &mut dec, 100));
-    }
+    let got = frames(&mut s, &mut dec, 600);
     assert!(got.iter().filter(|f| is_out(f)).count() >= 2, "no live output: {got:?}");
 
     s.write_all(&Frame::Control(Control::Detach { id }).encode()).unwrap();
