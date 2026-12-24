@@ -23,6 +23,8 @@ H=$WORK/home; mkdir -p "$H/bin" "$H/project"
 echo 'PATH="$HOME/bin:$PATH"; export PATH' > "$H/.profile"
 cat > "$H/bin/claude" <<'CLI'
 #!/bin/sh
+# The sign-in look may put --setting-sources in front of "auth".
+[ "$1" = --setting-sources ] && shift 2
 case "$1" in
   agents) echo '[]'; exit 0;;
   --help) echo '--replay-user-messages --permission-prompts --strict-mcp-config --setting-sources'; exit 0;;
