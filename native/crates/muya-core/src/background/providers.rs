@@ -1410,6 +1410,7 @@ impl Providers {
             let entry = if unlocked { self.entry(&p.id) } else { g.held.get(&p.id).cloned() };
             let secrets: Vec<&Zeroizing<String>> = entry.iter().flat_map(|e| e.key.iter().chain(e.headers.values())).filter(|v| v.len() >= MIN_SECRET).collect();
             for (name, value) in env {
+                // A value that is a stored key goes under any name but the kept ones; only other names are recorded.
                 let found = secrets.iter().any(|s| s.as_str() == value);
                 if found && !p.env_names.contains(name) && env_name(name) && !kept_env(name) && p.env_names.len() < MAX_ENV_NAMES {
                     p.env_names.push(name.clone());
@@ -1418,12 +1419,12 @@ impl Providers {
                     hidden.push(name.clone());
                 }
             }
-            hidden.extend(p.env_names.iter().cloned());
+            hidden.extend(p.env_names.iter().filter(|n| !own_env(n)).cloned());
         }
         if next != g.saved && g.read_only.is_none() {
             let _ = self.commit(g, next);
         }
-        hidden.retain(|n| !kept_env(n));
+        hidden.retain(|n| !KEPT_ENV.contains(&n.as_str()));
         hidden.sort();
         hidden.dedup();
         hidden

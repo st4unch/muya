@@ -854,8 +854,8 @@ fn muyas_and_pis_own_variables_are_never_named_or_removed() {
         assert!(e.starts_with("BAD_FIELD: \"envNames\""), "{e}");
         assert_eq!(f.disk(), before);
     }
-    // Found by value: only the foreign name is recorded and removed.
-    assert_eq!(f.providers.hidden_env(), ["OTHER_NAME"]);
+    // Found by value: every such name is removed, only the foreign one is recorded.
+    assert_eq!(f.providers.hidden_env(), ["MUYA_BACKGROUND", "OTHER_NAME", "PI_CODING_AGENT_DIR"]);
     assert_eq!(f.view(&id)["envNames"], json!(["OTHER_NAME"]));
     f.edit_on_disk(|p| p["envNames"] = json!(["MUYA_BACKGROUND", "PI_CODING_AGENT_DIR", "EXAMPLE_KEY"]));
     f.lock();

@@ -223,9 +223,7 @@ impl Tester {
             ..Default::default()
         };
         let result = (|| {
-            let mut spec = Spec::for_user(home, &wanted).map_err(failed)?;
-            let hidden = self.providers.hidden_env();
-            spec.env.retain(|(k, _)| !hidden.contains(k));
+            let spec = Spec::for_user_without(home, &wanted, self.providers.hidden_env()).map_err(failed)?;
             let agent = Worker::start(&spec, None).map_err(failed)?;
             agent.send(TASK).map_err(failed)?;
             let result = watch(&agent, &work.join(PROOF), limit, cancel);

@@ -474,6 +474,21 @@ fn without_pi_the_fourth_check_is_skipped() {
 }
 
 #[test]
+fn a_login_variable_holding_a_key_is_removed_whatever_its_name_and_muyas_own_stay() {
+    let names = ["MUYA_COPY", "PI_COPY", "MUYA_BACKGROUND", "PI_CODING_AGENT_DIR"];
+    let zshenv = names.map(|n| format!("export {n}={KEY}\n")).concat();
+    let d = Daemon::start(Options { zshenv, ..Default::default() });
+    let fake = Provider::start(d.dir.path(), "model", None);
+    d.set_up_vault();
+    let id = d.provider("Example proxy", &url(&fake), json!({}), json!({"key": KEY}));
+    let (agent, first) = d.run_agent("env", "ENV MUYA_COPY", json!({"engine": "pi", "model": format!("{id}/{MODEL}")}));
+    let mut got = vec![first];
+    got.extend(names[1..].iter().map(|n| d.ask(&agent, &format!("ENV {n}")).unwrap()));
+    // The last two are set by Muya itself, after the removal.
+    assert_eq!(got, ["not set", "not set", "set", "set"]);
+}
+
+#[test]
 #[ignore = "needs MUYA_TEST_PI, an installed Pi 1.11.0"]
 fn ac58_check_4_with_the_real_pi_writes_the_file_from_its_sandbox() {
     let app = std::env::var("MUYA_TEST_PI").expect("MUYA_TEST_PI");
