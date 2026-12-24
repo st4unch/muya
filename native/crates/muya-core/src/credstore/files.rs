@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 pub(super) const VAULT: &str = "muya-ssh-vault.enc";
 pub(super) const LOCK: &str = "muya-ssh-vault.lock";
 pub(super) const MARKER: &str = "muya-ssh-vault.superseded.json";
+pub(super) const DAMAGED_MARKER: &str = "muya-ssh-vault.superseded.damaged.json";
 pub(super) const PREFS: &str = "muya-vault-prefs.json";
 /// The one temporary name, used only while the process lock is held: a leftover is overwritten by the next write.
 pub(super) const TEMPORARY: &str = ".muya-ssh-vault.next";

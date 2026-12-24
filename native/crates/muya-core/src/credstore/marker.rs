@@ -36,11 +36,25 @@ fn load(file: &Path) -> Marker {
     std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
+/// `load` for a writer, who would otherwise replace what it could not read. A damaged marker is set aside, so it is told once.
+fn load_to_write(file: &Path) -> Result<Marker, String> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Marker::default()),
+        Err(e) => return Err(e.to_string()),
+    };
+    serde_json::from_slice(&bytes).or_else(|e| {
+        std::fs::rename(file, files::beside(file, files::DAMAGED_MARKER)).map_err(|e| e.to_string())?;
+        crate::debuglog::log(&format!("[vault] the list of earlier master passwords was damaged ({e}); it was kept as {}", files::DAMAGED_MARKER));
+        Ok(Marker::default())
+    })
+}
+
 fn write(vault: &Path, file: &Path, entries: &[Entry]) -> Result<(), String> {
     if files::hooks::fails(vault, "marker") {
         return Err("test hook: the marker is not written".into());
     }
-    let mut marker = load(file);
+    let mut marker = load_to_write(file)?;
     marker.superseded.retain(|old| entries.iter().all(|new| new.salt != old.salt));
     marker.superseded.extend_from_slice(entries);
     let drop = marker.superseded.len().saturating_sub(KEPT);

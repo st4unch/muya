@@ -32,7 +32,8 @@ scraper = "0.19"
 objc2-service-management = "0.3.2"
 objc2 = "0.6"
 zeroize = { version = "1", features = ["zeroize_derive", "serde"] }
-serde_json = { version = "1.0.150", features = ["preserve_order"] }
+# float_roundtrip: the vault is read back before it is used, and a number that comes back changed would refuse every save.
+serde_json = { version = "1.0.150", features = ["preserve_order", "float_roundtrip"] }
 rand = "0.9"
 regex = "1.12"
 log = "0.4"

@@ -701,6 +701,71 @@ fn a_failed_file_write_takes_the_vault_entry_back() {
     assert!(f.view(&id)["state"] == "ready");
 }
 
+/// Another copy of Muya has the same vault open and saves a new key; this manager still has the old one in memory.
+#[test]
+fn a_save_does_not_write_back_a_key_that_another_copy_replaced() {
+    let theirs = |f: &Fx, id: &str| {
+        let other = credstore::test_second_holder(f.dir.path());
+        let mut entry = credstore::model_secret(&other, id).unwrap().unwrap();
+        entry.key = Some(Zeroizing::new("theirs".into()));
+        entry.other.insert("newer".into(), json!(1.5));
+        credstore::model_secret_set(&other, id, Some(entry)).unwrap();
+        let _ = credstore::add_credential(&other, "their entry".into(), String::new(), "token".into(), "v".into());
+    };
+    let on_disk = |f: &Fx, id: &str| credstore::model_secret(&credstore::test_second_holder(f.dir.path()), id).unwrap();
+    let key = |e: &Option<ModelSecret>| e.as_ref().unwrap().key.as_ref().unwrap().to_string();
+
+    // An edit that is about something else keeps their key and what a newer Muya wrote.
+    let f = fx();
+    let id = f.add("https://models.example.test/v1", false);
+    theirs(&f, &id);
+    f.edit(&id, json!({"headers": {"x-team": "mine"}})).unwrap();
+    let entry = on_disk(&f, &id);
+    assert_eq!((key(&entry).as_str(), entry.as_ref().unwrap().headers["x-team"].as_str()), ("theirs", "mine"));
+    assert_eq!(entry.unwrap().other["newer"], json!(1.5));
+    assert_eq!(credstore::list_meta(&credstore::test_second_holder(f.dir.path())).unwrap().len(), 1);
+
+    // An edit that is taken back leaves the entry that was there, not the one this manager knew.
+    theirs(&f, &id);
+    std::fs::set_permissions(f.state(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let failed = f.edit(&id, json!({"headers": {"x-team": "other"}}));
+    let removed = f.providers.remove(&id, false);
+    std::fs::set_permissions(f.state(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(failed.is_err() && removed.is_err());
+    let entry = on_disk(&f, &id);
+    assert_eq!((key(&entry).as_str(), entry.as_ref().unwrap().headers["x-team"].as_str()), ("theirs", "mine"));
+
+    // Another provider: theirs stays as it is.
+    let second = f.add("https://second.example.test/v1", false);
+    assert_eq!((key(&on_disk(&f, &id)).as_str(), key(&on_disk(&f, &second)).as_str()), ("theirs", KEY));
+    f.providers.remove(&id, false).unwrap();
+    assert!(on_disk(&f, &id).is_none() && on_disk(&f, &second).is_some());
+}
+
+/// What was checked and what is written are two looks at the vault: the second decides, and an undo spares a later entry.
+#[test]
+fn a_provider_entry_is_planned_from_what_the_vault_has_at_that_moment() {
+    let f = fx();
+    let id = f.add("https://models.example.test/v1", false);
+    let set = |key: &str| {
+        let other = credstore::test_second_holder(f.dir.path());
+        let mut entry = credstore::model_secret(&other, &id).unwrap().unwrap();
+        entry.key = Some(Zeroizing::new(key.into()));
+        credstore::model_secret_set(&other, &id, Some(entry)).unwrap();
+    };
+    set("second");
+    let edit = credstore::model_secret_edit(&f.vault, &id, |entry| {
+        let mut entry = entry.cloned().unwrap();
+        assert_eq!(entry.key.as_ref().unwrap().as_str(), "second");
+        entry.keep_while_locked = true;
+        Ok(Some(Some(entry)))
+    });
+    let edit = edit.unwrap().unwrap().unwrap();
+    set("third");
+    credstore::model_secret_undo(&f.vault, &id, edit).unwrap();
+    assert_eq!(credstore::model_secret(&f.vault, &id).unwrap().unwrap().key.unwrap().as_str(), "third");
+}
+
 #[test]
 fn an_unreadable_file_is_set_aside_and_the_default_stays_lost() {
     let mut f = fx();
@@ -957,8 +1022,11 @@ fn a_copied_entry_is_not_used_after_the_operator_locked_again() {
     assert!(std::process::Command::new("mkfifo").arg(&names).status().unwrap().success());
     let draft = json!({"provider": {"name": "Draft", "api": "openai-completions", "baseUrl": "http://drafts.example.test/v1", "plainHttp": true,
         "models": [{"id": "example-model"}]}, "keyFrom": entry});
-    let providers = f.providers.clone();
-    let tested = std::thread::spawn(move || providers.trial(serde_json::from_value(draft).unwrap(), true).map(|_| ()));
+    let (providers, folder) = (f.providers.clone(), f.dir.path().to_owned());
+    let tested = std::thread::spawn(move || {
+        credstore::test_use_folder(&folder);
+        providers.trial(serde_json::from_value(draft).unwrap(), true).map(|_| ())
+    });
     let mut reader = std::fs::OpenOptions::new().write(true).open(&names).unwrap();
     f.lock();
     reader.write_all(br#"{"drafts.example.test":["10.0.0.5"]}"#).unwrap();

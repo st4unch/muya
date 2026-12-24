@@ -19,6 +19,8 @@ pub struct Changed {
     /// Touch ID, when it was on: still on with the new key, or off with the reason.
     pub touch_id: Option<Result<(), String>>,
     pub notes: Vec<String>,
+    /// Of the file this change wrote, as `FileFacts` has it.
+    pub salt_digest: String,
 }
 
 /// What the derivations gave: nothing here needs a lock.
@@ -80,10 +82,11 @@ pub(super) fn commit(path: &Path, store: &CredStore, keys: &Keys) -> Result<Chan
         return Err(DIFFERS.into());
     }
     let entries = guard.as_ref().map_or(&in_file, |u| &u.data);
-    let mut notes = save::write(path, &lock, &keys.new, &keys.kdf, entries)?;
+    let save::Written { nonce, mut notes } = save::write(path, &lock, &keys.new, &keys.kdf, entries)?;
     if let Some(u) = guard.as_mut() {
         u.key = keys.new.clone();
         u.kdf = keys.kdf.clone();
+        u.nonce = nonce;
     }
     if !lock.excludes_others() {
         notes.push(NO_RECORD_LOCKS.into());
@@ -91,13 +94,15 @@ pub(super) fn commit(path: &Path, store: &CredStore, keys: &Keys) -> Result<Chan
     if marker::record(path, &keys.salt).is_err() {
         notes.push(NO_MARKER.into());
     }
-    Ok(Changed { unlocked: guard.is_some(), touch_id: None, notes })
+    Ok(Changed { unlocked: guard.is_some(), touch_id: None, notes, salt_digest: marker::digest(&keys.kdf.salt) })
 }
 
 /// The commit and what follows it outside the locks. After the commit nothing fails the call.
 pub(super) fn finish(path: &Path, store: &CredStore, keys: &Keys, running: Running) -> Result<Changed, String> {
+    let _following = keychain::Following::begin(path);
     let mut changed = commit(path, store, keys)?;
     drop(running);
+    files::hooks::point(path, "before-keychain");
     changed.touch_id = keychain::follow_change(path, &keys.new, &mut changed.notes);
     Ok(changed)
 }

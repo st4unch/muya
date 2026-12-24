@@ -2,7 +2,9 @@
 //! system are not compiled into it, because a throwaway `HOME` does not separate the Keychain.
 
 use super::{biometric_available_at, files, set_biometric_pref_at, KEY_LEN};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 #[cfg(any(test, feature = "test-hooks"))]
 use stand_in as backend;
@@ -27,6 +29,40 @@ pub(super) fn turn_off(vault: &Path) -> Vec<String> {
     let pref = set_biometric_pref_at(&files::beside(vault, files::PREFS), false);
     let key = delete_key(vault);
     pref.err().map(|e| format!("The Touch ID setting could not be saved: {e}")).into_iter().chain(key.err()).collect()
+}
+
+/// Per vault: changes of the master password between their commit and the end of `follow_change`, and how many have ended.
+static CHANGES: Mutex<Option<HashMap<PathBuf, (usize, u64)>>> = Mutex::new(None);
+
+fn count<T>(vault: &Path, f: impl FnOnce(&mut (usize, u64)) -> T) -> T {
+    let mut all = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+    f(all.get_or_insert_default().entry(vault.to_owned()).or_default())
+}
+
+/// Held from before the commit until the Keychain has the new key or Touch ID is off.
+pub(super) struct Following(PathBuf);
+
+impl Following {
+    pub(super) fn begin(vault: &Path) -> Self {
+        count(vault, |c| c.0 += 1);
+        Self(vault.to_owned())
+    }
+}
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        count(&self.0, |c| *c = (c.0 - 1, c.1 + 1));
+    }
+}
+
+/// To be asked before the cached key is read, for `turn_off_unless_changing`.
+pub(super) fn changes(vault: &Path) -> u64 {
+    count(vault, |c| c.1)
+}
+
+/// `None`: a change runs or has ended since `seen`, so the key that was read then is no reason to turn Touch ID off.
+pub(super) fn turn_off_unless_changing(vault: &Path, seen: u64) -> Option<Vec<String>> {
+    count(vault, |c| (*c == (0, seen)).then(|| turn_off(vault)))
 }
 
 /// After a change of the master password: the new key replaces the cached one, or Touch ID is off. `None` when it was not on.

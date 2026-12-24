@@ -1,8 +1,8 @@
 //! Every write of the vault file. The rename is the only commit point: before it an error means that the file is as it was,
 //! after it nothing counts as a failure and what is left to say is a note.
 
-use super::process_lock::{self, ProcessLock, WAIT};
-use super::{files, marker, open, parse_blob, seal, CredStore, KdfParams, SealedBlob, StoreData, BLOB_VERSION, KEY_LEN, MAGIC};
+use super::process_lock::{self, ProcessLock, BUSY, WAIT};
+use super::{files, marker, open, open_blob, parse_blob, seal, CredStore, KdfParams, SealedBlob, StoreData, Unlocked, BLOB_VERSION, KEY_LEN, MAGIC};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -34,12 +34,16 @@ pub(super) fn edit_store<T>(
     let mut guard = store.0.lock().map_err(|_| "state poisoned")?;
     let u = guard.as_mut().ok_or(locked)?;
     let _ = marker::write_pending(path);
+    // Before the edit, so that it works on what the file has now. A refusal counts only when there is something to write.
+    let current = refresh(path, u);
     let before = u.data.clone();
     let saved = edit(&mut u.data).and_then(|edit| match edit {
         Edit::Nothing(out) => Ok(out),
         Edit::Write(out) => {
-            same_generation(path, &u.kdf.salt)?;
-            for note in write(path, &lock, &u.key, &u.kdf, &u.data)? {
+            current?;
+            let written = write(path, &lock, &u.key, &u.kdf, &u.data)?;
+            u.nonce = written.nonce;
+            for note in written.notes {
                 crate::debuglog::log(&format!("[vault] {note}"));
             }
             Ok(out)
@@ -51,19 +55,24 @@ pub(super) fn edit_store<T>(
     saved
 }
 
-/// The salt marks a password generation: a change writes a fresh one, an ordinary save keeps it. A missing file may be written
-/// again, because the entries in memory are then the last copy.
-fn same_generation(path: &Path, salt: &[u8]) -> Result<(), String> {
+/// Brings memory up to what another copy of Muya saved with the same password. The salt marks a password generation: a change
+/// writes a fresh one, an ordinary save keeps it and changes the nonce. A missing file may be written again, because the entries
+/// in memory are then the last copy.
+fn refresh(path: &Path, u: &mut Unlocked) -> Result<(), String> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err(UNREADABLE.into()),
     };
-    match parse_blob(&bytes) {
-        Ok(blob) if blob.kdf.salt == salt => Ok(()),
-        Ok(_) => Err(CHANGED_ELSEWHERE.into()),
-        Err(_) => Err(UNREADABLE.into()),
+    let blob = parse_blob(&bytes).map_err(|_| UNREADABLE)?;
+    if blob.kdf.salt != u.kdf.salt {
+        return Err(CHANGED_ELSEWHERE.into());
     }
+    if blob.nonce != u.nonce {
+        *u = open_blob(blob, u.key.clone()).map_err(|_| UNREADABLE)?;
+        crate::debuglog::log("[vault] another copy of Muya had saved the store file; its entries were taken over");
+    }
+    Ok(())
 }
 
 /// Removes the temporary file unless it took the vault's name.
@@ -75,11 +84,16 @@ impl Drop for Temporary {
     }
 }
 
-/// Seals `data` and puts it under the vault's name. The answer holds the notes.
-pub(super) fn write(path: &Path, lock: &ProcessLock, key: &[u8; KEY_LEN], kdf: &KdfParams, data: &StoreData) -> Result<Vec<String>, String> {
+pub(super) struct Written {
+    pub(super) nonce: Vec<u8>,
+    pub(super) notes: Vec<String>,
+}
+
+/// Seals `data` and puts it under the vault's name.
+pub(super) fn write(path: &Path, lock: &ProcessLock, key: &[u8; KEY_LEN], kdf: &KdfParams, data: &StoreData) -> Result<Written, String> {
     let plaintext = Zeroizing::new(serde_json::to_vec(data).map_err(|e| e.to_string())?);
     let (nonce, ciphertext) = seal(key, &plaintext)?;
-    let blob = SealedBlob { magic: MAGIC.to_string(), version: BLOB_VERSION, kdf: kdf.clone(), nonce, ciphertext };
+    let blob = SealedBlob { magic: MAGIC.to_string(), version: BLOB_VERSION, kdf: kdf.clone(), nonce: nonce.clone(), ciphertext };
     let bytes = serde_json::to_vec(&blob).map_err(|e| e.to_string())?;
 
     let mut name = files::TEMPORARY.to_string();
@@ -93,6 +107,11 @@ pub(super) fn write(path: &Path, lock: &ProcessLock, key: &[u8; KEY_LEN], kdf: &
     }
     read_back(&temporary.0, key, data)?;
     files::hooks::point(path, "P2");
+    if !lock.still_there() {
+        // The temporary name may be another writer's by now, so it is left alone; the next write overwrites it.
+        std::mem::forget(temporary);
+        return Err(BUSY.into());
+    }
     if files::hooks::fails(path, "rename") {
         return Err("test hook: the file is not renamed".into());
     }
@@ -101,7 +120,7 @@ pub(super) fn write(path: &Path, lock: &ProcessLock, key: &[u8; KEY_LEN], kdf: &
     files::hooks::point(path, "P3");
     let folder = path.parent().ok_or("store path has no parent").map(std::fs::File::open);
     let synced = !files::hooks::fails(path, "folder-sync") && matches!(folder, Ok(Ok(folder)) if full_sync(&folder).is_ok());
-    Ok(if synced { vec![] } else { vec![FOLDER_NOT_SYNCED.into()] })
+    Ok(Written { nonce, notes: if synced { vec![] } else { vec![FOLDER_NOT_SYNCED.into()] } })
 }
 
 /// A new file, never one that is already there and never through a link.
