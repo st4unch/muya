@@ -1,7 +1,7 @@
 //! What the model provider tests share: the fake provider, the proxy and an RPC line to Pi or to its stand-in.
 #![allow(dead_code)]
 
-use muya_core::background::model_proxy::{Api, Grant, ModelProxy, Target};
+use muya_core::background::model_proxy::{Api, Auth, Grant, ModelProxy, Network, Seams, ShellProxy, Target};
 use muya_core::background::pi_setup::MODEL_FETCH;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -81,16 +81,42 @@ pub struct Proxy {
     _runtime: tokio::runtime::Runtime,
 }
 
+pub const KEY: &str = "SENTINEL-KEY-4711";
+
+/// What a grant is given, for a provider on this Mac.
+pub fn target(provider: &str, format: (Api, &str, &str), base_url: String) -> Target {
+    Target {
+        provider: provider.into(),
+        name: "Example proxy".into(),
+        api: format.0,
+        base_url,
+        auth: Auth::Bearer,
+        key: Some(KEY.to_string().into()),
+        headers: vec![],
+        models: vec![MODEL.into()],
+        network: Network::Auto,
+        plain_http: false,
+        shell_proxy: ShellProxy::default(),
+    }
+}
+
 impl Proxy {
     pub fn new(state_dir: &Path) -> Self {
+        Self::with(state_dir, Seams::default())
+    }
+
+    pub fn with(state_dir: &Path, seams: Seams) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-        let proxy = ModelProxy::new(state_dir, runtime.handle().clone()).unwrap();
+        let proxy = ModelProxy::with_seams(state_dir, runtime.handle().clone(), seams).unwrap();
         Self { proxy, _runtime: runtime }
     }
 
+    pub fn of(&self, target: Target) -> Grant {
+        self.proxy.grant(target, "run-1").unwrap()
+    }
+
     pub fn grant(&self, provider: &str, format: (Api, &str, &str), port: u16) -> Grant {
-        let target = Target { provider: provider.into(), name: "Example proxy".into(), api: format.0, base_url: format!("http://127.0.0.1:{port}{}", format.2) };
-        self.proxy.grant(target).unwrap()
+        self.of(target(provider, format, format!("http://127.0.0.1:{port}{}", format.2)))
     }
 
     /// The extension, as `muyad` will write it for a run with a grant.

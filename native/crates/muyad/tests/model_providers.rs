@@ -84,8 +84,9 @@ fn a_turn_with_a_tool_call_goes_through_the_socket_in_all_three_formats() {
     }
     let paths: Vec<String> = provider.of("request").iter().map(|r| r["path"].as_str().unwrap().to_string()).collect();
     assert_eq!(paths, ["/v1/chat/completions", "/v1/chat/completions", "/v1/responses", "/v1/responses", "/v1/messages", "/v1/messages"]);
-    // Pi's placeholder key stays on the Mac.
-    assert!(provider.of("request").iter().all(|r| r["headers"]["authorization"].is_null() && r["headers"]["x-api-key"].is_null()));
+    // The provider's key arrives instead of Pi's placeholder, which stays on the Mac.
+    let keyed = |r: &Value| r["headers"]["authorization"] == format!("Bearer {KEY}") && r["headers"]["x-api-key"].is_null();
+    assert!(provider.of("request").iter().all(keyed), "{:?}", provider.of("request"));
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(proxy.proxy.socket()).unwrap().permissions().mode() & 0o777, 0o600);
 }
@@ -120,7 +121,9 @@ fn only_the_granted_process_gets_an_answer() {
     assert_eq!(provider.of("request").len(), asked, "the provider saw a refused request");
 
     drop(grant);
-    assert_eq!(pi.ask(&format!("RAW {}", request("/chat/completions"))), "closed");
+    // §7.3: the process that had the grant gets the sentence and nothing else.
+    let said = pi.ask(&format!("RAW {}", request("/chat/completions")));
+    assert!(said.starts_with("status=401 ") && said.contains("This run has ended."), "{said}");
     assert_eq!(provider.of("request").len(), asked);
 }
 

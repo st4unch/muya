@@ -1,27 +1,38 @@
 //! The model proxy (docs/prd-agent-model-providers.md §7.3): Pi reaches a custom model only through this Unix socket,
-//! which answers only the process bound to a grant, named by the kernel.
-// Not yet: model list, query, key and headers, limits, times, address check, HTTP proxy, end reasons, error bodies, audit.
+//! which answers only the process bound to a grant, named by the kernel. It knows grants, not agents or roles.
 
 use super::lineage;
-use gateway_http::header::{HeaderMap, HeaderName};
-use http_body_util::{BodyExt, Either, Full, Limited};
-use hyper::body::{Bytes, Incoming};
+use crate::gateway::downstream::remote::{custom_header, denied, private_address, vet_addresses};
+use gateway_http::header::{HeaderMap, HeaderName, HeaderValue};
+use gateway_http::Url;
+use http_body_util::{BodyExt, Either, Full};
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use std::collections::HashMap;
+use std::future::Future;
 use std::io::{Error, ErrorKind};
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 const SOCKET: &str = "model.sock";
-const MAX_BODY: usize = 32 << 20;
-/// What may wait for Pi to read it, per request. The provider is read no faster.
-const MAX_BUFFER: usize = 256 << 10;
+/// Also the most that waits for Pi per request on this side: the provider is read no faster.
+const MAX_BUFFER: usize = 64 << 10;
+const MAX_ERROR_BODY: usize = 64 << 10;
+const MAX_HEADER_VALUE: usize = 8 << 10;
+const REMOVED: &[u8] = b"[removed]";
 const UNAVAILABLE: &str = "Muya could not open its model connection.";
 const PASSED_ON: [&str; 7] = ["content-type", "accept", "user-agent", "anthropic-version", "anthropic-beta", "idempotency-key", "x-client-request-id"];
 
@@ -43,8 +54,38 @@ impl Api {
     }
 }
 
-/// Where a run's requests go.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Auth {
+    Bearer,
+    XApiKey,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Network {
+    /// Follows the shell's HTTP proxy, as the CLIs do.
+    Auto,
+    Direct,
+}
+
+/// The HTTP proxy settings of the login shell. No `Debug`: a proxy address can hold a password.
+#[derive(Clone, Default)]
+pub struct ShellProxy {
+    pub https: Option<String>,
+    pub all: Option<String>,
+    pub no_proxy: Option<String>,
+}
+
+impl ShellProxy {
+    pub fn from_env(env: &HashMap<String, String>) -> Self {
+        // The lower-case name counts, as for the CLIs.
+        let of = |name: &str| env.get(&name.to_ascii_lowercase()).or_else(|| env.get(name)).filter(|v| !v.trim().is_empty()).cloned();
+        Self { https: of("HTTPS_PROXY"), all: of("ALL_PROXY"), no_proxy: of("NO_PROXY") }
+    }
+}
+
+/// Everything one run's requests need: where they go and what goes with them. No `Debug`: it holds the key.
+#[derive(Clone)]
 pub struct Target {
     /// `muya-…`, the name in Pi's requests.
     pub provider: String,
@@ -52,26 +93,188 @@ pub struct Target {
     pub name: String,
     pub api: Api,
     pub base_url: String,
+    pub auth: Auth,
+    pub key: Option<Zeroizing<String>>,
+    /// The provider's own headers, name and value.
+    pub headers: Vec<(String, Zeroizing<String>)>,
+    pub models: Vec<String>,
+    pub network: Network,
+    /// The operator's tick "Send the key without encryption".
+    pub plain_http: bool,
+    pub shell_proxy: ShellProxy,
+}
+
+/// Why a grant ended; the process that had it is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// The operator locked the Password Store, or ended all model access.
+    Locked,
+    SwitchedOff,
+    Over,
+}
+
+/// What `testStatus` reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Status {
+    pub grants: usize,
+    /// Grants that hold a key or header value in memory.
+    pub held_keys: usize,
+}
+
+/// Which names a provider's own header may have, and which values.
+pub fn header_allowed(name: &str, value: &str) -> bool {
+    let Ok(parsed) = custom_header(name) else { return false };
+    let name = parsed.as_str();
+    !(matches!(name, "cookie" | "x-api-key" | "forwarded") || name.starts_with("x-forwarded-"))
+        && value.len() <= MAX_HEADER_VALUE
+        && !value.contains(['\r', '\n', '\0'])
+        && HeaderValue::from_str(value).is_ok()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub header: Duration,
+    pub body: Duration,
+    pub connect: Duration,
+    pub first_byte: Duration,
+    pub idle: Duration,
+    pub request: Duration,
+    pub max_body: usize,
+    /// Request bodies of all runs together.
+    pub max_bodies: usize,
+    pub max_answer: u64,
+    pub per_run: usize,
+    pub total: usize,
+    pub connections: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        let s = Duration::from_secs;
+        Self {
+            header: s(10),
+            body: s(60),
+            connect: s(10),
+            first_byte: s(285),
+            idle: s(285),
+            request: s(3600),
+            max_body: 32 << 20,
+            max_bodies: 256 << 20,
+            max_answer: 64 << 20,
+            per_run: 4,
+            total: 24,
+            connections: 32,
+        }
+    }
+}
+
+/// Test seams (§5): never in a release build.
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone, Default)]
+pub struct Seams {
+    pub limits: Limits,
+    /// `{"host": ["address", …]}`, read at each lookup; each lookup adds the host to `<path>.log`.
+    pub dns: Option<PathBuf>,
+    /// A PEM file of one more certificate authority.
+    pub ca: Option<PathBuf>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl Seams {
+    pub fn from_env() -> Self {
+        let path = |name: &str| std::env::var_os(name).map(PathBuf::from);
+        let mut limits = Limits::default();
+        limits.set(&std::env::var("MUYA_TEST_MODEL_LIMITS").unwrap_or_default());
+        Self { limits, dns: path("MUYA_TEST_MODEL_DNS"), ca: path("MUYA_TEST_MODEL_CA") }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl Limits {
+    /// `first_byte_ms=1000,idle_ms=1000`; other names, such as the manager's, are left alone.
+    pub fn set(&mut self, text: &str) {
+        for (name, value) in text.split(',').filter_map(|p| p.trim().split_once('=')) {
+            let Ok(n) = value.parse::<u64>() else { continue };
+            let ms = Duration::from_millis(n);
+            match name {
+                "header_ms" => self.header = ms,
+                "body_ms" => self.body = ms,
+                "connect_ms" => self.connect = ms,
+                "first_byte_ms" => self.first_byte = ms,
+                "idle_ms" => self.idle = ms,
+                "request_ms" => self.request = ms,
+                "max_bodies" => self.max_bodies = n as usize,
+                "max_answer" => self.max_answer = n,
+                _ => {}
+            }
+        }
+    }
 }
 
 struct Live {
     target: Target,
+    url: Url,
+    /// The provider's headers and the key, marked as sensitive.
+    set: HeaderMap,
+    run: String,
     /// Process id and the kernel's process number.
     bound: OnceLock<(i32, u64)>,
     ended: CancellationToken,
+    running: AtomicUsize,
+    /// The client of the last connect, kept while the name still gives the same addresses.
+    client: Mutex<Option<(Vec<SocketAddr>, gateway_http::Client)>>,
+}
+
+/// What is left of an ended grant, until its process is gone: no key.
+#[derive(Clone)]
+struct Gone {
+    caller: (i32, u64),
+    reason: End,
+    provider: String,
+    name: String,
+    api: Api,
+    run: String,
 }
 
 #[derive(Default)]
 struct State {
     listening: bool,
     grants: Vec<Arc<Live>>,
+    gone: Vec<Gone>,
+}
+
+impl State {
+    fn end(&mut self, live: &Arc<Live>, reason: End) {
+        let Some(at) = self.grants.iter().position(|g| Arc::ptr_eq(g, live)) else { return };
+        self.grants.remove(at);
+        if let Some(&caller) = live.bound.get() {
+            let t = &live.target;
+            self.gone.push(Gone { caller, reason, provider: t.provider.clone(), name: t.name.clone(), api: t.api, run: live.run.clone() });
+        }
+        live.ended.cancel();
+    }
+
+    fn prune(&mut self) {
+        self.gone.retain(|g| lineage::number(g.caller.0) == Some(g.caller.1));
+    }
+}
+
+enum Who {
+    Live(Arc<Live>),
+    Gone(Gone),
 }
 
 pub struct ModelProxy {
     socket: PathBuf,
     runtime: tokio::runtime::Handle,
-    client: gateway_http::Client,
+    limits: Limits,
+    connections: Arc<Semaphore>,
+    running: AtomicUsize,
+    bodies: AtomicUsize,
+    bodies_peak: AtomicUsize,
     state: Mutex<State>,
+    #[cfg(feature = "test-hooks")]
+    seams: Seams,
 }
 
 /// One run's access. Dropping it revokes it and ends what is in flight.
@@ -86,47 +289,99 @@ impl Grant {
         let number = lineage::number(pid).ok_or(UNAVAILABLE)?;
         self.live.bound.set((pid, number)).map_err(|_| UNAVAILABLE.into())
     }
+
+    pub fn end(self, reason: End) {
+        self.proxy.lock().end(&self.live, reason);
+    }
 }
 
 impl Drop for Grant {
     fn drop(&mut self) {
-        self.live.ended.cancel();
-        self.proxy.lock().grants.retain(|g| !Arc::ptr_eq(g, &self.live));
+        self.proxy.lock().end(&self.live, End::Over);
     }
 }
 
-type Answer = Response<Either<Full<Bytes>, gateway_http::Body>>;
+type Answer = Response<Either<Full<Bytes>, Streamed>>;
 
 impl ModelProxy {
     pub fn new(state_dir: &Path, runtime: tokio::runtime::Handle) -> Result<Arc<Self>, String> {
+        #[cfg(feature = "test-hooks")]
+        return Self::with_seams(state_dir, runtime, Seams::from_env());
+        #[cfg(not(feature = "test-hooks"))]
+        Ok(Arc::new(Self::build(state_dir, runtime, Limits::default())))
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn with_seams(state_dir: &Path, runtime: tokio::runtime::Handle, seams: Seams) -> Result<Arc<Self>, String> {
+        let mut proxy = Self::build(state_dir, runtime, seams.limits);
+        proxy.seams = seams;
+        Ok(Arc::new(proxy))
+    }
+
+    fn build(state_dir: &Path, runtime: tokio::runtime::Handle, limits: Limits) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        // The gateway's client crate, so the Mac's own trust store counts.
-        let client = gateway_http::Client::builder()
-            .no_proxy()
-            .redirect(gateway_http::redirect::Policy::none())
-            .retry(gateway_http::retry::never())
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| UNAVAILABLE)?;
-        Ok(Arc::new(Self { socket: state_dir.join(SOCKET), runtime, client, state: Mutex::default() }))
+        Self {
+            socket: state_dir.join(SOCKET),
+            runtime,
+            limits,
+            connections: Arc::new(Semaphore::new(limits.connections)),
+            running: AtomicUsize::new(0),
+            bodies: AtomicUsize::new(0),
+            bodies_peak: AtomicUsize::new(0),
+            state: Mutex::default(),
+            #[cfg(feature = "test-hooks")]
+            seams: Seams::default(),
+        }
     }
 
     pub fn socket(&self) -> &Path {
         &self.socket
     }
 
+    pub fn status(&self) -> Status {
+        let s = self.lock();
+        let holds = |g: &&Arc<Live>| !g.set.is_empty();
+        Status { grants: s.grants.len(), held_keys: s.grants.iter().filter(holds).count() }
+    }
+
+    /// The most request body bytes that were ever reserved at once.
+    #[cfg(feature = "test-hooks")]
+    pub fn bodies_peak(&self) -> usize {
+        self.bodies_peak.load(Ordering::Relaxed)
+    }
+
+    /// Ends every grant whose destination `which` picks: a lock, or a provider switched off.
+    pub fn end(&self, reason: End, which: impl Fn(&Target) -> bool) {
+        let mut s = self.lock();
+        for live in s.grants.clone().iter().filter(|g| which(&g.target)) {
+            s.end(live, reason);
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The socket is opened with the first grant.
-    pub fn grant(self: &Arc<Self>, target: Target) -> Result<Grant, String> {
+    /// The socket is opened with the first grant. `run` names it in the log.
+    pub fn grant(self: &Arc<Self>, target: Target, run: &str) -> Result<Grant, String> {
+        let url = endpoint(&target)?;
+        let set = own_headers(&target)?;
         let mut s = self.lock();
         if !s.listening {
             self.listen().map_err(|_| UNAVAILABLE)?;
             s.listening = true;
         }
-        let live = Arc::new(Live { target, bound: OnceLock::new(), ended: CancellationToken::new() });
+        s.prune();
+        let live = Arc::new(Live {
+            target,
+            url,
+            set,
+            run: run.into(),
+            bound: OnceLock::new(),
+            ended: CancellationToken::new(),
+            running: AtomicUsize::new(0),
+            client: Mutex::default(),
+        });
         s.grants.push(live.clone());
         Ok(Grant { proxy: self.clone(), live })
     }
@@ -155,66 +410,637 @@ impl ModelProxy {
     }
 
     /// The grant of exactly this process: a child, such as Pi's shell, is another one.
-    fn granted(&self, caller: (i32, u64)) -> Option<Arc<Live>> {
-        self.lock().grants.iter().find(|g| g.bound.get() == Some(&caller)).cloned()
+    fn granted(&self, caller: (i32, u64)) -> Option<Who> {
+        let mut s = self.lock();
+        if let Some(live) = s.grants.iter().find(|g| g.bound.get() == Some(&caller)) {
+            return Some(Who::Live(live.clone()));
+        }
+        s.prune();
+        s.gone.iter().rev().find(|g| g.caller == caller).cloned().map(Who::Gone)
     }
 
-    /// A caller without a grant gets its connection closed without an answer.
+    /// A caller that never had a grant gets its connection closed without an answer.
     fn accept(self: &Arc<Self>, stream: UnixStream) {
+        let Ok(permit) = self.connections.clone().try_acquire_owned() else { return };
         let pid = stream.peer_cred().ok().and_then(|c| c.pid());
         let Some(caller) = pid.and_then(|p| Some((p, lineage::number(p)?))) else { return };
-        let Some(live) = self.granted(caller) else { return };
-        let proxy = self.clone();
-        self.runtime.spawn(async move {
-            let service = service_fn(move |req| proxy.clone().forward(caller, req));
-            // Ends also when Pi closes its side, which drops the request to the provider.
-            let served = http1::Builder::new().max_buf_size(MAX_BUFFER).serve_connection(TokioIo::new(stream), service);
-            let _ = live.ended.run_until_cancelled(served).await;
-        });
+        let cut = match self.granted(caller) {
+            Some(Who::Live(live)) => live.ended.child_token(),
+            Some(Who::Gone(_)) => CancellationToken::new(),
+            None => return,
+        };
+        self.runtime.spawn(self.clone().serve(stream, caller, cut, permit));
     }
 
-    async fn forward(self: Arc<Self>, caller: (i32, u64), req: Request<Incoming>) -> Result<Answer, Error> {
+    async fn serve(self: Arc<Self>, stream: UnixStream, caller: (i32, u64), cut: CancellationToken, _permit: OwnedSemaphorePermit) {
+        let (proxy, end) = (self.clone(), cut.clone());
+        let service = service_fn(move |req| proxy.clone().forward(caller, end.clone(), req));
+        // Ends also when Pi closes its side, which drops the request to the provider.
+        let served = http1::Builder::new()
+            .max_buf_size(MAX_BUFFER)
+            .timer(TokioTimer::new())
+            .header_read_timeout(self.limits.header)
+            .serve_connection(TokioIo::new(stream), service);
+        let _ = cut.run_until_cancelled(served).await;
+    }
+
+    async fn forward(self: Arc<Self>, caller: (i32, u64), cut: CancellationToken, req: Request<Incoming>) -> Result<Answer, Error> {
         // Looked up again at every request: a kept-alive connection outlives nothing.
-        let live = self.granted(caller).ok_or(ErrorKind::PermissionDenied)?;
+        let who = self.granted(caller).ok_or(ErrorKind::PermissionDenied)?;
+        let (parts, mut body) = req.into_parts();
+        let live = match who {
+            Who::Live(live) => live,
+            Who::Gone(g) => {
+                let sentence = match g.reason {
+                    End::Locked => format!("The Password Store was locked, so this agent has no access to {}.", g.name),
+                    End::SwitchedOff => format!("{} was switched off.", g.name),
+                    End::Over => "This run has ended.".into(),
+                };
+                self.drain(&mut body).await;
+                return Ok(Record::new(&g.run, &g.provider).refuse(g.api, Refusal(401, "run_ended", sentence)));
+            }
+        };
         let t = &live.target;
-        let query = req.uri().query();
-        let known = req.method() == Method::POST
-            && req.uri().path() == format!("/m/{}{}", t.provider, t.api.path())
+        let record = Record::new(&live.run, &t.provider);
+        let query = parts.uri.query();
+        let known = parts.method == Method::POST
+            && parts.uri.path() == format!("/m/{}{}", t.provider, t.api.path())
             && (query.is_none() || (t.api == Api::Messages && query == Some("beta=true")));
         if !known {
-            return Ok(refuse(404, "not_found", "Muya does not pass on this kind of request."));
+            self.drain(&mut body).await;
+            return Ok(record.refuse(t.api, Refusal(404, "not_found", "Muya does not pass on this kind of request.".into())));
         }
-        let headers = only(req.headers(), |n| PASSED_ON.contains(&n));
-        let Ok(body) = Limited::new(req.into_body(), MAX_BODY).collect().await else {
-            return Ok(refuse(413, "too_large", "The request is larger than 32 MB."));
+        // The guard ends the connection when this request has lasted too long.
+        let watch = Watch(self.runtime.spawn({
+            let (cut, time) = (cut.clone(), self.limits.request);
+            async move {
+                tokio::time::sleep(time).await;
+                cut.cancel();
+            }
+        }));
+        let (data, slot) = match self.read(&live, &parts.headers, &mut body).await {
+            Ok(read) => read,
+            Err(Unread::Silent) => return Err(ErrorKind::TimedOut.into()),
+            Err(Unread::Refused(r)) => {
+                self.drain(&mut body).await;
+                return Ok(record.refuse(t.api, r));
+            }
         };
-        // Nothing of the request's address is used.
-        let url = format!("{}{}", t.base_url.trim_end_matches('/'), t.api.path());
-        let Ok(res) = self.client.post(url).headers(headers).body(body.to_bytes()).send().await else {
-            return Ok(refuse(502, "unreachable", &format!("Can't reach {}. Check the address and VPN.", t.name)));
+        if !listed(&t.models, &data) {
+            return Ok(record.refuse(t.api, Refusal(403, "model_not_allowed", format!("This model is not in the list of {}.", t.name))));
+        }
+        let mut headers = only(&parts.headers, |n, _| PASSED_ON.contains(&n));
+        for (name, value) in &live.set {
+            headers.insert(name.clone(), value.clone());
+        }
+        let deadline = tokio::time::Instant::now() + self.limits.first_byte;
+        let late = || Refusal(504, "timeout", format!("{} did not answer in time.", t.name));
+        let client = match tokio::time::timeout_at(deadline, self.route(&live)).await {
+            Ok(Ok(client)) => client,
+            Ok(Err(r)) => return Ok(record.refuse(t.api, r)),
+            Err(_) => return Ok(record.refuse(t.api, late())),
         };
-        if res.status().is_redirection() {
-            return Ok(refuse(502, "redirect", &format!("{} redirects to another address. Enter the final address.", t.name)));
+        let res = match tokio::time::timeout_at(deadline, client.post(live.url.clone()).headers(headers).body(data).send()).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(e)) => return Ok(record.refuse(t.api, failed(&t.name, &e))),
+            Err(_) => return Ok(record.refuse(t.api, late())),
+        };
+        let status = res.status();
+        if status.is_redirection() {
+            let sentence = format!("{} redirects to another address. Enter the final address.", t.name);
+            return Ok(record.refuse(t.api, Refusal(502, "redirect", sentence)));
         }
-        let mut answer = Response::builder().status(res.status());
-        if let Some(h) = answer.headers_mut() {
-            *h = only(res.headers(), |n| {
-                matches!(n, "content-type" | "retry-after" | "retry-after-ms" | "request-id" | "x-request-id") || n.starts_with("x-ratelimit-") || n.starts_with("anthropic-ratelimit-")
-            });
+        let secrets = secrets(t);
+        let kept = only(res.headers(), |n, v| {
+            (matches!(n, "content-type" | "retry-after" | "retry-after-ms" | "request-id" | "x-request-id") || n.starts_with("x-ratelimit-") || n.starts_with("anthropic-ratelimit-"))
+                && !secrets.iter().any(|s| find(v.as_bytes(), s).is_some())
+        });
+        let encoded = res.headers().get("content-encoding").is_some_and(|v| v != "identity");
+        let mut from = gateway_http::Body::from(res);
+        let mut record = record;
+        record.status = status.as_u16();
+        let body = if status.is_client_error() || status.is_server_error() {
+            // A compressed body cannot be searched for the key, so it is not passed on.
+            let text = if encoded { Vec::new() } else { self.error_body(&mut from, &secrets).await };
+            record.code = "provider";
+            record.bytes = text.len() as u64;
+            Either::Left(Full::new(Bytes::from(text)))
+        } else {
+            let first = match tokio::time::timeout_at(deadline, from.frame()).await {
+                Ok(Some(Ok(frame))) => frame.into_data().ok(),
+                Ok(None) => None,
+                Ok(Some(Err(_))) => return Ok(record.refuse(t.api, Refusal(502, "unreachable", unreachable(&t.name)))),
+                Err(_) => return Ok(record.refuse(t.api, late())),
+            };
+            Either::Right(Streamed {
+                first,
+                from,
+                left: self.limits.max_answer,
+                idle: self.limits.idle,
+                silent: Box::pin(tokio::time::sleep(self.limits.idle)),
+                waiting: false,
+                record,
+                _slot: slot,
+                _watch: watch,
+            })
+        };
+        let mut answer = Response::new(body);
+        *answer.status_mut() = status;
+        *answer.headers_mut() = kept;
+        Ok(answer)
+    }
+
+    /// The whole request body, after the parallel limits, and with its bytes counted before they are kept.
+    async fn read(self: &Arc<Self>, live: &Arc<Live>, headers: &HeaderMap, body: &mut Incoming) -> Result<(Bytes, Slot), Unread> {
+        let too_large = || Unread::Refused(Refusal(413, "too_large", "The request is larger than 32 MB.".into()));
+        let busy = || Unread::Refused(Refusal(429, "busy", "Too many requests at once. Pi tries again.".into()));
+        let declared = headers.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+        if declared.is_some_and(|n| n > self.limits.max_body) {
+            return Err(too_large());
         }
-        answer.body(Either::Right(gateway_http::Body::from(res))).map_err(Error::other)
+        let slot = self.slot(live).ok_or_else(busy)?;
+        let mut held = Held { proxy: self.clone(), bytes: 0 };
+        if declared.is_some_and(|n| !held.grow(n)) {
+            return Err(busy());
+        }
+        let mut data = Vec::with_capacity(declared.unwrap_or(0));
+        let all = async {
+            while let Some(frame) = body.frame().await {
+                let Ok(chunk) = frame.map_err(|_| Unread::Silent)?.into_data() else { continue };
+                let size = data.len() + chunk.len();
+                if size > self.limits.max_body {
+                    return Err(too_large());
+                }
+                if size > held.bytes && !held.grow(size - held.bytes) {
+                    return Err(busy());
+                }
+                data.extend_from_slice(&chunk);
+            }
+            Ok(())
+        };
+        tokio::time::timeout(self.limits.body, all).await.map_err(|_| Unread::Silent)??;
+        // The count goes down when the last copy of the bytes is dropped.
+        Ok((Bytes::from_owner(Kept { data, _held: held }), slot))
+    }
+
+    fn slot(self: &Arc<Self>, live: &Arc<Live>) -> Option<Slot> {
+        let below = |n: &AtomicUsize, max: usize| n.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| (v < max).then_some(v + 1)).is_ok();
+        if !below(&live.running, self.limits.per_run) {
+            return None;
+        }
+        if !below(&self.running, self.limits.total) {
+            live.running.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Slot { proxy: self.clone(), live: live.clone() })
+    }
+
+    /// Reads and forgets the rest of a refused request: a client that is still writing would lose the answer.
+    async fn drain(&self, body: &mut Incoming) {
+        let mut left = 2 * self.limits.max_body;
+        let _ = tokio::time::timeout(self.limits.body, async {
+            while let Some(Ok(frame)) = body.frame().await {
+                let Some(rest) = left.checked_sub(frame.data_ref().map_or(0, Bytes::len)) else { return };
+                left = rest;
+            }
+        })
+        .await;
+    }
+
+    /// The client for this connect: the name is looked up and checked every time (§7.3, "Address check").
+    async fn route(&self, live: &Live) -> Result<gateway_http::Client, Refusal> {
+        let t = &live.target;
+        let gone = || Refusal(502, "unreachable", unreachable(&t.name));
+        let plain = live.url.scheme() == "http";
+        let host = live.url.host_str().ok_or_else(gone)?.trim_matches(['[', ']']).to_string();
+        let port = live.url.port_or_known_default().ok_or_else(gone)?;
+        let literal: Option<IpAddr> = host.parse().ok();
+        let here = host.eq_ignore_ascii_case("localhost") || literal.is_some_and(|ip| ip.to_canonical().is_loopback());
+        // A key without encryption never goes to an HTTP proxy.
+        let through = if plain || here || t.network == Network::Direct || excluded(t.shell_proxy.no_proxy.as_deref(), &host, port) {
+            None
+        } else {
+            t.shell_proxy.https.as_deref().or(t.shell_proxy.all.as_deref())
+        };
+        let mut addresses = Vec::new();
+        if let Some(proxy) = through {
+            if proxy.trim().to_ascii_lowercase().starts_with("socks") {
+                let sentence = "Your shell sets a SOCKS proxy, which Muya cannot use. Set the network to direct.";
+                return Err(Refusal(502, "proxy_unsupported", sentence.into()));
+            }
+            // The proxy resolves the name, so only an address literal can be checked.
+            if literal.is_some_and(denied) {
+                return Err(gone());
+            }
+        } else {
+            let found = match literal {
+                Some(ip) => vec![SocketAddr::new(ip, port)],
+                None => tokio::time::timeout(self.limits.connect, self.lookup(&host, port)).await.map_err(|_| gone())?.map_err(|_| gone())?,
+            };
+            if plain {
+                let inside = |a: &SocketAddr| {
+                    let ip = a.ip();
+                    if t.plain_http { private_address(ip) && !denied(ip) } else { ip.to_canonical().is_loopback() }
+                };
+                if found.is_empty() || !found.iter().all(inside) {
+                    let sentence = format!("{} is no longer inside your network. The key was not sent.", t.name);
+                    return Err(Refusal(502, "plain_http", sentence));
+                }
+            }
+            vet_addresses(&host, &found).map_err(|_| gone())?;
+            if literal.is_none() {
+                addresses = found;
+            }
+        }
+        let mut cache = live.client.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, client)) = cache.as_ref().filter(|(at, _)| *at == addresses) {
+            return Ok(client.clone());
+        }
+        let mut builder = gateway_http::Client::builder()
+            .no_proxy()
+            .redirect(gateway_http::redirect::Policy::none())
+            .retry(gateway_http::retry::never())
+            .connect_timeout(self.limits.connect);
+        if let Some(proxy) = through {
+            builder = builder.proxy(gateway_http::Proxy::all(proxy.trim()).map_err(|_| gone())?);
+        }
+        if !addresses.is_empty() {
+            builder = builder.resolve_to_addrs(&host, &addresses);
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(ca) = &self.seams.ca {
+            let pem = std::fs::read(ca).map_err(|_| gone())?;
+            builder = builder.tls_certs_merge([gateway_http::Certificate::from_pem(&pem).map_err(|_| gone())?]);
+        }
+        // The gateway's client crate, so the Mac's own trust store counts.
+        let client = builder.build().map_err(|_| gone())?;
+        *cache = Some((addresses, client.clone()));
+        Ok(client)
+    }
+
+    async fn lookup(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(file) = &self.seams.dns {
+            use std::io::Write;
+            let log = PathBuf::from(format!("{}.log", file.display()));
+            writeln!(std::fs::File::options().create(true).append(true).open(log)?, "{host}")?;
+            let names: HashMap<String, Vec<IpAddr>> = serde_json::from_slice(&std::fs::read(file)?)?;
+            let found = names.get(host).ok_or(ErrorKind::NotFound)?;
+            return Ok(found.iter().map(|ip| SocketAddr::new(*ip, port)).collect());
+        }
+        Ok(tokio::net::lookup_host((host, port)).await?.collect())
+    }
+
+    /// The provider's error text, at most 64 KiB, without the key and the header values.
+    async fn error_body(&self, from: &mut gateway_http::Body, secrets: &[Zeroizing<Vec<u8>>]) -> Vec<u8> {
+        // One secret more than what is shown, so that one across the limit is still found whole.
+        let want = MAX_ERROR_BODY + secrets.first().map_or(0, |s| s.len());
+        let mut text = Vec::new();
+        let mut cut = false;
+        let all = async {
+            loop {
+                match from.frame().await {
+                    None => break,
+                    Some(Err(_)) => {
+                        cut = true;
+                        break;
+                    }
+                    Some(Ok(frame)) => {
+                        text.extend_from_slice(frame.data_ref().map_or(&[][..], |d| &d[..d.len().min(want - text.len())]));
+                        if text.len() >= want {
+                            cut = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        let slow = tokio::time::timeout(self.limits.idle, all).await.is_err();
+        clean(text, cut || slow, secrets)
     }
 }
 
-fn only(from: &HeaderMap, keep: impl Fn(&str) -> bool) -> HeaderMap {
-    from.iter().filter(|(n, _)| keep(HeaderName::as_str(n))).map(|(n, v)| (n.clone(), v.clone())).collect()
+/// Base address, fixed path and stored query.
+fn endpoint(t: &Target) -> Result<Url, String> {
+    let mut url = Url::parse(&t.base_url).map_err(|_| UNAVAILABLE)?;
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() || url.host_str().is_none() {
+        return Err(UNAVAILABLE.into());
+    }
+    let path = format!("{}{}", url.path().trim_end_matches('/'), t.api.path());
+    url.set_path(&path);
+    url.set_fragment(None);
+    Ok(url)
 }
 
-/// The shape both OpenAI's and Anthropic's clients read, so that Pi shows the sentence.
-fn refuse(status: u16, code: &str, message: &str) -> Answer {
-    let body = serde_json::json!({"type": "error", "error": {"type": code, "code": code, "message": message}}).to_string();
-    let mut answer = Response::new(Either::Left(Full::new(Bytes::from(body))));
-    *answer.status_mut() = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::BAD_GATEWAY);
-    answer.headers_mut().insert("content-type", hyper::header::HeaderValue::from_static("application/json"));
-    answer
+/// The headers that are set after the passed-on ones: the provider's own, then the key.
+fn own_headers(t: &Target) -> Result<HeaderMap, String> {
+    let mut set = HeaderMap::new();
+    let mut add = |name: HeaderName, value: &str| {
+        let mut value = HeaderValue::from_str(value).map_err(|_| "A header value of this provider is not valid.")?;
+        value.set_sensitive(true);
+        set.insert(name, value);
+        Ok::<(), String>(())
+    };
+    for (name, value) in &t.headers {
+        if !header_allowed(name, value) {
+            return Err("A header of this provider is not allowed.".into());
+        }
+        add(HeaderName::from_bytes(name.as_bytes()).map_err(|_| UNAVAILABLE)?, value)?;
+    }
+    if t.auth != Auth::None {
+        let key = t.key.as_ref().filter(|k| !k.is_empty()).ok_or("This provider needs its key.")?;
+        match t.auth {
+            Auth::Bearer => add(HeaderName::from_static("authorization"), &Zeroizing::new(format!("Bearer {}", key.as_str())))?,
+            _ => add(HeaderName::from_static("x-api-key"), key)?,
+        }
+    }
+    Ok(set)
+}
+
+/// The key and header values as they may come back, plain and inside a JSON string, the longest first.
+fn secrets(t: &Target) -> Vec<Zeroizing<Vec<u8>>> {
+    let mut all = Vec::new();
+    let values = t.headers.iter().map(|(_, v)| v).chain(t.key.as_ref().filter(|_| t.auth != Auth::None));
+    for value in values.filter(|v| !v.is_empty()) {
+        let quoted = Zeroizing::new(serde_json::to_string(value.as_str()).unwrap_or_default());
+        let inner = quoted.get(1..quoted.len().saturating_sub(1)).unwrap_or_default();
+        if !inner.is_empty() && inner != value.as_str() {
+            all.push(Zeroizing::new(inner.as_bytes().to_vec()));
+        }
+        all.push(Zeroizing::new(value.as_bytes().to_vec()));
+    }
+    all.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    all
+}
+
+fn find(in_: &[u8], what: &[u8]) -> Option<usize> {
+    in_.windows(what.len()).position(|w| w == what)
+}
+
+fn clean(mut text: Vec<u8>, cut: bool, secrets: &[Zeroizing<Vec<u8>>]) -> Vec<u8> {
+    for secret in secrets {
+        let mut out = Vec::with_capacity(text.len());
+        let mut rest = &text[..];
+        while let Some(at) = find(rest, secret) {
+            out.extend_from_slice(&rest[..at]);
+            out.extend_from_slice(REMOVED);
+            rest = &rest[at + secret.len()..];
+        }
+        out.extend_from_slice(rest);
+        text = out;
+    }
+    // Where the text was cut off, the start of a secret may be its last bytes.
+    if cut {
+        let tail = secrets.iter().filter_map(|s| (1..s.len()).rev().find(|&n| text.ends_with(&s[..n]))).max().unwrap_or(0);
+        text.truncate(text.len() - tail);
+    }
+    text.truncate(MAX_ERROR_BODY);
+    text
+}
+
+/// `NO_PROXY`: `*`, names with their subdomains, addresses and address ranges, each with an optional port.
+fn excluded(list: Option<&str>, host: &str, port: u16) -> bool {
+    let host = host.to_ascii_lowercase();
+    let ip: Option<IpAddr> = host.parse().ok();
+    list.unwrap_or_default().split(',').map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).any(|entry| {
+        if entry == "*" {
+            return true;
+        }
+        if let Some((net, bits)) = entry.split_once('/') {
+            return ip.zip(net.parse().ok()).zip(bits.parse().ok()).is_some_and(|((ip, net), bits)| in_range(ip, net, bits));
+        }
+        // A port only after a name, an IPv4 address or a bracketed IPv6 address.
+        let (name, only) = match entry.rsplit_once(':') {
+            Some((n, p)) if (!n.contains(':') || n.ends_with(']')) && p.parse::<u16>().is_ok() => (n, p.parse().ok()),
+            _ => (entry.as_str(), None),
+        };
+        if only.is_some_and(|p: u16| p != port) {
+            return false;
+        }
+        let name = name.trim_matches(['[', ']']).trim_start_matches("*.").trim_start_matches('.');
+        match (ip, name.parse::<IpAddr>()) {
+            (Some(ip), Ok(other)) => ip == other,
+            _ => ip.is_none() && (host == name || host.ends_with(&format!(".{name}"))),
+        }
+    })
+}
+
+fn in_range(ip: IpAddr, net: IpAddr, bits: u32) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => bits <= 32 && (u32::from(a) ^ u32::from(b)).checked_shr(32 - bits).unwrap_or(0) == 0,
+        (IpAddr::V6(a), IpAddr::V6(b)) => bits <= 128 && (u128::from(a) ^ u128::from(b)).checked_shr(128 - bits).unwrap_or(0) == 0,
+        _ => false,
+    }
+}
+
+/// The body names one model of the list. Read without building the whole document; a second `model` fails.
+fn listed(models: &[String], body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Asked {
+        model: String,
+    }
+    serde_json::from_slice::<Asked>(body).is_ok_and(|a| models.contains(&a.model))
+}
+
+fn unreachable(name: &str) -> String {
+    format!("Can't reach {name}. Check the address and VPN.")
+}
+
+/// A failed connect: a certificate that is not trusted is told apart.
+fn failed(name: &str, error: &gateway_http::Error) -> Refusal {
+    let mut at: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(e) = at {
+        let tls = e.downcast_ref::<rustls::Error>().or_else(|| e.downcast_ref::<Error>()?.get_ref()?.downcast_ref());
+        if matches!(tls, Some(rustls::Error::InvalidCertificate(_))) {
+            return Refusal(502, "tls", format!("The certificate of {name} is not trusted on this Mac."));
+        }
+        at = e.source();
+    }
+    Refusal(502, "unreachable", unreachable(name))
+}
+
+fn only(from: &HeaderMap, keep: impl Fn(&str, &HeaderValue) -> bool) -> HeaderMap {
+    from.iter().filter(|(n, v)| keep(n.as_str(), v)).map(|(n, v)| (n.clone(), v.clone())).collect()
+}
+
+struct Refusal(u16, &'static str, String);
+
+enum Unread {
+    Refused(Refusal),
+    /// Pi stopped sending, or its body broke: no answer.
+    Silent,
+}
+
+/// The one debug line of a request, written when it is over. Never an address, header, key, prompt or answer.
+struct Record {
+    run: String,
+    provider: String,
+    status: u16,
+    code: &'static str,
+    bytes: u64,
+    since: Instant,
+}
+
+impl Record {
+    fn new(run: &str, provider: &str) -> Self {
+        Self { run: run.into(), provider: provider.into(), status: 0, code: "-", bytes: 0, since: Instant::now() }
+    }
+
+    /// The shape of the provider's format, so that Pi shows the sentence.
+    fn refuse(mut self, api: Api, Refusal(status, code, message): Refusal) -> Answer {
+        let body = match api {
+            Api::Messages => serde_json::json!({"type": "error", "error": {"type": code, "message": message}}),
+            _ => serde_json::json!({"error": {"message": message, "type": code, "code": code}}),
+        }
+        .to_string();
+        (self.status, self.code, self.bytes) = (status, code, body.len() as u64);
+        let mut answer = Response::new(Either::Left(Full::new(Bytes::from(body))));
+        *answer.status_mut() = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::BAD_GATEWAY);
+        answer.headers_mut().insert("content-type", HeaderValue::from_static("application/json"));
+        if code == "busy" {
+            answer.headers_mut().insert("retry-after", HeaderValue::from_static("1"));
+        }
+        answer
+    }
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        // 0: given up before there was a status.
+        let class = if self.status == 0 { "-".to_string() } else { format!("{}xx", self.status / 100) };
+        let ms = self.since.elapsed().as_millis();
+        crate::debuglog::log(&format!("[model] run={} provider={} status={class} code={} bytes={} ms={ms}", self.run, self.provider, self.code, self.bytes));
+    }
+}
+
+struct Watch(tokio::task::JoinHandle<()>);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// One of the requests that may run at once.
+struct Slot {
+    proxy: Arc<ModelProxy>,
+    live: Arc<Live>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.live.running.fetch_sub(1, Ordering::SeqCst);
+        self.proxy.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Request body bytes counted against the limit of all runs.
+struct Held {
+    proxy: Arc<ModelProxy>,
+    bytes: usize,
+}
+
+impl Held {
+    fn grow(&mut self, more: usize) -> bool {
+        let max = self.proxy.limits.max_bodies;
+        let Ok(before) = self.proxy.bodies.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(more).filter(|&n| n <= max)) else { return false };
+        self.proxy.bodies_peak.fetch_max(before + more, Ordering::Relaxed);
+        self.bytes += more;
+        true
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.proxy.bodies.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+struct Kept {
+    data: Vec<u8>,
+    _held: Held,
+}
+
+impl AsRef<[u8]> for Kept {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+/// The provider's answer, read only as fast as Pi takes it. Holds the request's place until it is over.
+struct Streamed {
+    first: Option<Bytes>,
+    from: gateway_http::Body,
+    left: u64,
+    idle: Duration,
+    silent: Pin<Box<tokio::time::Sleep>>,
+    /// Only the time spent waiting for the provider counts, not the time Pi does not read.
+    waiting: bool,
+    record: Record,
+    _slot: Slot,
+    _watch: Watch,
+}
+
+impl Streamed {
+    fn count(&mut self, data: Bytes) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
+        let Some(left) = self.left.checked_sub(data.len() as u64) else {
+            self.record.code = "too_large";
+            return Poll::Ready(Some(Err(ErrorKind::FileTooLarge.into())));
+        };
+        self.left = left;
+        self.record.bytes += data.len() as u64;
+        Poll::Ready(Some(Ok(Frame::data(data))))
+    }
+}
+
+impl Body for Streamed {
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
+        if let Some(first) = self.first.take() {
+            return self.count(first);
+        }
+        match Pin::new(&mut self.from).poll_frame(cx) {
+            Poll::Ready(next) => {
+                self.waiting = false;
+                match next {
+                    Some(Ok(frame)) => match frame.into_data() {
+                        Ok(data) => self.count(data),
+                        Err(other) => Poll::Ready(Some(Ok(other))),
+                    },
+                    Some(Err(_)) => {
+                        self.record.code = "unreachable";
+                        Poll::Ready(Some(Err(ErrorKind::ConnectionAborted.into())))
+                    }
+                    None => Poll::Ready(None),
+                }
+            }
+            Poll::Pending => {
+                if !self.waiting {
+                    let until = tokio::time::Instant::now() + self.idle;
+                    self.silent.as_mut().reset(until);
+                    self.waiting = true;
+                }
+                if self.silent.as_mut().poll(cx).is_ready() {
+                    self.record.code = "timeout";
+                    return Poll::Ready(Some(Err(ErrorKind::TimedOut.into())));
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.first.is_none() && self.from.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let (mut hint, first) = (self.from.size_hint(), self.first.as_ref().map_or(0, |f| f.len() as u64));
+        if let Some(upper) = hint.upper() {
+            hint.set_upper(upper + first);
+        }
+        hint.set_lower(hint.lower() + first);
+        hint
+    }
 }
