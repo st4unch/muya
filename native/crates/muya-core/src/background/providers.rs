@@ -202,6 +202,8 @@ pub(super) struct Trial {
     pub provider: Provider,
     /// The record that gets the outcome, with the `rev` that was tested; None for a draft.
     pub saved: Option<(String, String)>,
+    /// Login variables the Pi of this test does not get, beside those of the saved providers.
+    pub hidden: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1300,6 +1302,7 @@ impl Providers {
     /// The grant of a test: of a saved provider, or of a draft under a temporary id. Nothing is saved.
     pub(super) fn trial(&self, req: TestReq, need_models: bool) -> Result<Trial, String> {
         let shell = (self.cfg.shell)();
+        let login = (self.cfg.login)();
         let old = req.id.as_deref().map(|id| self.find(&self.lock(), id).cloned()).transpose()?;
         let is_draft = req.provider.is_some() || req.key.is_some() || req.key_from.is_some() || !req.headers.is_empty();
         let (temp, run) = (format!("muya-test-{:012x}", rand::rng().random::<u64>() & 0xffff_ffff_ffff), "provider-test");
@@ -1318,7 +1321,7 @@ impl Providers {
             let grant = self.cfg.proxy.grant(target_of(&old, dest, secret, shell), run)?;
             let saved = Some((old.id.clone(), rev(&old)));
             self.audit("test", &old.id, &[], "", false);
-            return Ok(Trial { grant, provider: old, saved });
+            return Ok(Trial { grant, provider: old, saved, hidden: Vec::new() });
         }
         let mut patch = req.provider.unwrap_or_default();
         if old.is_none() && patch.name.is_none() {
@@ -1346,6 +1349,10 @@ impl Providers {
         stored(&self.lock())?;
         self.check_address(&new)?;
         let mut g = self.lock();
+        // The copy of a Password Store entry is not used once the operator has locked it again.
+        if key_from && self.vault_state() != Vault::Unlocked {
+            return Err(vault_locked());
+        }
         let had = stored(&g)?;
         let borrows = had.is_some();
         let had = had.unwrap_or_default();
@@ -1355,12 +1362,17 @@ impl Providers {
             ..Default::default()
         };
         new.id = temp.clone();
+        // What a saved provider would keep from a run, this draft keeps from its test.
+        let is_it = |value: &str| value.len() >= MIN_SECRET && secret.key.iter().chain(secret.headers.values()).any(|s| s.as_str() == value);
+        let mut hidden: Vec<String> = login.iter().filter(|(_, value)| is_it(value)).map(|(name, _)| name.clone()).collect();
+        hidden.extend(new.env_names.iter().filter(|n| !own_env(n)).cloned());
+        hidden.retain(|n| !KEPT_ENV.contains(&n.as_str()));
         let grant = self.cfg.proxy.grant(target_of(&new, destination(&new), Some(secret), shell), run)?;
         if let Some(old) = old.as_ref().filter(|_| borrows) {
             g.borrowed.insert(temp.clone(), old.id.clone());
         }
         self.audit("test", old.as_ref().map_or(temp.as_str(), |o| &o.id), &[], "", key_from);
-        Ok(Trial { grant, provider: new, saved: None })
+        Ok(Trial { grant, provider: new, saved: None, hidden })
     }
 
     pub(super) fn trial_over(&self, id: &str) {

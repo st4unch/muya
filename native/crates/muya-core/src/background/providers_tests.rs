@@ -941,3 +941,26 @@ fn a_key_that_could_not_be_deleted_is_deleted_at_the_next_unlock() {
         assert!(!std::fs::read_to_string(f.file()).unwrap().contains("keysToDelete"));
     }
 }
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_copied_entry_is_not_used_after_the_operator_locked_again() {
+    let f = fx();
+    f.add("https://models.example.test/v1", false);
+    credstore::add_credential(&f.vault, "other".into(), String::new(), "token".into(), "value-of-the-entry".into()).unwrap();
+    let entry = credstore::list_meta(&f.vault).unwrap().pop().unwrap().id;
+    // The look-up of the address waits for this file, after the entry was copied.
+    let names = f.dir.path().join("dns.json");
+    std::fs::remove_file(&names).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&names).status().unwrap().success());
+    let draft = json!({"provider": {"name": "Draft", "api": "openai-completions", "baseUrl": "http://drafts.example.test/v1", "plainHttp": true,
+        "models": [{"id": "example-model"}]}, "keyFrom": entry});
+    let providers = f.providers.clone();
+    let tested = std::thread::spawn(move || providers.trial(serde_json::from_value(draft).unwrap(), true).map(|_| ()));
+    let mut reader = std::fs::OpenOptions::new().write(true).open(&names).unwrap();
+    f.lock();
+    reader.write_all(br#"{"drafts.example.test":["10.0.0.5"]}"#).unwrap();
+    drop(reader);
+    let refused = tested.join().unwrap().unwrap_err();
+    assert!(refused.starts_with("VAULT_LOCKED"), "{refused}");
+}
