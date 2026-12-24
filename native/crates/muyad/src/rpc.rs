@@ -454,7 +454,8 @@ impl Rpc {
                 Ok(Value::Null)
             }
             "background.pi.signOut" => pi.sign_out().map(done),
-            "background.list" => Ok(json!({ "agents": m.list(Operator) })),
+            "background.list" => Ok(json!({ "agents": m.list(Operator).into_iter().map(brief_agent).collect::<Vec<_>>() })),
+            "background.get" => m.view(Operator, text("id")?),
             "background.connections" => {
                 let switch = self.providers.as_ref().is_some_and(|p| p.claude_user_sign_in());
                 Ok(json!({ "claude": muya_core::background::claude::connection_with(switch) }))
@@ -1265,8 +1266,26 @@ impl Rpc {
     }
 }
 
+/// The app's list carries the start of each reply; the whole one is asked for with `background.get` when a card is opened.
+fn brief_agent(mut agent: Value) -> Value {
+    if let Some(reply) = agent["lastReply"].as_str() {
+        let (length, start) = (reply.chars().count(), reply.chars().take(300).collect::<String>());
+        agent["lastReply"] = json!(start);
+        agent["replyLength"] = json!(length);
+    }
+    agent
+}
+
 #[cfg(test)]
 mod operator_only_tests {
+    #[test]
+    fn the_agent_list_carries_the_start_of_a_reply_and_its_length() {
+        let long = super::brief_agent(serde_json::json!({"id": "a", "lastReply": "é".repeat(5000)}));
+        assert_eq!((long["lastReply"].as_str().unwrap().chars().count(), long["replyLength"].as_u64()), (300, Some(5000)));
+        let short = super::brief_agent(serde_json::json!({"lastReply": "done"}));
+        assert_eq!((short["lastReply"].as_str(), short["replyLength"].as_u64()), (Some("done"), Some(4)));
+    }
+
     use super::*;
 
     #[test]

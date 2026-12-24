@@ -230,6 +230,11 @@ final class BackgroundAgentsPage: PageView {
         for (i, a) in agents.enumerated() {
             if let c = cards.first(where: { $0.agent.id == a.id }) { c.update(a); continue }
             let c = BackgroundAgentCard(a, center: center)
+            c.onToggle = { [weak self] card in
+                let open = !card.isOpened
+                if open { self?.cards.forEach { if $0 !== card && $0.isOpened { $0.setOpen(false) } } }
+                card.setOpen(open)
+            }
             c.translatesAutoresizingMaskIntoConstraints = false
             cards.insert(c, at: min(i, cards.count)); cardsHost.insertArrangedSubview(c, at: min(i, cardsHost.arrangedSubviews.count))
             c.widthAnchor.constraint(equalTo: cardsHost.widthAnchor).isActive = true
@@ -280,15 +285,21 @@ final class BackgroundAgentCard: NSView, NSTextFieldDelegate {
     private let center: BackgroundCenter
     private let name = ThemedText.title(""), engine = NSTextField(labelWithString: ""), place = ThemedText.plainHelper("")
     private let pill = ThemedPill("", fg: .clear)
-    private let note = ThemedText.plainHelper(""), problem = ThemedText.plainHelper(""), task = ThemedText.plainHelper(""), reply = ThemedText.plainHelper(""), error = ThemedText.plainHelper("")
+    private let note = ThemedText.plainHelper(""), problem = ThemedText.plainHelper(""), task = ThemedText.plainHelper(""), error = ThemedText.plainHelper("")
+    private let preview = ThemedText.plainHelper(""), result = ThemedText.plainHelper("")
+    /// The reply in full, only while the card is open: a box with its own scrolling, and Copy.
+    private let replyHost = NSStackView()
+    let copy = ModalButton("Copy")
+    private var replyBox: NSView?, boxText = "", full: String?, fullKey = ""
+    static var pasteboard = NSPasteboard.general
+    /// Opens or folds this card; the page keeps at most one open.
+    var onToggle: ((BackgroundAgentCard) -> Void)?
     private let asksHost = NSStackView(), composer = NSStackView()
     let field = Kit.field("", label: "Message")
     let send = ModalButton("Send", style: .primary, height: 32), stop = ModalButton("Stop"), close = ModalButton("Close"), remove = ModalButton("Remove"), fold = ModalButton("Details")
     private(set) var askCards: [BackgroundAskCard] = []
-    /// nil = open agents are unfolded, closed ones folded.
-    private var unfolded: Bool?
-    private var isUnfolded: Bool { unfolded ?? agent.isOpen }
-    private static let foldedLines = 2
+    private(set) var isOpened = false
+    static let replyLimit: CGFloat = 240
 
     init(_ a: BackgroundAgent, center: BackgroundCenter) {
         agent = a; self.center = center
@@ -298,13 +309,18 @@ final class BackgroundAgentCard: NSView, NSTextFieldDelegate {
         name.lineBreakMode = .byTruncatingTail
         for l in [engine, place, name] { l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
         problem.textColor = Theme.dynamic(.dangerText); error.textColor = Theme.dynamic(.dangerText); error.isHidden = true
-        reply.textColor = Theme.dynamic(.text); reply.font = ThemeFont.sans(13); reply.isSelectable = true
+        preview.textColor = Theme.dynamic(.text); preview.font = ThemeFont.sans(13)
+        Self.cut(preview, lines: 2)
+        for l in [note, problem, error] { Self.cut(l, lines: 3) }
+        replyHost.orientation = .vertical; replyHost.alignment = .trailing; replyHost.spacing = 4
+        copy.setAccessibilityLabel("Copy the reply of \(a.name)")
+        copy.onClick = { [weak self] in guard let self else { return }; Self.pasteboard.clearContents(); Self.pasteboard.setString(self.boxText, forType: .string) }
         task.isSelectable = true; note.textColor = Theme.dynamic(.warningText)
         asksHost.orientation = .vertical; asksHost.spacing = 8; asksHost.alignment = .leading
         field.delegate = self; field.target = self; field.action = #selector(submit)
         send.onClick = { [weak self] in self?.submit() }
         stop.onClick = { [weak self] in self?.act("stop") }; close.onClick = { [weak self] in self?.act("close") }; remove.onClick = { [weak self] in self?.act("remove") }
-        fold.onClick = { [weak self] in guard let self else { return }; self.unfolded = !self.isUnfolded; self.show() }
+        fold.onClick = { [weak self] in guard let self else { return }; if let t = self.onToggle { t(self) } else { self.setOpen(!self.isOpened) } }
         stop.toolTip = "Ends what it is doing now. The agent stays open."
         close.toolTip = "Ends the agent. The conversation is kept, and a message reopens it."
         remove.toolTip = "Takes the agent off this list."
@@ -313,7 +329,7 @@ final class BackgroundAgentCard: NSView, NSTextFieldDelegate {
         composer.orientation = .horizontal; composer.spacing = 8; composer.distribution = .fill
         composer.addArrangedSubview(FieldBox(field)); composer.addArrangedSubview(send)
         send.setContentHuggingPriority(.required, for: .horizontal)
-        let col = BackgroundAskParts.fill([head, place, task, note, problem, reply, asksHost, error, composer], spacing: 8)
+        let col = BackgroundAskParts.fill([head, place, task, result, preview, note, problem, asksHost, error, replyHost, composer], spacing: 8)
         col.setCustomSpacing(3, after: head)
         let box = ThemedBox(.card)
         Kit.pin(col, in: box, insets: NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14))
@@ -342,27 +358,70 @@ final class BackgroundAgentCard: NSView, NSTextFieldDelegate {
         return all.boundingRect(with: NSSize(width: place.bounds.width - 4, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading]).height > place.bounds.height + 2
     }
     var taskText: String { task.isHidden ? "" : task.stringValue }
+    var resultText: String { result.isHidden ? "" : result.stringValue }
+    var previewText: String { preview.isHidden ? "" : preview.stringValue }
+    var previewHeight: CGFloat { preview.isHidden ? 0 : preview.frame.height }
+    var replyBoxHeight: CGFloat { replyHost.isHidden ? 0 : replyBox?.frame.height ?? 0 }
+    var replyBoxLength: Int { replyHost.isHidden ? 0 : boxText.unicodeScalars.count }
+    var replyIsSelectable: Bool { replyBox.map { Self.selectable($0) } ?? false }
+    private static func selectable(_ v: NSView) -> Bool { (v as? NSTextField)?.isSelectable == true || v.subviews.contains(where: selectable) }
+    func debugScrollIntoView() { window?.layoutIfNeeded(); scrollToVisible(bounds) }
+
+    /// At most `lines` lines, hard breaks included: a truncating line break mode would not wrap and would ignore the limit.
+    private static func cut(_ l: NSTextField, lines: Int) {
+        l.cell?.wraps = true; l.lineBreakMode = .byWordWrapping; l.maximumNumberOfLines = lines; l.cell?.truncatesLastVisibleLine = true
+    }
+
+    func setOpen(_ open: Bool) {
+        isOpened = open
+        if !open { full = nil; fullKey = "" }
+        show()
+    }
+
+    /// Fetched when the card opens, and again when the agent says something new while it is open.
+    private func fetchReply() {
+        let key = "\(agent.replyLength)|\(agent.changedMs)"
+        guard isOpened, agent.replyIsCut, key != fullKey else { return }
+        fullKey = key
+        center.readReply(agent.id) { [weak self] text in
+            guard let self, self.fullKey == key else { return }
+            if let text { self.full = text; self.showReply() } else { self.fullKey = "" }
+        }
+    }
+    private func showReply() {
+        let text = !isOpened || agent.body.isEmpty ? "" : agent.replyIsCut ? full ?? agent.body : agent.body
+        replyHost.isHidden = text.isEmpty
+        copy.isEnabled = !agent.replyIsCut || full != nil
+        guard text != boxText else { return }
+        boxText = text
+        replyHost.arrangedSubviews.forEach { replyHost.removeArrangedSubview($0); $0.removeFromSuperview() }
+        replyBox = nil
+        guard !text.isEmpty else { return }
+        let box = BackgroundAskParts.box(text, limit: Self.replyLimit, label: "Reply of \(agent.name)")
+        replyBox = box
+        replyHost.addArrangedSubview(box); box.translatesAutoresizingMaskIntoConstraints = false; box.widthAnchor.constraint(equalTo: replyHost.widthAnchor).isActive = true
+        replyHost.addArrangedSubview(copy)
+    }
     private func showPlace() {
         place.stringValue = "\(agent.startedBy)  ·  \(agent.cwd)  ·  \(ScheduleFormat.relTime(ms: agent.changedMs, now: Date()))" + (agent.projectRules ? "  ·  project rules" : "") + (agent.tools.isEmpty ? "" : "  ·  Muya tools: \(agent.tools.joined(separator: ", "))") + (agent.spent.map { "  ·  \($0)" } ?? "")
         place.toolTip = place.stringValue
     }
 
     private func show() {
-        let a = agent, open = isUnfolded
+        let a = agent, open = isOpened
         name.stringValue = a.name; relabel()
         let tone: Tone = a.problem != nil ? .bad : a.state == .idle ? .good : a.state == .closed ? .quiet : .busy
         Self.paint(pill, a.stateLabel, tone)
         showPlace()
         note.stringValue = a.hint ?? ""; note.isHidden = a.hint == nil
         problem.stringValue = a.problem ?? ""; problem.isHidden = a.problem == nil
-        reply.stringValue = a.body; reply.isHidden = a.body.isEmpty
+        result.stringValue = a.resultLine ?? ""; result.isHidden = a.resultLine == nil
+        preview.stringValue = a.preview; preview.isHidden = open || a.preview.isEmpty
+        problem.toolTip = a.problem
+        fetchReply(); showReply()
         task.stringValue = "Task: " + (open ? a.task : a.task.split(separator: "\n", omittingEmptySubsequences: true).joined(separator: " ")); task.isHidden = a.task.isEmpty
         task.maximumNumberOfLines = open ? 6 : 1; task.toolTip = a.task
         task.lineBreakMode = open ? .byWordWrapping : .byTruncatingTail; task.cell?.truncatesLastVisibleLine = true; task.invalidateIntrinsicContentSize()
-        reply.maximumNumberOfLines = open ? 0 : Self.foldedLines
-        reply.lineBreakMode = open ? .byWordWrapping : .byTruncatingTail
-        reply.cell?.truncatesLastVisibleLine = !open
-        reply.invalidateIntrinsicContentSize()
         stop.isHidden = !a.canStop; close.isHidden = !a.isOpen; remove.isHidden = a.isOpen
         fold.title = open ? "Fold" : "Details"
         fold.setAccessibilityLabel(open ? "Fold \(a.name)" : "Show \(a.name)")
@@ -396,7 +455,7 @@ final class BackgroundAgentCard: NSView, NSTextFieldDelegate {
         center.act("send", ["id": agent.id, "text": text]) { [weak self] why in
             guard let self else { return }
             self.sending = false; self.report(why)
-            if why == nil { if self.field.stringValue == text { self.field.stringValue = "" }; self.unfolded = true }
+            if why == nil, self.field.stringValue == text { self.field.stringValue = "" }
             self.show()
         }
     }

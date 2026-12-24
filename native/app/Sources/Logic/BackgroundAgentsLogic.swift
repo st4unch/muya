@@ -58,6 +58,13 @@ public struct BackgroundAgent: Equatable, Sendable {
     public let id: String, name: String, engine: String, model: String, cwd: String, owner: String
     public let state: State, lastReply: String, error: String?, unread: Int, changedMs: Int64, ownerName: String, task: String, read: Int, cached: Int, written: Int, hasHistory: Bool, projectRules: Bool
     public let asks: [BackgroundAsk]
+    /// The list carries only the start of a long reply; an older `muyad` sends it whole and no length.
+    public let replyLength: Int
+    public var replyIsCut: Bool { replyLength > lastReply.unicodeScalars.count }
+    /// Whom a session's agent answers: the operator is not its reader.
+    public var resultLine: String? { owner.isEmpty || lastReply.isEmpty || body.isEmpty ? nil : "The result is for \(ownerName.isEmpty ? "the session that started it" : ownerName)." }
+    /// The operator's own agent: the start of the reply, for the two lines of a folded card.
+    public var preview: String { owner.isEmpty ? body.split(whereSeparator: \.isNewline).prefix(4).joined(separator: "\n") : "" }
     public let role: String, note: String, touched: [String], tools: [String]
 
     public init?(json: [String: Any]) {
@@ -65,6 +72,7 @@ public struct BackgroundAgent: Equatable, Sendable {
         self.id = id; self.name = name; self.state = state
         engine = json["engine"] as? String ?? ""; model = json["model"] as? String ?? ""; cwd = json["cwd"] as? String ?? ""; owner = json["owner"] as? String ?? ""
         lastReply = json["lastReply"] as? String ?? ""; error = json["error"] as? String
+        replyLength = (json["replyLength"] as? NSNumber)?.intValue ?? lastReply.unicodeScalars.count
         unread = json["unread"] as? Int ?? 0; changedMs = (json["changedMs"] as? NSNumber)?.int64Value ?? 0
         ownerName = json["ownerName"] as? String ?? ""; task = json["task"] as? String ?? ""
         let t = json["tokens"] as? [String: Any] ?? [:]
@@ -114,7 +122,8 @@ public struct BackgroundAgent: Equatable, Sendable {
         return (error?.isEmpty ?? true) ? nil : error
     }
     public var body: String {
-        if problem != nil && (lastReply == error || signedOut) { return "" }
+        let isTheError = replyIsCut ? (error ?? "").hasPrefix(lastReply) : lastReply == error
+        if problem != nil && (isTheError || signedOut) { return "" }
         if !lastReply.isEmpty { return lastReply }
         return isOpen && state != .idle ? "No answer yet." : problem == nil ? "No answer." : ""
     }

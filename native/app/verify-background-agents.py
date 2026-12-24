@@ -109,7 +109,7 @@ check(card("Tester")["place"].startswith("started by you  ·  ") and card("Teste
 check(card("Tester")["task"] == "Task: TASK-ASK", "and the task", card("Tester")["task"])
 check(card("Worker")["draft"] == "half a mess", "a message being typed survives changes", card("Worker"))
 
-dbg("bg-type Tester TASK-LONG-ASK")
+dbg("bg-press Tester fold"); dbg("bg-type Tester TASK-LONG-ASK")
 check(dbg("bg-press Tester send") == "ok" and until(lambda: card("Tester").get("asks")) and card("Tester")["draft"] == "", "a message to a ready agent starts a turn", card("Tester"))
 dbg("rail Control")
 check(until(lambda: bar()["rows"]) and bar()["rows"][0]["buttons"] == ["deny", "review"], "a long request has no Allow in the bar", bar())
@@ -241,4 +241,82 @@ check(until(lambda: not there("signed-out")), "and runs there")
 dbg("rail Agents")
 check(until(lambda: state()["claude"].startswith("Signed in|") and state()["claudeStep"] == ""), "back on the page: signed in, no button", state()["claude"])
 check(until(lambda: state()["claudeUsage"].startswith("5-hour limit 40% used")), "and the plan limits are back", state()["claudeUsage"])
+
+# The list stays short whatever an agent answers: 60 lines of Markdown, one of them 500 characters.
+WORK = os.path.dirname(APP)
+REPLY = "\n".join(["# Report", "", "| File | Result |", "|---|---|"] + [f"| src/file-{i}.rs | ok |" for i in range(20)] + ["", "## Details", "long " * 100] + [f"- finding {i} of the run" for i in range(33)])
+assert len(REPLY.split("\n")) == 60 and max(map(len, REPLY.split("\n"))) == 500
+with open(HOME + "/long-result", "w") as f:
+    f.write(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": REPLY, "session_id": "s", "usage": {"input_tokens": 10, "output_tokens": 420}}) + "\n")
+
+
+def session_start(name, task):
+    """An agent started by a session: a shell in a tab, listed as "docs tab", asks the broker."""
+    out = dbg("new " + HOME + "/project")
+    dbg("select " + out.split()[1])
+    time.sleep(1.0)
+    dbg("type " + json.dumps(f"echo $$ > {WORK}/tab.pid\n"))
+    assert until(lambda: os.path.exists(WORK + "/tab.pid") and os.path.getsize(WORK + "/tab.pid") > 1), "the tab's shell never answered"
+    with open(HOME + "/registry", "w") as f:
+        json.dump([{"sessionId": "sess-docs", "pid": int(open(WORK + "/tab.pid").read()), "kind": "interactive", "cwd": HOME + "/project", "name": "docs tab", "status": "idle"}], f)
+    with open(WORK + "/start.req", "w") as f:
+        f.write(json.dumps({"op": "start_background_agent", "name": name, "task": task, "cwd": HOME + "/project", "engine": "claude"}) + "\n")
+    dbg("type " + json.dumps(f"/usr/bin/nc -U -w 15 {WORK}/b.sock < {WORK}/start.req > {WORK}/start.out\n"))
+    until(lambda: os.path.exists(WORK + "/start.out") and os.path.getsize(WORK + "/start.out") > 0, 20)
+    dbg("rail Agents")
+
+
+def bounded(name, limit, label):
+    check(0 < card(name).get("height", 0) <= limit, f"{label}: the card of {name} is at most {limit} high", card(name).get("height"))
+
+
+def narrow_and_back(shot):
+    dbg("window 760 600")
+    shots("narrow-" + shot)
+    dbg("window 1200 800")
+
+
+dbg("window 1200 800")
+dbg("rail Agents")
+dbg("cfg-view agents")
+# Room under the limit of open agents.
+for c in state()["cards"]:
+    if "close" in c["buttons"]:
+        dbg(f"bg-press {c['name']} close")
+until(lambda: not any("close" in c["buttons"] for c in state()["cards"]))
+start("Report", "TASK-LONGREPLY")
+check(until(lambda: card("Report").get("state") == "Ready", 20), "the operator's agent answered", card("Report") or dbg("bg-form error"))
+session_start("Handed", "TASK-LONGREPLY")
+check(until(lambda: card("Handed").get("state") == "Ready", 20), "the session's agent answered", card("Handed") or open(WORK + "/start.out").read())
+for name in ("Report", "Handed"):
+    bounded(name, 200, "idle")
+shots("long-folded")
+narrow_and_back("long-folded")
+for name in ("Report", "Handed"):
+    dbg(f"bg-press {name} close")
+    check(until(lambda: card(name).get("state") == "Closed"), f"{name} is closed", card(name))
+    bounded(name, 200, "closed")
+check("docs tab" in card("Handed")["place"] and card("Handed").get("result") == "The result is for docs tab." and card("Handed").get("preview") == "", "a session's agent says whom the result is for, and shows none of it", card("Handed"))
+check(card("Report").get("preview", "").startswith("# Report") and 0 < card("Report").get("previewHeight", 0) <= 40 and card("Report").get("result") == "", "the operator's agent shows its first two lines", card("Report"))
+check(card("Report").get("held", 9999) <= 300 and card("Handed").get("held", 9999) <= 300, "the list carries no whole reply", [card(n).get("held") for n in ("Report", "Handed")])
+shots("long-closed")
+
+# Details: the whole reply in a box with its own scrolling; one card at a time.
+dbg("bg-press Report fold")
+check(until(lambda: card("Report").get("boxLength") == len(REPLY)), "Details fetches the whole reply", (card("Report").get("boxLength"), len(REPLY)))
+# 240 of text in a frame with a 1 pt border.
+check(0 < card("Report").get("boxHeight", 0) <= 242 and card("Report")["boxSelectable"], "in a selectable box at most 240 high", card("Report"))
+bounded("Report", 520, "opened")
+check(dbg("bg-copy Report") == str(len(REPLY)), "Copy takes the whole reply", dbg("bg-copy Report"))
+dbg("bg-scroll Report")
+shots("long-opened")
+narrow_and_back("long-opened")
+dbg("bg-press Handed fold")
+check(until(lambda: card("Handed").get("boxLength") == len(REPLY) and not card("Report").get("open")), "opening another card folds the first", [(c["name"], c.get("open")) for c in state()["cards"]])
+bounded("Handed", 520, "opened")
+bounded("Report", 200, "folded again")
+dbg("bg-scroll Handed")
+shots("long-opened-session")
+check([c.get("open") for c in state()["cards"]].count(True) == 1, "only one card is open", [(c["name"], c.get("open")) for c in state()["cards"]])
+dbg("bg-press Handed fold")
 sys.exit(1 if fails else 0)

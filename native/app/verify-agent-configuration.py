@@ -597,6 +597,7 @@ def idle_checks():
     check(until(lambda: fake.of("close"), 5), "AC-68: one click and its confirmation close the stream", fake.of("close"))
     dbg("cfg-view agents")
     check(until(lambda: card("Waiter").get("state") != "Working"), "the turn ends", card("Waiter"))
+    dbg("bg-press Waiter fold")
     dbg("bg-type Waiter again")
     dbg("bg-press Waiter send")
     check(until(lambda: "The Password Store was locked, so this agent has no access to Idle proxy." in card("Waiter").get("body", "") + card("Waiter").get("problem", ""), 20), "AC-68: the card says the Password Store is locked", card("Waiter"))

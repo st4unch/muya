@@ -83,6 +83,13 @@ final class BackgroundCenter {
 
     private func configMoved() { if configWanted { loadConfig() } }
 
+    /// The whole reply of one agent; nil when this `muyad` cannot say it.
+    func readReply(_ id: String, _ done: @escaping @MainActor (String?) -> Void) {
+        store.call("background.get", ["id": id]) { r in
+            if case let .success(v) = r { done((v as? [String: Any])?["lastReply"] as? String) } else { done(nil) }
+        }
+    }
+
     private var configWaiters: [() -> Void] = []
 
     /// Asking also starts Claude Code once, so it runs when something shows the answer, never on a timer.

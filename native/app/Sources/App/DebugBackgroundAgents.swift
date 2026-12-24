@@ -18,6 +18,7 @@ extension DebugServer {
             page.layoutSubtreeIfNeeded()
             return json(["claude": page.claudeStatus, "pi": page.piRow.text, "claudeStep": page.claudeStep.isHidden ? "" : page.claudeStep.title, "claudeUsage": page.claudeUsage.text, "piUsage": page.piRow.usage.text, "piWidth": Int(page.piRow.textWidth), "piButtons": page.piRow.buttons.keys.map(\.rawValue).sorted(), "message": page.messageText, "summary": page.summaryText, "form": page.form != nil, "cards": page.cards.map { k -> [String: Any] in
                 ["name": k.agent.name, "id": k.agent.id, "engine": k.engineText, "state": k.agent.stateLabel, "body": k.agent.body, "place": k.placeText, "placeCut": k.placeIsCut, "task": k.taskText, "hint": k.agent.hint ?? "", "problem": k.agent.problem ?? "", "draft": k.field.stringValue, "height": Int(k.frame.height), "width": Int(k.frame.width),
+                 "open": k.isOpened, "result": k.resultText, "preview": k.previewText, "previewHeight": Int(k.previewHeight), "boxHeight": Int(k.replyBoxHeight), "boxLength": k.replyBoxLength, "boxSelectable": k.replyIsSelectable, "held": k.agent.lastReply.unicodeScalars.count,
                  "asks": k.askCards.map { ["tool": $0.ask.tool, "detail": $0.ask.detail] }, "buttons": [("stop", k.stop), ("close", k.close), ("remove", k.remove), ("send", k.send)].filter { !$0.1.isHiddenOrHasHiddenAncestor && $0.1.isEnabled }.map(\.0)]
             }])
         case "bg-roles": return page.roleRows.map(\.text).joined(separator: "\n")
@@ -47,6 +48,15 @@ extension DebugServer {
         case "bg-press":   // bg-press <agent name> <stop|close|remove|fold|send|allow|deny>
             guard w.count >= 2, let k = page.cards.first(where: { $0.agent.name == w[0] }) else { return "error: no such agent" }
             return press(["stop": k.stop, "close": k.close, "remove": k.remove, "fold": k.fold, "send": k.send, "allow": k.askCards.first?.allow, "deny": k.askCards.first?.deny][w[1]] ?? nil)
+        case "bg-scroll":   // bg-scroll <agent name>: its card into view
+            guard let k = page.cards.first(where: { $0.agent.name == arg }) else { return "error: no such agent" }
+            k.debugScrollIntoView(); return "ok"
+        case "bg-copy":   // bg-copy <agent name>: its Copy button, into a pasteboard of the test; answers the length
+            guard let k = page.cards.first(where: { $0.agent.name == arg }) else { return "error: no such agent" }
+            BackgroundAgentCard.pasteboard = NSPasteboard(name: NSPasteboard.Name("muya.test.background"))
+            defer { BackgroundAgentCard.pasteboard = .general }
+            guard press(k.copy) == "ok" else { return "error: no Copy now" }
+            return "\(NSPasteboard(name: NSPasteboard.Name("muya.test.background")).string(forType: .string)?.unicodeScalars.count ?? -1)"
         case "bg-type":   // bg-type <agent name> <text>: as if typed in its message field
             let p = arg.split(separator: " ", maxSplits: 1).map(String.init)
             guard p.count == 2, let k = page.cards.first(where: { $0.agent.name == p[0] }) else { return "error: no such agent" }

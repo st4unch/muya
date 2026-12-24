@@ -26,7 +26,7 @@ cat > "$H/bin/claude" <<'CLI'
 # The sign-in look may put --setting-sources in front of "auth".
 [ "$1" = --setting-sources ] && shift 2
 case "$1" in
-  agents) echo '[]'; exit 0;;
+  agents) cat "$HOME/registry" 2>/dev/null || echo '[]'; exit 0;;
   --help) echo '--replay-user-messages --permission-prompts --strict-mcp-config --setting-sources'; exit 0;;
   auth) if [ "$2" = login ]; then rm -f "$HOME/signed-out"; echo "Login successful"; exit 0; fi; if [ -f "$HOME/signed-out" ]; then echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; fi; echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max","email":"someone@example.com"}'; exit 0;;
 esac
@@ -45,6 +45,7 @@ while IFS= read -r line; do
     *TASK-ASK*) ask 'npm test -- --run';;
     *TASK-LONG-ASK*) ask 'cd project \n npm ci \n npm test -- --run';;
     *TASK-WORK*) ;;
+    *TASK-LONGREPLY*) cat "$HOME/long-result";;
     *TASK-OUT*) result 'Not logged in · Please run /login' true;;
     *) result "resumed=$resumed" false;;
   esac
