@@ -43,8 +43,9 @@ A phase closes only with the command and result line here. "0 tests run" is a fa
 | Phase | Criteria | Command | Result |
 |---|---|---|---|
 | 1 | AC-61, first run (Pi started by the test) | `cargo test -p muyad --features test-hooks --test model_providers_real -- --ignored --test-threads=1` | 2 passed, 0 failed (run twice, by the implementer and the orchestrator) |
-| 1 | AC-13, AC-18, AC-51, AC-61 on the finished proxy | PRD §11.1 | not run |
-| 1 | AC-65, AC-70 | PRD §11.1 | not run |
+| 1 | AC-13, AC-18, AC-51, AC-61 (through the manager), AC-70 | `cargo test -p muyad --features test-hooks --test model_providers_real -- --ignored --test-threads=1` | 8 passed, 0 failed |
+| 1 | AC-65 | PRD §11.1, the two `--exact` commands | 1 passed; 1 passed |
+| 1 | whole workspace and app, code of `eb3cdf0` | `cargo test --workspace --no-fail-fast`; `app/build.sh test`; `app/verify-background-agents.sh` | 1667 passed, 9 failed, 53 ignored; 582/0; 79/0 |
 | 2 | AC-34, AC-59, AC-63 | PRD §11.1 | not run |
 
 AC-61, socket and loopback comparison: every step passed in all three formats, so the transport of D2 stands. First text 1536 to 1650 ms before
@@ -73,8 +74,14 @@ was walked for all 108 combinations in v0.4: each had a row.
 | 2026-12-24 | `muyad`: `model_provider_fixture.rs`, `tests/fixtures/pi_standin.mjs`, `tests/common/model_rig.rs`, `tests/model_providers*.rs` | Test rig of §11.1 | AC-61 |
 | 2026-12-24 | `background/model_proxy.rs`, `gateway/downstream/remote.rs` (address and header rules shared), `muyad/tests/model_providers*.rs` | The finished proxy | AC-5 to AC-12, AC-14, AC-15, AC-55, proxy part of AC-1 and AC-56 |
 | 2026-12-24 | `background/providers.rs`, `credstore.rs`, `gateway/audit.rs`, `muyad`: `rpc.rs`, `rpc_agents.rs`, `main.rs`, `tests/model_providers_rpc.rs`, `tests/fixtures/config-rpc/` | Records, vault map, app RPC, lock behaviour, audit | AC-3, AC-16, AC-17, AC-19, AC-56, AC-57, AC-71; without a real agent start: AC-1, AC-4, AC-54, AC-64, AC-69 |
+| 2026-12-24 | `background/`: `manager.rs`, `pi.rs`, `pi_setup.rs`, `worker.rs`, `roles.rs`, `sandbox.rs`; `muyad`: `main.rs`, `tests/model_providers_{choose,run,real}.rs`, `tests/common/model_daemon.rs`; `app/verify-model-providers.sh` | Runs with a custom model, start rules, environment, folder rule, headless check | the rest of Phase 1 |
 
 ## Decisions
+- The 9 failures of the workspace run: `handoff_link…`, `stable_copy…`, `ac24b…`, `mass_delete…` fail at the base too. Under load only, 5/5 alone:
+  two of `background_claude`, `finds_capable_cli…`, `burst_fires_once`. `a_device_found_over_mdns…` passes 3 of 5 alone; not compared with the
+  base, but no sync file differs from it.
+- Open: `muyad` never turns its debug log on, so the line per request of §9 is not written anywhere yet.
+- The harness of `the_real_pi_uses_an_attached_tool` links Node.js into its own `bin`; no assertion changed.
 - Independent security review of the proxy (slice B): 0 Critical, 0 High, 1 Medium, 2 Low. Repaired at the start of slice D.
 - Slice C: an edit forgets the held key of a provider; with the vault locked it is taken again at the next unlock.
 - Slice B: not strictly held: "at most 256 KiB waits per request". The connection buffer is 64 KiB, but one read piece of the HTTP client (up to
