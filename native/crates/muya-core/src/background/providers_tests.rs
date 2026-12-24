@@ -830,3 +830,36 @@ fn a_grant_that_ends_keeps_no_key_header_value_or_client() {
         assert_eq!(grant.memory(), (false, 0, false), "{what}");
     }
 }
+
+#[test]
+fn muyas_and_pis_own_variables_are_never_named_or_removed() {
+    let mut f = fx();
+    let login = |dir: &Path, vault: &Arc<CredStore>, runtime: &tokio::runtime::Runtime| {
+        Providers::open(Config {
+            state_dir: dir.join("state"),
+            audit_dir: dir.join("audit"),
+            vault: vault.clone(),
+            proxy: ModelProxy::with_seams(&dir.join("state"), runtime.handle().clone(), Seams::default()).unwrap(),
+            shell: Box::new(ShellProxy::default),
+            login: Box::new(|| ["PI_CODING_AGENT_DIR", "MUYA_BACKGROUND", "OTHER_NAME"].map(|n| (n.to_string(), KEY.to_string())).to_vec()),
+            claude: Box::new(|| json!({"signedIn": false})),
+            changed: Box::new(|| {}),
+        })
+    };
+    f.providers = login(f.dir.path(), &f.vault, &f.runtime);
+    let id = f.add("https://models.example.test/v1", false);
+    for name in ["MUYA_MODEL_RUN", "PI_CODING_AGENT_DIR"] {
+        let before = f.disk();
+        let e = f.edit(&id, json!({"provider": {"envNames": [name]}})).unwrap_err();
+        assert!(e.starts_with("BAD_FIELD: \"envNames\""), "{e}");
+        assert_eq!(f.disk(), before);
+    }
+    // Found by value: only the foreign name is recorded and removed.
+    assert_eq!(f.providers.hidden_env(), ["OTHER_NAME"]);
+    assert_eq!(f.view(&id)["envNames"], json!(["OTHER_NAME"]));
+    f.edit_on_disk(|p| p["envNames"] = json!(["MUYA_BACKGROUND", "PI_CODING_AGENT_DIR", "EXAMPLE_KEY"]));
+    f.lock();
+    f.providers = login(f.dir.path(), &f.vault, &f.runtime);
+    assert_eq!(f.view(&id)["state"], "locked", "the file is still read");
+    assert_eq!(f.providers.hidden_env(), ["EXAMPLE_KEY"]);
+}

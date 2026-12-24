@@ -200,6 +200,16 @@ pub enum DefaultModel {
 
 /// Never removed from Pi's environment.
 const KEPT_ENV: [&str; 7] = ["PATH", "HOME", "TMPDIR", "USER", "SHELL", "LANG", "NODE_EXTRA_CA_CERTS"];
+/// The variables of Muya and of Pi itself: no provider names them and none is removed from a run.
+const OWN_ENV: [&str; 2] = ["MUYA_", "PI_"];
+
+fn own_env(name: &str) -> bool {
+    OWN_ENV.iter().any(|p| name.starts_with(p))
+}
+
+fn kept_env(name: &str) -> bool {
+    own_env(name) || KEPT_ENV.contains(&name)
+}
 const MIN_SECRET: usize = 8;
 
 impl std::fmt::Debug for Providers {
@@ -509,6 +519,10 @@ fn patched(old: Option<&Provider>, patch: &Patch) -> Result<Provider, String> {
         None => {}
     }
     if let Some(names) = &patch.env_names {
+        // Here and not in `check_record`, so that a file that holds one is still read.
+        if names.iter().any(|n| own_env(n)) {
+            return Err(bad("envNames", "cannot name a variable of Muya or of Pi (MUYA_…, PI_…)."));
+        }
         p.env_names = names.clone();
     }
     p.base_url = normal_url(&p.base_url).map_err(|why| bad("baseUrl", why))?;
@@ -1200,7 +1214,7 @@ impl Providers {
             let secrets: Vec<&Zeroizing<String>> = entry.iter().flat_map(|e| e.key.iter().chain(e.headers.values())).filter(|v| v.len() >= MIN_SECRET).collect();
             for (name, value) in env {
                 let found = secrets.iter().any(|s| s.as_str() == value);
-                if found && !p.env_names.contains(name) && env_name(name) && !KEPT_ENV.contains(&name.as_str()) && p.env_names.len() < MAX_ENV_NAMES {
+                if found && !p.env_names.contains(name) && env_name(name) && !kept_env(name) && p.env_names.len() < MAX_ENV_NAMES {
                     p.env_names.push(name.clone());
                 }
                 if found {
@@ -1212,7 +1226,7 @@ impl Providers {
         if next != g.saved && g.read_only.is_none() {
             let _ = self.commit(g, next);
         }
-        hidden.retain(|n| !KEPT_ENV.contains(&n.as_str()));
+        hidden.retain(|n| !kept_env(n));
         hidden.sort();
         hidden.dedup();
         hidden
