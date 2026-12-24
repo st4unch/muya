@@ -137,6 +137,7 @@ def touch(name):
     open(HOME + "/" + name, "w").close()
 
 
+dbg("cfg-view config")   # AC-36: the Connections rows moved under Configuration
 check(pi()[0] == "Not installed" and state()["piButtons"] == ["install"] and "170 MB" in pi()[1], "Pi: not installed, says what Install does", state()["pi"])
 check(state()["piWidth"] > 600, "Pi's text uses the width of the row", state()["piWidth"])
 check(not there("npm-args") and not there("codex-asked"), "nothing is downloaded and Codex is not asked before Pi is used")
@@ -159,6 +160,7 @@ dbg("bg-pi signIn"); until(lambda: pi()[0] == "Signing in")
 touch("browser-done")
 check(until(lambda: pi()[0] == "Signed in") and state()["piButtons"] == ["signOut"], "signed in", state()["pi"])
 check(until(lambda: state()["piUsage"].startswith("5-hour limit 97% used")) and state()["piUsage"].endswith("as Codex reports it"), "what is left of the ChatGPT plan", state()["piUsage"])
+dbg("cfg-view agents")
 dbg("bg-form open")
 check(dbg("bg-form low") == "", "no warning for a plan with room", dbg("bg-form low"))
 dbg("bg-form engine pi")
@@ -175,6 +177,7 @@ shots("pi-agent")
 check(dbg("bg-press Sums allow") == "ok" and until(lambda: card("Sums")["body"] == "The total is 42 now."), "Allow reaches Pi", card("Sums"))
 check("--no-approve" in open(HOME + "/pi-args").read() and "PI-ASK" not in open(HOME + "/pi-args").read(), "the task is not on the command line")
 dbg("bg-press Sums close")
+dbg("cfg-view config")
 check(dbg("bg-pi signOut") == "ok" and until(lambda: pi()[0] == "Not signed in"), "sign out", state()["pi"])
 
 dbg("settings-open"); dbg("settings-set autoApprove on"); dbg("settings-close"); dbg("rail Control")
@@ -186,6 +189,7 @@ dbg("rail Agents")
 check(until(lambda: card("Hands-off").get("state") == "Ready" and card("Hands-off")["body"].startswith("All 12 tests passed")), "the agent went on", card("Hands-off"))
 dbg("settings-open"); dbg("settings-set autoApprove off"); dbg("settings-close")
 
+dbg("cfg-view agents")
 # Ready-made agents. Pi is signed out here, so Recheck has to move to Claude.
 def roles():
     return dbg("bg-roles").split("\n")
@@ -225,6 +229,7 @@ check("mcp-config" in args() and "--agent" in args() and "Muya tools: skills, sc
 check(until(lambda: card("Mine")["place"].endswith("420 written")) and not any(c["placeCut"] for c in state()["cards"]), "no part of a card's info line is cut away", [(c["name"], c["placeCut"], c["place"]) for c in state()["cards"]])
 check(dbg("bg-role Worker edit") == "ok" and dbg("bg-role - reset") == "ok" and until(lambda: roles()[1] == "Worker|Claude · sonnet, else Pi  ·  Used 1 time"), "Back to default", roles())
 
+dbg("cfg-view config")
 open(HOME + "/signed-out", "w").close()
 dbg("rail Control"); dbg("rail Agents")
 check(until(lambda: state()["claude"].startswith("Not signed in|")), "Claude: signed out", state()["claude"])

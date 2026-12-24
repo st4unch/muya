@@ -36,6 +36,7 @@ enum DebugSnap {
                 NSGraphicsContext.restoreGraphicsState()
             }
             for c in w.childWindows ?? [] { overlay(c) }
+            for s in w.sheets { overlay(s) }   // a question on top of a sheet
         }
         for c in main.childWindows ?? [] { overlay(c) }
         for s in main.sheets { overlay(s) }

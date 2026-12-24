@@ -85,6 +85,7 @@ final class BackgroundAgentsPage: PageView {
         cardsHost.orientation = .vertical; cardsHost.spacing = 10; cardsHost.alignment = .leading
 
         configView = AgentConfigView(store: store, claude: row, pi: piRow)
+        configView.onClaudeSignIn = { [weak self] in self?.checkConnections() }
         hintLink.onClick = { [weak self] in self?.showView(1) }
         hint.textColor = Theme.dynamic(.warningText); hint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         hintLink.setContentHuggingPriority(.required, for: .horizontal); hintLink.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -119,7 +120,7 @@ final class BackgroundAgentsPage: PageView {
     func showView(_ i: Int) {
         viewSwitch.selected = i
         agentsView.isHidden = i != 0; configView.isHidden = i == 0; newButton.isHidden = i != 0
-        if i == 1 { configView.show() }
+        if i == 1 { configView.show(); center.loadConfig() }
     }
 
     @objc private func configChanged() {
@@ -466,6 +467,7 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
     private static let piDefault = "Default OpenAI model"
     private let askHelp = ThemedText.plainHelper("")
     private let engineHelp = ThemedText.plainHelper(""), lowPlan = ThemedText.plainHelper("")
+    var engineHelpText: String { engineHelp.stringValue }
     private var usage: [String: BackgroundAgentsLogic.PlanUsage]
     var lowPlanText: String { lowPlan.isHidden ? "" : lowPlan.stringValue }
     private lazy var claudeModel = FieldBox(model)
@@ -575,7 +577,10 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
         let id = piModelIDs.indices.contains(piModel.selected) ? piModelIDs[piModel.selected] : ""
         return id.hasPrefix("muya-") || (id.isEmpty && config?.customDefault == true)
     }
-    private func showRulesNote() { rulesNote.isHidden = !(config?.claude.useUserSignIn == true && !isPi && rules.isOn) }
+    private func showRulesNote() {
+        rulesNote.isHidden = !(config?.claude.useUserSignIn == true && !isPi)
+        rulesNote.textColor = Theme.dynamic(rules.isOn ? .warningText : .textFaint)
+    }
     private func showPermission() { askHelp.stringValue = choices[permission.selected].helper }
 
     func showEngine() {

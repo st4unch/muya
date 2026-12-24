@@ -26,7 +26,7 @@ extension DebugServer {
                 let v = w.count > 2 ? w[2] : ""
                 switch w[1] {
                 case "engine": f.engine.selected = Int(v) ?? 0; f.engine.onChange?(f.engine.selected)
-                case "claude": f.claudeModel.stringValue = v; case "text": f.text.string = v; case "error": return f.error.stringValue
+                case "claude": f.claudeModel.stringValue = v; case "pi": f.piModel.stringValue = v; case "text": f.text.string = v; case "error": return f.error.stringValue
                 case "save": return press(f.save); case "reset": return press(f.reset); case "cancel": f.close()
                 default: return "error: bg-role"
                 }
@@ -64,7 +64,8 @@ extension DebugServer {
                 if let b = f.toolButtons.last { b.scrollToVisible(b.bounds.insetBy(dx: 0, dy: -40)) }
                 return f.toolButtons.map { ($0.state == .on ? "+" : "") + $0.title }.joined(separator: ",")
             case "see": return "\(f.role?.name ?? "None")|\(f.name.stringValue)|\(f.engine.options.joined(separator: ","))|\(f.engineID)|\(f.permission.isHiddenOrHasHiddenAncestor ? "fixed" : f.permission.titles.joined(separator: ","))"
-            case "pi-model": f.piModel.selected = f.piModel.titles.firstIndex(of: v) ?? 0; return f.piModel.titles.joined(separator: ",")
+            case "pi-model": if let i = f.piModel.titles.firstIndex(of: v), !f.piModel.disabled.contains(i) { f.piModel.selected = i; f.piModel.onChange?(i) }; return f.piModel.titles.joined(separator: ",")
+            case "see-pi": return "\(f.piModel.titleOfSelectedItem ?? "")|\(f.engineHelpText)|\(f.rulesNoteText)|\(f.piModel.disabled.sorted().map { f.piModel.titles[$0] }.joined(separator: ","))"
             case "rules": f.rules.isOn = v == "on"; case "permission": f.permission.selected = Int(v) ?? 0; f.permission.onChange?(f.permission.selected); case "start": return press(f.start); case "cancel": f.close(); case "error": return f.error.stringValue; case "low": return f.lowPlanText
             default: return "error: bg-form"
             }

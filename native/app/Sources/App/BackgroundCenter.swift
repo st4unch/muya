@@ -33,7 +33,8 @@ final class BackgroundCenter {
         self.store = store
         NotificationCenter.default.addObserver(forName: Store.eventNotification, object: store, queue: .main) { [weak self] n in
             if n.userInfo?["name"] as? String == "background-pi-changed" { NotificationCenter.default.post(name: BackgroundCenter.piChanged, object: nil) }
-            if n.userInfo?["name"] as? String == "background-config-changed" { MainActor.assumeIsolated { self?.configMoved() } }
+            // The idle lock tells only about the store.
+            if let name = n.userInfo?["name"] as? String, name == "background-config-changed" || name == "muya://vault-locked" { MainActor.assumeIsolated { self?.configMoved() } }
             if n.userInfo?["name"] as? String == "background-config-test", let raw = n.userInfo?["payload"] as? String {
                 MainActor.assumeIsolated { self?.testEvent(raw) }
             }

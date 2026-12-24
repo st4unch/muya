@@ -285,7 +285,7 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
         loaded = all.map { (id: $0.0, context: $0.1) }
         loadedList.arrangedSubviews.forEach { loadedList.removeArrangedSubview($0); $0.removeFromSuperview() }
         loadedChecks = []
-        loadedList.addArrangedSubview(ThemedText.plainHelper(all.isEmpty ? "The server lists no models." : "The server lists \(all.count) models. Tick the ones to use."))
+        loadedList.addArrangedSubview(ThemedText.plainHelper(all.isEmpty ? "The server lists no models." : "The server lists \(all.count) model\(all.count == 1 ? "" : "s"). Tick the ones to use."))
         for (id, context) in all.prefix(200) {
             let box = ThemedCheckbox(on: modelRows.contains { $0.id.stringValue.trimmed == id })
             box.setAccessibilityLabel("Use \(id)")
@@ -397,7 +397,7 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
     /// What the form shows, secure fields as set or empty only.
     var debugState: [String: Any] {
         ["title": title, "kind": kind.titleOfSelectedItem ?? "", "name": name.stringValue, "address": address.stringValue, "auth": Self.auths[auth.selected], "network": Self.networks[network.selected],
-         "key": secrets.debug, "keyHint": secrets.key.placeholderString ?? "", "keyEnabled": secrets.key.isEnabled, "keep": keep.isOn, "keepShown": !keepRow.isHidden, "plainShown": !plainRow.isHidden,
+         "key": secrets.debug, "keyHint": secrets.key.placeholderAttributedString?.string ?? secrets.key.placeholderString ?? "", "keyEnabled": secrets.key.isEnabled, "keep": keep.isOn, "keepShown": !keepRow.isHidden, "plainShown": !plainRow.isHidden,
          "headers": headerRows.map { ["name": $0.name.stringValue, "value": $0.value.stringValue.isEmpty ? "empty" : "set"] },
          "models": modelRows.map { "\($0.id.stringValue)|\($0.context.stringValue)|\($0.output.stringValue)" },
          "loaded": loaded.map(\.id), "notPassed": notPassed.isHidden ? "" : notPassed.stringValue,
@@ -507,6 +507,10 @@ final class ProviderReview: ConfigSheet {
         let headers = Dictionary(headerFields.filter { !$0.field.stringValue.isEmpty }.map { ($0.name, $0.field.stringValue) }, uniquingKeysWith: { $1 })
         if !headers.isEmpty { params["headers"] = headers }
         if keep.isOn != (record.keepWhileLocked ?? false) { params["keepWhileLocked"] = keep.isOn }
+        // The daemon takes an approval without a key, and the provider would go on waiting for one.
+        if record.state == "needs_key" && record.auth != "none" && params["key"] == nil && params["keyFrom"] == nil {
+            return fail(ConfigFailure("KEY_REQUIRED: Enter the key, or copy it from the Password Store."))
+        }
         busy = true; approve.isEnabled = false; error.isHidden = true
         center.configure("approve", params) { [weak self] _, e in
             guard let self else { return }
@@ -518,6 +522,8 @@ final class ProviderReview: ConfigSheet {
         if record.approval != "pending" { close(); onRemove?(record); return }
         center.configure("reject", ["id": record.id]) { [weak self] _, e in if let e { self?.fail(e) } else { self?.close() } }
     }
+
+    func debugHeaders(_ value: String) { for h in headerFields { h.field.stringValue = value } }
 
     override func wipe() {
         secrets.wipe()

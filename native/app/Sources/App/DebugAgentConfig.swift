@@ -84,6 +84,7 @@ extension DebugServer {
             guard let r = view.review else { return "error: no review" }
             switch first {
             case "key": r.secrets.key.stringValue = rest; return "ok"
+            case "headers": r.debugHeaders(rest); return "ok"
             case "approve": return press(r.approve); case "reject": return press(r.reject); case "cancel": return press(r.cancel)
             default: return "error: cfg-review"
             }
@@ -99,6 +100,7 @@ extension DebugServer {
             view.claudeSwitch.isOn = first == "on"; view.claudeSwitch.onChange?(view.claudeSwitch.isOn); return "ok"
         case "cfg-end": return press(view.endAccess)
         case "cfg-unlock": return press(view.unlock)
+        case "cfg-lock": c.store.call("vault.lock") { _ in c.backgroundPage.configView.show(); c.store.background.loadConfig() }; return "ok"
         case "cfg-master":   // cfg-master <password>: typed into the unlock sheet and submitted
             guard let s = VaultUnlock.sheet, s.window.isVisible else { return "error: no unlock sheet" }
             s.set("master", arg); s.set("again", arg); s.submitTapped(); return "ok"

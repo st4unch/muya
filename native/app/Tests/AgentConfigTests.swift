@@ -40,11 +40,11 @@ func runAgentConfigTests() {
         check(!text.contains("\"key\"") && !text.contains("\"headers\""), "names only")
         check(ProviderDraft(record()).key.isEmpty && ProviderDraft(record()).headers.allSatisfy { $0.value.isEmpty }, "an edit starts with empty secure fields")
     }
-    test("configuration: what is still coming from the daemon is read when it is there") {
-        let lost = example("get-key-lost.json").flatMap(AgentConfig.init(reply:)) ?? config(providers: [["id": "a", "name": "A", "state": "needs_key", "keyLost": true]])
+    test("configuration: a lost key and a sign-in from the user's settings are told apart") {
+        let lost = AgentConfig(reply: object("get-key-lost.json"))!
         check(lost.providers[0].keyLost && AgentConfigLogic.waitingText(lost.providers[0]) == AgentConfigLogic.keyLostText, "the entry is gone")
         check(AgentConfigLogic.waitingText(record(["state": "needs_key"])) == "Needs a key.", "never had one")
-        let user = example("get-user-settings.json").flatMap(AgentConfig.init(reply:)) ?? config(["claude": ["signedIn": true, "source": "userSettings", "host": "models.example.test", "useUserSignIn": false]])
+        let user = AgentConfig(reply: object("get-user-settings.json"))!
         let off = AgentConfigLogic.claudeFromSettings(user)!
         check(off.tone == .bad && off.helper.hasPrefix("Signed in through your Claude Code settings (models.example.test)"), off.helper)
         check(AgentConfigLogic.claudeFromSettings(config(["claude": ["source": "userSettings", "useUserSignIn": true, "signedIn": true]]))!.status == "Signed in", "with the switch on")
@@ -103,15 +103,24 @@ func runAgentConfigTests() {
     test("configuration: a test is followed check by check") {
         var run = ProviderTestRun(testId: "t-1")
         check(!run.apply(["testId": "t-9", "check": 1, "outcome": "passed"]), "another test")
-        let events = example("test-events-failed.json") as? [[String: Any]] ?? parsed(#"[{"testId":"t-1","check":1,"outcome":"passed","text":""},{"testId":"t-1","check":2,"outcome":"failed","text":"400","suggestedCompat":{"field":"maxTokensField","value":"max_completion_tokens"}},{"testId":"t-1","done":true}]"#) as! [[String: Any]]
+        let events = example("test-events-failed.json") as? [[String: Any]] ?? []
         events.forEach { run.apply($0) }
         check(run.done && run.failed && run.lines[1]?.outcome == "passed" && run.suggestion == .init(field: "maxTokensField", value: .word("max_completion_tokens")), "\(run)")
         var ok = ProviderTestRun(testId: "t-1")
-        (example("test-events-passed.json") as? [[String: Any]] ?? [["testId": "t-1", "check": 3, "outcome": "passed", "text": "1024 cached tokens", "cachedTokens": 1024], ["testId": "t-1", "done": true]]).forEach { ok.apply($0) }
+        (example("test-events-passed.json") as? [[String: Any]] ?? []).forEach { ok.apply($0) }
         check(ok.done && !ok.failed && ok.lines[3]?.cached == 1024 && ok.suggestion == nil, "\(ok)")
         check(AgentConfigLogic.lastTestLine(record())!.hasPrefix("Test failed at \"Streamed answer\": The key was rejected."), AgentConfigLogic.lastTestLine(record())!)
         check(AgentConfigLogic.state(record()).0 == "Test failed" && AgentConfigLogic.state(record(["lastTest": ["checks": [["check": 4, "outcome": "passed"]]]])).0 == "Ready", "a failed test shows on the row")
         check(AgentConfigLogic.state(record(["state": "locked"])).0 == "Password Store locked", "states are written out")
+    }
+    test("configuration: AC-66, a test without Pi and the list of models") {
+        var run = ProviderTestRun(testId: "t-1")
+        let events = example("test-events-no-pi.json") as? [[String: Any]] ?? []
+        check(!events.isEmpty, "the daemon's example is read")
+        events.forEach { run.apply($0) }
+        check(run.done && !run.failed && run.lines[4]?.outcome == "skipped" && run.lines[4]?.text == "Install Pi to finish the test.", "\(run)")
+        check((object("models.json")["models"] as? [[String: Any]])?.first?["id"] as? String == "example-model", "models")
+        check((object("test.answer.json")["testId"] as? String) == "t-1" && (object("place.json")["place"] as? String).map(AgentConfigLogic.place) == "internal network", "test and place")
     }
     test("configuration: the models a start can pick say why they cannot") {
         let c = config(providers: ["ready", "disabled", "needs_key", "locked"].map { ["id": "muya-\($0)", "name": "P \($0)", "state": $0, "models": [["id": "m"]]] })

@@ -122,6 +122,15 @@ Live and past sessions of all three agents in one list. Full-text search over th
 
 Run a prompt in a folder every few minutes, hourly, daily, on weekdays or **once**, with **Claude Code or Codex** as the headless agent. Each run's result and report are kept in History. Timers are kept by Muya's background service, so they run with the window closed. Agents manage schedules through the `schedule_*` tools.
 
+### Agents — background agents and your own model providers
+
+The **Agents** page starts Claude Code or Pi agents that work in the background. **Agents › Configuration** holds what they need: the Claude and Pi sign-ins, and **model providers** of your own (OpenAI, Anthropic or a gateway) for Pi.
+
+- **Add provider** takes an address, a key and model names. The key is kept in the Password Store and is never shown again. **Test** runs four checks and offers a setting when the server needs one.
+- **Default model for Pi** makes one of your models the one that automatic agents use.
+- A provider that was changed outside Muya, or has no key, is listed under **Waiting for you** until you review where it sends your work.
+- **Keep usable while the Password Store is locked** is per provider. **End all model access now** cuts every agent off at once and works while the store is locked.
+
 ### Resources — everything your agents can use
 
 One list of every MCP server, skill, agent, hook and plugin that Claude Code, Codex and opencode find in their config, with a Workspace picker and a Compare view. Install community skills and MCP servers for Claude Code, Codex or opencode, install Muya's own plugin, or let an agent scaffold a new resource. The scan runs in the background, so the window never freezes.

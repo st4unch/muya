@@ -77,6 +77,8 @@ final class AgentConfigView: NSView {
     private(set) var ask: AskSheet?
     private var shown: [String] = []
     private var notes: [String: String] = [:]
+    /// The switch changed: the page asks Claude Code again what a run would find.
+    var onClaudeSignIn: (() -> Void)?
 
     var bannerText: String { bannerRow.isHidden ? "" : banner.stringValue }
     var errorTexts: String { [claudeError, endError].filter { !$0.isHidden }.map(\.stringValue).joined(separator: "|") }
@@ -314,7 +316,7 @@ final class AgentConfigView: NSView {
     private func setClaudeSignIn(_ on: Bool) {
         claudeError.isHidden = true
         center.configure("claudeSignIn", ["on": on]) { [weak self] _, e in
-            guard let self, let e else { return }
+            guard let self, let e else { self?.onClaudeSignIn?(); return }
             self.claudeSwitch.isOn = !on
             self.claudeError.stringValue = e.sentence; self.claudeError.isHidden = false
         }
