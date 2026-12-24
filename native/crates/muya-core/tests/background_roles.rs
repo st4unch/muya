@@ -70,7 +70,7 @@ fn each_role_brings_its_text_model_and_tools() {
         let v = m.start(Who::Agent("s"), req(d.path(), r.id, "x")).unwrap();
         let v = wait(&m, &v, "idle");
         let a = args(d.path());
-        assert!(a.contains(r.text) && a.contains("coding agent working in the background"), "{}", r.id);
+        assert!(a.contains(r.text) && a.contains("an agent working in the background"), "{}", r.id);
         assert!(a.contains(&format!("--model\n{}\n", if r.strong { "opus" } else { "sonnet" })), "{a}");
         assert_eq!(a.contains("Edit,Write"), r.files == Files::Change, "{}", r.id);
         assert_eq!(a.contains("denyWrite") && a.contains("failIfUnavailable"), r.files == Files::Read, "{}", r.id);

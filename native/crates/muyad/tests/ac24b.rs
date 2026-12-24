@@ -89,7 +89,11 @@ fn detach_stops_output_and_reattach_resumes_with_snapshot() {
     }
     let id = id.expect("spawned");
     s.write_all(&Frame::Control(Control::Attach { id }).encode()).unwrap();
-    let got = frames(&mut s, &mut dec, 600);
+    // The first answer can take a second on a busy machine; what counts is that output arrives.
+    let (mut got, end) = (Vec::new(), Instant::now() + Duration::from_secs(5));
+    while got.iter().filter(|f| is_out(f)).count() < 2 && Instant::now() < end {
+        got.extend(frames(&mut s, &mut dec, 100));
+    }
     assert!(got.iter().filter(|f| is_out(f)).count() >= 2, "no live output: {got:?}");
 
     s.write_all(&Frame::Control(Control::Detach { id }).encode()).unwrap();
