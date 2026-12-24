@@ -222,8 +222,14 @@ fn main() {
             }),
         }))
     });
-    if let Some(providers) = &providers {
-        rpc = rpc.with_providers(providers.clone());
+    if let (Some(providers), Some(dir)) = (&providers, muyad.state_dir()) {
+        let weak = std::sync::Arc::downgrade(&muyad);
+        let tester = muya_core::background::provider_test::Tester::new(providers.clone(), &dir.join("pi"), move |event| {
+            if let Some(m) = weak.upgrade() {
+                let _ = m.emit_event("background-config-test", &event);
+            }
+        });
+        rpc = rpc.with_providers(providers.clone()).with_tester(tester);
     }
     // Agents without a terminal, for the app and for the MCP tools.
     // Off without a private state folder: their records could not be kept.

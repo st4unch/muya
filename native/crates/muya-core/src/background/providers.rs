@@ -4,6 +4,7 @@
 //! Lock order: this module's lock, then the vault's or the proxy's.
 
 use super::model_proxy::{header_allowed, Api, Auth, End, Grant, ModelProxy, Network, ShellProxy, Target};
+use super::provider_test::TestReq;
 use crate::credstore::{self, CredStore, Destination, ModelSecret, LOCKED_MSG};
 use crate::fsutil::atomic_write;
 use crate::gateway::audit::record_model_provider;
@@ -188,6 +189,15 @@ pub struct DefaultReq {
     pub model: String,
 }
 
+/// What the provider test works with. It holds no secret: those are in the grant.
+pub(super) struct Trial {
+    pub grant: Grant,
+    /// The record as tested; `id` is the one of the grant, temporary for a draft.
+    pub provider: Provider,
+    /// The record that gets the outcome, with the `rev` that was tested; None for a draft.
+    pub saved: Option<(String, String)>,
+}
+
 /// The setting "Default model for Pi".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefaultModel {
@@ -282,6 +292,8 @@ struct Inner {
     read_only: Option<&'static str>,
     /// Keys of providers with "Keep usable while the Password Store is locked", from an unlock until §9 forgets them.
     held: HashMap<String, ModelSecret>,
+    /// Tests of a draft that use a stored key: the temporary id and whose key it is, so that what ends one ends both.
+    borrowed: HashMap<String, String>,
 }
 
 pub struct Providers {
@@ -454,12 +466,23 @@ fn check_record(p: &Provider, api_compat: bool) -> Result<(), String> {
 }
 
 fn rev(p: &Provider) -> String {
-    let hash = Sha256::digest(serde_json::to_vec(p).unwrap_or_default());
+    // The outcome of a test is no change the operator has to look at again.
+    let p = Provider { last_test: None, ..p.clone() };
+    let hash = Sha256::digest(serde_json::to_vec(&p).unwrap_or_default());
     hash.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 /// The record with the fields of a request applied, in the stored form.
 fn patched(old: Option<&Provider>, patch: &Patch) -> Result<Provider, String> {
+    let p = draft(old, patch)?;
+    if p.models.is_empty() {
+        return Err(bad("models", "needs at least one model."));
+    }
+    Ok(p)
+}
+
+/// The same, where a list of models is not there yet (`background.config.models`).
+fn draft(old: Option<&Provider>, patch: &Patch) -> Result<Provider, String> {
     let now = now_ms();
     let mut p = old.cloned().unwrap_or_else(|| Provider {
         id: new_provider_id(patch.name.as_deref().unwrap_or_default()),
@@ -527,10 +550,79 @@ fn patched(old: Option<&Provider>, patch: &Patch) -> Result<Provider, String> {
     }
     p.base_url = normal_url(&p.base_url).map_err(|why| bad("baseUrl", why))?;
     check_record(&p, true)?;
-    if p.models.is_empty() {
-        return Err(bad("models", "needs at least one model."));
-    }
     Ok(p)
+}
+
+/// The key and header values of a request, with `keyFrom` copied, as `save`, `approve` and the test take them.
+fn typed_secrets(
+    vault: &CredStore,
+    new: &Provider,
+    key: Option<Zeroizing<String>>,
+    key_from: Option<String>,
+    given: BTreeMap<String, Zeroizing<String>>,
+) -> Result<(Option<Zeroizing<String>>, BTreeMap<String, Zeroizing<String>>), String> {
+    let from = key_from.is_some();
+    if from && key.is_some() {
+        return Err(bad("keyFrom", "cannot be sent together with a key."));
+    }
+    let key = match key_from {
+        Some(id) => {
+            let value = credstore::secret_for_id(vault, &id).map_err(|_| vault_locked())?;
+            Some(value.ok_or_else(|| fail("NOT_FOUND", "That Password Store entry no longer exists."))?)
+        }
+        None => key,
+    };
+    if let Some(key) = &key {
+        if new.auth == "none" {
+            return Err(bad("key", "is not used when the provider signs in with nothing."));
+        }
+        if key.is_empty() || key.len() > MAX_KEY || !header_allowed("x-key", key) {
+            return Err(bad(if from { "keyFrom" } else { "key" }, "is empty, too long or has a character that cannot be sent."));
+        }
+    }
+    let mut headers = BTreeMap::new();
+    for (name, value) in given {
+        let name = name.to_ascii_lowercase();
+        if !new.header_names.contains(&name) || !header_allowed(&name, &value) {
+            return Err(bad("headers", "has a name that is not in headerNames, or a value that is not allowed."));
+        }
+        headers.insert(name, value);
+    }
+    // With it, Muya's own proxy would route requests through a plan credential (§1.5).
+    if key.iter().chain(headers.values()).any(|v| v.contains("sk-ant-oat")) {
+        return Err(fail("SUBSCRIPTION_TOKEN", "This is the token of a Claude plan. Claude plans work through Claude Code only; use an API key."));
+    }
+    Ok((key, headers))
+}
+
+/// What a grant is given: the destination and secrets, and the names of the models.
+fn target_of(p: &Provider, dest: Destination, secret: Option<ModelSecret>, shell_proxy: ShellProxy) -> Target {
+    let secret = secret.unwrap_or_default();
+    Target {
+        provider: p.id.clone(),
+        name: p.name.clone(),
+        api: api_of(&dest.api),
+        base_url: dest.base_url,
+        auth: match dest.auth.as_str() {
+            "bearer" => Auth::Bearer,
+            "x-api-key" => Auth::XApiKey,
+            _ => Auth::None,
+        },
+        key: secret.key.clone(),
+        headers: dest.header_names.iter().filter_map(|n| Some((n.clone(), secret.headers.get(n)?.clone()))).collect(),
+        models: p.models.iter().map(|m| m.id.clone()).collect(),
+        network: if dest.network == "direct" { Network::Direct } else { Network::Auto },
+        plain_http: dest.plain_http,
+        shell_proxy,
+    }
+}
+
+/// One entry of Pi's `models.json`.
+pub(super) fn pi_entry(p: &Provider) -> Value {
+    let input = |m: &Model| if m.images { json!(["text", "image"]) } else { json!(["text"]) };
+    let models: Vec<Value> =
+        p.models.iter().map(|m| json!({"id": m.id, "contextWindow": m.context_window, "maxTokens": m.max_tokens, "reasoning": m.reasoning, "input": input(m)})).collect();
+    json!({"name": p.id, "baseUrl": format!("https://muya.invalid/m/{}", p.id), "api": p.api, "apiKey": "$MUYA_MODEL_RUN", "compat": compat_of(p), "models": models})
 }
 
 fn api_of(name: &str) -> Api {
@@ -573,7 +665,7 @@ impl Providers {
                 }
             }
         };
-        let providers = Arc::new(Self { cfg, file, runs: OnceLock::new(), inner: Mutex::new(Inner { saved, read_only, held: HashMap::new() }) });
+        let providers = Arc::new(Self { cfg, file, runs: OnceLock::new(), inner: Mutex::new(Inner { saved, read_only, held: HashMap::new(), borrowed: HashMap::new() }) });
         {
             let mut g = providers.lock();
             // Written at once: a second start must still know that the default is lost.
@@ -851,34 +943,9 @@ impl Providers {
         }
 
         let key_from = req.key_from.is_some();
-        if key_from && req.key.is_some() {
-            return Err(bad("keyFrom", "cannot be sent together with a key."));
-        }
-        if let Some(from) = req.key_from.take() {
-            let value = credstore::secret_for_id(&self.cfg.vault, &from).map_err(|_| vault_locked())?;
-            req.key = Some(value.ok_or_else(|| fail("NOT_FOUND", "That Password Store entry no longer exists."))?);
-        }
+        let (key, mut headers) = typed_secrets(&self.cfg.vault, &new, req.key.take(), req.key_from.take(), std::mem::take(&mut req.headers))?;
+        req.key = key;
         let key_given = req.key.is_some();
-        if let Some(key) = &req.key {
-            if new.auth == "none" {
-                return Err(bad("key", "is not used when the provider signs in with nothing."));
-            }
-            if key.is_empty() || key.len() > MAX_KEY || !header_allowed("x-key", key) {
-                return Err(bad(if key_from { "keyFrom" } else { "key" }, "is empty, too long or has a character that cannot be sent."));
-            }
-        }
-        let mut headers = BTreeMap::new();
-        for (name, value) in std::mem::take(&mut req.headers) {
-            let name = name.to_ascii_lowercase();
-            if !new.header_names.contains(&name) || !header_allowed(&name, &value) {
-                return Err(bad("headers", "has a name that is not in headerNames, or a value that is not allowed."));
-            }
-            headers.insert(name, value);
-        }
-        // With it, Muya's own proxy would route requests through a plan credential (§1.5).
-        if req.key.iter().chain(headers.values()).any(|v| v.contains("sk-ant-oat")) {
-            return Err(fail("SUBSCRIPTION_TOKEN", "This is the token of a Claude plan. Claude plans work through Claude Code only; use an API key."));
-        }
 
         let headers_given = !headers.is_empty();
         let old_dest = old.as_ref().map(destination);
@@ -937,7 +1004,7 @@ impl Providers {
         // Switched off by an edit counts like the switch.
         if old.as_ref().is_some_and(|o| o.enabled) && !new.enabled {
             g.held.remove(&new.id);
-            self.cfg.proxy.end(End::SwitchedOff, |t| t.provider == new.id);
+            self.end_of(&g, End::SwitchedOff, &new.id);
         }
         // Address, format, header or key of a provider in use.
         let restarts = old.is_some() && (dest_changed || key_given || headers_given);
@@ -945,7 +1012,7 @@ impl Providers {
             if !users.is_empty() && !req.close_agents {
                 return Err(in_use(&users));
             }
-            self.cfg.proxy.end(End::Over, |t| t.provider == new.id);
+            self.end_of(&g, End::Over, &new.id);
         }
 
         if approve {
@@ -1024,7 +1091,7 @@ impl Providers {
         if vault == Vault::Locked && needs_secret(&old) && old.approval == Approval::Approved {
             return Err(vault_locked());
         }
-        self.cfg.proxy.end(End::Over, |t| t.provider == id);
+        self.end_of(&g, End::Over, id);
         let previous = match vault {
             Vault::Unlocked => credstore::model_secret_set(&self.cfg.vault, id, None).map_err(|e| format!("The key could not be deleted ({e})."))?,
             _ => None,
@@ -1059,7 +1126,7 @@ impl Providers {
         // Off counts even when the file cannot be written.
         if !on {
             g.held.remove(id);
-            self.cfg.proxy.end(End::SwitchedOff, |t| t.provider == id);
+            self.end_of(&g, End::SwitchedOff, id);
         }
         self.commit(&mut g, next)?;
         if on {
@@ -1159,24 +1226,94 @@ impl Providers {
         }
         // Destination and secrets come from the vault, or from what was held of it.
         let (dest, secret) = self.material(g, p).map_err(refuse)?;
-        let secret = secret.unwrap_or_default();
-        Ok(Target {
-            provider: p.id.clone(),
-            name: p.name.clone(),
-            api: api_of(&dest.api),
-            base_url: dest.base_url,
-            auth: match dest.auth.as_str() {
-                "bearer" => Auth::Bearer,
-                "x-api-key" => Auth::XApiKey,
-                _ => Auth::None,
-            },
-            key: secret.key.clone(),
-            headers: dest.header_names.iter().filter_map(|n| Some((n.clone(), secret.headers.get(n)?.clone()))).collect(),
-            models: p.models.iter().map(|m| m.id.clone()).collect(),
-            network: if dest.network == "direct" { Network::Direct } else { Network::Auto },
-            plain_http: dest.plain_http,
-            shell_proxy,
-        })
+        Ok(target_of(p, dest, secret, shell_proxy))
+    }
+
+    /// Ends what uses this provider's key, its drafts under test among them.
+    fn end_of(&self, g: &Inner, reason: End, id: &str) {
+        self.cfg.proxy.end(reason, |t| t.provider == id || g.borrowed.get(&t.provider).is_some_and(|of| of == id));
+    }
+
+    /// The grant of a test: of a saved provider, or of a draft under a temporary id. Nothing is saved.
+    pub(super) fn trial(&self, req: TestReq, need_models: bool) -> Result<Trial, String> {
+        let shell = (self.cfg.shell)();
+        let old = req.id.as_deref().map(|id| self.find(&self.lock(), id).cloned()).transpose()?;
+        let is_draft = req.provider.is_some() || req.key.is_some() || req.key_from.is_some() || !req.headers.is_empty();
+        let (temp, run) = (format!("muya-test-{:012x}", rand::rng().random::<u64>() & 0xffff_ffff_ffff), "provider-test");
+        if !is_draft {
+            let old = old.ok_or_else(|| bad("provider", "is needed: the record to test."))?;
+            if old.approval == Approval::Pending {
+                return Err(fail("CHANGED", "This provider waits for your approval. Review it first."));
+            }
+            // Made under the lock, so that a Lock of the operator cannot fall between key and grant.
+            let g = self.lock();
+            let (dest, secret) = self.material(&g, &old).map_err(|state| match state {
+                Refused::Locked => vault_locked(),
+                Refused::ChangedOutside => fail("CHANGED", "This provider was changed outside Muya. Review it first."),
+                _ => fail("KEY_REQUIRED", "This provider has no key. Review it and enter the key there."),
+            })?;
+            let grant = self.cfg.proxy.grant(target_of(&old, dest, secret, shell), run)?;
+            let saved = Some((old.id.clone(), rev(&old)));
+            self.audit("test", &old.id, &[], "", false);
+            return Ok(Trial { grant, provider: old, saved });
+        }
+        let mut patch = req.provider.unwrap_or_default();
+        if old.is_none() && patch.name.is_none() {
+            patch.name = Some("This provider".into());
+        }
+        let mut new = if need_models { patched(old.as_ref(), &patch)? } else { draft(old.as_ref(), &patch)? };
+        let key_from = req.key_from.is_some();
+        let (key, headers) = typed_secrets(&self.cfg.vault, &new, req.key, req.key_from, req.headers)?;
+        let typed = (new.auth == "none" || key.is_some()) && new.header_names.iter().all(|n| headers.contains_key(n));
+        // Decided before any name is looked up: a stored key is only ever used for exactly the destination it was saved for.
+        let stored = |g: &Inner| -> Result<Option<ModelSecret>, String> {
+            if typed {
+                return Ok(None);
+            }
+            let refused = || fail("KEY_REQUIRED", "Enter the key and the header values to test this.");
+            let old = old.as_ref().ok_or_else(refused)?;
+            let entry = match self.vault_state() {
+                Vault::Unlocked => self.entry(&old.id),
+                Vault::Locked => Some(g.held.get(&old.id).cloned().ok_or_else(vault_locked)?),
+                Vault::Missing => None,
+            };
+            let entry = entry.filter(|e| e.destination == destination(&new) && complete(e)).ok_or_else(refused)?;
+            Ok(Some(entry))
+        };
+        stored(&self.lock())?;
+        self.check_address(&new)?;
+        let mut g = self.lock();
+        let had = stored(&g)?;
+        let borrows = had.is_some();
+        let had = had.unwrap_or_default();
+        let secret = ModelSecret {
+            key: (new.auth != "none").then(|| key.or(had.key)).flatten(),
+            headers: new.header_names.iter().filter_map(|n| Some((n.clone(), headers.get(n).cloned().or_else(|| had.headers.get(n).cloned())?))).collect(),
+            ..Default::default()
+        };
+        new.id = temp.clone();
+        let grant = self.cfg.proxy.grant(target_of(&new, destination(&new), Some(secret), shell), run)?;
+        if let Some(old) = old.as_ref().filter(|_| borrows) {
+            g.borrowed.insert(temp.clone(), old.id.clone());
+        }
+        self.audit("test", old.as_ref().map_or(temp.as_str(), |o| &o.id), &[], "", key_from);
+        Ok(Trial { grant, provider: new, saved: None })
+    }
+
+    pub(super) fn trial_over(&self, id: &str) {
+        self.lock().borrowed.remove(id);
+    }
+
+    /// The outcome of a test of the record as it still is.
+    pub(super) fn record_test(&self, id: &str, tested: &str, outcome: Value) {
+        let mut g = self.lock();
+        let mut next = g.saved.clone();
+        let Some(p) = next.providers.iter_mut().find(|p| p.id == id && rev(p) == tested) else { return };
+        p.last_test = Some(outcome);
+        if self.commit(&mut g, next).is_ok() {
+            drop(g);
+            self.done();
+        }
     }
 
     /// What a run of `provider`'s `model` would be given, or why it cannot run.
@@ -1203,15 +1340,7 @@ impl Providers {
     pub fn pi_models(&self) -> Map<String, Value> {
         let g = self.lock();
         let usable = g.saved.providers.iter().filter(|p| p.approval == Approval::Approved && p.enabled);
-        usable
-            .map(|p| {
-                let input = |m: &Model| if m.images { json!(["text", "image"]) } else { json!(["text"]) };
-                let models: Vec<Value> =
-                    p.models.iter().map(|m| json!({"id": m.id, "contextWindow": m.context_window, "maxTokens": m.max_tokens, "reasoning": m.reasoning, "input": input(m)})).collect();
-                let entry = json!({"name": p.id, "baseUrl": format!("https://muya.invalid/m/{}", p.id), "api": p.api, "apiKey": "$MUYA_MODEL_RUN", "compat": compat_of(p), "models": models});
-                (p.id.clone(), entry)
-            })
-            .collect()
+        usable.map(|p| (p.id.clone(), pi_entry(p))).collect()
     }
 
     /// The names that no Pi process gets (§7.6): those a provider names, and those whose value is a stored key or header

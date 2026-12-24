@@ -1,0 +1,389 @@
+//! The provider test and the model list (docs/prd-agent-model-providers.md §7.4; AC-26, AC-27, AC-28, AC-58): a real
+//! `muyad`, the stand-in Pi and the fake provider, under a throwaway `HOME`, loopback only.
+//! `cargo test -p muyad --features test-hooks --test model_providers_test`.
+#![cfg(feature = "test-hooks")]
+
+#[path = "common/model_daemon.rs"]
+mod daemon;
+#[path = "common/model_rig.rs"]
+mod rig;
+
+use daemon::{merge, Daemon, Options};
+use muya_proto::{Control, Decoder, Frame, Role};
+use rig::{certs, wait_until, Provider, KEY, MODEL, SOON};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// A daemon whose temporary folder is the test's own, and everything it tells the app.
+struct Rig {
+    d: Daemon,
+    tmp: tempfile::TempDir,
+    events: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+fn rig_with(limits: &str, real_pi: Option<String>) -> Rig {
+    let tmp = rig::short_dir();
+    let env = vec![("TMPDIR", tmp.path().to_string_lossy().into_owned()), ("MUYA_TEST_MODEL_LIMITS", limits.to_string())];
+    let d = Daemon::start(Options { env, real_pi, ..Default::default() });
+    let events = listen(&d);
+    Rig { d, tmp, events }
+}
+
+fn plain() -> Rig {
+    rig_with("", None)
+}
+
+/// One app connection that stays and collects the events.
+fn listen(d: &Daemon) -> Arc<Mutex<Vec<(String, Value)>>> {
+    let mut s = UnixStream::connect(d.path("m.sock")).unwrap();
+    s.write_all(&Frame::Control(muya_proto::hello(Role::App, "model-events")).encode()).unwrap();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let (sink, welcomed) = (got.clone(), Arc::new(Mutex::new(false)));
+    let seen = welcomed.clone();
+    std::thread::spawn(move || {
+        let mut dec = Decoder::default();
+        let mut buf = [0u8; 65536];
+        while let Ok(n @ 1..) = s.read(&mut buf) {
+            dec.push(&buf[..n]);
+            while let Ok(Some(frame)) = dec.next_frame() {
+                match frame {
+                    Frame::Control(Control::Welcome { .. }) => *seen.lock().unwrap() = true,
+                    Frame::Control(Control::Event { name, payload }) => sink.lock().unwrap().push((name, serde_json::from_str(&payload).unwrap_or(Value::Null))),
+                    _ => {}
+                }
+            }
+        }
+    });
+    wait_until("the event connection", SOON, || *welcomed.lock().unwrap());
+    got
+}
+
+impl Rig {
+    fn of(&self, test: &str) -> Vec<Value> {
+        self.events.lock().unwrap().iter().filter(|(n, e)| n == "background-config-test" && e["testId"] == test).map(|(_, e)| e.clone()).collect()
+    }
+
+    fn finished(&self, test: &str) -> Vec<Value> {
+        wait_until("the end of the test", SOON, || self.of(test).iter().any(|e| e["done"] == true));
+        self.of(test)
+    }
+
+    /// Runs a test to its end.
+    fn test(&self, request: Value) -> Vec<Value> {
+        let id = self.d.config("test", request).unwrap()["testId"].as_str().unwrap().to_string();
+        self.finished(&id)
+    }
+
+    /// Folders of check 4 that are left.
+    fn folders(&self) -> usize {
+        std::fs::read_dir(self.tmp.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("muya-test-")).count()
+    }
+}
+
+/// The final line of one check: outcome and text.
+fn result(events: &[Value], check: u64) -> Option<(&str, &str)> {
+    let end = events.iter().rev().find(|e| e["check"] == check && e["outcome"] != "running")?;
+    Some((end["outcome"].as_str().unwrap(), end["text"].as_str().unwrap()))
+}
+
+fn chunk(delta: Value, finish: Value, usage: Value) -> String {
+    json!({"id": "x", "object": "chat.completion.chunk", "created": 0, "model": MODEL, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], "usage": usage}).to_string()
+}
+
+fn step(events: Vec<String>) -> Value {
+    json!({"path": "/v1/chat/completions", "events": events})
+}
+
+fn said(text: &str) -> Value {
+    step(vec![chunk(json!({"role": "assistant", "content": text}), Value::Null, Value::Null), chunk(json!({}), json!("stop"), Value::Null), "[DONE]".into()])
+}
+
+fn called(name: &str, arguments: Value, cached: Option<u64>) -> Value {
+    let call = |f: Value| chunk(json!({"tool_calls": [f]}), Value::Null, Value::Null);
+    let mut usage = json!({"prompt_tokens": 2000, "completion_tokens": 1, "total_tokens": 2001});
+    if let Some(n) = cached {
+        usage["prompt_tokens_details"] = json!({ "cached_tokens": n });
+    }
+    step(vec![
+        call(json!({"index": 0, "id": "c1", "type": "function", "function": {"name": name, "arguments": ""}})),
+        call(json!({"index": 0, "function": {"arguments": arguments.to_string()}})),
+        chunk(json!({}), json!("tool_calls"), usage),
+        "[DONE]".into(),
+    ])
+}
+
+fn models() -> Value {
+    json!({"path": "/v1/models", "body": json!({"data": [{"id": MODEL, "context_window": 128000}]}).to_string()})
+}
+
+/// Everything a passing test asks, in order. `cached`: what check 3 reports.
+fn passing(cached: Option<u64>) -> Value {
+    json!([
+        models(),
+        said("ok"),
+        called("report_ok", json!({"word": "ok"}), None),
+        called("report_ok", json!({"word": "ok"}), cached),
+        called("bash", json!({"command": "printf ok > muya-test.txt"}), None),
+        said("done")
+    ])
+}
+
+fn url(provider: &Provider) -> String {
+    format!("http://127.0.0.1:{}/v1", provider.port)
+}
+
+/// A draft without a key.
+fn draft(url: &str, more: Value) -> Value {
+    let mut record = json!({"name": "Example proxy", "api": "openai-completions", "baseUrl": url, "auth": "none", "models": [{"id": MODEL}]});
+    merge(&mut record, more);
+    json!({ "provider": record })
+}
+
+fn saved(r: &Rig, fake: &Provider) -> String {
+    r.d.set_up_vault();
+    r.d.provider("Example proxy", &url(fake), json!({}), json!({"key": KEY}))
+}
+
+fn bytes(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_default()
+}
+
+fn listing(path: &Path) -> Vec<String> {
+    let mut all: Vec<String> = std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| format!("{} {:?}", e.file_name().to_string_lossy(), bytes(&e.path()))).collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn ac58_all_four_checks_pass_for_a_draft_and_nothing_is_left() {
+    let r = plain();
+    let fake = Provider::start(r.d.dir.path(), "model", Some(passing(Some(1024))));
+    let id = saved(&r, &fake);
+    // A run before, so that Pi's files exist to be compared.
+    let pi = r.d.pi_folder();
+    std::fs::create_dir_all(pi.join("agent")).unwrap();
+    std::fs::create_dir_all(pi.join("sessions")).unwrap();
+    std::fs::write(pi.join("agent/models.json"), r#"{"providers":{"fake":{}}}"#).unwrap();
+    std::fs::write(pi.join("sessions/one.jsonl"), "kept").unwrap();
+    let files = || (bytes(&r.d.state().join("agent-config.json")), bytes(&r.d.home().join(".claude/muya-ssh-vault.enc")), listing(&pi.join("agent")), listing(&pi.join("sessions")));
+    let before = files();
+
+    // The edited form of the saved provider: the same destination, so the stored key is used.
+    let events = r.test(json!({"id": id, "provider": {"name": "Being renamed"}}));
+    for check in 1..=4 {
+        assert_eq!(result(&events, check).map(|x| x.0), Some("passed"), "check {check}: {events:?}");
+    }
+    assert_eq!(result(&events, 3).unwrap().1, "1024 cached tokens");
+    assert_eq!(events.iter().find(|e| e["check"] == 3 && e["outcome"] == "passed").unwrap()["cachedTokens"], 1024);
+    assert_eq!(files(), before);
+    assert_eq!(r.folders(), 0);
+    assert_eq!(r.d.status()["grants"], 0);
+    let asked = fake.of("request");
+    assert_eq!(asked.len(), 6, "{asked:?}");
+    assert!(asked.iter().all(|a| a["headers"]["authorization"] == format!("Bearer {KEY}")));
+    assert!(!format!("{events:?}").contains(KEY));
+    let check3: Vec<&Value> = asked.iter().filter(|a| a["body"].as_str().unwrap().contains("tool_choice")).collect();
+    assert_eq!(check3.len(), 2);
+    assert_eq!(check3[0]["body"], check3[1]["body"], "the same prefix twice");
+}
+
+#[test]
+fn a_test_of_a_saved_provider_keeps_the_outcome_and_the_rev() {
+    let r = plain();
+    let fake = Provider::start(r.d.dir.path(), "model", Some(passing(None)));
+    let id = saved(&r, &fake);
+    let before = r.d.view_of(&id);
+    let events = r.test(json!({ "id": id }));
+    assert_eq!(result(&events, 3), Some(("passed", "no caching reported")));
+    assert_eq!(result(&events, 4), Some(("passed", "")), "{events:?}");
+    let after = r.d.view_of(&id);
+    assert_eq!(after["rev"], before["rev"]);
+    let kept = after["lastTest"]["checks"].as_array().unwrap();
+    assert_eq!(kept.len(), 4);
+    assert_eq!(kept[2], json!({"check": 3, "outcome": "passed", "text": "no caching reported"}));
+    // The models of the server, for "Load models".
+    let listed = Provider::start(r.d.dir.path(), "list", Some(json!([models()])));
+    let got = r.d.config("models", draft(&url(&listed), json!({"models": []}))).unwrap();
+    assert_eq!(got, json!({"models": [{"id": MODEL, "contextWindow": 128000}]}));
+}
+
+#[test]
+fn ac58_a_draft_with_another_host_and_no_key_is_refused_and_the_host_gets_nothing() {
+    let r = plain();
+    let fake = Provider::start(r.d.dir.path(), "model", Some(json!([])));
+    let other = Provider::start(r.d.dir.path(), "other", Some(json!([models()])));
+    let id = saved(&r, &fake);
+    let request = json!({"id": id, "provider": {"baseUrl": url(&other)}});
+    for method in ["test", "models"] {
+        let e = r.d.config(method, request.clone()).unwrap_err();
+        assert!(e.starts_with("KEY_REQUIRED: "), "{method}: {e}");
+    }
+    // Also another path, another format or another sign-in of the same host.
+    for change in [json!({"baseUrl": format!("{}/other", url(&fake))}), json!({"api": "openai-responses"}), json!({"auth": "x-api-key"})] {
+        let e = r.d.config("test", json!({"id": id, "provider": change})).unwrap_err();
+        assert!(e.starts_with("KEY_REQUIRED: "), "{change}: {e}");
+    }
+    assert!(other.log().is_empty() && fake.log().is_empty());
+    assert_eq!(r.d.status()["grants"], 0);
+    // With the key typed, the new host is the operator's choice.
+    let mut typed = request;
+    typed["key"] = json!("typed-dummy-key");
+    assert!(r.d.config("models", typed).is_ok());
+    assert_eq!(other.of("request")[0]["headers"]["authorization"], "Bearer typed-dummy-key");
+    assert!(fake.log().is_empty());
+}
+
+#[test]
+fn ac26_every_failure_carries_its_text() {
+    let r = plain();
+    let dir = r.d.dir.path().to_path_buf();
+    let answer = |status: u64, kind: &str, body: &str| json!({"path": "/v1/chat/completions", "status": status, "headers": {"content-type": kind, "location": "http://127.0.0.1:9/"}, "body": body});
+    let cases: Vec<(&str, Value, u64, &str)> = vec![
+        ("401", answer(401, "application/json", "{}"), 2, "The key was rejected."),
+        ("403", answer(403, "application/json", "{}"), 2, "The key was rejected."),
+        ("404", answer(404, "application/json", "{}"), 2, "No such path or model. Check `/v1` and the type."),
+        ("302", answer(302, "text/plain", ""), 2, "The server redirects to another address. Enter the final address."),
+        ("html", answer(200, "text/html; charset=utf-8", "<html>"), 2, "This address answers with a web page, not with a model. Check the address."),
+        ("429", answer(429, "application/json", "{}"), 2, "The server says there were too many requests. Try again later."),
+        ("500", answer(500, "application/json", "broken\nthing"), 2, "The server answered with error 500. broken thing"),
+        ("one piece", answer(200, "application/json", r#"{"choices":[]}"#), 2, "The server does not stream."),
+        ("another format", step(vec![r#"{"type":"message_start"}"#.into()]), 2, "The answer is not in the chosen format. Check the type."),
+        ("no tool call", said("I would rather not."), 3, "This model did not call a tool, so it cannot run agents."),
+    ];
+    for (what, chat, check, text) in cases {
+        let mut steps = vec![json!({"path": "/v1/models", "status": 404, "body": ""})];
+        if check == 3 {
+            steps.push(said("ok"));
+        }
+        steps.push(chat);
+        let fake = Provider::start(&dir, what, Some(json!(steps)));
+        let events = r.test(draft(&url(&fake), json!({})));
+        assert_eq!(result(&events, 1), Some(("skipped", "This server gives no model list. Type the model names.")), "{what}");
+        assert_eq!(result(&events, check), Some(("failed", text)), "{what}: {events:?}");
+        assert_eq!(result(&events, check + 1), None, "{what}: it stops at the first failed check");
+    }
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let events = r.test(draft(&format!("http://127.0.0.1:{closed}/v1"), json!({})));
+    assert_eq!(result(&events, 2), Some(("failed", "Can't reach 127.0.0.1. Check the address and VPN.")), "{events:?}");
+    let own = certs(&dir, &["127.0.0.1"]);
+    let tls = Provider::tls(&dir, "tls", Some(json!([])), &own);
+    let events = r.test(draft(&format!("https://127.0.0.1:{}/v1", tls.port), json!({})));
+    assert_eq!(result(&events, 2), Some(("failed", "The certificate is not trusted on this Mac.")), "{events:?}");
+    assert_eq!(r.d.status()["grants"], 0);
+    assert_eq!(r.folders(), 0);
+}
+
+#[test]
+fn ac27_a_400_that_names_a_setting_offers_it_and_the_next_test_passes() {
+    let r = plain();
+    let refused = json!({"path": "/v1/chat/completions", "status": 400, "body": r#"{"error":{"message":"Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."}}"#});
+    let mut steps = vec![models(), refused];
+    steps.extend(passing(None).as_array().unwrap().iter().cloned());
+    let fake = Provider::start(r.d.dir.path(), "model", Some(json!(steps)));
+    let id = saved(&r, &fake);
+    let events = r.test(json!({ "id": id }));
+    let failed = events.iter().find(|e| e["outcome"] == "failed").unwrap();
+    assert_eq!((failed["check"].clone(), failed["suggestedCompat"].clone()), (json!(2), json!({"field": "maxTokensField", "value": "max_completion_tokens"})));
+    // The one click: save the setting and test again.
+    r.d.edit(&id, json!({"provider": {"compat": {"maxTokensField": "max_completion_tokens"}}})).unwrap();
+    let events = r.test(json!({ "id": id }));
+    assert_eq!(result(&events, 2), Some(("passed", "")), "{events:?}");
+    assert_eq!(result(&events, 4), Some(("passed", "")), "{events:?}");
+    let last: Value = serde_json::from_str(fake.of("request")[3]["body"].as_str().unwrap()).unwrap();
+    assert!(last["max_completion_tokens"].is_u64() && last["max_tokens"].is_null(), "{last}");
+    assert_eq!(r.d.view_of(&id)["compat"], json!({"maxTokensField": "max_completion_tokens"}));
+}
+
+#[test]
+fn claude_without_caching_is_offered_cache_control_and_the_error_text_hides_the_key() {
+    let r = plain();
+    let echo = json!({"path": "/v1/chat/completions", "status": 400, "body": format!("bad key {KEY} given")});
+    let mut steps = passing(Some(0)).as_array().unwrap().clone();
+    steps.push(models());
+    steps.push(echo);
+    let fake = Provider::start(r.d.dir.path(), "model", Some(json!(steps)));
+    r.d.set_up_vault();
+    let mut request = draft(&url(&fake), json!({"auth": "bearer", "models": [{"id": "claude-x"}]}));
+    request["key"] = json!(KEY);
+    let events = r.test(request.clone());
+    assert_eq!(events.iter().find(|e| e["check"] == 3 && e["outcome"] == "passed").unwrap()["suggestedCompat"], json!({"field": "cacheControlFormat", "value": "anthropic"}), "{events:?}");
+    let events = r.test(request);
+    assert_eq!(result(&events, 2), Some(("failed", "The server answered with error 400. bad key [removed] given")), "{events:?}");
+}
+
+#[test]
+fn only_one_test_runs_at_a_time_and_it_can_be_cancelled() {
+    let r = plain();
+    let hang = json!({"path": "/v1/chat/completions", "events": [], "then": "hang"});
+    let fake = Provider::start(r.d.dir.path(), "model", Some(json!([models(), hang])));
+    let first = r.d.config("test", draft(&url(&fake), json!({}))).unwrap()["testId"].as_str().unwrap().to_string();
+    wait_until("check 2", SOON, || fake.of("request").len() == 2);
+    let e = r.d.config("test", draft(&url(&fake), json!({}))).unwrap_err();
+    assert!(e.starts_with("LIMIT: "), "{e}");
+    assert_eq!(fake.of("request").len(), 2);
+    assert_eq!(r.d.config("testCancel", json!({ "testId": first })).unwrap(), json!({}));
+    let events = r.finished(&first);
+    assert_eq!(result(&events, 2), Some(("skipped", "")));
+    wait_until("the grant to go", SOON, || r.d.status()["grants"] == 0);
+    assert!(r.d.config("test", draft(&url(&fake), json!({}))).is_ok(), "the next one may start");
+}
+
+#[test]
+fn a_check_has_a_limit_and_a_lock_stops_a_test_that_uses_a_key() {
+    let hang = json!({"path": "/v1/chat/completions", "events": [], "then": "hang"});
+    let r = rig_with("check_ms=1000", None);
+    let fake = Provider::start(r.d.dir.path(), "model", Some(json!([models(), hang.clone()])));
+    let events = r.test(draft(&url(&fake), json!({})));
+    assert_eq!(result(&events, 2), Some(("failed", "No answer within 60 seconds.")), "{events:?}");
+
+    let r = plain();
+    let fake = Provider::start(r.d.dir.path(), "model", Some(json!([models(), hang.clone(), models(), hang])));
+    let id = saved(&r, &fake);
+    // The operator's Lock, then the removal of the provider whose key a draft borrowed.
+    for (request, lock) in [(json!({ "id": id }), true), (json!({"id": id, "provider": {"name": "Draft"}}), false)] {
+        let asked = fake.of("request").len();
+        let test = r.d.config("test", request).unwrap()["testId"].as_str().unwrap().to_string();
+        wait_until("check 2", SOON, || fake.of("request").len() == asked + 2);
+        if lock {
+            r.d.rpc("vault.lock", json!({})).unwrap();
+        } else {
+            r.d.config("remove", json!({ "id": id })).unwrap();
+        }
+        let events = r.finished(&test);
+        let text = if lock { "The Password Store was locked, so the test stopped." } else { "The provider changed, so the test stopped." };
+        assert_eq!(result(&events, 2), Some(("failed", text)), "{events:?}");
+        assert_eq!(r.d.status()["grants"], 0);
+        if lock {
+            r.d.unlock();
+        }
+    }
+}
+
+#[test]
+fn ac28_nothing_is_asked_before_a_test_or_the_model_list() {
+    let r = plain();
+    let fake = Provider::start(r.d.dir.path(), "model", Some(json!([models()])));
+    let id = saved(&r, &fake);
+    r.d.config("get", json!({})).unwrap();
+    r.d.config("place", json!({ "id": id })).unwrap();
+    r.d.edit(&id, json!({"provider": {"name": "New name"}})).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(fake.log().is_empty(), "{:?}", fake.log());
+    r.d.config("models", json!({ "id": id })).unwrap();
+    assert_eq!(fake.of("request").len(), 1);
+}
+
+#[test]
+#[ignore = "needs MUYA_TEST_PI, an installed Pi 1.11.0"]
+fn ac58_check_4_with_the_real_pi_writes_the_file_from_its_sandbox() {
+    let app = std::env::var("MUYA_TEST_PI").expect("MUYA_TEST_PI");
+    let r = rig_with("", Some(app));
+    let fake = Provider::start(r.d.dir.path(), "model", Some(passing(None)));
+    let events = r.test(draft(&url(&fake), json!({})));
+    assert_eq!(result(&events, 4), Some(("passed", "")), "{events:?}");
+    assert_eq!(r.folders(), 0);
+    assert!(!r.d.pi_folder().join("sessions").exists() || listing(&r.d.pi_folder().join("sessions")).is_empty());
+}

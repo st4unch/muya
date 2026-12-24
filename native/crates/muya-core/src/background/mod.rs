@@ -8,6 +8,7 @@ pub mod pi;
 pub mod roles;
 pub mod sandbox;
 pub mod pi_setup;
+pub mod provider_test;
 pub mod providers;
 pub mod tools;
 pub mod usage;

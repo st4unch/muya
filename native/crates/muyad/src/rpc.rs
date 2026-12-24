@@ -36,6 +36,8 @@ pub struct Rpc {
     pi: Option<std::sync::Arc<muya_core::background::pi_setup::PiSetup>>,
     /// Custom model providers (`background.config.*`).
     providers: Option<std::sync::Arc<muya_core::background::providers::Providers>>,
+    /// Their test and model list.
+    tester: Option<std::sync::Arc<muya_core::background::provider_test::Tester>>,
     muyad: Weak<Muyad>,
     /// The password store, shared with the MCP broker (`MuyadBrokerHost`). Same file and format as classic Muya
     /// (`~/.claude/muya-ssh-vault.enc`, `muya_core::credstore`): a classic user's vault opens here unchanged.
@@ -374,8 +376,14 @@ impl Rpc {
         self
     }
 
+    pub fn with_tester(mut self, tester: std::sync::Arc<muya_core::background::provider_test::Tester>) -> Self {
+        self.tester = Some(tester);
+        self
+    }
+
     /// `background.config.*` (docs/prd-agent-model-providers.md §7.1); the caller was checked to be the app.
     fn config_call(&self, method: &str, params: &str) -> Result<Value, String> {
+        use muya_core::background::provider_test::{CancelReq, TestReq};
         use muya_core::background::providers::{DefaultReq, IdReq, SaveReq};
         // Parsed straight into the typed request, so that a key is never held in a value tree. serde's own text is not
         // shown: it quotes what it could not read.
@@ -386,8 +394,15 @@ impl Rpc {
             serde_json::from_str(params).map_err(|_| "BAD_FIELD: \"params\" holds a field that is unknown or has the wrong type.".to_string())
         }
         let p = self.providers.as_ref().ok_or("model providers are not available here")?;
+        let tester = || self.tester.as_ref().ok_or("the provider test is not available here");
         let empty = |()| json!({});
         match method {
+            "background.config.test" => tester()?.test(read::<TestReq>(params)?),
+            "background.config.models" => tester()?.models(read::<TestReq>(params)?),
+            "background.config.testCancel" => {
+                tester()?.cancel(&read::<CancelReq>(params)?.test_id);
+                Ok(json!({}))
+            }
             "background.config.get" => Ok(p.get(self.background.as_ref().map(|m| m.roles().builtin_pi_models()).unwrap_or_default())),
             "background.config.save" => p.save(read::<SaveReq>(params)?),
             "background.config.approve" => p.approve(read::<SaveReq>(params)?),
@@ -460,7 +475,7 @@ impl Rpc {
     }
 
     pub fn new(schedules: schedules::ScheduleState) -> Self {
-        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None, background: None, pi: None, providers: None }
+        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None, background: None, pi: None, providers: None, tester: None }
     }
 
     /// Lets the git/plan methods see the folders of the sessions this daemon spawned.

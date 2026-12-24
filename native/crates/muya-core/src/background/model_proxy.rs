@@ -142,6 +142,8 @@ pub struct Limits {
     pub first_byte: Duration,
     pub idle: Duration,
     pub request: Duration,
+    /// One check of the provider test.
+    pub check: Duration,
     pub max_body: usize,
     /// Request bodies of all runs together.
     pub max_bodies: usize,
@@ -161,6 +163,7 @@ impl Default for Limits {
             first_byte: s(285),
             idle: s(285),
             request: s(3600),
+            check: s(60),
             max_body: 32 << 20,
             max_bodies: 256 << 20,
             max_answer: 64 << 20,
@@ -206,6 +209,7 @@ impl Limits {
                 "first_byte_ms" => self.first_byte = ms,
                 "idle_ms" => self.idle = ms,
                 "request_ms" => self.request = ms,
+                "check_ms" => self.check = ms,
                 "max_bodies" => self.max_bodies = n as usize,
                 "max_answer" => self.max_answer = n,
                 _ => {}
@@ -304,6 +308,29 @@ pub struct Grant {
 }
 
 impl Grant {
+    /// The time one check of the provider test may take.
+    pub(crate) fn check_time(&self) -> Duration {
+        self.proxy.check_time()
+    }
+
+    /// Why it ended, once it has.
+    pub fn ended(&self) -> Option<End> {
+        self.live.why.get().copied()
+    }
+
+    /// One request of the provider test (§7.4), made by Muya itself through the proxy's own way out. `path` comes after
+    /// the base address; `done` says when a stream holds enough. Never from inside the runtime.
+    pub(crate) fn probe(&self, ask: Ask, limit: Duration, cancel: &CancellationToken) -> Result<Reply, Failure> {
+        self.proxy.runtime.block_on(async {
+            let all = tokio::time::timeout(limit, self.proxy.probe(&self.live, ask));
+            tokio::select! {
+                r = all => r.unwrap_or(Err(Failure::Timeout)),
+                _ = self.live.ended.cancelled() => Err(Failure::Ended),
+                _ = cancel.cancelled() => Err(Failure::Cancelled),
+            }
+        })
+    }
+
     /// Once, with the process that was just started, before it can send anything.
     pub fn bind(&self, pid: i32) -> Result<(), String> {
         let number = lineage::number(pid).ok_or(UNAVAILABLE)?;
@@ -367,6 +394,11 @@ impl ModelProxy {
             #[cfg(feature = "test-hooks")]
             seams: Seams::default(),
         }
+    }
+
+    /// The time one check of the provider test may take.
+    pub(crate) fn check_time(&self) -> Duration {
+        self.limits.check
     }
 
     pub fn socket(&self) -> &Path {
@@ -601,6 +633,64 @@ impl ModelProxy {
         Ok(answer)
     }
 
+    async fn probe(&self, live: &Live, ask: Ask<'_>) -> Result<Reply, Failure> {
+        let t = &live.target;
+        let through = self.through(t, &live.url).is_some();
+        let client = self.route(live).await.map_err(|r| Failure::of(r.1, through))?;
+        let mut url = Url::parse(&t.base_url).map_err(|_| Failure::Unreachable { through })?;
+        let path = format!("{}{}", url.path().trim_end_matches('/'), ask.path);
+        url.set_path(&path);
+        let taken = live.secrets().as_ref().map(|s| (own_headers(t.auth, s.key.as_ref(), &s.headers), echoes(t.auth, s)));
+        let Some((Ok(own), secrets)) = taken else { return Err(Failure::Ended) };
+        let mut headers = HeaderMap::new();
+        for (name, value) in ask.headers {
+            headers.insert(HeaderName::from_static(name), HeaderValue::from_static(value));
+        }
+        headers.extend(own);
+        let request = match ask.body {
+            Some(body) => client.post(url).body(body),
+            None => client.get(url),
+        };
+        let res = request.headers(headers).send().await.map_err(|e| match failed("", &e).1 {
+            "tls" => Failure::Tls,
+            _ => Failure::Unreachable { through },
+        })?;
+        let status = res.status().as_u16();
+        let text = |name: &str| res.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
+        let (kind, encoded) = (text("content-type"), !["", "identity"].contains(&text("content-encoding").as_str()));
+        let mut from = gateway_http::Body::from(res);
+        let body = if encoded {
+            // A compressed body cannot be searched for the key.
+            Vec::new()
+        } else if status >= 300 {
+            self.error_body(&mut from, &secrets).await
+        } else {
+            let mut all = Vec::new();
+            while all.len() < MAX_PROBE_BODY && !(ask.done)(&all) {
+                match from.frame().await {
+                    None => break,
+                    Some(Err(_)) => return Err(Failure::Unreachable { through }),
+                    Some(Ok(frame)) => all.extend_from_slice(frame.data_ref().map_or(&[][..], |d| &d[..d.len().min(MAX_PROBE_BODY - all.len())])),
+                }
+            }
+            // A server that repeats the key does not get it into an event or a list of models.
+            clean(all, false, &secrets, MAX_PROBE_BODY)
+        };
+        Ok(Reply { status, kind, body })
+    }
+
+    /// The HTTP proxy this destination is reached through, if any.
+    fn through<'a>(&self, t: &'a Target, url: &Url) -> Option<&'a str> {
+        let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+        let port = url.port_or_known_default().unwrap_or_default();
+        let here = host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback());
+        // A key without encryption never goes to an HTTP proxy.
+        if url.scheme() == "http" || here || t.network == Network::Direct || excluded(t.shell_proxy.no_proxy.as_deref(), host, port) {
+            return None;
+        }
+        t.shell_proxy.https.as_deref().or(t.shell_proxy.all.as_deref())
+    }
+
     /// The whole request body, after the parallel limits, and with its bytes counted before they are kept.
     async fn read(self: &Arc<Self>, live: &Arc<Live>, headers: &HeaderMap, body: &mut Incoming) -> Result<(Bytes, Slot), Unread> {
         let too_large = || Unread::Refused(Refusal(413, "too_large", "The request is larger than 32 MB.".into()));
@@ -666,13 +756,7 @@ impl ModelProxy {
         let host = live.url.host_str().ok_or_else(gone)?.trim_matches(['[', ']']).to_string();
         let port = live.url.port_or_known_default().ok_or_else(gone)?;
         let literal: Option<IpAddr> = host.parse().ok();
-        let here = host.eq_ignore_ascii_case("localhost") || literal.is_some_and(|ip| ip.to_canonical().is_loopback());
-        // A key without encryption never goes to an HTTP proxy.
-        let through = if plain || here || t.network == Network::Direct || excluded(t.shell_proxy.no_proxy.as_deref(), &host, port) {
-            None
-        } else {
-            t.shell_proxy.https.as_deref().or(t.shell_proxy.all.as_deref())
-        };
+        let through = self.through(t, &live.url);
         let mut addresses = Vec::new();
         if let Some(proxy) = through {
             if proxy.trim().to_ascii_lowercase().starts_with("socks") {
@@ -777,7 +861,7 @@ impl ModelProxy {
             }
         };
         let slow = tokio::time::timeout(self.limits.idle, all).await.is_err();
-        clean(text, cut || slow, secrets)
+        clean(text, cut || slow, secrets, MAX_ERROR_BODY)
     }
 }
 
@@ -855,7 +939,7 @@ fn find(in_: &[u8], what: &[u8]) -> Option<usize> {
     in_.windows(what.len()).position(|w| w == what)
 }
 
-fn clean(mut text: Vec<u8>, cut: bool, secrets: &[Zeroizing<Vec<u8>>]) -> Vec<u8> {
+fn clean(mut text: Vec<u8>, cut: bool, secrets: &[Zeroizing<Vec<u8>>], keep: usize) -> Vec<u8> {
     for secret in secrets {
         let mut out = Vec::with_capacity(text.len());
         let mut rest = &text[..];
@@ -872,8 +956,51 @@ fn clean(mut text: Vec<u8>, cut: bool, secrets: &[Zeroizing<Vec<u8>>]) -> Vec<u8
         let tail = secrets.iter().filter_map(|s| (1..s.len()).rev().find(|&n| text.ends_with(&s[..n]))).max().unwrap_or(0);
         text.truncate(text.len() - tail);
     }
-    text.truncate(MAX_ERROR_BODY);
+    text.truncate(keep);
     text
+}
+
+const MAX_PROBE_BODY: usize = 2 << 20;
+
+/// A request of the provider test.
+pub(crate) struct Ask<'a> {
+    pub path: &'a str,
+    pub headers: &'a [(&'static str, &'static str)],
+    /// None = GET.
+    pub body: Option<Vec<u8>>,
+    pub done: fn(&[u8]) -> bool,
+}
+
+/// An answer of the provider, without its key and header values.
+pub(crate) struct Reply {
+    pub status: u16,
+    /// `content-type`, in lower case.
+    pub kind: String,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Unreachable { through: bool },
+    Tls,
+    PlainHttp,
+    ProxyUnsupported,
+    Timeout,
+    /// The grant ended: `Grant::ended` says why.
+    Ended,
+    Cancelled,
+}
+
+impl Failure {
+    fn of(code: &str, through: bool) -> Self {
+        match code {
+            "tls" => Self::Tls,
+            "plain_http" => Self::PlainHttp,
+            "proxy_unsupported" => Self::ProxyUnsupported,
+            "run_ended" => Self::Ended,
+            _ => Self::Unreachable { through },
+        }
+    }
 }
 
 /// `NO_PROXY`: `*`, names with their subdomains, addresses and address ranges, each with an optional port.
