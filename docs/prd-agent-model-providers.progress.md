@@ -71,11 +71,14 @@ was walked for all 108 combinations in v0.4: each had a row.
 | 2026-12-24 | `docs/prd-agent-model-providers.md` | v0.6, approved: rule for a locked vault covers every destination field, the key, header values and the lock option | AC-71 new |
 | 2026-12-24 | `background/model_proxy.rs`, `background/pi/model_fetch.js` | Smallest socket listener and Pi's way to it | AC-61, part of AC-5 |
 | 2026-12-24 | `muyad`: `model_provider_fixture.rs`, `tests/fixtures/pi_standin.mjs`, `tests/common/model_rig.rs`, `tests/model_providers*.rs` | Test rig of §11.1 | AC-61 |
+| 2026-12-24 | `background/model_proxy.rs`, `gateway/downstream/remote.rs` (address and header rules shared), `muyad/tests/model_providers*.rs` | The finished proxy | AC-5 to AC-12, AC-14, AC-15, AC-55, proxy part of AC-1 and AC-56 |
 
 ## Decisions
+- Slice B: not strictly held: "at most 256 KiB waits per request". The connection buffer is 64 KiB, but one read piece of the HTTP client (up to
+  about 400 KiB, no setting) can wait beside it. AC-10 passes: 1.2 MB of 50 MiB left the provider, memory grew by 2.9 MB.
+- Slice B: loopback addresses never go through an HTTP proxy. A refused metadata or reserved address answers `unreachable`.
 - Slice A: `model_fetch.js` opens a connection of its own for each request (`agent: false`), so no HTTP proxy setting of Node applies.
 - Slice A: `muyad` has `tokio-rustls` as an optional dependency of `test-hooks`, for the fake provider's HTTPS. Not in release builds.
-- Slice A: open for the next slice: HTTPS of the fake provider has not answered a request yet; the 256 KiB rule is not proven by a test.
 All in PRD §15.5 (D1 to D20). Not open to redesign: no Claude plan sign-in, bridge or relay in Pi (§1.5).
 
 ## Probes (2026-12-24, throwaway `HOME`, dummy values, local fake server)
