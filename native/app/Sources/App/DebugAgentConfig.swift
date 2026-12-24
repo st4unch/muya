@@ -42,6 +42,11 @@ extension DebugServer {
             }
             if let s = VaultUnlock.sheet, s.window.isVisible { out["unlockSheet"] = s.window.title }
             return json(out)
+        case "cfg-audit":   // the sheet that is open, or else the page: labels and layout
+            guard let w = view.form?.panel ?? view.review?.panel ?? Optional(c.window) else { return "error: no window" }
+            var total = 0; var bad: [String] = []
+            audit(w.contentView, &total, &bad)
+            return "controls=\(total) unlabelled=\(bad.count) \(bad.joined(separator: "; "))\n" + LayoutAudit.report(w, name: "audited")
         case "cfg-texts": page.layoutSubtreeIfNeeded(); return texts(view).joined(separator: "\n")
         case "cfg-add": return press(view.add)
         case "cfg-press":   // cfg-press <review|test|edit|remove|toggle|waiting> <provider name>

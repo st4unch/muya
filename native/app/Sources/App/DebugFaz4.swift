@@ -405,7 +405,7 @@ extension DebugServer {
 
     /// Walks the views the way the Accessibility API sees them: every control that takes input or shows a
     /// list needs a label (or a title / value the system reads out).
-    private func audit(_ v: NSView?, _ total: inout Int, _ bad: inout [String]) {
+    func audit(_ v: NSView?, _ total: inout Int, _ bad: inout [String]) {
         guard let v, !v.isHidden, !(v is NSScroller) else { return }
         let isControl = v is NSControl && !(v is NSTextField && (v as! NSTextField).isEditable == false)
             || v is NSTableView || v is NSOutlineView || v is NSTextView && (v as! NSTextView).isEditable && !(v as! NSTextView).isFieldEditor

@@ -91,10 +91,10 @@ def shots(name):
 
 
 def audits(where):
-    a = dbg("ax-audit")
-    check(" unlabelled=0" in a, f"every control has a label: {where}", a)
-    t = dbg("text-audit main")
-    print(f"layout {where}: " + t.replace("\n", " / ")[:600], flush=True)
+    a = dbg("cfg-audit")
+    print(f"audit {where}: " + a.replace("\n", " / ")[:600], flush=True)
+    check(" unlabelled=0 " in a, f"every control has a label: {where}", a)
+    check("overlaps=0 clipped=0 cut=0" in a, f"no text overlaps or is cut: {where}", a)
 
 
 # ---------- the fake model provider ----------
@@ -480,10 +480,9 @@ def main_checks():
     dbg("cfg-view config")
     dbg("cfg-press remove Second proxy")
     dbg("cfg-ask confirm")
-    until(lambda: cfg().get("ask", {}).get("confirm") == "Close them and remove" or not row("Second proxy"), 5)
-    if cfg().get("ask"):
-        dbg("cfg-ask confirm")
-    check(until(lambda: not row("Second proxy")), "AC-29: closed and removed", cfg())
+    check(until(lambda: cfg().get("ask", {}).get("confirm") == "Close them and remove"), "an open agent still counts after the switch", cfg().get("ask"))
+    dbg("cfg-ask confirm")
+    check(until(lambda: not row("Second proxy")) and until(lambda: card("Holder").get("state") == "Closed"), "AC-29: the agent is closed and the provider removed", card("Holder"))
 
     # Narrow window.
     size = dbg("window 760 600")
@@ -558,6 +557,14 @@ def outside_checks():
     check(until(lambda: not row("Renamed proxy") and cfg()["default"].startswith(f"Stored proxy · {MODEL}|")), "and the chosen one is the default", cfg()["default"])
 
 
+def newer_checks():
+    """Settings made by a newer Muya are shown and not changed."""
+    dbg("cfg-view config")
+    check(until(lambda: cfg()["banner"] == "These settings were made by a newer Muya, so nothing can be changed here." and not cfg()["unlock"]), "a newer file says why it is read-only", cfg()["banner"])
+    check(dbg("cfg-add").startswith("error") and not cfg()["claudeSwitchEnabled"] and all(r["buttons"] == [] for r in cfg()["rows"]), "and nothing can be changed", cfg())
+    shots("newer-file")
+
+
 def idle_checks():
     """AC-68: an idle lock while an agent is in the middle of a stream."""
     fake = Fake("idle", [stream_held(), said("unreached")])
@@ -606,14 +613,37 @@ try:
     running = stack()
     outside_checks()
     stop(running)
+    with open(path) as fh:
+        kept = fh.read()
+    newer = json.loads(kept)
+    newer["schema"] = 999
+    write(path, json.dumps(newer), 0o600)
+    running = stack()
+    newer_checks()
+    stop(running)
+    write(path, kept, 0o600)
     running = stack({"MUYA_VAULT_IDLE_SECS": "10", "MUYA_VAULT_IDLE_APP_ONLY": "1"})
     idle_checks()
     check(all(p.poll() is None for p in running), "the app and the daemons are still up")
     # No secret in anything the page reported or a process logged.
     logs = "".join(open(f"{WORK}/{n}.log", errors="replace").read() for n in ("app", "muyad", "ptyd"))
-    with open(STATE + "/agent-config.json") as fh:
-        stored = fh.read()
-    check(not any(s in "".join(seen) + logs + stored for s in (KEY, HEADER, MASTER, STORED)), "no key, header value, store entry or password in the page's answers, the logs or the settings file")
+    told = ("".join(seen) + logs).encode()
+    holding, files = [], 0
+    for root, _, names in os.walk(HOME):
+        for n in names:
+            at = os.path.join(root, n)
+            if os.path.isfile(at):
+                files += 1
+                with open(at, "rb") as fh:
+                    data = fh.read()
+                if any(s.encode() in data for s in (KEY, HEADER, MASTER, STORED)):
+                    holding.append(os.path.relpath(at, HOME))
+    check(not any(s.encode() in told for s in (KEY, HEADER, MASTER, STORED)), "no key, header value, store entry or password in the page's answers or the logs")
+    check(files > 5 and holding == [], f"nor in any of the {files} files under the throwaway home", holding)
+    user = HOME + "/.claude/settings.json"
+    if os.path.exists(user):
+        with open(user) as fh:
+            print("DIAG settings.json:", json.dumps(json.load(fh))[:600])
 except AssertionError as e:
     check(False, f"the run stopped: {e}")
 finally:
