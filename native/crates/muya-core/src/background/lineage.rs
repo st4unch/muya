@@ -31,7 +31,12 @@ fn info<T: Default>(pid: i32, flavor: libc::c_int) -> Option<T> {
 
 /// The number the kernel gave this process.
 pub(crate) fn number(pid: i32) -> Option<u64> {
-    info::<Unique>(pid, 17).map(|u| u.id)
+    identity(pid).map(|(number, _)| number)
+}
+
+/// The number and the version (`p_idversion`, which a socket's audit token carries too).
+pub(crate) fn identity(pid: i32) -> Option<(u64, i32)> {
+    info::<Unique>(pid, 17).map(|u| (u.id, u.versions[0]))
 }
 
 fn coalition(pid: i32) -> Option<u64> {

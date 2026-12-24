@@ -34,6 +34,9 @@ const MAX_ERROR_BODY: usize = 64 << 10;
 const MAX_HEADER_VALUE: usize = 8 << 10;
 const REMOVED: &[u8] = b"[removed]";
 const UNAVAILABLE: &str = "Muya could not open its model connection.";
+// Per process, so that one caller never takes the connections of the other runs.
+const PER_PROCESS: usize = 6;
+const PER_ENDED_PROCESS: usize = 2;
 const PASSED_ON: [&str; 7] = ["content-type", "accept", "user-agent", "anthropic-version", "anthropic-beta", "idempotency-key", "x-client-request-id"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +270,8 @@ pub struct ModelProxy {
     runtime: tokio::runtime::Handle,
     limits: Limits,
     connections: Arc<Semaphore>,
+    /// Open connections of each calling process.
+    callers: Mutex<HashMap<(i32, u64), usize>>,
     running: AtomicUsize,
     bodies: AtomicUsize,
     bodies_peak: AtomicUsize,
@@ -323,6 +328,7 @@ impl ModelProxy {
             runtime,
             limits,
             connections: Arc::new(Semaphore::new(limits.connections)),
+            callers: Mutex::default(),
             running: AtomicUsize::new(0),
             bodies: AtomicUsize::new(0),
             bodies_peak: AtomicUsize::new(0),
@@ -420,17 +426,26 @@ impl ModelProxy {
     /// A caller that never had a grant gets its connection closed without an answer.
     fn accept(self: &Arc<Self>, stream: UnixStream) {
         let Ok(permit) = self.connections.clone().try_acquire_owned() else { return };
-        let pid = stream.peer_cred().ok().and_then(|c| c.pid());
-        let Some(caller) = pid.and_then(|p| Some((p, lineage::number(p)?))) else { return };
-        let cut = match self.granted(caller) {
-            Some(Who::Live(live)) => live.ended.child_token(),
-            Some(Who::Gone(_)) => CancellationToken::new(),
+        let Some(caller) = peer(&stream).and_then(|(pid, version)| identify(pid, version)) else { return };
+        let (cut, most) = match self.granted(caller) {
+            Some(Who::Live(live)) => (live.ended.child_token(), PER_PROCESS),
+            Some(Who::Gone(_)) => (CancellationToken::new(), PER_ENDED_PROCESS),
             None => return,
         };
-        self.runtime.spawn(self.clone().serve(stream, caller, cut, permit));
+        let Some(open) = self.open(caller, most) else { return };
+        self.runtime.spawn(self.clone().serve(stream, caller, cut, (permit, open)));
     }
 
-    async fn serve(self: Arc<Self>, stream: UnixStream, caller: (i32, u64), cut: CancellationToken, _permit: OwnedSemaphorePermit) {
+    fn open(self: &Arc<Self>, caller: (i32, u64), most: usize) -> Option<Open> {
+        let mut all = self.callers.lock().unwrap_or_else(|e| e.into_inner());
+        let n = all.entry(caller).or_default();
+        (*n < most).then(|| {
+            *n += 1;
+            Open { proxy: self.clone(), caller }
+        })
+    }
+
+    async fn serve(self: Arc<Self>, stream: UnixStream, caller: (i32, u64), cut: CancellationToken, _held: (OwnedSemaphorePermit, Open)) {
         let (proxy, end) = (self.clone(), cut.clone());
         let service = service_fn(move |req| proxy.clone().forward(caller, end.clone(), req));
         // Ends also when Pi closes its side, which drops the request to the provider.
@@ -726,6 +741,23 @@ impl ModelProxy {
     }
 }
 
+/// The caller's process id and its version, both from one `LOCAL_PEERTOKEN`.
+fn peer(stream: &UnixStream) -> Option<(i32, i32)> {
+    use std::os::fd::AsRawFd;
+    // `audit_token_t`: the sixth word is the process id, the eighth its version.
+    let mut token = [0u32; 8];
+    let mut size = std::mem::size_of_val(&token) as libc::socklen_t;
+    // SAFETY: plain data, and the buffer has the size that is passed.
+    let rc = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERTOKEN, token.as_mut_ptr().cast(), &mut size) };
+    (rc == 0 && size as usize == std::mem::size_of_val(&token)).then_some((token[5] as i32, token[7] as i32))
+}
+
+/// The process as it is bound to a grant, if `pid` still is the one the token named.
+fn identify(pid: i32, version: i32) -> Option<(i32, u64)> {
+    let (number, now) = lineage::identity(pid)?;
+    (now == version).then_some((pid, number))
+}
+
 /// Base address, fixed path and stored query.
 fn endpoint(t: &Target) -> Result<Url, String> {
     let mut url = Url::parse(&t.base_url).map_err(|_| UNAVAILABLE)?;
@@ -839,13 +871,37 @@ fn in_range(ip: IpAddr, net: IpAddr, bits: u32) -> bool {
     }
 }
 
-/// The body names one model of the list. Read without building the whole document; a second `model` fails.
+/// The body names one model of the list, under exactly one top-level key `model`: no second one and no other spelling
+/// of it, which a server could read instead. Read without building the whole document.
 fn listed(models: &[String], body: &[u8]) -> bool {
-    #[derive(serde::Deserialize)]
-    struct Asked {
-        model: String,
+    struct Asked(String);
+    impl<'de> serde::Deserialize<'de> for Asked {
+        fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+            struct Keys;
+            impl<'de> serde::de::Visitor<'de> for Keys {
+                type Value = Asked;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a request with one model")
+                }
+                fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Asked, M::Error> {
+                    use serde::de::Error as _;
+                    let mut model = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !key.eq_ignore_ascii_case("model") {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        } else if key != "model" || model.is_some() {
+                            return Err(M::Error::custom("more than one model"));
+                        } else {
+                            model = Some(map.next_value::<String>()?);
+                        }
+                    }
+                    model.map(Asked).ok_or_else(|| M::Error::missing_field("model"))
+                }
+            }
+            from.deserialize_map(Keys)
+        }
     }
-    serde_json::from_slice::<Asked>(body).is_ok_and(|a| models.contains(&a.model))
+    serde_json::from_slice::<Asked>(body).is_ok_and(|a| models.contains(&a.0))
 }
 
 fn unreachable(name: &str) -> String {
@@ -1051,5 +1107,57 @@ impl Body for Streamed {
         }
         hint.set_lower(hint.lower() + first);
         hint
+    }
+}
+
+/// One open connection of a process, until serving it has ended.
+struct Open {
+    proxy: Arc<ModelProxy>,
+    caller: (i32, u64),
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        let mut all = self.proxy.callers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = all.get_mut(&self.caller) {
+            *n -= 1;
+            if *n == 0 {
+                all.remove(&self.caller);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ac7_a_second_spelling_of_model_is_refused() {
+        let models = ["m1".to_string()];
+        assert!(listed(&models, br#"{"stream":true,"model":"m1","messages":[{"Model":"other"}]}"#));
+        for body in [
+            r#"{"model":"m1","Model":"other"}"#,
+            r#"{"MODEL":"other","model":"m1"}"#,
+            r#"{"Model":"m1"}"#,
+            r#"{"model":"m1","mod\u0045l":"other"}"#,
+            r#"{"model":"other","model":"m1"}"#,
+            r#"["m1"]"#,
+        ] {
+            assert!(!listed(&models, body.as_bytes()), "{body}");
+        }
+    }
+
+    #[test]
+    fn ac5_the_caller_is_the_process_the_token_names() {
+        let me = std::process::id() as i32;
+        let (number, version) = lineage::identity(me).unwrap();
+        assert_eq!(identify(me, version), Some((me, number)));
+        assert_eq!(identify(me, version + 1), None);
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = runtime.enter();
+        assert_eq!(peer(&UnixStream::from_std(a).unwrap()), Some((me, version)));
     }
 }

@@ -166,6 +166,34 @@ fn done(pi: &StandIn) -> Vec<Value> {
     log.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|l| l["kind"] == "done").collect()
 }
 
+#[test]
+fn ac12_one_process_cannot_take_the_connections_of_another() {
+    let dir = short_dir();
+    let proxy = Proxy::new(dir.path());
+    let step = json!({"path": "/v1/chat/completions", "body": "{}"});
+    let provider = Provider::start(dir.path(), "model", Some(json!([step, step, step])));
+    let grant = mine(&proxy, local(&provider));
+    let (_other, mut pi) = run(&dir, &proxy, local(&provider));
+    let idle = || std::os::unix::net::UnixStream::connect(proxy.proxy.socket()).unwrap();
+    let ask = || post(proxy.proxy.socket(), &chat(), &["content-type: application/json"], &hello());
+
+    let mut held: Vec<_> = (0..6).map(|_| idle()).collect();
+    assert!(ask().is_none(), "the seventh connection of one process");
+    assert!(pi.ask(&raw(&request("/chat/completions"))).starts_with("status=200 "), "another run is still served");
+    drop(held.pop());
+    wait_until("the place to be free", SOON, || ask().is_some_and(|got| got.status == 200));
+
+    // Once the grant has ended, two.
+    drop(grant);
+    drop(held);
+    let ended = || ask().is_some_and(|got| got.status == 401);
+    wait_until("the ended process to be told", SOON, ended);
+    let mut two: Vec<_> = (0..2).map(|_| idle()).collect();
+    assert!(ask().is_none(), "the third connection of an ended process");
+    drop(two.pop());
+    wait_until("the place to be free again", SOON, ended);
+}
+
 fn answered(events: &[&str]) -> Value {
     json!({"path": "/v1/chat/completions", "events": events})
 }

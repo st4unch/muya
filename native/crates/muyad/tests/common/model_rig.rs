@@ -416,8 +416,9 @@ pub fn parse(raw: &[u8]) -> Option<Got> {
 /// A request written straight to the socket by this process. `headers` are whole lines.
 pub fn send(socket: &Path, method: &str, path: &str, headers: &[&str], body: &[u8]) -> std::os::unix::net::UnixStream {
     let mut to = std::os::unix::net::UnixStream::connect(socket).unwrap();
-    to.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    to.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+    // They fail on a connection that is already closed, which then reads as no answer.
+    let _ = to.set_read_timeout(Some(Duration::from_secs(20)));
+    let _ = to.set_write_timeout(Some(Duration::from_secs(20)));
     let mut head = format!("{method} {path} HTTP/1.1\r\nhost: muya.invalid\r\nconnection: close\r\ncontent-length: {}\r\n", body.len());
     for h in headers {
         head.push_str(h);
