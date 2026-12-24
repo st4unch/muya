@@ -80,7 +80,7 @@ form "$WRONG" "$NEW" "$NEW"; waitfor "current: Wrong master password."
 expect "a wrong current password says so at its field" "$(dbg ssh-state)" "current: Wrong master password."
 dbg "ssh-form submit" >/dev/null; expect "the fields were cleared" "$(dbg ssh-state)" "current: Type the current master password."
 [ "$(hash)" = "$H" ] && pass "the file is unchanged" || fail "a refused change touched the file"
-dbg "ssh-form cancel" >/dev/null; sleep 0.5
+expect "Escape closes the idle dialog" "$(dbg "ssh-form escape")" "closed"
 
 echo "--- the change, on the open store"
 unlock "$OLD"; waitfor "rows=2"; expect "both entries are listed" "$(dbg ssh-state)" "rows=2"
@@ -90,6 +90,9 @@ expect "an encrypted backup is exported" "$(rpc vault.export_backup "{\"dest\": 
 touch "$HOOKS/pause-P1"; change "$OLD" "$NEW"
 expect "the dialog says that it works" "$(dbg ssh-state)" "busy: Changing the master password…"
 dbg "ssh-form cancel" >/dev/null; expect "it cannot be closed meanwhile" "$(dbg ssh-state)" "busy: "
+expect "nor with Escape" "$(dbg "ssh-form escape")" "open"
+dbg "window-close" >/dev/null; sleep 0.5; expect "nor with the window's red button" "$(dbg ssh-state)" "busy: "
+expect "the window stays too" "$(dbg window-state)" "visible=yes"
 waitfor "busy: Still changing…"; expect "after its time limit it says so" "$(dbg ssh-state)" "busy: Still changing…"
 both "still-changing"
 rm -f "$HOOKS/pause-P1"; waitfor "message=Master password changed."
@@ -130,6 +133,16 @@ dbg "window 900 760" >/dev/null; sleep 0.6; both "could-not-confirm-narrow"; dbg
 rm -f "$HOOKS/panic-P1"; lock; expect "the advice stays while the store is closed" "$(dbg "ssh-secret notice")" "Muya could not confirm the change."
 shot "could-not-confirm-card-dark"
 unlock "$NEW"; waitfor "rows=2"; sleep 1; expect "and goes when a password opened it" "$(dbg "ssh-secret notice")" "none"
+
+echo "--- the app during a change: it cannot be quit; when it is killed, the change goes on"
+touch "$HOOKS/pause-P1"; change "$NEW" "$THIRD"; waitfor "busy: "; dbg "p4-quit" >/dev/null; sleep 2
+expect "a quit waits for the answer" "$(dbg ssh-state)" "busy: "
+kill -9 "$APP_PID"; sleep 1
+rm -f "$HOOKS/pause-P1"; for _ in $(seq 40); do [[ "$(rpc vault.status)" == *'"changing":false'* ]] && break; sleep 0.5; done
+./run-dev.sh app >/dev/null; . "$STATE"
+for _ in $(seq 20); do [[ "$(dbg "rail SSH")" == ok* ]] && break; sleep 1; done; sleep 0.8; dbg "ssh-section vault" >/dev/null; waitfor "rows=2"
+expect "after the next start the store is as it was, open" "$(dbg ssh-state)" "rows=2"
+lock; unlock "$THIRD"; waitfor "rows=2"; expect "and the change was finished without the app" "$(dbg ssh-state)" "rows=2"
 
 echo "--- no trace of a password"
 ls "$DEV"/*.log >/dev/null 2>&1 && pass "there are logs to search" || fail "no logs"

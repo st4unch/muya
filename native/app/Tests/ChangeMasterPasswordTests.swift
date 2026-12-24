@@ -26,10 +26,10 @@ private final class Fixture {
     nonisolated static func status(_ digest: String, changing: Bool = false) -> Result<Any, RpcFailure> { .success(["saltDigest": digest, "changing": changing, "unlocked": true]) }
     nonisolated(unsafe) static let gone = Result<Any, RpcFailure>.failure(RpcFailure(message: "connection closed", kind: .noAnswer))
 
-    func start(_ status: [Result<Any, RpcFailure>] = [Fixture.status("a")]) {
+    func start(_ status: [Result<Any, RpcFailure>] = [Fixture.status("a")], late: (@MainActor (ChangeMasterPassword.Outcome) -> Void)? = nil) {
         rpc.status = status
         let change = MasterPasswordChange(service: SSHService(rpc: rpc), after: { s, run in self.timers.append((s, run)) })
-        change.run(current: SecretBuffer("old"), new: SecretBuffer("new"), still: { self.still += 1 }) { self.outcome = $0; self.ended += 1 }
+        change.run(current: SecretBuffer("old"), new: SecretBuffer("new"), still: { self.still += 1 }, late: late) { self.outcome = $0; self.ended += 1 }
     }
     /// Time passes: the first waiting timer of that length ends.
     func fire(_ s: TimeInterval) {
@@ -170,6 +170,42 @@ private func ChangeMasterPasswordOutcomeTests() {
         f.rpc.waiting?(.success(["changed": true, "notes": ["Note."]]))
         check(f.outcome == .changed("Master password changed. Note.", warning: true), "with its notes")
         f.fire(1); check(f.ended == 1, "the question that still ran changes nothing")
+    }
+
+    each("another salt without the answer: the daemon's own record, else only what is known") { f in
+        func status(_ digest: String, last: Any, touch: Bool = true) -> Result<Any, RpcFailure> { .success(["saltDigest": digest, "lastChange": last, "biometricAvailable": touch, "unlocked": true]) }
+        @MainActor func outcome(_ after: Result<Any, RpcFailure>) -> ChangeMasterPassword.Outcome? {
+            let f = Fixture()
+            f.start([status("a", last: NSNull()), after])
+            f.rpc.waiting?(Fixture.gone)
+            return f.outcome
+        }
+        let mine: [String: Any] = ["saltDigest": "b", "touchId": ["enabled": false, "error": "No."], "notes": ["Note."]]
+        check(outcome(status("b", last: mine)) == .changed("Master password changed. Touch ID unlock was turned off: No. Turn it on again in the Password Store. Note.", warning: true), "its own change, with everything to say")
+        for other in [NSNull(), ["saltDigest": "earlier", "notes": ["Note."]]] as [Any] {
+            check(outcome(status("b", last: other)) == .changed(C.changedWithoutAnswer, warning: true), "someone's change")
+            check(outcome(status("b", last: other, touch: false)) == .changed(C.changedWithoutAnswer + " " + C.touchIdIsOff, warning: true), "Touch ID is known")
+        }
+        check(outcome(status("a", last: ["saltDigest": "a"])) == .unconfirmed, "the record of an earlier change says nothing")
+    }
+
+    each("an answer after \u{201C}could not confirm\u{201D} takes it back") { f in
+        for (answer, told) in [(.success(["changed": true]), .changed(C.done, warning: false)), (.failure(RpcFailure(message: "why", kind: .refused)), .notChanged("why"))] as [(Result<Any, RpcFailure>, C.Outcome)] {
+            let f = Fixture()
+            var late: [C.Outcome] = []
+            f.start(late: { late.append($0) })
+            f.fire(C.limit); f.fire(1)
+            check(f.outcome == .unconfirmed && late.isEmpty, "first it is open")
+            f.rpc.waiting?(answer); f.rpc.waiting?(answer)
+            check(f.ended == 1 && late == [told], "\(late)")
+        }
+        var late = 0
+        f.start(late: { _ in late += 1 })
+        f.fire(C.limit); f.fire(1)
+        f.rpc.waiting?(Fixture.gone)
+        check(late == 0, "a closed connection is no answer")
+        var n = VaultNotice()
+        n.ended(.unconfirmed); n.answered(); check(n.text == nil, "the notice goes")
     }
 
     each("a daemon that never answers the first question gets no password") { f in

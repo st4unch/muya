@@ -189,6 +189,8 @@ struct Unlocked {
     key: Zeroizing<[u8; KEY_LEN]>,
     kdf: KdfParams,
     data: StoreData,
+    /// Of the file these entries were read from or written to. Another one there = another copy of Muya has saved.
+    nonce: Vec<u8>,
 }
 
 /// Tauri-managed state. `None` = locked.
@@ -323,33 +325,28 @@ fn create_at(
         version: STORE_VERSION,
         ..Default::default()
     };
-    for note in save::write(path, &lock, &key, &kdf, &data)? {
+    let written = save::write(path, &lock, &key, &kdf, &data)?;
+    for note in written.notes {
         crate::debuglog::log(&format!("[vault] {note}"));
     }
-    *guard = Some(Unlocked { key, kdf, data });
+    *guard = Some(Unlocked { key, kdf, data, nonce: written.nonce });
     Ok(())
 }
 
 /// Read + decrypt the store at `path` with `master`, returning the unlocked state.
 #[cfg(test)]
 fn unlock_at(path: &Path, master: &[u8]) -> Result<Unlocked, String> {
-    open_with_password(path, master).map(|found| found.unlocked)
+    open_with_password(path, master)
 }
 
-/// A store as it was read, and the nonce that tells whether the file is still the same.
-struct Found {
-    unlocked: Unlocked,
-    nonce: Vec<u8>,
-}
-
-fn open_blob(blob: SealedBlob, key: Zeroizing<[u8; KEY_LEN]>) -> Result<Found, String> {
+fn open_blob(blob: SealedBlob, key: Zeroizing<[u8; KEY_LEN]>) -> Result<Unlocked, String> {
     let plaintext = Zeroizing::new(open(&key, &blob.nonce, &blob.ciphertext)?);
     let data: StoreData =
         serde_json::from_slice(&plaintext).map_err(|e| format!("store decode: {e}"))?;
-    Ok(Found { unlocked: Unlocked { key, kdf: blob.kdf, data }, nonce: blob.nonce })
+    Ok(Unlocked { key, kdf: blob.kdf, data, nonce: blob.nonce })
 }
 
-fn open_with_password(path: &Path, master: &[u8]) -> Result<Found, String> {
+fn open_with_password(path: &Path, master: &[u8]) -> Result<Unlocked, String> {
     let blob = read_blob(path)?;
     let key = derive_key(master, &blob.kdf.salt)?;
     let found = open_blob(blob, key)?;
@@ -360,14 +357,14 @@ fn open_with_password(path: &Path, master: &[u8]) -> Result<Found, String> {
 const OVERTAKEN: &str = "The Password Store file was replaced while it was being opened. Try again.";
 
 /// Makes `found` the open store, unless the file is no longer the one it was read from (`false`: read it again).
-fn install(path: &Path, state: &CredStore, found: Found) -> Result<bool, String> {
+fn install(path: &Path, state: &CredStore, found: Unlocked) -> Result<bool, String> {
     let mut guard = state.0.lock().map_err(|_| "state poisoned")?;
     if guard.is_some() {
         return Ok(true);
     }
-    let same = read_blob(path).is_ok_and(|now| now.kdf.salt == found.unlocked.kdf.salt && now.nonce == found.nonce);
+    let same = read_blob(path).is_ok_and(|now| now.kdf.salt == found.kdf.salt && now.nonce == found.nonce);
     if same {
-        *guard = Some(found.unlocked);
+        *guard = Some(found);
     }
     Ok(same)
 }
@@ -562,7 +559,8 @@ pub async fn credstore_unlock_biometric(state: &CredStore) -> Result<(), String>
     Err(OVERTAKEN.into())
 }
 
-fn open_with_touch_id(path: &Path, first: bool) -> Result<Found, String> {
+fn open_with_touch_id(path: &Path, first: bool) -> Result<Unlocked, String> {
+    let seen = keychain::changes(path);
     let key = Zeroizing::new(keychain::load_key(path)?);
     let blob = read_blob(path)?;
     // Only a file that no longer has this key's password makes the key stale. It stays for a file that an older copy of Muya
@@ -570,7 +568,8 @@ fn open_with_touch_id(path: &Path, first: bool) -> Result<Found, String> {
     let keep = !first || marker::is_superseded(path, &blob.kdf.salt);
     let stale = open(&key, &blob.nonce, &blob.ciphertext).is_err();
     if stale && !keep {
-        for problem in keychain::turn_off(path) {
+        // The file has the new password before the Keychain has the new key: then the old key says nothing about Touch ID.
+        for problem in keychain::turn_off_unless_changing(path, seen).ok_or(OVERTAKEN)? {
             crate::debuglog::log(&format!("[vault] {problem}"));
         }
     }
@@ -915,11 +914,21 @@ pub fn credstore_cred_remove(id: String, state: &CredStore) -> Result<(), String
 /// An unlocked store sealed to `dir`, used by this thread's default-path operations.
 #[cfg(test)]
 pub(crate) fn test_store(dir: &Path) -> CredStore {
-    let path = dir.join("vault.enc");
-    init_at(&path, b"pw").unwrap();
-    let unlocked = unlock_at(&path, b"pw").unwrap();
-    TEST_STORE_PATH.with(|p| *p.borrow_mut() = Some(path));
-    CredStore(Mutex::new(Some(unlocked)))
+    init_at(&dir.join("vault.enc"), b"pw").unwrap();
+    test_use_folder(dir);
+    test_second_holder(dir)
+}
+
+/// What another copy of Muya has after it opened the file of `test_store`.
+#[cfg(test)]
+pub(crate) fn test_second_holder(dir: &Path) -> CredStore {
+    CredStore(Mutex::new(Some(unlock_at(&dir.join("vault.enc"), b"pw").unwrap())))
+}
+
+/// Makes `dir` the vault folder of this thread; a thread that a test starts has none of its own.
+#[cfg(test)]
+pub(crate) fn test_use_folder(dir: &Path) {
+    TEST_STORE_PATH.with(|p| *p.borrow_mut() = Some(dir.join("vault.enc")));
 }
 
 /// Delete the credential whose label (the agent-facing name) is `label`.
@@ -985,6 +994,25 @@ pub(crate) fn gateway_oauth_set(
     })
 }
 
+/// Like `gateway_oauth_set`, but only while the entry is still `seen`. `false`: it is another one now and was left alone.
+pub(crate) fn gateway_oauth_replace(
+    store: &CredStore,
+    name: &str,
+    seen: &str,
+    value: Option<Zeroizing<String>>,
+) -> Result<bool, String> {
+    edit_store(store, &default_store_path()?, LOCKED_MSG, |data| {
+        if data.gateway_oauth.get(name).is_none_or(|now| now.as_str() != seen) {
+            return Ok(Edit::Nothing(false));
+        }
+        match value {
+            Some(value) => drop(data.gateway_oauth.insert(name.to_owned(), value)),
+            None => drop(data.gateway_oauth.remove(name)),
+        }
+        Ok(Edit::Write(true))
+    })
+}
+
 pub(crate) fn model_secret(store: &CredStore, id: &str) -> Result<Option<ModelSecret>, String> {
     let guard = store.0.lock().map_err(|_| "state poisoned")?;
     let vault = guard.as_ref().ok_or(LOCKED_MSG)?;
@@ -1000,6 +1028,57 @@ pub(crate) fn model_secret_set(store: &CredStore, id: &str, value: Option<ModelS
             None => Edit::Nothing(None),
         }),
     })
+}
+
+/// What an edit replaced and what it wrote, so that the caller can take it back.
+pub(crate) struct ModelSecretEdit {
+    pub previous: Option<ModelSecret>,
+    pub now: Option<ModelSecret>,
+}
+
+/// Writes what `plan` makes of the entry the vault holds at that moment; `None` leaves it alone. The inner error is `plan`'s.
+#[allow(clippy::type_complexity)]
+pub(crate) fn model_secret_edit(
+    store: &CredStore,
+    id: &str,
+    plan: impl FnOnce(Option<&ModelSecret>) -> Result<Option<Option<ModelSecret>>, String>,
+) -> Result<Result<Option<ModelSecretEdit>, String>, String> {
+    edit_store(store, &default_store_path()?, LOCKED_MSG, |data| {
+        let previous = data.model_providers.get(id).cloned();
+        let now = match plan(previous.as_ref()) {
+            Ok(Some(now)) => now,
+            Ok(None) => return Ok(Edit::Nothing(Ok(None))),
+            Err(e) => return Ok(Edit::Nothing(Err(e))),
+        };
+        match &now {
+            Some(value) => drop(data.model_providers.insert(id.to_owned(), value.clone())),
+            None if previous.is_none() => return Ok(Edit::Nothing(Ok(Some(ModelSecretEdit { previous, now })))),
+            None => drop(data.model_providers.remove(id)),
+        }
+        Ok(Edit::Write(Ok(Some(ModelSecretEdit { previous, now }))))
+    })
+}
+
+/// Takes an edit back, unless the entry is no longer the one it wrote.
+pub(crate) fn model_secret_undo(store: &CredStore, id: &str, edit: ModelSecretEdit) -> Result<(), String> {
+    edit_store(store, &default_store_path()?, LOCKED_MSG, |data| {
+        if data.model_providers.get(id) != edit.now.as_ref() || edit.now == edit.previous {
+            return Ok(Edit::Nothing(()));
+        }
+        match edit.previous {
+            Some(previous) => drop(data.model_providers.insert(id.to_owned(), previous)),
+            None => drop(data.model_providers.remove(id)),
+        }
+        Ok(Edit::Write(()))
+    })
+}
+
+/// Brings an open store up to what another copy of Muya saved, before its entries are used to decide something. Best effort:
+/// the save that follows does the same and says what is wrong.
+pub(crate) fn refresh(store: &CredStore) {
+    if let Ok(path) = default_store_path() {
+        let _ = edit_store(store, &path, LOCKED_MSG, |_| Ok(Edit::Nothing(())));
+    }
 }
 
 /// The value of the entry with exactly this id (`keyFrom`): names are not matched.

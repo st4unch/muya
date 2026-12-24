@@ -98,6 +98,9 @@ final class SSHService {
         var initialized = true, unlocked = false, biometricAvailable = false
         /// Tells one password generation of the file from the next; whether the file has one from before the last change.
         var saltDigest: String?, earlierPassword = false, changing = false
+        /// What the daemon's own last change ended with, if the file still is the one it wrote. `nil`: the daemon does not tell.
+        var lastChange: LastChange?
+        enum LastChange: Equatable { case none, ended(ChangeMasterPassword.Outcome) }
         init() {}
         init(json: Any) {
             let o = json as? [String: Any] ?? [:]
@@ -108,6 +111,10 @@ final class SSHService {
             saltDigest = (o["saltDigest"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             earlierPassword = o["earlierPassword"] as? Bool ?? false
             changing = o["changing"] as? Bool ?? false
+            if let last = o["lastChange"] {
+                let mine = saltDigest != nil && (last as? [String: Any])?["saltDigest"] as? String == saltDigest
+                lastChange = mine ? .ended(ChangeMasterPassword.changed(last)) : LastChange.none
+            }
         }
     }
 

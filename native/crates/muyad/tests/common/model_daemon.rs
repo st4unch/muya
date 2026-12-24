@@ -57,6 +57,18 @@ fn beside(name: &str) -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name(name)
 }
 
+fn spawn_ptyd(dir: &Path) -> Child {
+    let ptyd = Command::new(beside("muya-ptyd"))
+        .env("MUYA_PTYD_EXIT_WITH_PARENT", "1")
+        .arg("--socket")
+        .arg(dir.join("p.sock"))
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("cargo build --workspace first");
+    wait_until("ptyd", SOON, || dir.join("p.sock").exists());
+    ptyd
+}
+
 impl Daemon {
     pub fn start(options: Options) -> Self {
         let dir = crate::rig::short_dir();
@@ -81,14 +93,7 @@ impl Daemon {
                 std::fs::write(bundle.join("package.json"), r#"{"type":"module"}"#).unwrap();
             }
         }
-        let ptyd = Command::new(beside("muya-ptyd"))
-            .env("MUYA_PTYD_EXIT_WITH_PARENT", "1")
-            .arg("--socket")
-            .arg(dir.path().join("p.sock"))
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("cargo build --workspace first");
-        wait_until("ptyd", SOON, || dir.path().join("p.sock").exists());
+        let ptyd = spawn_ptyd(dir.path());
         let mut daemon = Self { dir, options, ptyd, muyad: None, seen: Default::default() };
         daemon.run();
         daemon
@@ -121,6 +126,22 @@ impl Daemon {
             .unwrap();
         self.muyad = Some(muyad);
         wait_until("muyad and its broker", SOON, || m.exists() && UnixStream::connect(&b).is_ok());
+    }
+
+    pub fn end_ptyd(&mut self) {
+        let _ = self.ptyd.kill();
+        let _ = self.ptyd.wait();
+    }
+
+    /// In place of the one that has ended, as launchd does it.
+    pub fn start_ptyd(&mut self) {
+        self.end_ptyd();
+        let _ = std::fs::remove_file(self.path("p.sock"));
+        self.ptyd = spawn_ptyd(self.dir.path());
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.muyad.as_ref().unwrap().id() as i32
     }
 
     /// As `kill -9`: nothing is cleaned up.

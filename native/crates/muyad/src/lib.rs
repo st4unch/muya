@@ -1311,7 +1311,10 @@ impl Muyad {
         }
         match self.on_link_lost.get() {
             Some(f) => f(code),
-            None => std::process::exit(code),
+            None => {
+                muya_core::credstore::finish_changes_before_exit();
+                std::process::exit(code)
+            }
         }
     }
 
@@ -2065,6 +2068,7 @@ impl Muyad {
         }
         let this = self.clone();
         std::thread::spawn(move || {
+            muya_core::credstore::finish_changes_before_exit();
             std::thread::sleep(Duration::from_millis(200)); // the reply goes out first
             if let Some(f) = this.on_upgrade.get() {
                 f();

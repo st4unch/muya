@@ -1012,6 +1012,7 @@ impl Providers {
         let env = (self.cfg.login)();
         // Asked before the lock: a Lock of the operator must not wait for the manager.
         let users = req.id.as_deref().map(|id| self.using(id)).unwrap_or_default();
+        credstore::refresh(&self.cfg.vault);
 
         let mut g = self.lock();
         let old = req.id.as_deref().map(|id| self.find(&g, id).cloned()).transpose()?;
@@ -1036,7 +1037,7 @@ impl Providers {
         }
 
         let key_from = req.key_from.is_some();
-        let (key, mut headers) = typed_secrets(&self.cfg.vault, &new, req.key.take(), req.key_from.take(), std::mem::take(&mut req.headers))?;
+        let (key, headers) = typed_secrets(&self.cfg.vault, &new, req.key.take(), req.key_from.take(), std::mem::take(&mut req.headers))?;
         req.key = key;
         let key_given = req.key.is_some();
 
@@ -1046,8 +1047,40 @@ impl Providers {
         let dest_changed = old_dest.as_ref().is_some_and(|d| *d != new_dest);
         let secret_given = key_given || headers_given || req.keep_while_locked.is_some();
 
-        // What the vault is to hold afterwards; None = the vault is not touched.
-        let mut write: Option<Option<ModelSecret>> = None;
+        // From what the vault holds to what it is to hold afterwards; None = the vault is not touched.
+        let plan = |entry: Option<&ModelSecret>| -> Result<Option<Option<ModelSecret>>, String> {
+            let full = (new.auth == "none" || key_given) && new.header_names.iter().all(|n| headers.contains_key(n));
+            if let Some(e) = entry {
+                if !full && origin(&e.destination.base_url) != origin(&new_dest.base_url) {
+                    return Err(fail("KEY_REQUIRED", "The address changed. Enter the key and the header values again."));
+                }
+            }
+            // The key of a provider that needs one is entered through the review, never by a bare save (§6, §7.1).
+            let lacks = old.as_ref().is_some_and(|o| needs_secret(o)) && !entry.is_some_and(complete);
+            if !approve && lacks && (key_given || headers_given) {
+                return Err(fail("KEY_REQUIRED", "This provider has no key yet. Review it and enter the key there."));
+            }
+            // Only an approval or a whole new set of secrets may take over a destination that was changed outside.
+            let outside = !approve && entry.is_some_and(|e| old_dest.as_ref() != Some(&e.destination));
+            if outside && (dest_changed || secret_given) && !(full && needs_secret(&new)) {
+                return Err(fail("CHANGED", "This provider was changed outside Muya. Review and approve it."));
+            }
+            if !(approve || dest_changed || secret_given || old.is_none()) {
+                return Ok(None);
+            }
+            let next = needs_secret(&new).then(|| {
+                let had = entry.cloned().unwrap_or_default();
+                ModelSecret {
+                    key: (new.auth != "none").then(|| req.key.clone().or(had.key)).flatten(),
+                    headers: new.header_names.iter().filter_map(|n| Some((n.clone(), headers.get(n).or_else(|| had.headers.get(n)).cloned()?))).collect(),
+                    destination: new_dest.clone(),
+                    keep_while_locked: req.keep_while_locked.unwrap_or(had.keep_while_locked),
+                    other: had.other,
+                }
+            });
+            Ok(Some(next.filter(|e| e.key.is_some() || !e.headers.is_empty())))
+        };
+        let mut write = false;
         match vault {
             Vault::Locked => {
                 let wants = needs_secret(&new) && (key_given || headers_given || req.keep_while_locked == Some(true));
@@ -1062,35 +1095,7 @@ impl Providers {
             }
             Vault::Unlocked => {
                 let entry = credstore::model_secret(&self.cfg.vault, &new.id).map_err(|_| vault_locked())?;
-                let full = (new.auth == "none" || key_given) && new.header_names.iter().all(|n| headers.contains_key(n));
-                if let Some(e) = &entry {
-                    if !full && origin(&e.destination.base_url) != origin(&new_dest.base_url) {
-                        return Err(fail("KEY_REQUIRED", "The address changed. Enter the key and the header values again."));
-                    }
-                }
-                // The key of a provider that needs one is entered through the review, never by a bare save (§6, §7.1).
-                let lacks = old.as_ref().is_some_and(|o| needs_secret(o)) && !entry.as_ref().is_some_and(complete);
-                if !approve && lacks && (key_given || headers_given) {
-                    return Err(fail("KEY_REQUIRED", "This provider has no key yet. Review it and enter the key there."));
-                }
-                // Only an approval or a whole new set of secrets may take over a destination that was changed outside.
-                let outside = !approve && entry.as_ref().is_some_and(|e| old_dest.as_ref() != Some(&e.destination));
-                if outside && (dest_changed || secret_given) && !(full && needs_secret(&new)) {
-                    return Err(fail("CHANGED", "This provider was changed outside Muya. Review and approve it."));
-                }
-                if approve || dest_changed || secret_given || old.is_none() {
-                    let next = needs_secret(&new).then(|| {
-                        let had = entry.clone().unwrap_or_default();
-                        ModelSecret {
-                            key: (new.auth != "none").then(|| req.key.take().or(had.key)).flatten(),
-                            headers: new.header_names.iter().filter_map(|n| Some((n.clone(), headers.remove(n).or_else(|| had.headers.get(n).cloned())?))).collect(),
-                            destination: new_dest.clone(),
-                            keep_while_locked: req.keep_while_locked.unwrap_or(had.keep_while_locked),
-                            other: had.other,
-                        }
-                    });
-                    write = Some(next.filter(|e| e.key.is_some() || !e.headers.is_empty()));
-                }
+                write = plan(entry.as_ref())?.is_some();
             }
         }
 
@@ -1108,11 +1113,17 @@ impl Providers {
             self.end_of(&g, End::Over, &new.id);
         }
 
+        // The vault first: a failed file write takes its entry back (§13). Planned again from the entry that is replaced, because
+        // another copy of Muya may have saved since the checks above.
+        let edited = match write {
+            true => credstore::model_secret_edit(&self.cfg.vault, &new.id, plan).map_err(|e| format!("The key could not be saved ({e})."))??,
+            false => None,
+        };
         if approve {
             new.approval = Approval::Approved;
         }
-        if let Some(value) = &write {
-            new.key_stored = value.is_some();
+        if let Some(edited) = &edited {
+            new.key_stored = edited.now.is_some();
         }
         // Later than before even within one millisecond, so that a second click has an old `rev`.
         new.changed_at = now_ms().max(old.as_ref().map_or(0, |o| o.changed_at + 1));
@@ -1121,14 +1132,9 @@ impl Providers {
             Some(slot) => *slot = new.clone(),
             None => next.providers.push(new.clone()),
         }
-        // The vault first: a failed file write takes its entry back (§13).
-        let previous = match write {
-            Some(value) => Some(credstore::model_secret_set(&self.cfg.vault, &new.id, value).map_err(|e| format!("The key could not be saved ({e})."))?),
-            None => None,
-        };
         if let Err(e) = self.commit(&mut g, next) {
-            if let Some(previous) = previous {
-                if let Err(undo) = credstore::model_secret_set(&self.cfg.vault, &new.id, previous) {
+            if let Some(edited) = edited {
+                if let Err(undo) = credstore::model_secret_undo(&self.cfg.vault, &new.id, edited) {
                     crate::debuglog::log(&format!("[background] a vault entry without a provider was left: {undo}"));
                     // Kept in memory too: this file could not be written a moment ago.
                     g.saved.keys_to_delete.push(new.id.clone());
@@ -1205,7 +1211,7 @@ impl Providers {
         }
         if let Err(e) = self.commit(&mut g, next) {
             if previous.is_some() {
-                let _ = credstore::model_secret_set(&self.cfg.vault, id, previous);
+                let _ = credstore::model_secret_undo(&self.cfg.vault, id, credstore::ModelSecretEdit { previous, now: None });
             }
             return Err(e);
         }
