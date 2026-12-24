@@ -395,7 +395,7 @@ impl Muyad {
         let named = match program {
             "opencode" => muya_core::opencode::argv_session_id(args.get(1..).unwrap_or_default()),
             "codex" => args.iter().skip_while(|a| **a != "resume").find(|a| muya_core::codex::is_thread_id(a)).map(|a| a.to_string()),
-            _ => return muya_core::agents::claude_session_of(p.pid).unwrap_or_default(),
+            _ => return muya_core::agents::claude_session_of(p.pid, p.started).unwrap_or_default(),
         };
         if program == "opencode" && named.is_some() || !known || now_ms() / 1000 < p.started as u64 + STATE_SETTLED {
             return named.unwrap_or_default();

@@ -192,13 +192,14 @@ fn main() {
     let name = tab.unwrap();
     let mut me = Me { program, log: dir.join(format!("{name}.log")), text: String::new(), shows: std::env::var("STAND_IN_SHOWS").ok(), busy: None, deaf: 0, note: String::new(), ambush: None, soon: None };
     let (cmd, listed) = (dir.join(format!("{name}.cmd")), dir.join(format!("{name}.claude")));
-    // What Claude 2.1.358 keeps about itself; an older one does not.
+    // What Claude 2.1.358 keeps about itself. An older one does not, and finds the file of a dead process that had its pid.
     let own = home.join(format!(".claude/sessions/{}.json", std::process::id()));
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let old = std::env::var("STAND_IN_OLD").is_ok();
     let list = |id: &str| {
-        if std::env::var("STAND_IN_OLD").is_err() {
-            std::fs::create_dir_all(own.parent().unwrap()).unwrap();
-            std::fs::write(&own, json!({"pid": std::process::id(), "sessionId": id}).to_string()).unwrap();
-        }
+        let (id_there, at) = if old { ("ses_dead", since - 3_600_000) } else { (id, since) };
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, json!({"pid": std::process::id(), "sessionId": id_there, "startedAt": at}).to_string()).unwrap();
         std::fs::write(&listed, json!({"sessionId": id, "pid": std::process::id(), "kind": "interactive", "cwd": "/tmp", "name": name, "status": "idle"}).to_string()).unwrap()
     };
     if me.program == "claude" {

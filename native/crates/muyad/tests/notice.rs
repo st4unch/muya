@@ -428,10 +428,12 @@ fn a_claude_with_a_new_conversation_hears_only_of_its_own_agents() {
     t.do_it(json!({"session": "ses_a"}));
     assert_eq!(t.next("submit"), line("a", &id, "finished"));
 
-    // One that keeps no file about itself is asked before the line is typed.
+    // One that keeps no file about itself is asked before the line is typed. The file of a dead process with its pid does not count.
     let r = env.raw(json!({"op": "open_terminal", "name": "old", "cwd": env.home.join("work"), "command": format!("STAND_IN_OLD=1 {}", env.command("claude", "old", "--resume ses_c"))}));
     let t = Tab { env: &env, program: "claude".into(), name: "old".into(), id: r["terminal"]["id"].as_u64().or(r["id"].as_u64()).unwrap(), read: RefCell::new(0) };
     t.next("started");
+    let first = t.hands_over("first", "hello");
+    assert_eq!(t.next("submit"), line("first", &first, "finished"));
     let id = t.hands_over("c", "SLOW");
     t.do_it(json!({"session": "ses_d"}));
     t.state(&id, "idle");
@@ -714,23 +716,24 @@ fn a_held_notice_starts_no_process() {
         std::thread::sleep(Duration::from_secs(6));
         t.do_it(json!({"moves": 100}));
         std::thread::sleep(Duration::from_millis(4200));
-        let mut all = starts()[before..].to_vec();
+        let (mut all, mut typing) = (starts()[before..].to_vec(), vec![]);
         let held = all.len();
         assert_eq!(env.log().contains("held: "), notify, "{}", env.log());
         if notify {
             t.do_it(json!({"show": null}));
             assert!(t.next("submit").to_string().contains("[Muya] Background agent"));
-            assert_eq!(starts()[before + held..], [r#"["claude","agents"]"#], "one question to Claude before typing");
+            typing = starts()[before + held..].to_vec();
         }
         all.sort();
-        all
+        (all, typing)
     };
-    let (with, without) = std::thread::scope(|s| {
+    let ((with, typing), (without, _)) = std::thread::scope(|s| {
         let (a, b) = (s.spawn(|| run(true)), s.spawn(|| run(false)));
         (a.join().unwrap(), b.join().unwrap())
     });
     assert!(!without.is_empty());
-    assert_eq!(with, without);
+    assert_eq!(with, without, "programs started with a held notice, and with none");
+    assert_eq!(typing, [r#"["claude","agents"]"#], "one question to Claude before typing");
 }
 
 /// AC-20, also across a restart of muyad
