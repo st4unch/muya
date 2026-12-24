@@ -234,8 +234,8 @@ fn compat_of(p: &Provider) -> Map<String, Value> {
     all
 }
 
-/// The agents that use a provider. The manager implements it. Both are called with this module's lock held, so the
-/// manager must not hold its own lock when it calls `grant`, `resolve` or anything else here.
+/// The agents that use a provider. The manager implements it. Neither is called with this module's lock held, so that
+/// a Lock of the operator never waits for the manager; the manager does not hold its own lock when it calls in here.
 pub trait Runs: Send + Sync {
     /// Names of the running agents.
     fn using(&self, provider: &str) -> Vec<String>;
@@ -676,7 +676,8 @@ impl Providers {
         let mut v = serde_json::to_value(p).unwrap_or_default();
         v["rev"] = json!(rev(p));
         v["state"] = json!(self.state(g, p));
-        v["usedBy"] = json!(self.using(&p.id));
+        // Filled in by `fill_used`, once the lock is gone.
+        v["usedBy"] = json!([]);
         // It lives in the vault, so it is unknown while that is locked.
         match self.vault_state() {
             Vault::Locked => {}
@@ -693,6 +694,12 @@ impl Providers {
         if found { "ok" } else { "missing" }
     }
 
+    /// Asks the manager, so never with this module's lock held.
+    fn fill_used(&self, view: &mut Value) {
+        let users = self.using(view["id"].as_str().unwrap_or_default());
+        view["usedBy"] = json!(users);
+    }
+
     /// `background.config.get`. `roles`: those with a saved built-in Pi model and no saved engine.
     pub fn get(&self, roles: Vec<Value>) -> Value {
         // Asked before the lock: it starts a program.
@@ -700,7 +707,7 @@ impl Providers {
         let mut g = self.lock();
         self.prune(&mut g);
         let signed_in = claude["signedIn"] == true;
-        json!({
+        let mut all = json!({
             "schema": SCHEMA,
             "readOnly": g.read_only,
             "vault": match self.vault_state() { Vault::Missing => "missing", Vault::Locked => "locked", Vault::Unlocked => "unlocked" },
@@ -709,7 +716,10 @@ impl Providers {
             "rolesWithBuiltinModel": roles,
             "claude": {"signedIn": signed_in, "source": if signed_in { "account" } else { "none" }, "useUserSignIn": g.saved.claude_user_sign_in},
             "providers": g.saved.providers.iter().map(|p| self.view_of(&g, p)).collect::<Vec<_>>(),
-        })
+        });
+        drop(g);
+        all["providers"].as_array_mut().into_iter().flatten().for_each(|v| self.fill_used(v));
+        all
     }
 
     fn addresses(&self, address: &str) -> Option<Vec<IpAddr>> {
@@ -815,6 +825,8 @@ impl Providers {
             return Err(changed_since());
         }
         let env = (self.cfg.login)();
+        // Asked before the lock: a Lock of the operator must not wait for the manager.
+        let users = req.id.as_deref().map(|id| self.using(id)).unwrap_or_default();
 
         let mut g = self.lock();
         let old = req.id.as_deref().map(|id| self.find(&g, id).cloned()).transpose()?;
@@ -930,12 +942,8 @@ impl Providers {
         // Address, format, header or key of a provider in use.
         let restarts = old.is_some() && (dest_changed || key_given || headers_given);
         if restarts {
-            let users = self.using(&new.id);
             if !users.is_empty() && !req.close_agents {
                 return Err(in_use(&users));
-            }
-            if !users.is_empty() {
-                self.runs.get().expect("users come from it").close(&new.id);
             }
             self.cfg.proxy.end(End::Over, |t| t.provider == new.id);
         }
@@ -972,8 +980,12 @@ impl Providers {
         let session = new.proposed_by.as_ref().map(|b| b.session.as_str()).unwrap_or_default();
         let action = if approve { "approve" } else if old.is_some() { "edit" } else { "add" };
         self.audit(action, &new.id, &fields, session, key_from);
-        let view = self.view_of(&g, &new);
+        let mut view = self.view_of(&g, &new);
         drop(g);
+        if restarts && !users.is_empty() {
+            self.close_agents(&new.id);
+        }
+        self.fill_used(&mut view);
         self.done();
         Ok(json!({ "provider": view }))
     }
@@ -991,13 +1003,19 @@ impl Providers {
         self.delete(id, false, "reject")
     }
 
+    fn close_agents(&self, id: &str) {
+        if let Some(runs) = self.runs.get() {
+            runs.close(id);
+        }
+    }
+
     fn delete(&self, id: &str, close_agents: bool, action: &str) -> Result<(), String> {
+        let users = self.using(id);
         let mut g = self.lock();
         if let Some(why) = g.read_only {
             return Err(fail("NEWER_FILE", why));
         }
         let old = self.find(&g, id)?.clone();
-        let users = self.using(id);
         if !users.is_empty() && !close_agents {
             return Err(in_use(&users));
         }
@@ -1005,9 +1023,6 @@ impl Providers {
         // Its key could not be deleted.
         if vault == Vault::Locked && needs_secret(&old) && old.approval == Approval::Approved {
             return Err(vault_locked());
-        }
-        if !users.is_empty() {
-            self.runs.get().expect("users come from it").close(id);
         }
         self.cfg.proxy.end(End::Over, |t| t.provider == id);
         let previous = match vault {
@@ -1025,6 +1040,9 @@ impl Providers {
         g.held.remove(id);
         self.audit(action, id, &[], old.proposed_by.as_ref().map(|b| b.session.as_str()).unwrap_or_default(), false);
         drop(g);
+        if !users.is_empty() {
+            self.close_agents(id);
+        }
         self.done();
         Ok(())
     }

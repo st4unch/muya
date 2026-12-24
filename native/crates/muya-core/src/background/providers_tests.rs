@@ -863,3 +863,55 @@ fn muyas_and_pis_own_variables_are_never_named_or_removed() {
     assert_eq!(f.view(&id)["state"], "locked", "the file is still read");
     assert_eq!(f.providers.hidden_env(), ["EXAMPLE_KEY"]);
 }
+
+/// A manager whose answers take until the test lets them go.
+struct Stuck {
+    /// Which of the two calls is held.
+    hold: &'static str,
+    entered: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Stuck {
+    fn wait(&self, call: &str) {
+        if self.hold == call {
+            let _ = self.entered.lock().unwrap().send(());
+            let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
+impl Runs for Stuck {
+    fn using(&self, _: &str) -> Vec<String> {
+        self.wait("using");
+        vec!["Sums".into()]
+    }
+    fn close(&self, _: &str) {
+        self.wait("close");
+    }
+}
+
+#[test]
+fn lock_and_end_access_do_not_wait_for_the_manager() {
+    for hold in ["close", "using"] {
+        let f = fx();
+        let id = f.add("https://models.example.test/v1", false);
+        let (entered, inside) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        f.providers.set_runs(Arc::new(Stuck { hold, entered: Mutex::new(entered), release: Mutex::new(held) }));
+        let providers = f.providers.clone();
+        // Neither call touches the vault file, whose path this thread does not have.
+        let operator = std::thread::spawn(move || {
+            inside.recv_timeout(Duration::from_secs(5)).unwrap();
+            let at = Instant::now();
+            providers.operator_locked();
+            providers.end_access();
+            let took = at.elapsed();
+            let _ = release.send(());
+            took
+        });
+        f.providers.remove(&id, true).unwrap();
+        let took = operator.join().unwrap();
+        assert!(took < Duration::from_secs(2), "{hold}: Lock waited {took:?}");
+    }
+}
