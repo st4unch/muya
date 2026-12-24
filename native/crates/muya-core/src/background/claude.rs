@@ -11,7 +11,11 @@ use super::{Ask, Permission, State, Tokens};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use super::worker::Worker;
@@ -60,11 +64,15 @@ fn find_bin() -> Option<String> {
 }
 
 /// What the Agents page says about Claude: `{found, bin, signedIn, method, plan, error}`. Not found but with a `bin`: too old. Asks `claude auth status`, and passes on
-/// nothing that identifies the account.
+/// nothing that identifies the account. `userSettings` and `host`: it is signed in only with the fields of §7.9.
 pub fn connection() -> Value {
     match find_bin() {
         Some(bin) => {
-            let mut v = connection_of(&bin, crate::schedules::login_env().iter().map(|(k, v)| (k.clone(), v.clone())).collect(), Duration::from_secs(15));
+            let env: Vec<(String, String)> = crate::schedules::login_env().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let mut v = connection_of(&bin, env.clone(), Duration::from_secs(15));
+            if v["signedIn"] == false {
+                second_look(&bin, env, &mut v, Duration::from_secs(15));
+            }
             v["bin"] = bin.into();
             v
         }
@@ -72,9 +80,168 @@ pub fn connection() -> Value {
     }
 }
 
+/// The same as a run finds it: with the switch on, a sign-in in the user's settings counts.
+pub fn connection_with(user_sign_in: bool) -> Value {
+    let mut v = connection();
+    if user_sign_in && v["userSettings"] == true {
+        v["signedIn"] = true.into();
+    }
+    v
+}
+
+fn second_look(bin: &str, env: Vec<(String, String)>, first: &mut Value, limit: Duration) {
+    let Some(sign) = user_sign_in(&env) else { return };
+    // Private (0600) and gone when this returns.
+    let file = sign.helper.as_ref().and_then(|helper| {
+        let mut file = tempfile::Builder::new().prefix("muya-claude-").suffix(".json").tempfile().ok()?;
+        file.write_all(json!({ "apiKeyHelper": helper }).to_string().as_bytes()).ok()?;
+        Some(file)
+    });
+    let mut lead = vec!["--setting-sources".to_string(), String::new()];
+    if let Some(file) = &file {
+        lead.extend(["--settings".into(), file.path().to_string_lossy().into_owned()]);
+    }
+    if look(bin, sign.over(env), lead, limit)["signedIn"] != true {
+        return;
+    }
+    first["userSettings"] = true.into();
+    if let Some(host) = sign.host() {
+        first["host"] = host.into();
+    }
+}
+
 pub fn connection_of(bin: &str, env: Vec<(String, String)>, limit: Duration) -> Value {
+    // A run loads no user settings, so the status must not either. Without such a file there is nothing to leave out.
+    let lead = match settings_path(&env) {
+        Some(file) if file.exists() => vec!["--setting-sources".to_string(), String::new()],
+        _ => Vec::new(),
+    };
+    look(bin, env, lead, limit)
+}
+
+/// The fields of §7.9 that are passed on from `env` of the user's settings.
+const SIGN_IN: [&str; 21] = [
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+    "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_VERTEX_PROJECT_ID",
+    "CLOUD_ML_REGION", "AWS_PROFILE", "AWS_REGION", "NODE_EXTRA_CA_CERTS",
+];
+
+/// What a run takes from the user's settings. No `Debug`: it can hold a token.
+#[derive(Default)]
+pub struct SignIn {
+    helper: Option<String>,
+    env: Vec<(String, String)>,
+}
+
+impl SignIn {
+    fn over(&self, mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+        env.retain(|(k, _)| !self.env.iter().any(|(name, _)| name == k));
+        env.extend(self.env.iter().cloned());
+        env
+    }
+
+    fn host(&self) -> Option<String> {
+        let (_, address) = self.env.iter().find(|(k, _)| k == "ANTHROPIC_BASE_URL")?;
+        gateway_http::Url::parse(address).ok()?.host_str().map(str::to_string)
+    }
+}
+
+/// Where the user's Claude Code keeps its settings, as its environment says it.
+fn settings_path(env: &[(String, String)]) -> Option<PathBuf> {
+    let of = |name: &str| env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty());
+    let dir = of("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| Some(Path::new(of("HOME")?).join(".claude")))?;
+    Some(dir.join("settings.json"))
+}
+
+/// The sign-in fields of the user's own settings, never a project's. None = there are none.
+pub fn user_sign_in(env: &[(String, String)]) -> Option<SignIn> {
+    let file = std::fs::File::open(settings_path(env)?).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(1 << 20).read_to_string(&mut text).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    // The token of a Claude plan is never handed on (§1.5).
+    let usable = |value: &str| !value.is_empty() && !value.contains('\0') && !value.contains("sk-ant-oat");
+    let text_of = |value: &Value| match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    };
+    let sign = SignIn {
+        helper: v["apiKeyHelper"].as_str().filter(|h| usable(h)).map(str::to_string),
+        env: SIGN_IN.iter().filter_map(|name| Some((name.to_string(), text_of(&v["env"][*name]).filter(|s| usable(s))?))).collect(),
+    };
+    (sign.helper.is_some() || !sign.env.is_empty()).then_some(sign)
+}
+
+/// The settings file of one run; removed when its process is gone.
+struct SettingsFile(PathBuf);
+
+impl SettingsFile {
+    fn write(&self, settings: &Value) -> std::io::Result<()> {
+        if let Some(dir) = self.0.parent() {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        let _ = std::fs::remove_file(&self.0);
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.0)?.write_all(settings.to_string().as_bytes())
+    }
+}
+
+impl Drop for SettingsFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A run with the switch "sign-in from my Claude Code settings" on.
+pub struct SignedIn {
+    spec: Spec,
+    file: PathBuf,
+    helper: Option<String>,
+}
+
+impl SignedIn {
+    pub fn new(mut spec: Spec, file: PathBuf) -> Self {
+        // The two are never combined: a project's settings could override the fields.
+        spec.project_rules = false;
+        let sign = user_sign_in(&spec.env).unwrap_or_default();
+        spec.env = sign.over(std::mem::take(&mut spec.env));
+        Self { spec, file, helper: sign.helper }
+    }
+}
+
+impl Engine for SignedIn {
+    fn launch(&self, session_id: &str, resume: bool) -> Launch {
+        let mut launch = self.spec.launch(session_id, resume);
+        let mut settings = json!({});
+        // Exactly one `--settings`: the file takes the place of the argument, so no helper stands in the process list.
+        if let Some(at) = launch.argv.iter().position(|a| a == "--settings") {
+            let old: Vec<String> = launch.argv.drain(at..=at + 1).collect();
+            settings = serde_json::from_str(&old[1]).unwrap_or_default();
+        }
+        if let Some(helper) = &self.helper {
+            settings["apiKeyHelper"] = helper.clone().into();
+        }
+        let file = SettingsFile(self.file.clone());
+        if let Err(e) = file.write(&settings) {
+            // Claude then refuses the missing file and does not start without it.
+            crate::debuglog::log(&format!("[background] settings of a run not written: {e}"));
+        }
+        launch.argv.extend(["--settings".into(), self.file.to_string_lossy().into_owned()]);
+        launch.keep = Some(Arc::new(file));
+        launch
+    }
+}
+
+fn look(bin: &str, env: Vec<(String, String)>, lead: Vec<String>, limit: Duration) -> Value {
     let failed = |why: &str| json!({"found": true, "signedIn": Value::Null, "error": why});
     let child = std::process::Command::new(bin)
+        .args(lead)
         .args(["auth", "status"])
         .env_clear()
         .envs(env)
@@ -141,6 +308,7 @@ impl Engine for Spec {
             protocol: Box::new(StreamJson::default()),
             must_be_ready: None,
             on_spawn: None,
+            keep: None,
         }
     }
 }

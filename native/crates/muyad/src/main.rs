@@ -235,7 +235,7 @@ fn main() {
     // Off without a private state folder: their records could not be kept.
     let background = muyad.state_dir().map(|dir| {
         let weak = std::sync::Arc::downgrade(&muyad);
-        let config = muya_core::background::manager::Config { providers: providers.clone(), ..muya_core::background::manager::Config::standard(&dir) };
+        let config = muya_core::background::manager::Config::standard(&dir).with_providers(providers.clone());
         muya_core::background::manager::Manager::open(config, move || {
             if let Some(m) = weak.upgrade() {
                 let _ = m.emit_event("background-changed", &serde_json::Value::Null);

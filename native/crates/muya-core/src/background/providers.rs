@@ -198,6 +198,11 @@ pub(super) struct Trial {
     pub saved: Option<(String, String)>,
 }
 
+#[derive(Default, Deserialize)]
+pub struct ClaudeSignInReq {
+    pub on: bool,
+}
+
 /// The setting "Default model for Pi".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefaultModel {
@@ -798,7 +803,13 @@ impl Providers {
         let claude = (self.cfg.claude)();
         let mut g = self.lock();
         self.prune(&mut g);
-        let signed_in = claude["signedIn"] == true;
+        let account = claude["signedIn"] == true;
+        // §7.9: `userSettings` means signed in only with the sign-in fields of the user's settings.
+        let settings = !account && claude["userSettings"] == true;
+        let mut sign_in = json!({"signedIn": account || settings, "source": if account { "account" } else if settings { "userSettings" } else { "none" }, "useUserSignIn": false});
+        if let Some(host) = claude["host"].as_str().filter(|_| settings) {
+            sign_in["host"] = json!(host);
+        }
         let mut all = json!({
             "schema": SCHEMA,
             "readOnly": g.read_only,
@@ -806,9 +817,10 @@ impl Providers {
             "piDefaultModel": g.saved.pi_default_model,
             "defaultState": Self::default_state(&g),
             "rolesWithBuiltinModel": roles,
-            "claude": {"signedIn": signed_in, "source": if signed_in { "account" } else { "none" }, "useUserSignIn": g.saved.claude_user_sign_in},
+            "claude": sign_in,
             "providers": g.saved.providers.iter().map(|p| self.view_of(&g, p)).collect::<Vec<_>>(),
         });
+        all["claude"]["useUserSignIn"] = json!(g.saved.claude_user_sign_in);
         drop(g);
         all["providers"].as_array_mut().into_iter().flatten().for_each(|v| self.fill_used(v));
         all
@@ -1334,6 +1346,18 @@ impl Providers {
 
     pub fn claude_user_sign_in(&self) -> bool {
         self.lock().saved.claude_user_sign_in
+    }
+
+    /// `background.config.claudeSignIn`.
+    pub fn claude_sign_in(&self, on: bool) -> Result<(), String> {
+        let mut g = self.lock();
+        let mut next = g.saved.clone();
+        next.claude_user_sign_in = on;
+        self.commit(&mut g, next)?;
+        self.audit("claudeSignIn", if on { "on" } else { "off" }, &[], "", false);
+        drop(g);
+        self.done();
+        Ok(())
     }
 
     /// The `muya-` entries of Pi's `models.json` (§7.6): no port, no secret, no text of anyone in a place Pi evaluates.
