@@ -384,7 +384,7 @@ impl Rpc {
     /// `background.config.*` (docs/prd-agent-model-providers.md §7.1); the caller was checked to be the app.
     fn config_call(&self, method: &str, params: &str) -> Result<Value, String> {
         use muya_core::background::provider_test::{CancelReq, TestReq};
-        use muya_core::background::providers::{DefaultReq, IdReq, SaveReq};
+        use muya_core::background::providers::{ClaudeSignInReq, DefaultReq, IdReq, SaveReq};
         // Parsed straight into the typed request, so that a key is never held in a value tree. serde's own text is not
         // shown: it quotes what it could not read.
         fn read<T: serde::de::DeserializeOwned + Default>(params: &str) -> Result<T, String> {
@@ -397,6 +397,7 @@ impl Rpc {
         let tester = || self.tester.as_ref().ok_or("the provider test is not available here");
         let empty = |()| json!({});
         match method {
+            "background.config.claudeSignIn" => p.claude_sign_in(read::<ClaudeSignInReq>(params)?.on).map(empty),
             "background.config.test" => tester()?.test(read::<TestReq>(params)?),
             "background.config.models" => tester()?.models(read::<TestReq>(params)?),
             "background.config.testCancel" => {
@@ -453,7 +454,10 @@ impl Rpc {
             }
             "background.pi.signOut" => pi.sign_out().map(done),
             "background.list" => Ok(json!({ "agents": m.list(Operator) })),
-            "background.connections" => Ok(json!({ "claude": muya_core::background::claude::connection() })),
+            "background.connections" => {
+                let switch = self.providers.as_ref().is_some_and(|p| p.claude_user_sign_in());
+                Ok(json!({ "claude": muya_core::background::claude::connection_with(switch) }))
+            }
             "background.usage" => Ok(muya_core::background::usage::usage(pi.status()["signedIn"] == true)),
             "background.roles" => Ok(json!({
                 "roles": m.roles().list(),

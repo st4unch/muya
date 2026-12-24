@@ -82,6 +82,8 @@ fn main() {
             }
         }
     }
+    // The operator's "debug logging" switch (off by default) is the app's to set; a restarted daemon takes it up again.
+    muya_core::debuglog::load_and_apply();
     // The MCP helper that `~/.claude.json` and the plugin point at lives at a fixed per-user path, outside the app. An update
     // replaced the app but never that copy, so agents kept a sidecar from the day Muya was first run. launchd restarts muyad
     // after every update, so refreshing here is "on launch and after an update". No-op outside a bundle (dev, tests).
@@ -235,7 +237,7 @@ fn main() {
     // Off without a private state folder: their records could not be kept.
     let background = muyad.state_dir().map(|dir| {
         let weak = std::sync::Arc::downgrade(&muyad);
-        let config = muya_core::background::manager::Config { providers: providers.clone(), ..muya_core::background::manager::Config::standard(&dir) };
+        let config = muya_core::background::manager::Config::standard(&dir).with_providers(providers.clone());
         muya_core::background::manager::Manager::open(config, move || {
             if let Some(m) = weak.upgrade() {
                 let _ = m.emit_event("background-changed", &serde_json::Value::Null);

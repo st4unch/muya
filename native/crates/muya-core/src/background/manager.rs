@@ -24,6 +24,9 @@ pub const OPS: [&str; 4] = ["start_background_agent", "read_background_agents", 
 const MAX_RECORDS: usize = 100;
 const MAX_WAIT: u64 = 50;
 const MAX_TASK: usize = 4000;
+const RULES_WITH_SIGN_IN: &str = "The project's rules cannot be combined with the sign-in from your Claude Code settings. Start without them, or sign in to Claude.";
+/// In the state folder: one settings file per running Claude agent with that sign-in.
+const SIGN_IN_FILES: &str = "claude-settings";
 pub(super) const ONLY_PI: &str = "This model works only with Pi.";
 const OWN_FOLDER: &str = "Pi cannot work in this folder, because Muya's own files are in it. Choose a project folder.";
 const INTERRUPTED: &str = "Interrupted by a Muya restart. Send a message to continue.";
@@ -116,6 +119,8 @@ pub struct Wanted {
     pub providers: Option<Arc<Providers>>,
     /// Pi only, for a custom model.
     pub access: Option<ModelAccess>,
+    /// Claude only: the settings file of this run, when the sign-in of the user's settings is passed on (§7.9).
+    pub sign_in: Option<PathBuf>,
 }
 
 pub type MakeSpec = Box<dyn Fn(&Wanted) -> Result<Box<dyn Engine>, String> + Send + Sync>;
@@ -148,7 +153,7 @@ impl Config {
             }
         }
         Self {
-            ready: Box::new(move |e| ready(e, &for_ready)),
+            ready: Box::new(move |e| ready(e, &for_ready, false)),
             file: state_dir.join("background-agents.json"),
             state_dir: state_dir.into(),
             providers: None,
@@ -158,10 +163,21 @@ impl Config {
             make_spec: Box::new(move |w| {
                 Ok(match w.engine.as_str() {
                     "pi" => Box::new(super::pi::Spec::for_user(pi.clone(), w)?),
-                    _ => Box::new(super::claude::Spec::for_user(w)?),
+                    _ => match (super::claude::Spec::for_user(w)?, &w.sign_in) {
+                        (spec, Some(file)) => Box::new(super::claude::SignedIn::new(spec, file.clone())),
+                        (spec, None) => Box::new(spec),
+                    },
                 })
             }),
         }
+    }
+
+    /// With custom providers: Claude is also ready by the sign-in of the user's settings, when that switch is on.
+    pub fn with_providers(mut self, providers: Option<Arc<Providers>>) -> Self {
+        let (pi, asked) = (super::pi_setup::PiHome::new(&self.state_dir.join("pi")), providers.clone());
+        self.ready = Box::new(move |e| ready(e, &pi, asked.as_ref().is_some_and(|p| p.claude_user_sign_in())));
+        self.providers = providers;
+        self
     }
 }
 
@@ -217,6 +233,10 @@ impl Manager {
     /// Reads the records, ends processes an earlier daemon left behind, and starts the idle sweep.
     /// `changed` is called after every change, with no lock held.
     pub fn open(cfg: Config, changed: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        // Settings files that a killed daemon left behind.
+        if cfg.state_dir.is_absolute() {
+            let _ = std::fs::remove_dir_all(cfg.state_dir.join(SIGN_IN_FILES));
+        }
         let mut records: Vec<Record> = match std::fs::read(&cfg.file) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
                 // Never overwrite what could not be read.
@@ -326,6 +346,12 @@ impl Manager {
         if w.engine != "pi" {
             if custom {
                 return Err(ONLY_PI.into());
+            }
+            if w.engine == "claude" && self.cfg.providers.as_ref().is_some_and(|p| p.claude_user_sign_in()) {
+                if w.project_rules {
+                    return Err(RULES_WITH_SIGN_IN.into());
+                }
+                w.sign_in = Some(self.cfg.state_dir.join(SIGN_IN_FILES).join(format!("{run}.json")));
             }
             return Ok(Prepared { spec: (self.cfg.make_spec)(&w)?, grant: None });
         }
@@ -819,8 +845,8 @@ pub(super) fn is_model(m: &str) -> bool {
     !m.starts_with('-') && m.len() <= 100 && m.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/[]@".contains(c))
 }
 
-fn ready(engine: &str, pi: &super::pi_setup::PiHome) -> Ready {
-    let there = if engine == "pi" { pi.signed_in() && pi.command().is_ok() } else { super::claude::connection()["signedIn"] == true };
+fn ready(engine: &str, pi: &super::pi_setup::PiHome, claude_user_sign_in: bool) -> Ready {
+    let there = if engine == "pi" { pi.signed_in() && pi.command().is_ok() } else { super::claude::connection_with(claude_user_sign_in)["signedIn"] == true };
     if !there {
         return Ready::No;
     }

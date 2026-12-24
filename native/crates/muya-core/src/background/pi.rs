@@ -248,6 +248,7 @@ impl Engine for Spec {
                 let grant = a.grant.clone();
                 Box::new(move |pid| grant.bind(pid)) as OnSpawn
             }),
+            keep: None,
         }
     }
 }

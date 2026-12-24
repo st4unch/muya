@@ -117,6 +117,9 @@ pub struct Provider {
     pub proposed_by: Option<ProposedBy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_test: Option<Value>,
+    /// A vault entry was written for it: a missing one then reads as lost, not as never entered. No secret.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_stored: bool,
     pub created_at: u64,
     pub changed_at: u64,
 }
@@ -196,6 +199,11 @@ pub(super) struct Trial {
     pub provider: Provider,
     /// The record that gets the outcome, with the `rev` that was tested; None for a draft.
     pub saved: Option<(String, String)>,
+}
+
+#[derive(Default, Deserialize)]
+pub struct ClaudeSignInReq {
+    pub on: bool,
 }
 
 /// The setting "Default model for Pi".
@@ -467,7 +475,7 @@ fn check_record(p: &Provider, api_compat: bool) -> Result<(), String> {
 
 fn rev(p: &Provider) -> String {
     // The outcome of a test is no change the operator has to look at again.
-    let p = Provider { last_test: None, ..p.clone() };
+    let p = Provider { last_test: None, key_stored: false, ..p.clone() };
     let hash = Sha256::digest(serde_json::to_vec(&p).unwrap_or_default());
     hash.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
@@ -501,6 +509,7 @@ fn draft(old: Option<&Provider>, patch: &Patch) -> Result<Provider, String> {
         source: "manual".into(),
         proposed_by: None,
         last_test: None,
+        key_stored: false,
         created_at: now,
         changed_at: now,
     });
@@ -767,7 +776,14 @@ impl Providers {
     fn view_of(&self, g: &Inner, p: &Provider) -> Value {
         let mut v = serde_json::to_value(p).unwrap_or_default();
         v["rev"] = json!(rev(p));
-        v["state"] = json!(self.state(g, p));
+        let state = self.state(g, p);
+        v["state"] = json!(state);
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove("keyStored");
+        }
+        if state == "needs_key" && p.key_stored && self.entry(&p.id).is_none() {
+            v["keyLost"] = json!(true);
+        }
         // Filled in by `fill_used`, once the lock is gone.
         v["usedBy"] = json!([]);
         // It lives in the vault, so it is unknown while that is locked.
@@ -798,7 +814,13 @@ impl Providers {
         let claude = (self.cfg.claude)();
         let mut g = self.lock();
         self.prune(&mut g);
-        let signed_in = claude["signedIn"] == true;
+        let account = claude["signedIn"] == true;
+        // §7.9: `userSettings` means signed in only with the sign-in fields of the user's settings.
+        let settings = !account && claude["userSettings"] == true;
+        let mut sign_in = json!({"signedIn": account || settings, "source": if account { "account" } else if settings { "userSettings" } else { "none" }, "useUserSignIn": false});
+        if let Some(host) = claude["host"].as_str().filter(|_| settings) {
+            sign_in["host"] = json!(host);
+        }
         let mut all = json!({
             "schema": SCHEMA,
             "readOnly": g.read_only,
@@ -806,9 +828,10 @@ impl Providers {
             "piDefaultModel": g.saved.pi_default_model,
             "defaultState": Self::default_state(&g),
             "rolesWithBuiltinModel": roles,
-            "claude": {"signedIn": signed_in, "source": if signed_in { "account" } else { "none" }, "useUserSignIn": g.saved.claude_user_sign_in},
+            "claude": sign_in,
             "providers": g.saved.providers.iter().map(|p| self.view_of(&g, p)).collect::<Vec<_>>(),
         });
+        all["claude"]["useUserSignIn"] = json!(g.saved.claude_user_sign_in);
         drop(g);
         all["providers"].as_array_mut().into_iter().flatten().for_each(|v| self.fill_used(v));
         all
@@ -1018,6 +1041,9 @@ impl Providers {
         if approve {
             new.approval = Approval::Approved;
         }
+        if let Some(value) = &write {
+            new.key_stored = value.is_some();
+        }
         // Later than before even within one millisecond, so that a second click has an old `rev`.
         new.changed_at = now_ms().max(old.as_ref().map_or(0, |o| o.changed_at + 1));
         let mut next = g.saved.clone();
@@ -1171,6 +1197,18 @@ impl Providers {
         let ids: Vec<String> = g.saved.providers.iter().map(|p| p.id.clone()).collect();
         for id in ids {
             self.hold(&mut g, &id);
+        }
+        // Entries from before this was noted.
+        let mut next = g.saved.clone();
+        let mut noted = false;
+        for p in next.providers.iter_mut().filter(|p| !p.key_stored) {
+            p.key_stored = self.entry(&p.id).is_some();
+            noted |= p.key_stored;
+        }
+        if noted {
+            if let Err(e) = self.commit(&mut g, next) {
+                crate::debuglog::log(&format!("[background] provider settings not updated: {e}"));
+            }
         }
         self.scan(&mut g, &env);
         drop(g);
@@ -1334,6 +1372,18 @@ impl Providers {
 
     pub fn claude_user_sign_in(&self) -> bool {
         self.lock().saved.claude_user_sign_in
+    }
+
+    /// `background.config.claudeSignIn`.
+    pub fn claude_sign_in(&self, on: bool) -> Result<(), String> {
+        let mut g = self.lock();
+        let mut next = g.saved.clone();
+        next.claude_user_sign_in = on;
+        self.commit(&mut g, next)?;
+        self.audit("claudeSignIn", if on { "on" } else { "off" }, &[], "", false);
+        drop(g);
+        self.done();
+        Ok(())
     }
 
     /// The `muya-` entries of Pi's `models.json` (§7.6): no port, no secret, no text of anyone in a place Pi evaluates.
