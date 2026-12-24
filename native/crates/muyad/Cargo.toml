@@ -55,3 +55,8 @@ required-features = ["test-hooks"]
 name = "model-provider-fixture"
 path = "src/bin/model_provider_fixture.rs"
 required-features = ["test-hooks"]
+
+[[bin]]
+name = "tui-stand-in"
+path = "src/bin/tui_stand_in.rs"
+required-features = ["test-hooks"]

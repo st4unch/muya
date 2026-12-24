@@ -596,6 +596,34 @@ pub fn claude_statuses() -> std::collections::HashMap<i32, String> {
     ask().unwrap_or_default().into_iter().filter_map(|a| Some((a.pid?.try_into().ok()?, a.state.or(a.status)?.to_lowercase()))).collect()
 }
 
+/// The conversation of the Claude on the terminal whose session leader is `leader`, by one call of `claude agents`. `Err`: Claude could not be asked.
+pub fn claude_session_in(leader: i32) -> Result<Option<String>, String> {
+    let out = crate::opencode::output_capped(Command::new(claude_bin()).args(["agents", "--json"]).stdin(std::process::Stdio::null()), crate::opencode::CLI_TIMEOUT).map_err(|e| e.to_string())?;
+    let rows: Vec<RawAgent> = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    let here = |a: &RawAgent| a.parent_session_id.is_none() && a.pid.and_then(|p| i32::try_from(p).ok()).is_some_and(|p| p > 1 && unsafe { libc::getsid(p) } == leader);
+    Ok(rows.into_iter().find(here).and_then(|a| a.session_id).filter(|i| !i.is_empty()))
+}
+
+/// The conversation that the Claude `pid` shows now, from the file it keeps about itself: `/clear` changes it, and the process stays.
+/// Starts nothing. `None`: no such file, one that is not understood, or one left by an earlier process with this pid (`started`: seconds).
+pub fn claude_session_of(pid: i32, started: i64) -> Option<String> {
+    session_in_file(&crate::schedules::claude_dir().join(format!("sessions/{pid}.json")), pid, started)
+}
+
+fn session_in_file(file: &std::path::Path, pid: i32, started: i64) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    // No link is followed, and a pipe there cannot hold up anyone.
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(file).ok()?;
+    if !f.metadata().is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024) {
+        return None;
+    }
+    let mut b = Vec::new();
+    f.take(64 * 1024).read_to_end(&mut b).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
+    v["sessionId"].as_str().filter(|i| !i.is_empty() && v["pid"] == pid && v["startedAt"].as_i64().is_some_and(|at| at / 1000 >= started)).map(str::to_string)
+}
+
 fn fetch_claude_sessions(include_all: Option<bool>) -> Result<Vec<AgentSession>, String> {
     let mut cmd = Command::new(claude_bin());
     cmd.args(["agents", "--json"]);
@@ -673,6 +701,22 @@ pub fn stop_agent(id: String) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_of_a_claude_is_a_small_regular_file_of_that_process() {
+        let d = tempfile::tempdir().unwrap();
+        let (f, link, pipe) = (d.path().join("7.json"), d.path().join("link"), d.path().join("pipe"));
+        let body = r#"{"pid":7,"sessionId":"s","startedAt":9500}"#;
+        std::fs::write(&f, body).unwrap();
+        assert_eq!(session_in_file(&f, 7, 9).as_deref(), Some("s"));
+        assert_eq!((session_in_file(&f, 8, 9), session_in_file(&f, 7, 10)), (None, None), "another process, or an earlier one");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        assert!(std::process::Command::new("/usr/bin/mkfifo").arg(&pipe).status().unwrap().success());
+        assert_eq!((session_in_file(&link, 7, 9), session_in_file(&pipe, 7, 9), session_in_file(d.path(), 7, 9)), (None, None, None));
+        std::fs::write(&f, format!("{body}{}", " ".repeat(64 * 1024))).unwrap();
+        assert_eq!(session_in_file(&f, 7, 9), None, "too large");
+    }
+
 
     #[test]
     fn opencode_rows_are_tagged_and_never_invent_a_status() {

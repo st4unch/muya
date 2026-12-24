@@ -1,0 +1,8 @@
+[1;1H  Would you like to run the following command?
+[3;1H  Reason: Make a file?
+[5;1H  $ touch a
+[7;1H[0;38;5;6m› 1. Yes, proceed (y)[0m
+[8;1H  2. Yes, and don't ask again for commands that start with `touch` (p)
+[9;1H  3. No, and tell Codex what to do differently (esc)
+[11;1H  Press enter to confirm or esc to cancel
+[?25l

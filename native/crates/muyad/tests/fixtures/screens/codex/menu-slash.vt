@@ -1,0 +1,19 @@
+[1;1H[0;2m╭──────────────────────────────────────────╮[0m
+[2;1H[0;2m│ >_ [0;1mOpenAI Codex[0;2m (v0.144.4)               │[0m
+[3;1H[0;2m│                                          │[0m
+[4;1H[0;2m│ model:     [0mstub-model[0;2m   [0;38;5;6m/model[0;2m to change │[0m
+[5;1H[0;2m│ directory: [0m/private/tmp/mr/codex/work[0;2m    │[0m
+[6;1H[0;2m╰──────────────────────────────────────────╯[0m
+[8;1H  [0;1mTip:[0m Our most capable model yet. GPT-5.6 Sol can tackle complex code changes, dig into research,
+[9;1H  produce polished documents, and take on your most ambitious work. Sol is highly capable at lower
+[10;1H  reasoning efforts—try starting lower, then turn it up for harder jobs.
+[13;1H[0;1m›[0m /
+[15;1H  [0;1;38;5;6m/model         choose what model and reasoning effort to use[0m
+[16;1H  /ide           [0;2minclude current selection, open files, and other context from your IDE[0m
+[17;1H  /permissions   [0;2mchoose what Codex is allowed to do[0m
+[18;1H  /keymap        [0;2mremap TUI shortcuts[0m
+[19;1H  /vim           [0;2mtoggle Vim mode for the composer[0m
+[20;1H  /experimental  [0;2mtoggle experimental features[0m
+[21;1H  /approve       [0;2mapprove one retry of a recent auto-review denial[0m
+[22;1H  /memories      [0;2mconfigure memory use and generation[0m
+[13;4H

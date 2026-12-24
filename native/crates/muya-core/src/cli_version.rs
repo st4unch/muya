@@ -76,13 +76,28 @@ pub fn shell_is_free(pid: i32) -> bool {
     info(pid).is_some_and(|i| i.e_tpgid == i.pbi_pgid && !children(pid).iter().any(|c| info(*c).is_some_and(|k| k.pbi_pgid == i.pbi_pgid)))
 }
 
+/// The process `pid` holds the terminal of the shell `leader`: what is typed there reaches it.
+pub fn holds_terminal(leader: i32, pid: i32) -> bool {
+    info(leader).zip(info(pid)).is_some_and(|(l, p)| p.pbi_pgid == l.e_tpgid)
+}
+
 /// The agent `kind` that holds the terminal of the shell `pid`.
 pub fn agent_in(pid: i32, kind: &str) -> Option<Proc> {
     let front = info(pid)?.e_tpgid;
-    children(pid).into_iter().filter(|c| info(*c).is_some_and(|i| i.pbi_pgid == front)).filter_map(proc).find(|p| {
-        let named = |s: &str| Path::new(s).file_name().is_some_and(|n| n.to_string_lossy().trim_end_matches(".js") == kind);
-        p.exe.file_name().is_some_and(|n| n == kind) || p.argv.iter().take(2).any(|a| named(a))
-    })
+    // A tab without a shell is one program, and what that started is not the program of the tab.
+    if let Some(p) = proc(pid).filter(|p| ["claude", "codex", "opencode"].iter().any(|k| is_agent(p, k))) {
+        return Some(p).filter(|p| is_agent(p, kind));
+    }
+    children(pid).into_iter().filter(|c| info(*c).is_some_and(|i| i.pbi_pgid == front)).filter_map(proc).find(|p| is_agent(p, kind))
+}
+
+/// `p` is the agent `kind`, by its executable or the name it was started with. A script counts by its own name (Codex from npm runs in
+/// node, a shim in a shell); the argument of any other program does not.
+pub fn is_agent(p: &Proc, kind: &str) -> bool {
+    let base = |s: &str| Path::new(s).file_name().map(|n| n.to_string_lossy().trim_end_matches(".js").to_string()).unwrap_or_default();
+    let runs = |s: &str| ["node", "bun", "deno", "sh", "bash", "zsh", "dash"].contains(&base(s).as_str());
+    let exe = p.exe.to_string_lossy();
+    base(&exe) == kind || p.argv.first().is_some_and(|a| base(a) == kind) || runs(&exe) && p.argv.get(1).is_some_and(|a| base(a) == kind)
 }
 
 fn version_in(path: &Path, kind: &str) -> Option<Version> {
@@ -203,6 +218,18 @@ pub fn kept_options(kind: &str, argv: &[String]) -> (Vec<String>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_is_known_by_its_own_name_and_not_by_an_argument() {
+        let is = |exe: &str, argv: &[&str], kind: &str| is_agent(&Proc { pid: 1, exe: exe.into(), argv: argv.iter().map(|a| a.to_string()).collect(), started: 0 }, kind);
+        assert!(is("/x/share/claude/versions/2.1.358", &["claude", "--resume", "a"], "claude"), "installed by its own installer");
+        assert!(is("/x/bin/node", &["node", "/x/bin/codex", "resume"], "codex") && is("/x/bin/node", &["node", "/x/codex/bin/codex.js"], "codex"), "from npm");
+        assert!(is("/bin/sh", &["/bin/sh", "/x/bin/claude"], "claude"), "a shim");
+        assert!(is("/x/opencode", &["opencode"], "opencode"));
+        assert!(!is("/usr/bin/vim", &["vim", "claude"], "claude") && !is("/usr/bin/less", &["less", "/x/codex"], "codex"));
+        assert!(!is("/x/bin/node", &["node", "server.js", "codex"], "codex") && !is("/x/codex", &["codex", "claude"], "claude"));
+    }
+
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn program(p: &Path, version: &str) {

@@ -1,0 +1,13 @@
+[2;1H[0;38;2;215;119;87m ▐[0;38;2;215;119;87;48;2;0;0;0m▛███▛█[0m   [0;1mClaude Code[0m [0;38;2;168;168;168mv2.1.358[0m
+[3;1H[0;38;2;215;119;87m▝▜[0;38;2;215;119;87;48;2;0;0;0m█████[0;38;2;215;119;87m█▀[0m  [0;38;2;168;168;168mOpus 5.6 · API Usage Billing[0m
+[4;1H[0;38;2;215;119;87m ▝▝   ▝▝ [0m  [0;38;2;168;168;168m/private/tmp/mr/claude/work[0m
+[22;1H  [0;38;2;177;185;249m❯ /add-dir                    Add a working directory[0m
+[23;1H  [0;38;2;168;168;168m  /auto-mode-setup            Teach auto mode about your environment[0m
+[24;1H  [0;38;2;168;168;168m  /autocompact                Set how full the context gets before auto-summarizing[0m
+[25;1H  [0;38;2;168;168;168m  /background                 Send this session to the background and free the terminal[0m
+[26;1H  [0;38;2;168;168;168m  /branch                     Create a branch of the current conversation at this point[0m
+[27;1H[0;38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+[28;1H❯ /[0;7m [0m
+[29;1H[0;38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+[30;1H  [0;38;2;255;193;7m⏵⏵ auto mode on[0;38;2;168;168;168m (shift+tab to cycle)[0m
+[?25l

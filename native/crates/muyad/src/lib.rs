@@ -12,7 +12,9 @@ pub mod folder_access;
 pub mod handoff;
 pub mod handoff_policy;
 pub mod inventory_host;
+pub mod notice_host;
 pub mod prompt_watch;
+pub mod ready;
 pub mod registry;
 pub mod refresh;
 pub mod restore;
@@ -222,6 +224,7 @@ pub struct Muyad {
     /// Permission prompts while no app is attached (AC12); unset = off.
     prompt_watch: std::sync::OnceLock<Arc<prompt_watch::PromptWatch>>,
     refresh: refresh::Refresh,
+    notices: notice_host::Tabs,
     /// Names of the terminals the MCP broker opened (`open_terminal`), by session id.
     term_names: Mutex<std::collections::HashMap<u64, String>>,
     ptyd_verifier: std::sync::OnceLock<PtydVerifier>,
@@ -316,6 +319,7 @@ impl Muyad {
             instance: random_instance(),
             prompt_watch: std::sync::OnceLock::new(),
             refresh: Default::default(),
+            notices: Default::default(),
             term_names: Mutex::new(Default::default()),
             ptyd_verifier: std::sync::OnceLock::new(),
             ptyd_unverified: std::sync::atomic::AtomicBool::new(false),
@@ -637,6 +641,16 @@ impl Muyad {
         true
     }
 
+    pub(crate) fn input_is_held(&self) -> bool {
+        self.held.lock().unwrap().is_some()
+    }
+
+    /// As `send_input`, but `false` instead of holding it: it would arrive when nothing about the tab is known any more.
+    pub(crate) fn send_now(&self, session: u64, data: Vec<u8>) -> bool {
+        let held = self.held.lock().unwrap();
+        held.is_none() && self.write_ptyd(&Frame::Input { session, data }.encode()).is_ok()
+    }
+
     /// Ends holding; `deliver` writes what was held, in order, before any later input can pass.
     fn release_held(&self, deliver: bool) {
         let mut held = self.held.lock().unwrap();
@@ -773,11 +787,14 @@ impl Muyad {
             Some(true) => {}
             _ => return Err("not running".into()),
         }
+        let typing = self.notices.typing(id);
+        self.notices.key(id, true);
         self.send_input(id, text.as_bytes().to_vec());
         let me = self.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
             me.send_input(id, b"\r".to_vec());
+            drop(typing);
         });
         Ok(())
     }
@@ -1041,6 +1058,7 @@ impl Muyad {
             (_, Frame::Input { session, .. }) if self.refresh.holds(session) => None,
             (_, Frame::Input { session, data }) => {
                 let bytes = data.len();
+                self.notices.key(session, data.contains(&b'\r'));
                 // Raw input has no reply; a refused frame is reported as an event to this client (P1.6 seam).
                 if !self.send_input(session, data) {
                     let ev = serde_json::json!({ "session": session, "bytes": bytes, "limit": handoff::HELD_INPUT_MAX });
@@ -1117,8 +1135,14 @@ impl Muyad {
                     None => no_session(),
                 }
             }
-            Control::Key { id, key, mods, text } => self.encode_and_send(id, |reply| Cmd::Key { key, mods, text, reply }),
-            Control::Paste { id, text } => self.encode_and_send(id, |reply| Cmd::Paste { text, reply }),
+            Control::Key { id, key, mods, text } => {
+                self.notices.key(id, key == "enter" && mods == 0);
+                self.encode_and_send(id, |reply| Cmd::Key { key, mods, text, reply })
+            }
+            Control::Paste { id, text } => {
+                self.notices.key(id, false);
+                self.encode_and_send(id, |reply| Cmd::Paste { text, reply })
+            }
             Control::Mouse { id, col, row, button, action, mods } => {
                 self.encode_and_send(id, |reply| Cmd::Mouse { col, row, button, action, mods, reply })
             }
@@ -1874,6 +1898,7 @@ impl Muyad {
     fn forget_closed(&self, id: u64) -> bool {
         let Some(e) = self.sessions.lock().unwrap().remove(&id) else { return false };
         let sent = e.tx.send(Cmd::Discard).is_ok();
+        self.notices.forget(id);
         if let Some(uuid) = &e.info.uuid {
             if let Some(r) = self.registry() {
                 r.remove(uuid);
@@ -2185,6 +2210,7 @@ fn read_ptyd(mut stream: UnixStream, me: std::sync::Weak<Muyad>, replies: Sender
                     };
                     e.applied = end;
                     let _ = e.tx.send(Cmd::Output { seq, data });
+                    me.notices.screen(session);
                     e.info.end_seq = end;
                     if let Some((ring_end, _)) = &e.replay
                         && end >= *ring_end

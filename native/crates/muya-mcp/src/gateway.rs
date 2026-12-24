@@ -248,13 +248,14 @@ fn downstream_call(request: Value, timeout: Duration) -> Option<Value> {
 }
 
 pub(crate) fn broker_json(request: Value, timeout: Duration) -> Option<Value> {
+    let request = super::notices::ask(request);
     let mut stream = UnixStream::connect(super::app_socket_path()).ok()?;
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream.set_write_timeout(Some(Duration::from_millis(200))).ok()?;
     writeln!(stream, "{request}").ok()?;
     let mut line = Vec::new();
     BufReader::new(stream).take(512 * 1024).read_until(b'\n', &mut line).ok()?;
-    serde_json::from_slice(&line).ok()
+    serde_json::from_slice(&line).ok().map(super::notices::keep)
 }
 
 /// A meta-tool error: `isError: true`, `structuredContent.error = {kind, message, hint, ...extra}`.

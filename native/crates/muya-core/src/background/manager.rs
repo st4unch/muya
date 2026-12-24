@@ -3,6 +3,7 @@
 //!
 //! Lock order: the manager's lock, then a worker's. A worker's `Notify` runs with neither held.
 
+use super::notice::{Change, Due, Kind, Notice, OwnerTab, Reason};
 use super::pi::{ModelAccess, RunGrant};
 use super::providers::{DefaultModel, Providers, Runs};
 use super::roles::{self, Files, Ready, Roles};
@@ -95,6 +96,13 @@ pub struct Record {
     pub error: Option<String>,
     /// The running process, so a restarted daemon can end one it lost.
     pub pid: Option<i32>,
+    /// Its owner is told when it stops. Off in records of older versions.
+    #[serde(default)]
+    pub notify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_due: Option<Due>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_tab: Option<OwnerTab>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -114,6 +122,11 @@ pub struct StartReq {
     pub seat: Option<Seat>,
     /// Muya's tools to attach (`tools::check`).
     pub tools: Vec<String>,
+    /// Tell the owner when it stops; not given = yes.
+    pub notify: Option<bool>,
+    /// Only Muya itself knows it.
+    #[serde(skip)]
+    pub owner_tab: Option<OwnerTab>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -232,6 +245,8 @@ struct Running {
     spent: Tokens,
     worker: Worker,
     idle_since: Option<Instant>,
+    /// This turn's question was announced already.
+    asked: bool,
 }
 
 #[derive(Default)]
@@ -249,9 +264,11 @@ pub struct Manager {
     changed: Box<dyn Fn() + Send + Sync>,
     inner: Mutex<Inner>,
     awaited: super::Awaited,
+    answers: super::notice::Answers,
+    bell: super::notice::Bell,
 }
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
@@ -279,6 +296,9 @@ impl Manager {
             }
             if matches!(r.state, State::Starting | State::Working | State::Waiting) {
                 r.error = Some(INTERRUPTED.into());
+                if r.notify && !r.halted {
+                    r.notice_due = Some(Due::new(Reason::Interrupted, r.notice_due.as_ref()));
+                }
             }
             if r.state != State::Failed {
                 r.state = State::Closed;
@@ -292,6 +312,8 @@ impl Manager {
             changed: Box::new(changed),
             inner: Mutex::new(Inner { records, running: HashMap::new(), first: None }),
             awaited: Default::default(),
+            answers: Default::default(),
+            bell: Default::default(),
         });
         let _ = m.save(&m.lock());
         if let Some(providers) = &m.cfg.providers {
@@ -329,11 +351,13 @@ impl Manager {
         // Asked without the lock: it can start Claude Code.
         let refused = self.lock().running.get(id).map(|r| r.worker.snapshot()).is_some_and(|s| s.state == State::Failed && s.refused_model);
         let hint = refused.then(|| super::models::refused_hint(self.claude_switch()));
-        let (mut counted, mut over_for) = (None, None);
+        let (mut counted, mut due) = (None, false);
         let ended = {
             let mut g = self.lock();
             let Some(run) = g.running.get_mut(id) else { return };
             let snap = run.worker.snapshot();
+            let asked = run.asked;
+            run.asked = snap.state == State::Waiting || (asked && snap.state == State::Working);
             run.idle_since = (snap.state == State::Idle).then(|| run.idle_since.unwrap_or_else(Instant::now));
             let over = matches!(snap.state, State::Closed | State::Failed);
             let spent = run.spent;
@@ -355,9 +379,16 @@ impl Manager {
                     r.pid = None;
                 }
                 let worked = matches!(was, State::Starting | State::Working | State::Waiting);
-                // Asked under the lock: a caller that waits stops waiting as soon as it sees the new state.
-                if worked && !self.awaited.has(id) && matches!(r.state, State::Idle | State::Failed) && !r.halted && r.seat.is_none() && !r.owner.is_empty() {
-                    over_for = Some((r.owner.clone(), r.name.clone(), if r.state == State::Failed { "stopped with an error" } else { "has finished its turn" }));
+                let reason = match r.state {
+                    State::Idle => Some(Reason::Finished),
+                    State::Failed => Some(Reason::Failed),
+                    State::Waiting if !asked => Some(Reason::Waiting),
+                    _ => None,
+                };
+                if let Some(reason) = reason.filter(|_| worked && r.notify && !r.halted && r.seat.is_none()) {
+                    // Saved with the state: whoever delivers it finds it after a restart too.
+                    r.notice_due = Some(Due::new(reason, r.notice_due.as_ref()));
+                    due = true;
                 }
             }
             let _ = self.save(&g);
@@ -367,8 +398,8 @@ impl Manager {
         if let Some((role, more, failed)) = counted {
             self.roles.used(&role, more, failed);
         }
-        if let Some((owner, name, how)) = over_for {
-            super::tell(&owner, "agent", &name, &format!("Your background agent \"{name}\" {how}. Read it with read_background_agents(target: \"{name}\")."));
+        if due {
+            self.bell.ring();
         }
         (self.changed)();
     }
@@ -468,7 +499,7 @@ impl Manager {
         g.first = g.first.or(Some(super::lineage::number(worker.pid()).unwrap_or(0)));
         apply(r, &worker.snapshot(), spent);
         let access = ready.grant.clone().map(Access);
-        g.running.insert(id.into(), Running { access, before: None, spent, worker, idle_since: None });
+        g.running.insert(id.into(), Running { access, before: None, spent, worker, idle_since: None, asked: false });
         Ok(())
     }
 
@@ -563,6 +594,9 @@ impl Manager {
                 last_reply: String::new(),
                 error: None,
                 pid: None,
+                notify: matches!(who, Who::Agent(_)) && q.notify != Some(false) && q.owner_tab.is_some() && q.seat.is_none(),
+                notice_due: None,
+                owner_tab: q.owner_tab.clone(),
             });
             if let Err(e) = self.launch(&mut g, &id, &ready) {
                 g.records.retain(|r| r.id != id);
@@ -743,6 +777,11 @@ impl Manager {
                             r.worker.forget_reply();
                         }
                         r.worker.send(text)?;
+                        if let Some(rec) = g.records.iter_mut().find(|r| r.id == id) {
+                            // Before the lock goes: an answer that comes at once must still count as the end of a turn.
+                            rec.state = State::Working;
+                            rec.halted = false;
+                        }
                         drop(guard);
                         self.sync(&id);
                         return Ok(());
@@ -825,7 +864,9 @@ impl Manager {
     fn view_of(g: &Inner, r: &Record) -> Value {
         let mut v = serde_json::to_value(r).unwrap_or_default();
         if let Some(o) = v.as_object_mut() {
-            o.remove("pid");
+            for k in ["pid", "notify", "noticeDue", "ownerTab"] {
+                o.remove(k);
+            }
             o.insert("task".into(), json!(r.task));
             if let Some(run) = g.running.get(&r.id) {
                 let s = run.worker.snapshot();
@@ -849,8 +890,64 @@ impl Manager {
         g.records.iter().rev().filter(|r| matches!(who, Who::Operator) || matches!(who, Who::Agent(s) if s == r.owner)).map(|r| Self::view_of(&g, r)).collect()
     }
 
+    /// `ring` is called when a notice became due or can be delivered again, possibly with a lock held: it must not call back.
+    pub fn on_notice(&self, ring: impl Fn() + Send + Sync + 'static) {
+        self.bell.set(ring);
+    }
+
+    /// The notices that have not reached their owners.
+    pub fn notices(&self) -> Vec<Notice> {
+        let g = self.lock();
+        g.records.iter().filter_map(|r| Some((r, r.notice_due.clone()?, r.owner_tab.clone()?))).map(|(r, due, tab)| Notice {
+            kind: Kind::Agent,
+            id: r.id.clone(),
+            name: r.name.clone(),
+            owner: r.owner.clone(),
+            owner_name: r.owner_name.clone(),
+            tab,
+            due,
+            reading: self.awaited.has(&r.id) || self.answers.has(&r.id),
+        }).collect()
+    }
+
+    /// `false`: that notice is no longer due, or it could not be written down.
+    pub fn change_notice(&self, id: &str, since_ms: u64, change: Change) -> bool {
+        let mut g = self.lock();
+        g.records.iter_mut().find(|r| r.id == id).is_some_and(|r| change.on(&mut r.notice_due, since_ms)) && self.save(&g).is_ok()
+    }
+
+    /// The answer about `id` was written to its owner, or could not be.
+    pub fn answered(&self, id: &str, written: bool) {
+        if let Some(since) = self.answers.end(id) {
+            if written {
+                self.change_notice(id, since, Change::Ended);
+            }
+            self.bell.ring();
+        }
+    }
+
+    /// What is due about `id` right now, if `tab` is its owner's. A caller's name is not enough: tab numbers come again.
+    pub(crate) fn due_for(&self, id: &str, tab: Option<&OwnerTab>) -> Option<u64> {
+        let g = self.lock();
+        let r = g.records.iter().find(|r| r.id == id)?;
+        r.owner_tab.as_ref().zip(tab).filter(|(o, t)| o.is(t))?;
+        r.notice_due.as_ref().map(|d| d.since_ms)
+    }
+
+    /// The owner acted on `id`, so what was due before needs no message. A notice that came meanwhile stays.
+    pub(crate) fn drop_due(&self, id: &str, since_ms: Option<u64>) {
+        if let Some(since) = since_ms {
+            self.change_notice(id, since, Change::Ended);
+        }
+    }
+
     /// One broker request of `OPS`. `caller` is the verified session, `pid` the peer process.
     pub fn agent_op(&self, line: &str, caller: &str, pid: Option<i32>) -> Value {
+        self.agent_op_in(line, caller, pid, None)
+    }
+
+    /// [`agent_op`](Self::agent_op) of a caller in the Muya tab `tab`.
+    pub fn agent_op_in(&self, line: &str, caller: &str, pid: Option<i32>, tab: Option<OwnerTab>) -> Value {
         let r = (|| -> Result<Value, String> {
             let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
             if pid.is_some_and(|p| self.guest(p).is_some()) {
@@ -867,19 +964,33 @@ impl Manager {
             }
             match op {
                 "start_background_agent" => {
-                    let q: StartReq = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
-                    Ok(json!({"agent": self.start(who, q)?}))
+                    let mut q: StartReq = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+                    q.owner_tab = tab.clone();
+                    let notify = q.notify != Some(false) && tab.is_some();
+                    let mut out = json!({"agent": self.start(who, q)?, "notify": notify});
+                    if notify && tab.as_ref().is_some_and(OwnerTab::outside) {
+                        out["way"] = json!("channel");
+                    }
+                    if tab.is_none() {
+                        out["notifyReason"] = json!("No Muya tab runs this session, so nothing can be sent to it. Read the result with read_background_agents.");
+                    }
+                    Ok(out)
                 }
                 "read_background_agents" if target.trim().is_empty() => Ok(json!({"agents": self.list(who)})),
                 "read_background_agents" => {
                     let wait = v["waitSeconds"].as_u64().unwrap_or(0).min(MAX_WAIT);
                     let end = Instant::now() + Duration::from_secs(wait);
                     let id = self.find(&self.lock(), who, target)?;
-                    let _waiter = (wait > 0).then(|| self.awaited.wait(&id));
+                    let mine = |r: &Record| r.owner_tab.as_ref().zip(tab.as_ref()).is_some_and(|(o, t)| o.is(t));
+                    let _waiter = (wait > 0 && self.lock().records.iter().any(|r| r.id == id && mine(r))).then(|| self.awaited.wait(&id));
                     loop {
                         let a = self.view(who, target)?;
                         // A permission question ends the wait too: only the operator can move it on.
-                        if !matches!(a["state"].as_str(), Some("starting" | "working")) || Instant::now() >= end {
+                        let stopped = !matches!(a["state"].as_str(), Some("starting" | "working"));
+                        if stopped || Instant::now() >= end {
+                            if let Some(since) = self.due_for(&id, tab.as_ref()).filter(|_| stopped) {
+                                self.answers.begin(&id, since);
+                            }
                             return Ok(json!({"agent": a}));
                         }
                         std::thread::sleep(Duration::from_millis(100));
@@ -895,12 +1006,17 @@ impl Manager {
                     if !tools.is_empty() && !text.trim().is_empty() {
                         self.attach(who, target, &tools)?;
                     }
+                    let before = self.due_for(target, tab.as_ref());
                     self.send(who, target, text)?;
+                    self.drop_due(target, before);
                     Ok(json!({"agent": self.view(who, target)?}))
                 }
                 "stop_background_agent" => {
-                    self.stop(who, target, v["close"] == true)?;
-                    Ok(json!({"agent": self.view(who, target)?}))
+                    let id = self.find(&self.lock(), who, target)?;
+                    let before = self.due_for(&id, tab.as_ref());
+                    self.stop(who, &id, v["close"] == true)?;
+                    self.drop_due(&id, before);
+                    Ok(json!({"agent": self.view(who, &id)?}))
                 }
                 o => Err(format!("unknown op '{o}'")),
             }

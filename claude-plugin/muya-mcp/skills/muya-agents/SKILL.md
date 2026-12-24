@@ -23,13 +23,15 @@ A tool that is not in your tool list runs with `run_tool(id: "muya.<tool>", argu
 
 ## Do not wait for it
 
-Start it and go on with your own work, or end your turn. A Claude session that Muya started gets a message
-(`kind="agent"` or `kind="crew"`) when the work is over or needs an answer; then read the result. Codex and OpenCode get no message:
-look now and then, or use `waitSeconds` when nothing else is left to do.
+Start it and go on with your own work, or end your turn. Do not poll. When the work stops or needs someone, one line comes into this
+session, whether Claude, Codex or OpenCode runs in the tab: `[Muya] Background agent "<name>" (<id>) finished. Read it with read_background_agents.`
+It comes as a message of its own, or before the answer of the next Muya tool you call. It holds no result: read that.
+`notify: false` on `start_background_agent` turns it off. When the answer says `notify: false` with a reason, this session is in no
+Muya tab and gets no line: look now and then, or use `waitSeconds` when nothing else is left to do.
 
 ## One agent
 
-- `start_background_agent(name, task, cwd, role?, engine?, model?, projectRules?, tools?)` starts an agent without a tab. It sees only
+- `start_background_agent(name, task, cwd, role?, engine?, model?, projectRules?, tools?, notify?)` starts an agent without a tab. It sees only
   `task` and the folder: none of this conversation, your MCP servers, skills or settings. Write the context, the paths
   and the result you expect into `task`.
 - `role` picks a ready-made agent with its own instructions, engine and model; leave `engine` and `model` out unless the

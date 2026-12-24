@@ -1,0 +1,9 @@
+[1;1H  ┃  Which one?
+[2;1H  ┃
+[3;1H  ┃  1. First
+[4;1H  ┃     the first
+[5;1H  ┃  2. Second
+[6;1H  ┃  3. Type your own answer
+[7;1H  ┃
+[8;1H  ┃  ↑↓ select  enter submit  esc dismiss
+[?25l
