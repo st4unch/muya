@@ -2465,6 +2465,9 @@ dependencies = [
  "diffy",
  "dirs-next",
  "hkdf 0.13.0",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jsonschema",
  "libc",
  "log",
@@ -2597,6 +2600,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "zeroize",
 ]
 

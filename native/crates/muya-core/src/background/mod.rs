@@ -3,6 +3,7 @@
 pub mod claude;
 pub(crate) mod lineage;
 pub mod manager;
+pub mod model_proxy;
 pub mod pi;
 pub mod roles;
 pub mod sandbox;
