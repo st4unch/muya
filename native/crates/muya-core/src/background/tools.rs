@@ -19,9 +19,11 @@ pub const GROUPS: [(&str, &str); 9] = [
 ];
 /// The tools of the servers connected to Muya. Adding or removing a server has to be attached by its own name.
 const MCP: [&str; 4] = ["mcp_list_servers", "search_tools", "describe_tool", "run_tool"];
+/// Only for an agent in a tab: they can never be attached.
+pub const PROVIDER_TOOLS: [&str; 2] = ["model_provider_propose", "model_provider_list"];
 
 fn known() -> impl Iterator<Item = &'static ToolMeta> {
-    MUYA_TOOL_META.iter().chain(&NATIVE_TOOL_META).filter(|m| !super::manager::OPS.contains(&m.name))
+    MUYA_TOOL_META.iter().chain(&NATIVE_TOOL_META).filter(|m| !super::manager::OPS.contains(&m.name) && !PROVIDER_TOOLS.contains(&m.name))
 }
 
 fn group(id: &str) -> Vec<&'static str> {
@@ -132,6 +134,9 @@ impl Guest {
         if super::manager::OPS.contains(&tool) {
             return Err("FORBIDDEN: a background agent cannot use background agents.".into());
         }
+        if PROVIDER_TOOLS.contains(&tool) {
+            return Err("FORBIDDEN: a background agent cannot propose or list model providers.".into());
+        }
         if self.id.is_empty() {
             return Err("FORBIDDEN: this process was separated from what started it, so Muya cannot tell whether a background agent did. Run it without detaching it.".into());
         }
@@ -146,5 +151,30 @@ impl Guest {
 
     pub fn list(&self) -> Value {
         json!({"ok": true, "tools": names(&self.given, self.files)})
+    }
+}
+
+#[cfg(test)]
+mod provider_tool_tests {
+    use super::*;
+
+    #[test]
+    fn ac44_no_background_agent_has_the_provider_tools() {
+        for files in [Files::Read, Files::Check, Files::Change] {
+            for given in ["all", "sessions"] {
+                let given = vec![given.to_string()];
+                assert!(!names(&given, files).iter().any(|n| PROVIDER_TOOLS.contains(n)), "{given:?}");
+                // Attached or cut loose from what started it: the same answer.
+                for id in ["one", ""] {
+                    let guest = Guest { id: id.into(), pid: 2, cwd: String::new(), files, given: given.clone() };
+                    for tool in PROVIDER_TOOLS {
+                        assert_eq!(guest.allows(tool, || true).unwrap_err(), "FORBIDDEN: a background agent cannot propose or list model providers.");
+                    }
+                }
+            }
+            for tool in PROVIDER_TOOLS {
+                assert!(check(&[tool.to_string()], files).is_err(), "{tool}");
+            }
+        }
     }
 }

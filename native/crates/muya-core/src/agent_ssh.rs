@@ -90,6 +90,8 @@ fn extract_framed(text: &str, nonce: &str) -> Option<(String, i32)> {
 struct Trace {
     label: String,
     t0: Instant,
+    /// Set at shell-ready: from then on the screen is the operator's work, not the login, and is not logged.
+    ready: Arc<AtomicBool>,
 }
 
 impl Trace {
@@ -140,7 +142,7 @@ fn spawn_reader(
                 Ok(0) => break,
                 Ok(n) => {
                     let chunk = String::from_utf8_lossy(&buf[..n]);
-                    if traced < TRACE_OUTPUT_BUDGET {
+                    if traced < TRACE_OUTPUT_BUDGET && !trace.ready.load(Ordering::Relaxed) {
                         traced += n;
                         trace.log(|| format!("out {n}B {}", printable(&chunk, sec_str.as_deref(), 600)));
                     }
@@ -315,6 +317,7 @@ pub fn open_with(
     let trace = Trace {
         label: OPEN_LABEL.with(|l| l.borrow().clone()),
         t0: Instant::now(),
+        ready: Arc::default(),
     };
     trace.log(|| format!("open: {program} {} (psmp={is_psmp}, password armed={need_inject})", args.join(" ")));
 
@@ -361,6 +364,7 @@ pub fn open_with(
         }
         let (blen, tail) = buffer.lock().map(|b| (b.len(), b.clone())).unwrap_or_default();
         if tail.contains(&probe) {
+            trace.ready.store(true, Ordering::Relaxed);
             trace.log(|| format!("shell ready after {probes} probe(s)"));
             break;
         }
@@ -978,5 +982,25 @@ mod tests {
         assert!(r.is_err(), "times out");
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "", "nothing was written to a silent login");
+    }
+
+    #[test]
+    fn the_login_trace_ends_at_shell_ready() {
+        let _g = crate::debuglog::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dbg.log");
+        crate::debuglog::set(true, path.to_str().unwrap());
+        let store = AgentSshStore::default();
+        OPEN_LABEL.with(|l| *l.borrow_mut() = "srv_ready".into());
+        let id = open_with(&store, "/bin/sh", &["-c".into(), "echo 'Last login: today'; exec sh".into()], None, false, Duration::from_secs(30)).expect("opens");
+        OPEN_LABEL.with(|l| l.borrow_mut().clear());
+        let got = exec(&store, &id, "echo after-ready-$((40+2))", None);
+        close(&store, &id).unwrap();
+        crate::debuglog::set(false, path.to_str().unwrap());
+        assert!(got.unwrap().stdout.contains("after-ready-42"));
+        let log = std::fs::read_to_string(&path).unwrap();
+        let mine: Vec<&str> = log.lines().filter(|l| l.contains("[ssh-session srv_ready]")).collect();
+        assert!(mine.iter().any(|l| l.contains("Last login: today")) && mine.iter().any(|l| l.contains("shell ready")), "{log}");
+        assert!(!log.contains("after-ready-42"), "work in the shell reached the log: {log}");
     }
 }

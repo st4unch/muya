@@ -2,6 +2,8 @@
 //! are throwaway; the provider is a listener of this process on loopback; this process is the one a grant is bound to.
 
 use super::*;
+/// As the refusal says.
+const CHANGE_EVERY_TEST: std::time::Duration = std::time::Duration::from_secs(10);
 use crate::background::model_proxy::Seams;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -741,7 +743,7 @@ fn a_proposal_waits_is_refused_and_goes_after_seven_days() {
     assert!(f.view(old).is_null());
     assert_eq!(f.view(new)["state"], "pending");
     let r = f.refused(new);
-    assert_eq!((r.state, r.text.as_str()), (Refused::Pending, "Example proxy waits for your approval under Agents › Configuration."));
+    assert_eq!((r.state, r.text.as_str()), (Refused::Pending, format!("{new} waits for your approval under Agents › Configuration.").as_str()));
     assert_eq!(code(f.edit(new, json!({"key": "k"}))), "CHANGED");
     assert!(f.providers.reject("muya-none-000000000000").unwrap_err().starts_with("NOT_FOUND"));
     f.providers.reject(new).unwrap();
@@ -854,8 +856,8 @@ fn muyas_and_pis_own_variables_are_never_named_or_removed() {
         assert!(e.starts_with("BAD_FIELD: \"envNames\""), "{e}");
         assert_eq!(f.disk(), before);
     }
-    // Found by value: only the foreign name is recorded and removed.
-    assert_eq!(f.providers.hidden_env(), ["OTHER_NAME"]);
+    // Found by value: every such name is removed, only the foreign one is recorded.
+    assert_eq!(f.providers.hidden_env(), ["MUYA_BACKGROUND", "OTHER_NAME", "PI_CODING_AGENT_DIR"]);
     assert_eq!(f.view(&id)["envNames"], json!(["OTHER_NAME"]));
     f.edit_on_disk(|p| p["envNames"] = json!(["MUYA_BACKGROUND", "PI_CODING_AGENT_DIR", "EXAMPLE_KEY"]));
     f.lock();
@@ -914,4 +916,157 @@ fn lock_and_end_access_do_not_wait_for_the_manager() {
         let took = operator.join().unwrap();
         assert!(took < Duration::from_secs(2), "{hold}: Lock waited {took:?}");
     }
+}
+
+#[test]
+fn a_key_that_could_not_be_deleted_is_deleted_at_the_next_unlock() {
+    let entry = |f: &Fx, id: &str| credstore::model_secret(&f.vault, id).unwrap();
+    // `returns`: the record is put back from outside before the unlock.
+    for returns in [false, true] {
+        let mut f = fx();
+        let id = f.add("https://models.example.test/v1", false);
+        assert!(!std::fs::read_to_string(f.file()).unwrap().contains("keysToDelete"));
+        f.edit_on_disk(|p| p["approval"] = json!("pending"));
+        let pending: Value = serde_json::from_slice(&std::fs::read(f.file()).unwrap()).unwrap();
+        f.restart();
+        // Removed while the store is locked, so its entry stays for now.
+        f.providers.reject(&id).unwrap();
+        let mut left: Value = serde_json::from_slice(&std::fs::read(f.file()).unwrap()).unwrap();
+        assert_eq!(left["keysToDelete"], json!([id]));
+        if returns {
+            left["providers"] = pending["providers"].clone();
+            std::fs::write(f.file(), left.to_string()).unwrap();
+            f.restart();
+        }
+        f.unlock();
+        assert_eq!(entry(&f, &id).is_some(), returns);
+        assert!(!std::fs::read_to_string(f.file()).unwrap().contains("keysToDelete"));
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_copied_entry_is_not_used_after_the_operator_locked_again() {
+    let f = fx();
+    f.add("https://models.example.test/v1", false);
+    credstore::add_credential(&f.vault, "other".into(), String::new(), "token".into(), "value-of-the-entry".into()).unwrap();
+    let entry = credstore::list_meta(&f.vault).unwrap().pop().unwrap().id;
+    // The look-up of the address waits for this file, after the entry was copied.
+    let names = f.dir.path().join("dns.json");
+    std::fs::remove_file(&names).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&names).status().unwrap().success());
+    let draft = json!({"provider": {"name": "Draft", "api": "openai-completions", "baseUrl": "http://drafts.example.test/v1", "plainHttp": true,
+        "models": [{"id": "example-model"}]}, "keyFrom": entry});
+    let providers = f.providers.clone();
+    let tested = std::thread::spawn(move || providers.trial(serde_json::from_value(draft).unwrap(), true).map(|_| ()));
+    let mut reader = std::fs::OpenOptions::new().write(true).open(&names).unwrap();
+    f.lock();
+    reader.write_all(br#"{"drafts.example.test":["10.0.0.5"]}"#).unwrap();
+    drop(reader);
+    let refused = tested.join().unwrap().unwrap_err();
+    assert!(refused.starts_with("VAULT_LOCKED"), "{refused}");
+}
+
+#[test]
+fn only_well_formed_ids_and_no_more_than_the_providers_are_queued_for_deletion() {
+    let mut f = fx();
+    let id = |n: usize| format!("muya-gone-{n:012x}");
+    let mut list = vec!["".into(), "other-entry".into(), "muya-gone-XYZ".into(), id(0), id(0)];
+    list.extend((1..MAX_PROVIDERS + 8).map(id));
+    std::fs::write(f.file(), json!({"schema": 1, "keysToDelete": list}).to_string()).unwrap();
+    f.restart();
+    // Locked, so nothing is deleted yet; any change writes what was kept.
+    f.providers.claude_sign_in(true).unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(f.file()).unwrap()).unwrap();
+    assert_eq!(saved["keysToDelete"], json!((0..MAX_PROVIDERS).map(id).collect::<Vec<_>>()));
+}
+
+#[test]
+fn a_queued_deletion_is_done_at_once_while_the_vault_is_open() {
+    let mut f = fx();
+    let id = f.add("https://models.example.test/v1", false);
+    // Long expired, so the next look at the file drops it and queues its entry.
+    f.edit_on_disk(|p| {
+        p["approval"] = json!("pending");
+        p["createdAt"] = json!(1);
+    });
+    let _ = std::fs::remove_file(f.state().join("model.sock"));
+    f.providers = open(f.dir.path(), &f.vault, &f.runtime);
+    assert!(f.view(&id).is_null());
+    assert!(credstore::model_secret(&f.vault, &id).unwrap().is_none(), "the entry stayed until an unlock");
+    assert!(!std::fs::read_to_string(f.file()).unwrap().contains("keysToDelete"));
+}
+
+#[test]
+fn a_repeated_proposal_changes_nothing_and_a_changed_one_waits_ten_seconds() {
+    let f = fx();
+    let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = told.clone();
+    let _ = std::fs::remove_file(f.state().join("model.sock"));
+    let providers = Providers::open(Config {
+        state_dir: f.state(),
+        audit_dir: f.dir.path().join("audit"),
+        vault: f.vault.clone(),
+        proxy: f.providers.proxy().clone(),
+        shell: Box::new(ShellProxy::default),
+        login: Box::new(Vec::new),
+        claude: Box::new(|| json!({"signedIn": false})),
+        changed: Box::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }),
+    });
+    let draft = |note: &str| json!({"name": "Example proxy", "api": "openai-completions", "url": "https://models.example.test/v1", "models": [{"id": "example-model"}], "note": note});
+    let propose = |note: &str, session: &str| providers.propose(&draft(note), session, "docs tab");
+    let state = || (f.disk(), f.audit(), told.load(std::sync::atomic::Ordering::SeqCst));
+    let id = propose("first", "sess-A").unwrap().id;
+    let before = state();
+    let again = propose("first", "sess-A").unwrap();
+    assert!(again.id == id && !again.news);
+    assert_eq!(state(), before, "the same proposal again changed something");
+
+    assert!(propose("second", "sess-A").unwrap().news);
+    let before = state();
+    let refused = propose("third", "sess-A").unwrap_err();
+    assert!(refused.starts_with("LIMIT: ") && refused.contains("every 10 seconds"), "{refused}");
+    assert_eq!(state(), before);
+    assert!(!propose("second", "sess-A").unwrap().news, "the same again is no change");
+    providers.lock().skew = CHANGE_EVERY_TEST;
+    assert!(propose("third", "sess-A").unwrap().news);
+}
+
+#[test]
+fn a_key_is_known_in_any_case_and_after_a_mark() {
+    let f = fx();
+    let draft = |note: &str| json!({"name": "Example proxy", "api": "openai-completions", "url": "https://asia-southeast1-aiplatform.example.test/v1", "models": [{"id": "example-model"}], "note": note});
+    // Made up, and put together here so that no scanner takes them for real.
+    let body = ["Qa7Lm2Zx9", "Kd4Tn8Vb3Rw"].concat();
+    let aws = ["IOSFODNN", "7EXAMPLE"].concat();
+    let mut keys: Vec<String> = ["sk-", "sk_", "rk_", "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AIza", "hf_"]
+        .iter()
+        .flat_map(|p| [format!("{}{body}", p.to_lowercase()), format!("{}{body}", p.to_uppercase())])
+        .collect();
+    keys.extend(["AKIA", "ASIA", "akia", "asia"].iter().map(|p| format!("{p}{aws}")));
+    keys.extend(["bearer ", "BASIC ", "Basic  "].iter().map(|p| format!("{p}{body}")));
+    keys.push(["-----begin", " private key"].concat());
+    keys.push(["eyJhbGci", "eyJzdWIi", "c2ln"].join("."));
+    for (at, key) in keys.iter().enumerate() {
+        for mark in ["", "x ", ".", "-", "_", "*", "!", "%", "+", "~", "\\", "/", "="] {
+            // Written as §7.2 has it at the start of a value: refused by the old rule already.
+            let note = format!("see {mark}{key}.");
+            let got = f.providers.propose(&draft(&note), "sess-A", "a");
+            assert!(got.as_ref().is_err_and(|e| e.starts_with("LOOKS_LIKE_A_KEY")), "key {at} after {mark:?}: {got:?}");
+        }
+    }
+    assert!(!f.file().exists());
+    let ids = [
+        "gpt-4o-mini-2024-07-18", "claude-3-5-sonnet-20241022", "anthropic.claude-3-5-sonnet-20241022-v2:0", "us.meta.llama3-2-90b-instruct-v1:0",
+        "meta-llama/Llama-3.3-70B-Instruct-Turbo", "hf.co/bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M", "hf:mistralai/Mistral-7B-Instruct-v0.3",
+        "accounts/fireworks/models/llama-v3p1-405b-instruct", "deepseek/deepseek-r1-distill-llama-70b", "qwen2.5-coder:32b-instruct-q4_K_M",
+        "gemini-2.0-flash-thinking-exp-01-21", "@cf/meta/llama-3.1-8b-instruct", "ft:gpt-4o-mini-2024-07-18:org::abc123", "asia-pacific-model",
+        "vendor/asia-southeast1-model", "x-hf_transformers-v4", "nvidia/llama-3.1-nemotron-70b-instruct", "Qwen/Qwen2.5-72B-Instruct",
+    ];
+    let mut plain = draft("A basic llama3.1-70b-instruct model on asia-northeast1-aiplatform.googleapis.com, task-runner and risk_free");
+    plain["name"] = json!("Asia basic reasoning");
+    plain["models"] = ids.iter().map(|id| json!({ "id": id })).collect();
+    f.providers.propose(&plain, "sess-A", "a").unwrap();
 }

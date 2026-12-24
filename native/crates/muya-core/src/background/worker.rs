@@ -48,6 +48,8 @@ pub struct Launch {
     pub on_spawn: Option<OnSpawn>,
     /// Held until the process is gone, then dropped: what lasts exactly as long as the run.
     pub keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Why this must not be started at all.
+    pub refused: Option<String>,
 }
 
 pub type OnSpawn = Box<dyn FnOnce(i32) + Send>;
@@ -148,7 +150,10 @@ impl Worker {
     /// `notify` runs, without any lock held, whenever the snapshot may have changed by itself.
     pub fn start_with(spec: &dyn Engine, resume: Option<&str>, notify: Notify) -> Result<Self, String> {
         let session_id = resume.map(str::to_owned).unwrap_or_else(uuid);
-        let Launch { label, argv, cwd, env, protocol, must_be_ready, on_spawn, keep } = spec.launch(&session_id, resume.is_some());
+        let Launch { label, argv, cwd, env, protocol, must_be_ready, on_spawn, keep, refused } = spec.launch(&session_id, resume.is_some());
+        if let Some(why) = refused {
+            return Err(why);
+        }
         // SAFETY (all three): each descriptor comes fresh from pipe_cloexec and gets exactly one owner.
         let pipe = || pipe_cloexec().map(|(r, w)| unsafe { (File::from_raw_fd(r), File::from_raw_fd(w)) }).map_err(|e| e.to_string());
         let ((in_r, in_w), (out_r, out_w), (err_r, err_w)) = (pipe()?, pipe()?, pipe()?);

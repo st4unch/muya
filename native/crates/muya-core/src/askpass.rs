@@ -319,7 +319,7 @@ pub fn run_with_askpass(
 }
 
 /// `run_with_askpass`, ending with one `[askpass <label>]` debug-log line: every prompt ssh asked (its text,
-/// never the answer), whether a challenge was withheld, exit, timeout, duration and the end of stderr.
+/// never the answer), whether a challenge was withheld, exit, timeout, duration and how much it wrote, never what.
 pub fn run_with_askpass_labeled(
     program: &str,
     args: &[String],
@@ -425,17 +425,13 @@ pub fn run_with_askpass_labeled(
     let (stdout, stderr) = (out.text(), err.text());
 
     if crate::debuglog::enabled() {
-        let err_end: String = {
-            let flat = stderr.replace(['\r', '\n'], " ");
-            let n = flat.chars().count();
-            flat.chars().skip(n.saturating_sub(300)).collect()
-        };
         crate::debuglog::log(&format!(
             "[askpass {label}] {} prompt(s) {prompts:?} challenge_withheld={challenge_detected} stopped={stopped:?} \
-             exit={exit_code:?} timedOut={timed_out} in {}ms stdout={}B stderr_end={err_end:?}",
+             exit={exit_code:?} timedOut={timed_out} in {}ms stdout={}B stderr={}B",
             prompts.len(),
             t0.elapsed().as_millis(),
-            stdout.len()
+            stdout.len(),
+            stderr.len()
         ));
     }
 
@@ -554,5 +550,20 @@ mod tests {
             );
         }
         println!("askpass_ssh_run_live: 15/15 deterministic auth via SSH_ASKPASS");
+    }
+
+    #[test]
+    fn the_log_line_tells_how_much_ssh_wrote_to_stderr_not_what() {
+        let _g = crate::debuglog::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dbg.log");
+        crate::debuglog::set(true, path.to_str().unwrap());
+        let args = ["-c".to_string(), "echo SAID-$((6*7)) >&2; exit 3".to_string()];
+        let got = run_with_askpass_labeled("/bin/sh", &args, None, Duration::from_secs(10), false, "srv_stderr").unwrap();
+        crate::debuglog::set(false, path.to_str().unwrap());
+        assert_eq!(got.stderr.trim(), "SAID-42", "the caller still gets it");
+        let log = std::fs::read_to_string(&path).unwrap();
+        let line = log.lines().find(|l| l.contains("[askpass srv_stderr]")).unwrap();
+        assert!(line.ends_with("stderr=8B") && !log.contains("SAID-42"), "{line}");
     }
 }

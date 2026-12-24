@@ -81,7 +81,13 @@ impl PiHome {
 
     /// The login environment, pointed at this folder. Claude sign-in tokens are taken out: Muya does not use a Claude plan through Pi.
     pub fn env(&self, node: &str) -> Vec<(String, String)> {
-        env_from(login_env().iter().map(|(k, v)| (k.clone(), v.clone())), node, &self.agent())
+        self.env_without(node, &[])
+    }
+
+    /// Without these names of the login shell. What Muya sets itself is added afterwards and so always stays.
+    pub fn env_without(&self, node: &str, hidden: &[String]) -> Vec<(String, String)> {
+        let login = login_env().iter().filter(|(k, _)| !hidden.contains(k));
+        env_from(login.map(|(k, v)| (k.clone(), v.clone())), node, &self.agent())
     }
 
     /// The gate and the settings are written before every start, so an older or edited copy is never used.

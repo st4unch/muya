@@ -12,6 +12,8 @@ use super::{Permission, State};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -86,6 +88,7 @@ impl Drop for Turn {
 
 impl Tester {
     pub fn new(providers: Arc<Providers>, pi: &Path, emit: impl Fn(Value) + Send + Sync + 'static) -> Arc<Self> {
+        remove_left_folders();
         Arc::new(Self { providers, pi: pi.into(), emit: Box::new(emit), running: Mutex::new(None), next: AtomicU64::new(1) })
     }
 
@@ -131,10 +134,10 @@ impl Tester {
     }
 
     fn run(&self, turn: Turn, test_id: &str, trial: Trial, cancel: &CancellationToken) {
-        let Trial { grant, provider, saved } = trial;
+        let Trial { grant, provider, saved, hidden } = trial;
         let mut checks = Vec::new();
         let run_id = provider.id.clone();
-        self.checks(test_id, grant, &provider, cancel, &mut checks);
+        self.checks(test_id, grant, &provider, hidden, cancel, &mut checks);
         self.providers.trial_over(&run_id);
         if let Some((id, rev)) = saved.filter(|_| !cancel.is_cancelled()) {
             let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -157,7 +160,7 @@ impl Tester {
     }
 
     /// Runs the four checks, stopping at the first required one that fails.
-    fn checks(&self, test_id: &str, grant: Grant, p: &Provider, cancel: &CancellationToken, kept: &mut Vec<Value>) {
+    fn checks(&self, test_id: &str, grant: Grant, p: &Provider, hidden: Vec<String>, cancel: &CancellationToken, kept: &mut Vec<Value>) {
         let mut report = |check: u8, outcome: &str, passed: Passed| {
             self.event(test_id, check, outcome, &passed);
             let mut line = json!({"check": check, "outcome": outcome});
@@ -188,7 +191,7 @@ impl Tester {
             return report(4, "skipped", said(INSTALL_PI));
         }
         running(4);
-        match self.turn_of_pi(grant, p, cancel) {
+        match self.turn_of_pi(grant, p, hidden, cancel) {
             Ok(()) => report(4, "passed", Passed::default()),
             Err(Stop::Failed(text, _)) => report(4, "failed", said(&text)),
             Err(Stop::Cancelled) => report(4, "skipped", Passed::default()),
@@ -196,12 +199,13 @@ impl Tester {
     }
 
     /// Check 4: one real turn of Pi with a shell command, in a folder of its own that is gone afterwards.
-    fn turn_of_pi(&self, grant: Grant, p: &Provider, cancel: &CancellationToken) -> Result<(), Stop> {
+    fn turn_of_pi(&self, grant: Grant, p: &Provider, mut hidden: Vec<String>, cancel: &CancellationToken) -> Result<(), Stop> {
         let broken = |e: std::io::Error| failed(format!("The test folder could not be made ({e})."));
         // Removed when this returns, on every path.
-        let folder = tempfile::Builder::new().prefix("muya-test-").tempdir().map_err(broken)?;
+        let private = std::fs::Permissions::from_mode(0o700);
+        let folder = tempfile::Builder::new().prefix("muya-test-").permissions(private).tempdir().map_err(broken)?;
         let root = std::fs::canonicalize(folder.path()).map_err(broken)?;
-        std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(broken)?;
+        let _in_use = lock_file(&root, true).map_err(broken)?;
         // Side by side: the sandbox of the agent closes Pi's folder.
         let (pi, work) = (root.join("pi"), root.join("work"));
         std::fs::create_dir(&pi).and_then(|()| std::fs::create_dir(&work)).map_err(broken)?;
@@ -223,9 +227,8 @@ impl Tester {
             ..Default::default()
         };
         let result = (|| {
-            let mut spec = Spec::for_user(home, &wanted).map_err(failed)?;
-            let hidden = self.providers.hidden_env();
-            spec.env.retain(|(k, _)| !hidden.contains(k));
+            hidden.extend(self.providers.hidden_env());
+            let spec = Spec::for_user_without(home, &wanted, hidden).map_err(failed)?;
             let agent = Worker::start(&spec, None).map_err(failed)?;
             agent.send(TASK).map_err(failed)?;
             let result = watch(&agent, &work.join(PROOF), limit, cancel);
@@ -255,7 +258,7 @@ fn watch(agent: &Worker, proof: &Path, limit: Duration, cancel: &CancellationTok
             let _ = agent.answer(&ask.id, false);
         }
         if matches!(now.state, State::Idle | State::Failed | State::Closed) {
-            let written = std::fs::read(proof).is_ok_and(|b| b.trim_ascii() == b"ok");
+            let written = proof_written(proof);
             if written && now.state == State::Idle {
                 return Ok(());
             }
@@ -269,13 +272,54 @@ fn watch(agent: &Worker, proof: &Path, limit: Duration, cancel: &CancellationTok
     }
 }
 
+/// The agent made this file, so it is taken for nothing but a short regular file: no link is followed, nothing blocks.
+fn proof_written(path: &Path) -> bool {
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let Ok(file) = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path) else { return false };
+    let mut head = Vec::new();
+    file.metadata().is_ok_and(|m| m.is_file()) && file.take(16).read_to_end(&mut head).is_ok() && head.trim_ascii() == b"ok"
+}
+
+/// Held, by a lock that ends with this process, for as long as the folder of a test is in use.
+const IN_USE: &str = "in-use";
+
+fn lock_file(folder: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    // Locked by the open itself, so there is no moment between the file and its lock.
+    let flags = libc::O_EXLOCK | libc::O_NONBLOCK | libc::O_NOFOLLOW;
+    std::fs::OpenOptions::new().read(true).write(true).create_new(create).mode(0o600).custom_flags(flags).open(folder.join(IN_USE))
+}
+
+/// Folders that a killed `muyad` of this user left behind. One whose lock is held, or that has no lock file (made
+/// this moment, or not by us), stays.
+fn remove_left_folders() {
+    let Ok(all) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    // SAFETY: plain getuid(2).
+    let me = unsafe { libc::getuid() };
+    for entry in all.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("muya-test-")) {
+        let ours = entry.metadata().is_ok_and(|m| m.is_dir() && m.uid() == me);
+        if !ours {
+            continue;
+        }
+        if let Ok(_held) = lock_file(&entry.path(), false) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn timed_out() -> String {
     "No answer within 60 seconds.".into()
 }
 
 fn plain(text: &str, max: usize) -> String {
-    let flat: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let flat: String = text.chars().filter(|c| !unseen(*c)).map(|c| if c.is_control() { ' ' } else { c }).collect();
     cut(flat.trim(), max)
+}
+
+/// Characters that are not shown but change how a text reads: bidi marks and the other format characters.
+fn unseen(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}' | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}')
 }
 
 fn host_of(p: &Provider) -> String {

@@ -121,6 +121,11 @@ pub struct Spec {
 
 impl Spec {
     pub fn for_user(home: PiHome, w: &Wanted) -> Result<Self, String> {
+        Self::for_user_without(home, w, Vec::new())
+    }
+
+    /// `hidden`: more names of the login shell that the run does not get.
+    pub(super) fn for_user_without(home: PiHome, w: &Wanted, mut hidden: Vec<String>) -> Result<Self, String> {
         let mut command = home.command()?;
         if w.model.trim().is_empty() && !home.signed_in() {
             return Err("Pi is not signed in. Sign in with ChatGPT on the Agents page first.".into());
@@ -130,7 +135,6 @@ impl Spec {
         if w.tools {
             home.write_mcp(&super::worker::muya_server()?)?;
         }
-        let mut env = home.env(&command[0]);
         let mut access = w.access.clone();
         if let Some(providers) = &w.providers {
             // A file that cannot be read stops only a run that needs it.
@@ -138,9 +142,9 @@ impl Spec {
             if access.is_some() {
                 kept?;
             }
-            let hidden = providers.hidden_env();
-            env.retain(|(k, _)| !hidden.contains(k));
+            hidden.extend(providers.hidden_env());
         }
+        let mut env = home.env_without(&command[0], &hidden);
         if let Some(access) = &mut access {
             (command[0], access.no_debugger) = own_node(&command[0], &env);
             home.write_model_fetch()?;
@@ -249,6 +253,7 @@ impl Engine for Spec {
                 Box::new(move |pid| grant.bind(pid)) as OnSpawn
             }),
             keep: None,
+            refused: None,
         }
     }
 }

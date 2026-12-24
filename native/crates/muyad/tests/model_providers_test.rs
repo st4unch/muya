@@ -474,6 +474,88 @@ fn without_pi_the_fourth_check_is_skipped() {
 }
 
 #[test]
+fn a_login_variable_holding_a_key_is_removed_whatever_its_name_and_muyas_own_stay() {
+    let names = ["MUYA_COPY", "PI_COPY", "MUYA_BACKGROUND", "PI_CODING_AGENT_DIR"];
+    let zshenv = names.map(|n| format!("export {n}={KEY}\n")).concat();
+    let d = Daemon::start(Options { zshenv, ..Default::default() });
+    let fake = Provider::start(d.dir.path(), "model", None);
+    d.set_up_vault();
+    let id = d.provider("Example proxy", &url(&fake), json!({}), json!({"key": KEY}));
+    let (agent, first) = d.run_agent("env", "ENV MUYA_COPY", json!({"engine": "pi", "model": format!("{id}/{MODEL}")}));
+    let mut got = vec![first];
+    got.extend(names[1..].iter().map(|n| d.ask(&agent, &format!("ENV {n}")).unwrap()));
+    // The last two are set by Muya itself, after the removal.
+    assert_eq!(got, ["not set", "not set", "set", "set"]);
+}
+
+/// Check 4 where the model runs `command` instead of writing the file.
+fn shell_step(command: &str) -> Value {
+    let mut steps = passing(None).as_array().unwrap().clone();
+    steps[4] = called("bash", json!({ "command": command }), None);
+    json!(steps)
+}
+
+#[test]
+fn check_4_takes_nothing_but_a_short_regular_file_as_proof() {
+    let r = plain();
+    for command in ["mkfifo muya-test.txt", "ln -s /dev/zero muya-test.txt"] {
+        let fake = Provider::start(r.d.dir.path(), command.split(' ').next().unwrap(), Some(shell_step(command)));
+        let events = r.test(draft(&url(&fake), json!({})));
+        assert_eq!(result(&events, 4), Some(("failed", "The model did not write the file with a shell command.")), "{command}: {events:?}");
+        assert_eq!((r.folders(), r.d.status()["grants"].clone()), (0, json!(0)), "{command}");
+    }
+    let fake = Provider::start(r.d.dir.path(), "after", Some(passing(None)));
+    assert_eq!(result(&r.test(draft(&url(&fake), json!({}))), 4), Some(("passed", "")));
+}
+
+#[test]
+fn the_pi_of_a_draft_gets_neither_its_named_variables_nor_a_copy_of_its_key() {
+    let zshenv = format!("export COPY_OF_KEY={KEY}\nexport NAMED_BY_DRAFT=something-else\nexport NOT_NAMED=stays-here\n");
+    let d = Daemon::start(Options { zshenv, ..Default::default() });
+    let tmp = rig::short_dir();
+    let events = listen(&d);
+    let r = Rig { d, tmp, events };
+    let fake = Provider::start(r.d.dir.path(), "model", Some(passing(None)));
+    let mut request = draft(&url(&fake), json!({"auth": "bearer", "envNames": ["NAMED_BY_DRAFT"]}));
+    request["key"] = json!(KEY);
+    let events = r.test(request);
+    assert_eq!(result(&events, 4), Some(("passed", "")), "{events:?}");
+    let env = r.d.starts().pop().unwrap()["env"].clone();
+    let has = |name: &str| env.as_array().unwrap().iter().any(|n| n == name);
+    assert!(has("NOT_NAMED") && has("MUYA_BACKGROUND"), "{env}");
+    assert!(!has("COPY_OF_KEY") && !has("NAMED_BY_DRAFT"), "{env}");
+}
+
+#[test]
+fn folders_left_by_a_killed_daemon_go_at_start_and_others_stay() {
+    let mut r = plain();
+    let tmp = r.tmp.path().to_path_buf();
+    let folder = |name: &str, lock: bool| {
+        let at = tmp.join(name);
+        std::fs::create_dir_all(at.join("work")).unwrap();
+        lock.then(|| std::fs::File::create(at.join("in-use")).unwrap());
+        at
+    };
+    let (left, held, unmarked, other) = (folder("muya-test-left", true), folder("muya-test-held", true), folder("muya-test-unmarked", false), folder("kept", true));
+    // Another daemon's test that is running.
+    let holder = std::fs::File::open(held.join("in-use")).unwrap();
+    // SAFETY: plain flock(2) on an open file.
+    assert_eq!(unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&holder), libc::LOCK_EX) }, 0);
+    r.d.restart();
+    assert!(!left.exists(), "left over");
+    assert!(held.exists() && unmarked.exists() && other.exists());
+}
+
+#[test]
+fn an_error_text_of_the_server_holds_no_hidden_characters() {
+    let r = plain();
+    let said = json!({"path": "/v1/chat/completions", "status": 500, "body": "safe\u{202e}txt\u{200b}.\u{2066}exe\u{feff}"});
+    let fake = Provider::start(r.d.dir.path(), "model", Some(json!([models(), said])));
+    let events = r.test(draft(&url(&fake), json!({})));
+    assert_eq!(result(&events, 2), Some(("failed", "The server answered with error 500. safetxt.exe")), "{events:?}");
+}
+
+#[test]
 #[ignore = "needs MUYA_TEST_PI, an installed Pi 1.11.0"]
 fn ac58_check_4_with_the_real_pi_writes_the_file_from_its_sandbox() {
     let app = std::env::var("MUYA_TEST_PI").expect("MUYA_TEST_PI");

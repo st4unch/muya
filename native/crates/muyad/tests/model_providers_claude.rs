@@ -25,6 +25,8 @@ if [ "$1" = agents ]; then echo '[]'; exit 0; fi
 settings=; prev=
 for a in "$@"; do [ "$prev" = --settings ] && settings=$a; prev=$a; done
 case "$*" in *"auth status"*)
+  [ -n "$settings" ] && echo "$settings" >> "$HOME/status-files"
+  pwd >> "$HOME/status-cwd"
   if [ -n "$settings" ] && grep -q apiKeyHelper "$settings"; then echo '{"loggedIn":true}'; else echo '{"loggedIn":false}'; fi; exit 0;;
 esac
 printf '%s\n' "$@" > "$HOME/run-args"
@@ -166,6 +168,48 @@ fn a_settings_file_left_by_a_killed_daemon_is_removed_at_start() {
     assert!(file.exists());
     d.restart();
     assert!(!file.exists() && settings_files(&d).is_empty());
+}
+
+#[test]
+fn the_file_of_the_second_status_look_is_in_the_folder_that_is_emptied_at_start() {
+    let d = stand_in();
+    user_settings(&d, example());
+    assert_eq!(d.config("get", json!({})).unwrap()["claude"]["source"], "userSettings");
+    let used = read(&d, "status-files");
+    let folder = d.state().join("claude-settings");
+    assert!(!used.is_empty() && used.lines().all(|f| Path::new(f).parent() == Some(folder.as_path())), "{used}");
+    assert!(settings_files(&d).is_empty(), "gone with the look");
+}
+
+#[test]
+fn the_status_looks_run_where_no_project_settings_count() {
+    let d = stand_in();
+    user_settings(&d, example());
+    d.config("get", json!({})).unwrap();
+    let at = read(&d, "status-cwd");
+    assert!(at.lines().count() >= 2 && at.lines().all(|l| l == "/"), "{at}");
+}
+
+#[test]
+fn a_run_does_not_start_without_its_whole_settings_file() {
+    let d = stand_in();
+    user_settings(&d, example());
+    switch(&d, true);
+    let id = claude(&d, "before", json!({"role": "planner"}));
+    d.close(&id);
+    let folder = d.state().join("claude-settings");
+    let starts = d.claude_starts();
+    let refused = |e: String| assert!(e.starts_with("The settings file of this run could not be written (") && e.ends_with("so it was not started."), "{e}");
+
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+    refused(d.start_agent("unwritable", "hello", json!({"engine": "claude", "role": "planner"})).unwrap_err());
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // The name cannot take the file: nothing half-written stays.
+    std::fs::create_dir(folder.join(format!("{id}.json"))).unwrap();
+    refused(d.rpc("background.send", json!({"id": id, "text": "again"})).unwrap_err());
+    assert_eq!(d.claude_starts(), starts);
+    assert_eq!(d.agents().len(), 1);
+    assert!(settings_files(&d).iter().all(|f| f.is_dir()), "{:?}", settings_files(&d));
 }
 
 /// The installed `claude`, and nothing that would let it leave this Mac.

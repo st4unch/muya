@@ -236,6 +236,7 @@ impl Manager {
         // Settings files that a killed daemon left behind.
         if cfg.state_dir.is_absolute() {
             let _ = std::fs::remove_dir_all(cfg.state_dir.join(SIGN_IN_FILES));
+            super::claude::set_settings_dir(cfg.state_dir.join(SIGN_IN_FILES));
         }
         let mut records: Vec<Record> = match std::fs::read(&cfg.file) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
@@ -559,6 +560,10 @@ impl Manager {
         };
         let r = g.records.iter().find(|r| r.id == *id)?;
         Some(super::tools::Guest { id: id.clone(), pid: run.worker.pid(), cwd: r.cwd.clone(), files: r.files, given: r.tools.clone() })
+    }
+
+    pub fn providers(&self) -> Option<&Arc<Providers>> {
+        self.cfg.providers.as_ref()
     }
 
     pub fn roles(&self) -> &Roles {
