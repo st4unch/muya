@@ -119,6 +119,8 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
         name.stringValue = draft.name; address.stringValue = draft.baseUrl
         auth.selected = Self.auths.firstIndex(of: draft.auth) ?? 0; network.selected = Self.networks.firstIndex(of: draft.network) ?? 0
         plain.isOn = draft.plainHttp; keep.isOn = draft.keepWhileLocked
+        // It lives in the vault: unknown while that is locked, so it is not shown as off and cannot be changed.
+        keep.isEnabled = p == nil || p?.keepWhileLocked != nil
         kind.setAccessibilityLabel("Type"); auth.setAccessibilityLabel("Sign-in"); network.setAccessibilityLabel("Network")
         plain.setAccessibilityLabel("Send the key without encryption"); keep.setSpokenLabel("Keep usable while the Password Store is locked")
         kind.onChange = { [weak self] _ in self?.pickedKind() }
@@ -200,6 +202,7 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
 
     @objc private func configMoved() {
         unlock.isHidden = center.config?.vault == "unlocked"
+        if !keep.isEnabled, let id = original?.id, let kept = center.config?.provider(id)?.keepWhileLocked { keep.isOn = kept; keep.isEnabled = true }
         showRows()
     }
     private func unlockStore() {
@@ -381,7 +384,10 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
         let problems = d.problems(original)
         guard problems.isEmpty else { return showErrors(problems) }
         showErrors([:]); busy = true; save.isEnabled = false
-        center.configure("save", d.saveParams(original, closeAgents: closeAgents)) { [weak self] _, e in
+        var params = d.saveParams(original, closeAgents: closeAgents)
+        // Opened while locked and unlocked since: the record it is compared with does not know the option.
+        if let original, original.keepWhileLocked == nil, keep.isEnabled, d.auth != "none" || !d.headers.isEmpty { params["keepWhileLocked"] = keep.isOn }
+        center.configure("save", params) { [weak self] _, e in
             guard let self else { return }
             self.busy = false; self.save.isEnabled = true
             guard let e else { if self.initial.source != "manual" && self.original == nil { self.onImported?() }; return self.close() }
@@ -405,7 +411,7 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
     /// What the form shows, secure fields as set or empty only.
     var debugState: [String: Any] {
         ["title": title, "kind": kind.titleOfSelectedItem ?? "", "name": name.stringValue, "address": address.stringValue, "auth": Self.auths[auth.selected], "network": Self.networks[network.selected],
-         "key": secrets.debug, "keyHint": secrets.key.placeholderAttributedString?.string ?? secrets.key.placeholderString ?? "", "keyEnabled": secrets.key.isEnabled, "keep": keep.isOn, "keepShown": !keepRow.isHidden, "plainShown": !plainRow.isHidden,
+         "key": secrets.debug, "keyHint": secrets.key.placeholderAttributedString?.string ?? secrets.key.placeholderString ?? "", "keyEnabled": secrets.key.isEnabled, "keep": keep.isOn, "keepEnabled": keep.isEnabled, "keepShown": !keepRow.isHidden, "plainShown": !plainRow.isHidden,
          "headers": headerRows.map { ["name": $0.name.stringValue, "value": $0.value.stringValue.isEmpty ? "empty" : "set"] },
          "models": modelRows.map { "\($0.id.stringValue)|\($0.context.stringValue)|\($0.output.stringValue)" },
          "loaded": loaded.map(\.id), "notPassed": notPassed.isHidden ? "" : notPassed.stringValue,

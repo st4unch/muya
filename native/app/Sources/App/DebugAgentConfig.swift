@@ -37,6 +37,7 @@ extension DebugServer {
             ]
             if let s = view.importSheet { out["import"] = s.debugState }
             out["imported"] = view.importedText
+            out["links"] = ProviderReview.links(view)
             out["revealed"] = view.waiting.filter { view.inView($0.id) }.map(\.id)
             if let f = view.form { out["form"] = f.debugState }
             if let r = view.review { out["review"] = r.debugState }

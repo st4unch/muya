@@ -14,6 +14,9 @@ KEY = "dummy-key-sentinel-4711"
 HEADER = "dummy-header-sentinel-4711"
 MASTER = "dummy-master-sentinel-4711"
 STORED = "dummy-store-sentinel-4711"
+# Written literally into the made-up client files of the import: Muya must copy it nowhere.
+IMPORTED = "dummy-import-sentinel-4711"
+MAIN_HOME, MAIN_STATE = HOME, STATE
 APP = WORK + "/app.sock"
 RULES = "The project's rules cannot be combined with the sign-in from your Claude Code settings. Start without them, or sign in to Claude."
 fails = 0
@@ -158,7 +161,7 @@ def prepare():
     write(HOME + "/.profile", 'PATH="$HOME/bin:$PATH"; export PATH\n')
     write(HOME + "/bin/claude", r'''#!/bin/sh
 if [ "$1" = --help ]; then echo '--replay-user-messages --permission-prompts --strict-mcp-config --setting-sources'; exit 0; fi
-if [ "$1" = agents ]; then echo '[]'; exit 0; fi
+if [ "$1" = agents ]; then cat "$HOME/registry" 2>/dev/null || echo '[]'; exit 0; fi
 settings=; prev=
 for a in "$@"; do [ "$prev" = --settings ] && settings=$a; prev=$a; done
 case "$*" in *"auth status"*)
@@ -600,7 +603,364 @@ def idle_checks():
     shots("idle-ended")
 
 
-try:
+# ---------- import and an agent's proposals ----------
+
+HOST = "models.example.test"
+NOTE = "Approve me: [here](https://evil.example.test/x) **now** <b>x</b>"
+CHANGED = "This changed after it was shown. Review it again."
+CLIENT_FILES = (".codex/config.toml", ".config/opencode/opencode.json", ".claude/settings.json")
+
+
+def use_home(name):
+    global HOME, STATE
+    HOME = f"{WORK}/{name}"
+    STATE = HOME + "/Library/Application Support/Muya"
+
+
+def review():
+    return cfg().get("review", {})
+
+
+def imported():
+    return cfg().get("import", {})
+
+
+def open_import(sign):
+    dbg("cfg-import open")
+    check(until(lambda: any(sign in t for t in imported().get("texts", []))), "Import opens and lists what was found", cfg().get("import"))
+    return imported()
+
+
+def lookups():
+    try:
+        with open(WORK + "/dns.json.log") as f:
+            return len(f.read().split())
+    except OSError:
+        return 0
+
+
+def resolve(*addresses):
+    write(WORK + "/dns.json", json.dumps({HOST: list(addresses)}))
+
+
+def session_tab():
+    """A shell in a tab of the app, listed by the stand-in claude as a session: a verified tab agent."""
+    out = dbg("new " + HOME + "/project")
+    assert out.startswith("ok "), out
+    dbg("select " + out.split()[1])
+    time.sleep(1.0)
+    dbg("type " + json.dumps(f"echo $$ > {WORK}/tab.pid\n"))
+    assert until(lambda: os.path.getsize(WORK + "/tab.pid") > 1), "the tab's shell never answered"
+    pid = int(open(WORK + "/tab.pid").read())
+    write(HOME + "/registry", json.dumps([{"sessionId": "sess-docs", "pid": pid, "kind": "interactive", "cwd": HOME + "/project", "name": "docs tab", "status": "idle"}]))
+    # From here the shell runs what is put beside it, so nothing has to be typed while a sheet is open.
+    write(WORK + "/loop.sh", f'while [ -d {WORK} ]; do for f in {WORK}/run*.sh; do [ -f "$f" ] || continue; sh "$f"; rm -f "$f"; done; sleep 0.1; done\n')
+    dbg("type " + json.dumps(f"sh {WORK}/loop.sh\n"))
+    dbg("rail Agents")
+
+
+def propose(n, arguments):
+    """The tool through the real MCP sidecar, run inside the tab."""
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "model_provider_propose", "arguments": arguments}}
+    write(f"{WORK}/call{n}", json.dumps(call) + "\n")
+    command = f"HOME='{HOME}' MUYA_SSH_BROKER_SOCK='{WORK}/b.sock' '{NATIVE}/target/debug/muya-ssh-mcp' < {WORK}/call{n} > {WORK}/said{n}.part 2>/dev/null; mv {WORK}/said{n}.part {WORK}/said{n}"
+    write(f"{WORK}/run{n}.part", command + "\n")
+    os.rename(f"{WORK}/run{n}.part", f"{WORK}/run{n}.sh")
+    if not until(lambda: os.path.exists(f"{WORK}/said{n}"), 30):
+        check(False, "the tool answered in the tab", n)
+        return ""
+    dbg("cfg-view config")
+    return open(f"{WORK}/said{n}").read()
+
+
+def proposal(name, url, **more):
+    return dict({"name": name, "api": "openai-completions", "url": url, "models": [{"id": MODEL}]}, **more)
+
+
+def open_review(name):
+    check(dbg("cfg-press waiting " + name) == "ok" and until(lambda: review().get("approve")), f"Review opens for {name}", cfg())
+    return review()
+
+
+def import_checks():
+    dbg("cfg-view config")
+    until(lambda: cfg()["empty"].startswith("No model providers yet."))
+    got = open_import("Keys are not copied.")
+    check([t for t in got["texts"] if ": " in t and t.endswith("Nothing found")] == ["Codex: Nothing found", "opencode: Nothing found", "Claude Code: Nothing found"] and got["uses"] == [], "AC-37: without client files nothing is found", got)
+    shots("import-nothing")
+    audits("import, nothing")
+    dbg("cfg-import close")
+
+    write(HOME + "/.codex/config.toml", '[model_providers.helper]\nbase_url = "https://helper.example.test/v1"\nauth = { command = "/bin/sh" }\n')
+    write(HOME + "/.config/opencode/opencode.json", "{}")
+    os.chmod(HOME + "/.config/opencode/opencode.json", 0)
+    write(HOME + "/.claude/settings.json", "[1, 2")
+    got = open_import("Keys are not copied.")
+    said_ = "\n".join(got["texts"])
+    check(got["uses"] == [] and "Left out: helper." in said_ and "It could not be read." in said_ and "Claude Code: Format not recognised" in said_, "only skipped entries, a file that cannot be read and one with unknown content are said", said_)
+    shots("import-skipped")
+    dbg("cfg-import close")
+    os.chmod(HOME + "/.config/opencode/opencode.json", 0o644)
+
+    write(HOME + "/.codex/config.toml", f"""model_provider = "proxy"
+model = "example-model"
+[model_providers.proxy]
+name = "Codex proxy"
+base_url = "https://{HOST}/v1"
+experimental_bearer_token = "{IMPORTED}"
+[model_providers.helper]
+base_url = "https://helper.example.test/v1"
+auth = {{ command = "/bin/sh" }}
+""")
+    write(HOME + "/.config/opencode/opencode.json", json.dumps({"provider": {
+        "gateway": {"npm": "@ai-sdk/openai-compatible", "name": "Plain gateway", "options": {"baseURL": f"http://{HOST}/v1", "apiKey": IMPORTED, "headers": {"X-Org": IMPORTED + "-org"}}, "models": {MODEL: {}}},
+        "bare": {"npm": "@ai-sdk/openai-compatible", "name": "No models", "options": {"baseURL": "https://bare.example.test/v1", "apiKey": "{env:BARE_KEY}"}}}}))
+    write(HOME + "/.claude/settings.json", json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://anthropic.example.test", "ANTHROPIC_AUTH_TOKEN": IMPORTED, "ANTHROPIC_MODEL": "claude-example"}}))
+    before = {f: open(f"{HOME}/{f}", "rb").read() for f in CLIENT_FILES}
+    got = open_import("Keys are not copied.")
+    check(sorted(got["uses"]) == ["Claude Code gateway", "Codex proxy", "No models", "Plain gateway"] and got["links"] == 0, "AC-37: the drafts of the three clients", got)
+    shots("import")
+    dbg("cfg-import scroll")
+    shots("import-bottom")
+    audits("import")
+    dbg("window 760 600")
+    shots("narrow-import")
+    audits("narrow import")
+    dbg("window 1200 800")
+    check(IMPORTED not in json.dumps(got), "AC-38: no key in what the sheet shows")
+
+    # A draft with models and a header over plain http.
+    check(dbg("cfg-import use Plain gateway") == "ok" and until(lambda: form().get("title") == "Add provider"), "a draft opens the provider form", cfg())
+    f = form()
+    check(f["name"] == "Plain gateway" and f["key"] == "empty" and f["headers"] == [{"name": "x-org", "value": "empty"}] and f["plainShown"] and f["models"][0].startswith(MODEL), "filled in, with an empty key field and header field", f)
+    check("import" not in cfg() and f["keyLine"].startswith("Your opencode setup "), "the sheet is gone and the key hint stands under the field", f)
+    shots("import-form")
+    dbg("cfg-form save")
+    check(until(lambda: "plainHttp" in form()["errors"]), "http to another machine needs the tick", form())
+    shots("import-form-plain")
+    dbg("cfg-form plain on")
+    dbg("cfg-form save")
+    check(until(lambda: "Password Store" in form()["summary"]), "there is no Password Store yet, and the form says so", form())
+    dbg("cfg-form unlock")
+    check(until(lambda: "unlockSheet" in cfg()) and unlock_with_master(), "it is set up from the form", cfg())
+    dbg("cfg-form save")
+    check(until(lambda: "form" not in cfg()) and until(lambda: row("Plain gateway").get("state") == "needs_key"), "saved without a key it waits", cfg())
+    check(cfg()["imported"] == "Muya now has its own copy. Remove the old one if you no longer need it.", "with the sentence of §9", cfg()["imported"])
+    shots("imported")
+    # A draft that names no model.
+    open_import("Keys are not copied.")
+    dbg("cfg-import use No models")
+    until(lambda: form().get("title") == "Add provider")
+    check(form()["notPassed"] == "Not passed to Pi agents: BARE_KEY", "the variable's name is said", form())
+    dbg("cfg-form save")
+    check(until(lambda: form()["errors"].get("models") == "Add at least one model."), "a model must be added first", form())
+    shots("import-form-no-model")
+    dbg("cfg-form cancel")
+
+    # A draft saved without a key: the review asks for it.
+    open_import("Keys are not copied.")
+    dbg("cfg-import use Codex proxy")
+    until(lambda: form().get("title") == "Add provider")
+    dbg("cfg-form save")
+    check(until(lambda: row("Codex proxy").get("state") == "needs_key"), "AC-38: an imported draft saved without a key is needs_key", cfg())
+    resolve("10.0.0.5")
+    open_review("Codex proxy")
+    dbg("cfg-review approve")
+    check(until(lambda: review().get("error", "").startswith("Enter the key")) and row("Codex proxy")["state"] == "needs_key", "key guard: an imported draft is not approved without its key", cfg().get("review") or cfg())
+    dbg("cfg-review key " + KEY)
+    dbg("cfg-review approve")
+    check(until(lambda: "review" not in cfg()) and until(lambda: row("Codex proxy").get("state") == "ready"), "with the key it is ready", cfg())
+    check({f: open(f"{HOME}/{f}", "rb").read() for f in CLIENT_FILES} == before, "AC-40: the client files are byte-identical")
+    for name in ("Codex proxy", "Plain gateway"):
+        dbg("cfg-press remove " + name)
+        until(lambda: "ask" in cfg())
+        dbg("cfg-ask confirm")
+        check(until(lambda: not row(name)), f"{name} is removed", cfg())
+
+
+def proposal_checks():
+    session_tab()
+    resolve("10.0.0.5")
+    start = lookups()
+    name = "Proxy **bold** [x](http://evil.example.test)"
+    said_ = propose(1, proposal(name, f"https://{HOST}/v1", note=NOTE, headerNames=["X-Team"]))
+    check("pending" in said_ and '"isError":true' not in said_, "AC-41: the verified tab agent's proposal is taken", said_)
+    check(until(lambda: any(w.startswith(name + "|") for w in cfg()["waiting"])), "it waits, under the name as it was written", cfg()["waiting"])
+    time.sleep(10)
+    p = row(name)
+    check(p.get("state") == "pending" and lookups() == start, "AC-41: ten seconds with auto-allow on: still pending, no lookup", (p.get("state"), lookups() - start))
+    notice = f"An agent proposed the model provider {name}. Review it under Agents › Configuration; it does nothing until you approve."
+    check(notice in dbg("notify-state"), "the notification says it in the PRD's words", dbg("notify-state"))
+    dbg("cfg-view agents")
+    dbg("rail Control")
+    check(dbg("cfg-notify-click") == "ok" and until(lambda: cfg()["view"] == "config" and cfg()["revealed"]), "a click on it opens Agents › Configuration at the proposal", cfg())
+    time.sleep(1)
+    check("review" not in cfg() and lookups() == start, "AC-41: the click opens no review and looks nothing up", (cfg().get("review"), lookups() - start))
+    waiting = next(w for w in cfg()["waiting"] if w.startswith(name))
+    check("Proposed by docs tab." in waiting and "Note from the agent: " + NOTE in waiting and cfg()["links"] == 0, "proposer and note as plain text, no link", (waiting, cfg()["links"]))
+    shots("waiting-proposal")
+    dbg("cfg-scroll bottom")
+    shots("waiting-proposal-bottom")
+    dbg("window 760 600")
+    dbg("cfg-notify-click")
+    shots("narrow-waiting-proposal")
+    audits("narrow waiting")
+    dbg("window 1200 800")
+
+    # AC-42: it cannot start an agent.
+    dbg("cfg-view agents")
+    dbg("bg-form open")
+    dbg("bg-form engine pi")
+    check(until(lambda: f"{name} · {MODEL} (waits for approval)" in dbg("bg-form see-pi")), "AC-42: its model is listed as waiting and cannot be chosen", dbg("bg-form see-pi"))
+    dbg("bg-form cancel")
+    dbg("cfg-view config")
+
+    r = open_review(name)
+    check(lookups() > start and r["place"] == "Currently resolves to: internal network", "AC-41: the click on Review looks the host up", (r.get("place"), lookups() - start, open(WORK + "/dns.json").read(), [l for l in open(WORK + "/muyad.log").read().split("\n") if "model" in l.lower()][-5:]))
+    check(r["address"] == f"https://{HOST}/v1" and r["reject"] == "Reject" and r["key"] == "empty" and r["links"] == 0 and r["headers"] == [{"name": "x-team", "value": "empty"}], "address first, an empty key and header, Reject", r)
+    check(NOTE in r["texts"] and "An agent wrote the name, address, models and note. Muya has not checked them." in r["texts"], "the agent's words are literal and marked as the agent's", r["texts"])
+    shots("review-proposal")
+    audits("proposal review")
+    dbg("window 760 600")
+    shots("narrow-review-proposal")
+    audits("narrow proposal review")
+    dbg("window 1200 800")
+    dbg("cfg-review approve")
+    check(until(lambda: review().get("error", "").startswith("Enter the key")), "approval asks for the key", cfg().get("review"))
+
+    # AC-43: the host moves while the sheet is open.
+    resolve("93.184.216.34")
+    dbg("cfg-review key " + KEY)
+    dbg("cfg-review headers " + HEADER)
+    dbg("cfg-review approve")
+    check(until(lambda: CHANGED in review().get("texts", []) and review().get("place") == "Currently resolves to: internet" and review().get("approve")), "AC-43: a moved host answers CHANGED; the sheet is read again and says so", cfg().get("review"))
+    check(review().get("key") == "empty" and row(name)["state"] == "pending", "nothing was approved and the typed key is gone", cfg().get("review"))
+    shots("review-changed")
+
+    # AC-43: the proposal changes while the sheet is open (the daemon takes a change once in 10 s).
+    time.sleep(10)
+    count = lookups()
+    said_ = propose(2, proposal(name, f"https://{HOST}/v2", note=NOTE, headerNames=["X-Team"]))
+    check("pending" in said_, "the agent changes its proposal", said_)
+    time.sleep(1)
+    check(review().get("address") == f"https://{HOST}/v1" and lookups() == count, "an agent cannot make Muya look up again by proposing again", (review().get("address"), lookups() - count))
+    dbg("cfg-review key " + KEY)
+    dbg("cfg-review headers " + HEADER)
+    dbg("cfg-review approve")
+    check(until(lambda: review().get("address") == f"https://{HOST}/v2" and CHANGED in review().get("texts", []) and review().get("approve")), "AC-43: an older rev answers CHANGED; the new address is shown", cfg().get("review"))
+    check(row(name)["state"] == "pending", "and it stays pending", row(name))
+    check(dbg("cfg-review reject") == "ok" and until(lambda: "review" not in cfg() and not row(name)), "Reject removes the proposal", cfg())
+    check(cfg()["waiting"] == [], "nothing waits any more", cfg()["waiting"])
+    shots("rejected")
+
+    # http on another machine: the tick is in the review.
+    propose(3, proposal("Plain proxy", f"http://{HOST}:4000/v1"))
+    resolve("10.0.0.5")
+    until(lambda: row("Plain proxy").get("state") == "pending")
+    r = open_review("Plain proxy")
+    check(r["plainShown"], "an http proposal for another machine shows the tick", r)
+    dbg("cfg-review key " + KEY)
+    dbg("cfg-review approve")
+    check(until(lambda: "without encryption" in review().get("error", "") or "plainHttp" in review().get("error", "")), "without it the approval is refused", cfg().get("review"))
+    shots("review-plain")
+    dbg("cfg-review plain")
+    dbg("cfg-review approve")
+    check(until(lambda: "review" not in cfg()) and until(lambda: row("Plain proxy").get("state") == "ready"), "ticked, it is approved", cfg())
+
+    # AC-43: with current values and a key, a run works; it is kept usable while locked.
+    fake = Fake("proposed", [said("FAKE-REPLY-2")])
+    resolve("127.0.0.1")
+    propose(4, proposal("Local proxy", fake.url()))
+    until(lambda: row("Local proxy").get("state") == "pending")
+    open_review("Local proxy")
+    dbg("cfg-review key " + KEY)
+    dbg("cfg-review approve")
+    check(until(lambda: row("Local proxy").get("state") == "ready"), "AC-43: with current values and a key it is approved", cfg())
+    dbg("cfg-view agents")
+    dbg("bg-form open")
+    dbg("bg-form engine pi")
+    until(lambda: f"Local proxy · {MODEL}" in dbg("bg-form pi-model x"))
+    dbg(f"bg-form pi-model Local proxy · {MODEL}")
+    for k, v in (("name", "Proposed"), ("task", "hello"), ("folder", HOME + "/project")):
+        dbg(f"bg-form {k} {v}")
+    dbg("bg-form start")
+    check(until(lambda: card("Proposed").get("body") == "FAKE-REPLY-2", 40), "AC-43: and a run with it works", card("Proposed") or dbg("bg-form error"))
+    dbg("cfg-view config")
+
+
+def keep_checks():
+    """Keep usable while locked: the idle lock keeps that key (Lock drops it, so it is not used here)."""
+    dbg("cfg-view config")
+    check(until(lambda: cfg()["unlock"]), "after a restart the Password Store is locked", cfg())
+    dbg("cfg-unlock")
+    unlock_with_master()
+    until(lambda: row("Local proxy").get("state") == "ready")
+    dbg("cfg-press edit Local proxy")
+    until(lambda: form().get("title") == "Edit provider")
+    check(form()["keepEnabled"] and not form()["keep"], "the option is off", form())
+    dbg("cfg-form keep on")
+    dbg("cfg-form save")
+    until(lambda: cfg().get("ask") or "form" not in cfg())
+    if cfg().get("ask"):
+        dbg("cfg-ask confirm")
+    check(until(lambda: "form" not in cfg()), "saved with it on", cfg())
+    check(until(lambda: cfg()["unlock"] and row("Plain proxy").get("state") == "locked", 40), "after the idle lock the other provider is locked", cfg())
+    check(row("Local proxy")["state"] == "ready", "this one stays usable while locked", row("Local proxy"))
+    dbg("cfg-scroll bottom")
+    shots("kept-while-locked")
+    dbg("cfg-scroll top")
+    dbg("cfg-press edit Local proxy")
+    until(lambda: form().get("title") == "Edit provider")
+    check(not form()["keepEnabled"], "while locked the form does not claim to know the option", form())
+    dbg("cfg-form scroll key")
+    shots("form-keep-locked")
+    dbg("cfg-form unlock")
+    unlock_with_master()
+    check(until(lambda: form()["keepEnabled"] and form()["keep"]), "unlocked, it shows that it is on", form())
+    dbg("cfg-form cancel")
+
+
+def lost_checks():
+    """An older Muya rewrote the Password Store: the record stays, its key is gone."""
+    dbg("cfg-view config")
+    check(until(lambda: row("Local proxy") != {}), "the providers are still listed", cfg())
+    dbg("cfg-add")
+    dbg("cfg-form unlock")
+    check(until(lambda: "unlockSheet" in cfg()) and unlock_with_master(), "a new Password Store is made", cfg())
+    dbg("cfg-form cancel")
+    want = "The key is no longer in the Password Store. An older Muya may have removed it."
+    check(until(lambda: row("Local proxy").get("state") == "needs_key" and any(w.startswith("Local proxy|" + want) for w in cfg()["waiting"])), "the row says the key is no longer in the Password Store", cfg())
+    shots("key-lost")
+    dbg("cfg-scroll bottom")
+    shots("key-lost-waiting")
+    dbg("cfg-scroll top")
+    check(dbg("cfg-press review Local proxy") == "ok" and until(lambda: review().get("approve")) and want in review()["texts"], "and opens the review", cfg())
+    shots("key-lost-review")
+    dbg("cfg-review cancel")
+
+
+def agent_checks():
+    use_home("home2")
+    prepare()
+    write(HOME + "/Library/Application Support/MuyaNative/prefs.json", '{"autoApprove":true}')
+    resolve("10.0.0.5")
+    env = {"MUYA_TEST_MODEL_DNS": WORK + "/dns.json"}
+    running = stack(env)
+    import_checks()
+    proposal_checks()
+    check(all(p.poll() is None for p in running), "the app and the daemons are still up")
+    stop(running)
+    running = stack(dict(env, MUYA_VAULT_IDLE_SECS="10", MUYA_VAULT_IDLE_APP_ONLY="1"))
+    keep_checks()
+    stop(running)
+    os.remove(HOME + "/.claude/muya-ssh-vault.enc")
+    running = stack(env)
+    lost_checks()
+    stop(running)
+    use_home("home")
+
+
+def page_checks():
     prepare()
     running = stack()
     renamed_port = main_checks()
@@ -626,21 +986,31 @@ try:
     running = stack({"MUYA_VAULT_IDLE_SECS": "10", "MUYA_VAULT_IDLE_APP_ONLY": "1"})
     idle_checks()
     check(all(p.poll() is None for p in running), "the app and the daemons are still up")
+
+
+try:
+    agent_checks()
+    if os.environ.get("CFG_ONLY") != "agent":
+        page_checks()
     # No secret in anything the page reported or a process logged.
     logs = "".join(open(f"{WORK}/{n}.log", errors="replace").read() for n in ("app", "muyad", "ptyd"))
     told = ("".join(seen) + logs).encode()
     holding, files = [], 0
-    for root, _, names in os.walk(HOME):
-        for n in names:
-            at = os.path.join(root, n)
-            if os.path.isfile(at):
-                files += 1
-                with open(at, "rb") as fh:
-                    data = fh.read()
-                if any(s.encode() in data for s in (KEY, HEADER, MASTER, STORED)):
-                    holding.append(os.path.relpath(at, HOME))
-    check(not any(s.encode() in told for s in (KEY, HEADER, MASTER, STORED)), "no key, header value, store entry or password in the page's answers or the logs")
-    check(files > 5 and holding == [], f"nor in any of the {files} files under the throwaway home", holding)
+    secrets = [s.encode() for s in (KEY, HEADER, MASTER, STORED, IMPORTED)]
+    for top in (WORK + "/home", WORK + "/home2"):
+        for root, _, names in os.walk(top):
+            for n in names:
+                at = os.path.join(root, n)
+                # The made-up client files hold the import's sentinel: that is their part.
+                # So does Muya's own backup of Claude's settings, made before it adds its status line.
+                if os.path.isfile(at) and os.path.relpath(at, WORK + "/home2") not in CLIENT_FILES and n != "settings.before-muya.json":
+                    files += 1
+                    with open(at, "rb") as fh:
+                        data = fh.read()
+                    if any(s in data for s in secrets):
+                        holding.append(os.path.relpath(at, WORK))
+    check(not any(s in told for s in secrets), "no key, header value, store entry or password in the page's answers or the logs")
+    check(files > 5 and holding == [], f"nor in any of the {files} files under the throwaway homes", holding)
     user = HOME + "/.claude/settings.json"
     if os.path.exists(user):
         with open(user) as fh:
