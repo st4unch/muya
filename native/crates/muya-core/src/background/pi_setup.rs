@@ -70,6 +70,18 @@ impl PiHome {
         read.is_some_and(|v| v[PROVIDER]["type"] == "oauth")
     }
 
+    /// Whether Pi's own files already show a sign-in for `provider`, or (without one) a model of this name.
+    pub(super) fn knows(&self, provider: Option<&str>, model: &str, base: &str) -> bool {
+        let read = |name: &str| std::fs::read(self.agent().join(name)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
+        let (auth, own) = (read("auth.json"), read("models.json"));
+        match provider {
+            Some(p) => auth[p].is_object() || own["providers"][p].is_object(),
+            None => own["providers"].as_object().into_iter().flatten().filter(|(p, _)| !p.starts_with("muya-"))
+                .flat_map(|(_, p)| p["models"].as_array().into_iter().flatten())
+                .any(|m| m["id"] == model || m["id"] == base),
+        }
+    }
+
     /// `node <cli.js>`, or why Pi cannot run.
     pub fn command(&self) -> Result<Vec<String>, String> {
         if !self.installed() {
@@ -435,9 +447,14 @@ impl PiSetup {
 
     /// The models Pi can use right now, as `{id: "provider/model", name}`.
     pub fn models(&self) -> Result<Vec<Value>, String> {
+        self.models_without(&[])
+    }
+
+    /// As a run sees them, which does not get these names of the login shell.
+    pub fn models_without(&self, hidden: &[String]) -> Result<Vec<Value>, String> {
         let mut argv = self.home.command()?;
         self.home.write_config()?;
-        let env = self.home.env(&argv[0]);
+        let env = self.home.env_without(&argv[0], hidden);
         argv.extend(["--mode", "rpc", "--no-session", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--no-approve", "--offline"].map(String::from));
         let pipe = || pipe_cloexec().map_err(|e| e.to_string());
         let ((in_r, in_w), (out_r, out_w)) = (pipe()?, pipe()?);

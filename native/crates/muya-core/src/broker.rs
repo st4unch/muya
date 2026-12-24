@@ -1685,7 +1685,7 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
             return err_resp(e);
         }
     }
-    if matches!(req.op.as_str(), "model_provider_propose" | "model_provider_list") {
+    if matches!(req.op.as_str(), "model_provider_propose" | "background_agent_models") {
         return providers_ops::handle(host, &req.op, line, pid).await;
     }
     let scoped_read = req.op == "read_resource" && req.resource_args.as_ref()

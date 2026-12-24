@@ -20,7 +20,7 @@ pub const GROUPS: [(&str, &str); 9] = [
 /// The tools of the servers connected to Muya. Adding or removing a server has to be attached by its own name.
 const MCP: [&str; 4] = ["mcp_list_servers", "search_tools", "describe_tool", "run_tool"];
 /// Only for an agent in a tab: they can never be attached.
-pub const PROVIDER_TOOLS: [&str; 2] = ["model_provider_propose", "model_provider_list"];
+pub const PROVIDER_TOOLS: [&str; 2] = ["model_provider_propose", "background_agent_models"];
 
 fn known() -> impl Iterator<Item = &'static ToolMeta> {
     MUYA_TOOL_META.iter().chain(&NATIVE_TOOL_META).filter(|m| !super::manager::OPS.contains(&m.name) && !PROVIDER_TOOLS.contains(&m.name))

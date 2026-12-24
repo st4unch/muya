@@ -44,22 +44,26 @@ impl Spec {
     /// The signed-in user's own `claude` and login environment.
     pub fn for_user(w: &Wanted) -> Result<Self, String> {
         let bin = find_bin().ok_or(NO_CLAUDE)?;
-        // A worker is its own session, never a child of the one that asked for it.
-        let env = crate::schedules::login_env()
-            .iter()
-            .filter(|(k, _)| *k != "CLAUDECODE" && !k.starts_with("CLAUDE_CODE_SESSION") && *k != "CLAUDE_CODE_ENTRYPOINT")
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .chain([("MUYA_BACKGROUND".to_string(), "1".to_string())])
-            .collect();
+        let env = own_session_env();
         let muya = if w.tools { Some(super::worker::muya_server()?) } else { None };
         let w = w.clone();
         Ok(Self { muya, bin, cwd: w.cwd, env, model: w.model, project_rules: w.project_rules, permission: w.permission, role_text: w.role_text, files: w.files })
     }
 }
 
+/// A worker is its own session, never a child of the one that asked for it.
+pub(super) fn own_session_env() -> Vec<(String, String)> {
+    crate::schedules::login_env()
+        .iter()
+        .filter(|(k, _)| *k != "CLAUDECODE" && !k.starts_with("CLAUDE_CODE_SESSION") && *k != "CLAUDE_CODE_ENTRYPOINT")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .chain([("MUYA_BACKGROUND".to_string(), "1".to_string())])
+        .collect()
+}
+
 const NO_CLAUDE: &str = "Claude Code is missing or too old for background work. Install or update it.";
 
-fn find_bin() -> Option<String> {
+pub(super) fn find_bin() -> Option<String> {
     crate::agents::claude_bin_with_flags(&["--replay-user-messages", "--permission-prompts", "--strict-mcp-config", "--setting-sources"])
 }
 
@@ -98,14 +102,7 @@ pub(super) fn set_settings_dir(dir: PathBuf) {
 
 fn second_look(bin: &str, env: Vec<(String, String)>, first: &mut Value, limit: Duration) {
     let Some(sign) = user_sign_in(&env) else { return };
-    // Private (0600) and gone when this returns.
-    let file = sign.helper.as_ref().and_then(|helper| {
-        let dir = SETTINGS_DIR.get()?;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).ok()?;
-        let mut file = tempfile::Builder::new().prefix("status-").suffix(".json").tempfile_in(dir).ok()?;
-        file.write_all(json!({ "apiKeyHelper": helper }).to_string().as_bytes()).ok()?;
-        Some(file)
-    });
+    let file = sign.helper_file("status-");
     let mut lead = vec!["--setting-sources".to_string(), String::new()];
     if let Some(file) = &file {
         lead.extend(["--settings".into(), file.path().to_string_lossy().into_owned()]);
@@ -145,7 +142,22 @@ pub struct SignIn {
 }
 
 impl SignIn {
-    fn over(&self, mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+    /// The helper alone, in a file that is private (0600) and gone when dropped.
+    pub(super) fn helper_file(&self, prefix: &str) -> Option<tempfile::NamedTempFile> {
+        let helper = self.helper.as_ref()?;
+        let dir = SETTINGS_DIR.get()?;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).ok()?;
+        let mut file = tempfile::Builder::new().prefix(prefix).suffix(".json").tempfile_in(dir).ok()?;
+        file.write_all(json!({ "apiKeyHelper": helper }).to_string().as_bytes()).ok()?;
+        Some(file)
+    }
+
+    /// Only to tell one sign-in from another.
+    pub(super) fn parts(&self) -> (&Option<String>, &[(String, String)]) {
+        (&self.helper, &self.env)
+    }
+
+    pub(super) fn over(&self, mut env: Vec<(String, String)>) -> Vec<(String, String)> {
         env.retain(|(k, _)| !self.env.iter().any(|(name, _)| name == k));
         env.extend(self.env.iter().cloned());
         env
@@ -341,6 +353,8 @@ struct StreamJson {
     /// Used by the turns that are over, and by the messages of the running one: a turn's own numbers come only at its end.
     past: Tokens,
     turn: HashMap<String, Tokens>,
+    /// The running turn's model was refused.
+    refused: bool,
 }
 
 fn tokens(u: &Value) -> Tokens {
@@ -363,6 +377,8 @@ impl Protocol for StreamJson {
             }
             "assistant" => {
                 core.snap.state = State::Working;
+                // Claude Code's own mark of a model it cannot use; its sentence is not matched.
+                self.refused |= v["error"] == "model_not_found" && v["parent_tool_use_id"].is_null();
                 // One message comes in several parts, each with the numbers of the whole message.
                 if let Some(id) = v["message"]["id"].as_str() {
                     self.turn.insert(id.into(), tokens(&v["message"]["usage"]));
@@ -394,6 +410,14 @@ impl Protocol for StreamJson {
                     core.snap.last_reply = cut(text, MAX_REPLY);
                 }
                 let stopped = std::mem::take(&mut self.stopped);
+                if std::mem::take(&mut self.refused) && v["is_error"] == true {
+                    // It can do no work: the run ends as failed, never showing as finished first.
+                    core.snap.refused_model = true;
+                    let why = super::shown(&core.snap.last_reply, 300);
+                    core.fail(&why);
+                    core.snap.unread = self.unread.len();
+                    return;
+                }
                 core.snap.error = match v["subtype"].as_str().unwrap_or_default() {
                     "success" => (v["is_error"] == true).then(|| core.snap.last_reply.clone()),
                     // The operator's Stop ends a turn the same way.

@@ -299,6 +299,9 @@ impl Manager {
             g.running.get_mut(id).filter(|r| matches!(r.worker.snapshot().state, State::Idle | State::Closed | State::Failed)).and_then(|r| r.before.take()).zip(cwd)
         };
         let touched = look.and_then(|((base, before), cwd)| Some(roles::touched(&before, &roles::tracked(&cwd, &base)?)));
+        // Asked without the lock: it can start Claude Code.
+        let refused = self.lock().running.get(id).map(|r| r.worker.snapshot()).is_some_and(|s| s.state == State::Failed && s.refused_model);
+        let hint = refused.then(|| super::models::refused_hint(self.claude_switch()));
         let mut counted = None;
         let ended = {
             let mut g = self.lock();
@@ -311,6 +314,9 @@ impl Manager {
             if let Some(r) = g.records.iter_mut().find(|r| r.id == id) {
                 let (had, was) = (r.tokens, r.state);
                 apply(r, &snap, spent);
+                if let Some(hint) = &hint {
+                    r.error = r.error.take().map(|e| format!("{e} {hint}"));
+                }
                 if let Some(t) = touched {
                     r.touched = t;
                 }
@@ -370,6 +376,31 @@ impl Manager {
         }
         let grant = w.access.as_ref().map(|a| a.grant.clone());
         Ok(Prepared { spec: (self.cfg.make_spec)(&w)?, grant })
+    }
+
+    fn pi_home(&self) -> super::pi_setup::PiHome {
+        super::pi_setup::PiHome::new(&self.cfg.state_dir.join("pi"))
+    }
+
+    fn claude_switch(&self) -> bool {
+        self.cfg.providers.as_ref().is_some_and(|p| p.claude_user_sign_in())
+    }
+
+    /// `background_agent_models`: what `model` of a start takes, read live. `engine` empty = all of it.
+    pub fn agent_models(&self, engine: &str) -> Value {
+        let providers = self.cfg.providers.as_ref();
+        let hidden = providers.map(|p| p.hidden_env()).unwrap_or_default();
+        let pi_default = match self.default_model() {
+            DefaultModel::Custom(name) => format!("{name}, the operator's choice"),
+            DefaultModel::ChatGpt => "Pi's own ChatGPT model: leave `model` out".into(),
+            DefaultModel::Lost => "none: the operator has to choose a default model".into(),
+        };
+        let mut all = super::models::answer(engine, self.claude_switch(), &self.pi_home(), &hidden, &pi_default);
+        // The operator's providers run with Pi.
+        if let Some(providers) = providers.filter(|_| engine != "claude") {
+            all["providers"] = providers.agent_list()["providers"].take();
+        }
+        all
     }
 
     fn default_model(&self) -> DefaultModel {
@@ -434,6 +465,15 @@ impl Manager {
             "pi" => "pi",
             _ => return Err("The engine is claude or pi.".into()),
         };
+        // Only a model the caller named: a role's saved one is the operator's.
+        let named = !model.is_empty() && !model.starts_with("muya-") && !q.model.trim().is_empty();
+        if named && engine == "pi" {
+            let pi = self.pi_home();
+            let hidden = self.cfg.providers.as_ref().map(|p| p.hidden_env()).unwrap_or_default();
+            if let Some(why) = pi.installed().then(|| super::models::pi_refusal(&pi, &hidden, model)).flatten() {
+                return Err(why);
+            }
+        }
         if !Path::new(q.cwd.trim()).is_absolute() {
             return Err("Give the folder as a full path.".into());
         }
@@ -442,6 +482,8 @@ impl Manager {
         let id = new_id();
         let wanted = Wanted { engine: engine.into(), cwd: cwd.clone(), model: model.into(), project_rules: q.project_rules, permission, files, tools: !tools.is_empty(), ..Default::default() };
         let ready = self.prepare(&id, self.with_role(role, wanted))?;
+        let unlisted = (named && engine == "claude").then(|| super::models::unlisted_note(self.claude_switch(), model)).flatten();
+        let note = [note, unlisted.unwrap_or_default()].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" ");
         {
             let mut g = self.lock();
             let owner = match who {

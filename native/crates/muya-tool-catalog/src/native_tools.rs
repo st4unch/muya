@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 
 /// `mcp_add_server`, `mcp_update_server`, `mcp_list_servers`, `mcp_remove_server`, `list_terminals`, the four
-/// background agent tools, the three for installed skills and agents and the two for model providers.
+/// background agent tools, the three for installed skills and agents the one for a model provider proposal and the model list.
 pub fn native_tools_json() -> Value {
     json!({
         "tools": [
@@ -75,8 +75,8 @@ pub fn native_tools_json() -> Value {
                         "task": { "type": "string", "description": "The whole task, with the context and the result you expect." },
                         "cwd": { "type": "string", "description": "Full path of the existing folder it works in." },
                         "role": { "type": "string", "enum": ["planner", "worker", "verifier", "recheck"], "description": "A ready-made agent: planner (plan only), worker (does one task), verifier (tests the result against the task), recheck (independent look for mistakes). It brings its instructions, engine and model. planner and recheck cannot change files. Give verifier the original task and recheck the change itself, without your conclusions." },
-                        "engine": { "type": "string", "enum": ["claude", "pi"], "description": "Default: the role's choice, else claude, or pi when the operator set a custom default model. claude uses the operator's Claude Code sign-in. pi uses OpenAI models through the operator's ChatGPT plan, or a model the operator added under Agents › Configuration (model_provider_list names them); the operator sets Pi up once on Muya's Agents page." },
-                        "model": { "type": "string", "description": "claude: e.g. sonnet, opus, haiku. pi: provider/model, e.g. openai/gpt-6.2-sol, or a name from model_provider_list. Default: the engine's own default." },
+                        "engine": { "type": "string", "enum": ["claude", "pi"], "description": "Default: the role's choice, else claude, or pi when the operator set a custom default model. claude uses the operator's Claude Code sign-in. pi uses the operator's ChatGPT plan, another sign-in or key set up in Pi, or a model the operator added under Agents › Configuration; the operator sets Pi up once on Muya's Agents page." },
+                        "model": { "type": "string", "description": "Leave it out unless the user asked for a certain model or the task clearly needs one. Then take a name from background_agent_models, exactly as listed; prefer an alias, which follows new versions. Default: the engine's own default." },
                         "projectRules": { "type": "boolean", "description": "Also load that folder's CLAUDE.md (pi: AGENTS.md and CLAUDE.md) and, for claude, its project settings. Default false." },
                         "tools": { "type": "array", "items": { "type": "string" }, "description": "Muya tools to attach. Groups: ssh, secrets (used by name, the values stay hidden), mcp (the servers connected to Muya), skills (find and load installed skills), sessions, operations, schedules, bridge, misc; all; or single tool names such as ssh_run. Each costs it tokens, so attach what the task needs. They run outside its sandbox. planner and recheck get only the ones that read. More can be attached later with send_to_background_agent." }
                     },
@@ -183,9 +183,13 @@ pub fn native_tools_json() -> Value {
                 }
             },
             {
-                "name": "model_provider_list",
-                "description": "The model providers of Muya's background agents: the model names as start_background_agent takes them, and the state of each provider (ready, pending, disabled, needs_key, changed_outside, locked). No address and no key.",
-                "inputSchema": { "type": "object", "additionalProperties": false }
+                "name": "background_agent_models",
+                "description": "The models a background agent can be started with, read live from this Mac: per engine the names exactly as `model` of start_background_agent takes them (Claude Code's aliases with the full model id behind each, Pi's provider/model names) and the operator's model providers with their state. Call it before you name a model. An engine that cannot answer says why. No address and no key.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "engine": { "type": "string", "enum": ["claude", "pi"], "description": "Ask for this engine only. Default: both." } },
+                    "additionalProperties": false
+                }
             }
         ]
     })

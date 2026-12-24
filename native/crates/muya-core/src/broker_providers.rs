@@ -1,4 +1,4 @@
-//! `model_provider_propose` and `model_provider_list` (docs/prd-agent-model-providers.md §7.2): only for an agent in a
+//! `model_provider_propose` and `background_agent_models` (docs/prd-agent-model-providers.md §7.2): only for an agent in a
 //! tab of this daemon. A background agent is stopped before this (`background::tools`).
 
 use super::*;
@@ -15,19 +15,31 @@ pub(super) async fn handle<H: BrokerHost>(host: &H, op: &str, line: &str, pid: O
     let Some(tab) = tab else {
         return err_resp(format!("UNVERIFIED_CALLER: {}", unverified_caller_error(op)));
     };
+    let args = serde_json::from_str::<Value>(line).ok().and_then(|mut v| v.get_mut("arguments").map(Value::take)).filter(|a| !a.is_null()).unwrap_or_else(|| json!({}));
+    if op == "background_agent_models" {
+        let engine = match args.as_object().map(|a| (a.len(), a.get("engine"))) {
+            Some((0, _)) => Some(""),
+            Some((1, Some(e))) => e.as_str().filter(|e| ["claude", "pi"].contains(e)),
+            _ => None,
+        };
+        let Some(engine) = engine.map(str::to_string) else {
+            return err_resp("BAD_FIELD: background_agent_models takes only `engine`, \"claude\" or \"pi\".");
+        };
+        let Some(m) = host.background().cloned() else {
+            return err_resp("Background agents are not available here.");
+        };
+        // It starts the engines and reads the vault.
+        return match tokio::task::spawn_blocking(move || m.agent_models(&engine)).await {
+            Ok(mut all) => {
+                all["ok"] = json!(true);
+                all.to_string()
+            }
+            Err(_) => err_resp("The model list could not be read."),
+        };
+    }
     let Some(providers) = host.background().and_then(|m| m.providers()).cloned() else {
         return err_resp("Model providers are not available here.");
     };
-    let args = serde_json::from_str::<Value>(line).ok().and_then(|mut v| v.get_mut("arguments").map(Value::take)).filter(|a| !a.is_null()).unwrap_or_else(|| json!({}));
-    if op == "model_provider_list" {
-        if args.as_object().is_none_or(|a| !a.is_empty()) {
-            return err_resp("BAD_FIELD: model_provider_list takes no arguments.");
-        }
-        // It reads the vault.
-        let mut all = blocking(|| providers.agent_list());
-        all["ok"] = json!(true);
-        return all.to_string();
-    }
     let (session, label) = (tab.session, tab.tab.name);
     match tokio::task::spawn_blocking(move || providers.propose(&args, &session, &label)).await {
         Ok(Ok(made)) => {

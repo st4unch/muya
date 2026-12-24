@@ -91,5 +91,5 @@ pub const NATIVE_TOOL_META: [ToolMeta; 14] = [
     m("read_resource", true, Some(false), "resources"),
     m("load_resources", true, Some(false), "resources"),
     m("model_provider_propose", false, Some(false), "sessions"),
-    m("model_provider_list", true, Some(false), "sessions"),
+    m("background_agent_models", true, Some(false), "sessions"),
 ];

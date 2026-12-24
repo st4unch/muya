@@ -18,7 +18,7 @@ mod mcp_text;
 
 const SIDECAR: &str = env!("CARGO_BIN_EXE_muya-ssh-mcp");
 /// FNV-1a of the full advertised tool list.
-const TOOLS_HASH: &str = "0ee031c8";
+const TOOLS_HASH: &str = "07b0ed73";
 const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes without anyone using this Mac";
 
 fn repo_file(rel: &str) -> PathBuf {
@@ -260,7 +260,7 @@ fn full_list_is_the_golden_prefix_plus_twelve() {
     assert_eq!(names[45..50], ["mcp_add_server", "mcp_update_server", "mcp_list_servers", "mcp_remove_server", "list_terminals"]);
     assert_eq!(names[50..54], ["start_background_agent", "read_background_agents", "send_to_background_agent", "stop_background_agent"]);
     assert_eq!(names[54..57], ["search_resources", "read_resource", "load_resources"]);
-    assert_eq!(names[57..59], ["model_provider_propose", "model_provider_list"]);
+    assert_eq!(names[57..59], ["model_provider_propose", "background_agent_models"]);
     assert_eq!(names[59..], ["search_tools", "describe_tool", "run_tool", "set_reply_format"]);
     let snap = std::fs::read_to_string(repo_file("native/crates/muya-core/tests/snapshots/tools-list.json")).unwrap();
     assert_eq!(snap.strip_suffix('\n').unwrap(), line, "the regenerated snapshot is the line");

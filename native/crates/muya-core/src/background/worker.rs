@@ -181,6 +181,7 @@ impl Worker {
             key_source: String::new(),
             has_history: resume.is_some(),
             error: None,
+            refused_model: false,
             tokens: Default::default(),
         };
         let core = Core { snap, ready: must_be_ready.is_none(), next_step: None, in_next_step: false, closing: false, exited: false, fatal: None, tx: Some(tx) };

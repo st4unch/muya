@@ -187,7 +187,7 @@ fn the_muya_5_tools_follow_the_45_and_carry_their_meta() {
     let background = ["start_background_agent", "read_background_agents", "send_to_background_agent", "stop_background_agent"];
     assert_eq!(native[..5], ["mcp_add_server", "mcp_update_server", "mcp_list_servers", "mcp_remove_server", "list_terminals"]);
     assert_eq!(native[5..9], background);
-    assert_eq!(native[9..], ["search_resources", "read_resource", "load_resources", "model_provider_propose", "model_provider_list"]);
+    assert_eq!(native[9..], ["search_resources", "read_resource", "load_resources", "model_provider_propose", "background_agent_models"]);
     assert_eq!(native, NATIVE_TOOL_META.iter().map(|m| m.name).collect::<Vec<_>>());
     let all: Vec<String> = entries().into_iter().map(|e| e.name).collect();
     assert_eq!(&all[45..], native.as_slice(), "appended after the frozen 45, in order");
@@ -215,8 +215,40 @@ fn the_muya_5_tools_follow_the_45_and_carry_their_meta() {
 fn ac46_the_provider_tools_are_the_last_of_muyas_own() {
     use muya_tool_catalog::{native_tools_json, NATIVE_TOOL_META};
     let meta: Vec<_> = NATIVE_TOOL_META.iter().rev().take(2).rev().map(|m| (m.name, m.read_only, m.destructive, m.group)).collect();
-    assert_eq!(meta, [("model_provider_propose", false, Some(false), "sessions"), ("model_provider_list", true, Some(false), "sessions")]);
+    assert_eq!(meta, [("model_provider_propose", false, Some(false), "sessions"), ("background_agent_models", true, Some(false), "sessions")]);
     let tools = native_tools_json()["tools"].as_array().unwrap().clone();
     let last: Vec<_> = tools[tools.len() - 2..].iter().map(|t| (t["name"].as_str().unwrap(), t["inputSchema"]["additionalProperties"] == json!(false))).collect();
-    assert_eq!(last, [("model_provider_propose", true), ("model_provider_list", true)]);
+    assert_eq!(last, [("model_provider_propose", true), ("background_agent_models", true)]);
+}
+
+#[test]
+fn no_tool_description_names_a_model_version() {
+    use muya_tool_catalog::{muya_tools_json, native_tools_json};
+    // A family name with a version number behind it: such a name goes out of date.
+    let families = ["claude", "opus", "sonnet", "haiku", "fable", "mythos", "gpt", "gemini", "llama", "mistral", "qwen", "deepseek"];
+    let versioned = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        families.iter().any(|f| text.match_indices(f).any(|(at, _)| text[at + f.len()..].trim_start_matches(['-', '_', ' ', '.']).starts_with(|c: char| c.is_ascii_digit())))
+    };
+    for name in ["gpt-6.2-sol", "Claude Opus 5", "claude-mythos-5-2"] {
+        assert!(versioned(name), "{name}");
+    }
+    assert!(!versioned("opus, sonnet, haiku or a full model id"));
+    fn texts<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match v {
+            serde_json::Value::Object(o) => o.iter().for_each(|(k, v)| match v.as_str() {
+                Some(t) if k == "description" => out.push(t),
+                _ => texts(v, out),
+            }),
+            serde_json::Value::Array(a) => a.iter().for_each(|v| texts(v, out)),
+            _ => {}
+        }
+    }
+    for list in [muya_tools_json(), native_tools_json()] {
+        let mut all = vec![];
+        texts(&list, &mut all);
+        assert!(all.len() > 10);
+        let bad: Vec<&&str> = all.iter().filter(|t| versioned(t)).collect();
+        assert!(bad.is_empty(), "{bad:?}");
+    }
 }

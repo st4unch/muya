@@ -243,7 +243,7 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    let provider_tool = name.starts_with("model_provider_");
+    let provider_tool = matches!(name, "model_provider_propose" | "background_agent_models");
     if provider_tool && gateway::attached().is_some() {
         return Ok(tool_error("FORBIDDEN: a background agent cannot propose or list model providers."));
     }
@@ -794,15 +794,16 @@ fn handle_local_tool(name: &str, args: Value) -> Result<Value, (i64, String)> {
                 Ok(tool_error(resp.get("error").and_then(Value::as_str).unwrap_or("background agent call failed").to_string()))
             }
         }
-        "model_provider_propose" | "model_provider_list" => {
+        "model_provider_propose" | "background_agent_models" => {
             // Nested, so no argument can choose the operation; the broker checks who asks and what is in them.
             let resp = app_call(&json!({ "op": name, "arguments": args })).map_err(|e| (-32000, e))?;
             if resp.get("ok").and_then(Value::as_bool) != Some(true) {
                 return Ok(tool_error(resp.get("error").and_then(Value::as_str).unwrap_or("model provider call failed").to_string()));
             }
-            if name == "model_provider_list" {
-                let providers = resp.get("providers").cloned().unwrap_or_else(|| json!([]));
-                Ok(tool_ok(text_output::data(&providers), Some(json!({ "providers": providers }))))
+            if name == "background_agent_models" {
+                let mut all = resp;
+                all.as_object_mut().map(|a| a.remove("ok"));
+                Ok(tool_ok(text_output::data(&all), Some(all)))
             } else {
                 let id = resp.get("id").and_then(Value::as_str).unwrap_or_default();
                 Ok(tool_ok(
