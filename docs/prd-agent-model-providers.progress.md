@@ -2,10 +2,12 @@
 status: active
 prd: docs/prd-agent-model-providers.md
 started: 2026-12-24
+tier_acknowledged: config
 max_retries_per_phase: 4
 phases:
   phase-1:
-    status: pending
+    status: in_progress
+    checkpoint: "f318b41"
     retries: 0
   phase-2:
     status: pending
@@ -26,10 +28,10 @@ Confirmation of round 4: APPROVE, 96/100, 0 P0, 0 P1, 1 P2 (adopted as AC-71). T
 Phase 1 engine (AC-1 to AC-24, AC-49 to AC-57, AC-60 to AC-62, AC-64, AC-65, AC-69 to AC-71), Phase 2 Configuration area (AC-25 to AC-36,
 AC-58, AC-59, AC-63, AC-66 to AC-68), Phase 3 import (AC-37 to AC-40), Phase 4 proposals (AC-41 to AC-46). Retired: 47, 48.
 
-Next: Phase 1 waits for the file-tool containment fix (below). Then `prd-run`, starting with AC-61.
+Next: Phase 1, starting with the test rig and AC-61. The operator approved the start on 2026-12-24.
 
 ## Entry condition for Phase 1
-The separate file-tool containment fix has landed, with its tests: not yet. Commit: none.
+The separate file-tool containment fix has landed on this branch, with its tests. Commit: `f318b41`.
 
 ## Release gate
 RG-1: not run
@@ -75,7 +77,10 @@ All in PRD §15.5 (D1 to D20). Not open to redesign: no Claude plan sign-in, bri
 - Sandbox file rules on stand-in state files: reading, writing and replacing denied. Not tried: the socket from inside the sandbox (AC-51).
 
 ## To record before Phase 1 changes anything
-- The failures of `cargo test --workspace --no-fail-fast` at the base.
+- The failures of `cargo test --workspace --no-fail-fast` at the base (code of `f318b41`): 1571 passed, 8 failed, 45 ignored. Failing on
+  5.0.26 as well: `handoff_link…`, `stable_copy…`, `ac24b detach_stops_output…`, `mass_delete_waits_for_confirm` (not every time). Only under
+  load, pass alone: `sessions…5x_faster`, `vault_sync::watch::obsidian…`, `vault_sync::watch::note_change…`,
+  `applying_a_sync_does_not_echo_changed`.
 - The arguments and environment names of a Pi start without a provider (AC-23).
 - The tool list golden and its hash (AC-46).
 
