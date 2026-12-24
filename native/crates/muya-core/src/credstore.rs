@@ -25,6 +25,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use zeroize::Zeroizing;
 
+mod change;
+#[cfg(test)]
+mod change_tests;
+mod files;
+mod keychain;
+mod marker;
+mod process_lock;
+mod save;
+
+pub use change::{change_password, finish_changes_before_exit, Changed};
+use save::{edit_store, Edit};
+
 // Argon2id params (PRD §14 / D6): memory ≥ 46 MiB, p=1, t tuned. RAM is not
 // scarce on the target (Apple Silicon); we stay well above the 19 MiB OWASP floor.
 const ARGON2_M_KIB: u32 = 47104; // 46 MiB
@@ -49,7 +61,7 @@ const STORE_VERSION: u32 = 1;
 /// reuse eventually. `Zeroizing<Z>` serializes exactly like `Z` (zeroize's
 /// "serde" feature), so the on-disk encrypted blob format is unchanged — this is
 /// a memory-safety hardening, not a migration.
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct Credential {
     pub id: String,
     pub label: String,
@@ -111,7 +123,7 @@ pub fn valid_secret_kind(kind: &str) -> bool {
 }
 
 /// The decrypted store contents.
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
 struct StoreData {
     version: u32,
     credentials: Vec<Credential>,
@@ -139,7 +151,7 @@ pub(crate) struct Destination {
 }
 
 /// One entry of `model_providers`. No `Debug`: it holds the key.
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct ModelSecret {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -194,6 +206,8 @@ pub struct CredStoreStatus {
 // ---------------------------------------------------------------------------
 
 fn derive_key(password: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
+    #[cfg(test)]
+    change_tests::DERIVATIONS.with(|n| n.set(n.get() + 1));
     let params = Params::new(ARGON2_M_KIB, ARGON2_T, ARGON2_P, Some(KEY_LEN))
         .map_err(|e| format!("argon2 params: {e}"))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -232,34 +246,47 @@ fn new_salt() -> Vec<u8> {
     s
 }
 
-/// Serialize + seal `data` under `key`/`kdf` and atomically write the envelope.
+fn new_kdf() -> KdfParams {
+    KdfParams {
+        algo: "argon2id".into(),
+        salt: new_salt(),
+        m: ARGON2_M_KIB,
+        t: ARGON2_T,
+        p: ARGON2_P,
+    }
+}
+
+/// A write from outside the store, for tests that stand for another copy of Muya.
+#[cfg(test)]
 fn seal_to_path(
     path: &Path,
     key: &[u8; KEY_LEN],
     kdf: &KdfParams,
     data: &StoreData,
 ) -> Result<(), String> {
-    let plaintext = Zeroizing::new(serde_json::to_vec(data).map_err(|e| e.to_string())?);
-    let (nonce, ciphertext) = seal(key, &plaintext)?;
-    let blob = SealedBlob {
-        magic: MAGIC.to_string(),
-        version: BLOB_VERSION,
-        kdf: kdf.clone(),
-        nonce,
-        ciphertext,
-    };
-    let bytes = serde_json::to_vec(&blob).map_err(|e| e.to_string())?;
-    atomic_write(path, &bytes)
+    let lock = process_lock::acquire(path, process_lock::WAIT)?;
+    save::write(path, &lock, key, kdf, data).map(|_| ())
 }
 
 fn read_blob(path: &Path) -> Result<SealedBlob, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("store not readable: {e}"))?;
-    let blob: SealedBlob =
-        serde_json::from_slice(&bytes).map_err(|e| format!("store parse: {e}"))?;
-    if blob.magic != MAGIC {
+    parse_blob(&std::fs::read(path).map_err(|e| format!("store not readable: {e}"))?)
+}
+
+/// What every reader accepts. A version of a newer Muya is refused, not guessed at.
+fn parse_blob(bytes: &[u8]) -> Result<SealedBlob, String> {
+    #[derive(Deserialize)]
+    struct Head {
+        magic: String,
+        version: u32,
+    }
+    let head: Head = serde_json::from_slice(bytes).map_err(|e| format!("store parse: {e}"))?;
+    if head.magic != MAGIC {
         return Err("not a Muya SSH vault file".into());
     }
-    Ok(blob)
+    if head.version != BLOB_VERSION {
+        return Err(format!("This Password Store file has format {}, which this version of Muya does not know. Update Muya to open it.", head.version));
+    }
+    serde_json::from_slice(bytes).map_err(|e| format!("store parse: {e}"))
 }
 
 // `atomic_write` and `new_id` live in muya_core::fsutil (shared with the native daemons).
@@ -270,56 +297,85 @@ pub use crate::fsutil::{atomic_write, new_id};
 // ---------------------------------------------------------------------------
 
 /// Create a brand-new empty store sealed under `master`. Fails if `path` exists.
+#[cfg(test)]
 fn init_at(path: &Path, master: &[u8]) -> Result<(), String> {
+    let kdf = new_kdf();
+    create_at(path, &CredStore::default(), derive_key(master, &kdf.salt)?, kdf)
+}
+
+/// Puts a new empty store under `path` and leaves it open in `state`. Not while a store is open: its file may be missing, and
+/// then the entries in memory are the last copy.
+fn create_at(
+    path: &Path,
+    state: &CredStore,
+    key: Zeroizing<[u8; KEY_LEN]>,
+    kdf: KdfParams,
+) -> Result<(), String> {
+    let lock = process_lock::acquire(path, process_lock::WAIT)?;
+    let mut guard = state.0.lock().map_err(|_| "state poisoned")?;
+    if guard.is_some() {
+        return Err("The Password Store is open, so no new one was created. Saving any entry writes its file again.".into());
+    }
     if path.exists() {
         return Err("store already exists".into());
     }
-    let salt = new_salt();
-    let key = derive_key(master, &salt)?;
-    let kdf = KdfParams {
-        algo: "argon2id".into(),
-        salt,
-        m: ARGON2_M_KIB,
-        t: ARGON2_T,
-        p: ARGON2_P,
-    };
     let data = StoreData {
         version: STORE_VERSION,
-        credentials: vec![],
         ..Default::default()
     };
-    seal_to_path(path, &key, &kdf, &data)
+    for note in save::write(path, &lock, &key, &kdf, &data)? {
+        crate::debuglog::log(&format!("[vault] {note}"));
+    }
+    *guard = Some(Unlocked { key, kdf, data });
+    Ok(())
 }
 
 /// Read + decrypt the store at `path` with `master`, returning the unlocked state.
+#[cfg(test)]
 fn unlock_at(path: &Path, master: &[u8]) -> Result<Unlocked, String> {
-    let blob = read_blob(path)?;
-    let key = derive_key(master, &blob.kdf.salt)?;
+    open_with_password(path, master).map(|found| found.unlocked)
+}
+
+/// A store as it was read, and the nonce that tells whether the file is still the same.
+struct Found {
+    unlocked: Unlocked,
+    nonce: Vec<u8>,
+}
+
+fn open_blob(blob: SealedBlob, key: Zeroizing<[u8; KEY_LEN]>) -> Result<Found, String> {
     let plaintext = Zeroizing::new(open(&key, &blob.nonce, &blob.ciphertext)?);
     let data: StoreData =
         serde_json::from_slice(&plaintext).map_err(|e| format!("store decode: {e}"))?;
-    Ok(Unlocked {
-        key,
-        kdf: blob.kdf,
-        data,
-    })
+    Ok(Found { unlocked: Unlocked { key, kdf: blob.kdf, data }, nonce: blob.nonce })
 }
 
-/// Re-encrypt the store under a new master password. Atomic rename means a crash
-/// mid-rekey leaves the ORIGINAL blob intact (PM4 / AC1.5 core).
-/// Exposed via the `credstore_rekey` command; also exercised by `ac1_5_rekey`.
+fn open_with_password(path: &Path, master: &[u8]) -> Result<Found, String> {
+    let blob = read_blob(path)?;
+    let key = derive_key(master, &blob.kdf.salt)?;
+    let found = open_blob(blob, key)?;
+    files::hooks::point(path, "unlock-read");
+    Ok(found)
+}
+
+const OVERTAKEN: &str = "The Password Store file was replaced while it was being opened. Try again.";
+
+/// Makes `found` the open store, unless the file is no longer the one it was read from (`false`: read it again).
+fn install(path: &Path, state: &CredStore, found: Found) -> Result<bool, String> {
+    let mut guard = state.0.lock().map_err(|_| "state poisoned")?;
+    if guard.is_some() {
+        return Ok(true);
+    }
+    let same = read_blob(path).is_ok_and(|now| now.kdf.salt == found.unlocked.kdf.salt && now.nonce == found.nonce);
+    if same {
+        *guard = Some(found.unlocked);
+    }
+    Ok(same)
+}
+
+#[cfg(test)]
 fn rekey_at(path: &Path, old_master: &[u8], new_master: &[u8]) -> Result<(), String> {
-    let unlocked = unlock_at(path, old_master)?;
-    let salt = new_salt();
-    let key = derive_key(new_master, &salt)?;
-    let kdf = KdfParams {
-        algo: "argon2id".into(),
-        salt,
-        m: ARGON2_M_KIB,
-        t: ARGON2_T,
-        p: ARGON2_P,
-    };
-    seal_to_path(path, &key, &kdf, &unlocked.data)
+    let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+    change::change_at(path, &CredStore::default(), &text(old_master), &text(new_master)).map(|_| ())
 }
 
 #[cfg(test)]
@@ -330,12 +386,7 @@ thread_local! {
 }
 
 fn default_store_path() -> Result<PathBuf, String> {
-    #[cfg(test)]
-    if let Some(path) = TEST_STORE_PATH.with(|p| p.borrow().clone()) {
-        return Ok(path);
-    }
-    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-    Ok(Path::new(&home).join(".claude/muya-ssh-vault.enc"))
+    files::default_vault()
 }
 
 // ---------------------------------------------------------------------------
@@ -351,30 +402,60 @@ pub fn credstore_status(state: &CredStore) -> Result<CredStoreStatus, String> {
     })
 }
 
+/// What the header of the vault file says, for `vault.status` and an unlock.
+#[derive(Default)]
+pub struct FileFacts {
+    /// Short digest of the salt; empty without a readable vault file. Another digest = another password generation.
+    pub salt_digest: String,
+    /// The file is one that a change of the master password had replaced.
+    pub earlier_password: bool,
+}
+
+pub fn credstore_file_facts() -> FileFacts {
+    let Ok(path) = default_store_path() else { return FileFacts::default() };
+    marker::retry(&path);
+    match read_blob(&path) {
+        Ok(blob) => FileFacts {
+            salt_digest: marker::digest(&blob.kdf.salt),
+            earlier_password: marker::is_superseded(&path, &blob.kdf.salt),
+        },
+        Err(_) => FileFacts::default(),
+    }
+}
+
 /// Create the store with a master password. Argon2id runs off the command
 /// executor (PM2 / AC0.6) so the UI never blocks; the state lock is taken only
 /// briefly afterward.
 pub async fn credstore_init(master: String, state: &CredStore) -> Result<(), String> {
     let path = default_store_path()?;
+    if path.exists() {
+        return Err("store already exists".into());
+    }
     let master = Zeroizing::new(master.into_bytes());
-    let unlocked = tokio::task::spawn_blocking(move || {
-        init_at(&path, &master)?;
-        unlock_at(&path, &master)
+    let (key, kdf) = tokio::task::spawn_blocking(move || {
+        let kdf = new_kdf();
+        derive_key(&master, &kdf.salt).map(|key| (key, kdf))
     })
     .await
     .map_err(|e| format!("kdf task failed: {e}"))??;
-    *state.0.lock().map_err(|_| "state poisoned")? = Some(unlocked);
-    Ok(())
+    create_at(&path, state, key, kdf)
 }
 
+/// A change of the master password can commit during the derivation: what was read is installed only if the file is still
+/// the same, else it is read again, once.
 pub async fn credstore_unlock(master: String, state: &CredStore) -> Result<(), String> {
     let path = default_store_path()?;
-    let master = Zeroizing::new(master.into_bytes());
-    let unlocked = tokio::task::spawn_blocking(move || unlock_at(&path, &master))
-        .await
-        .map_err(|e| format!("kdf task failed: {e}"))??;
-    *state.0.lock().map_err(|_| "state poisoned")? = Some(unlocked);
-    Ok(())
+    let master = std::sync::Arc::new(Zeroizing::new(master.into_bytes()));
+    for _ in 0..2 {
+        let (from, master) = (path.clone(), master.clone());
+        let found = tokio::task::spawn_blocking(move || open_with_password(&from, &master))
+            .await
+            .map_err(|e| format!("kdf task failed: {e}"))??;
+        if install(&path, state, found)? {
+            return Ok(());
+        }
+    }
+    Err(OVERTAKEN.into())
 }
 
 /// Locks the store AND tells the frontend it happened. The event matters because
@@ -401,87 +482,12 @@ pub async fn credstore_unlock(master: String, state: &CredStore) -> Result<(), S
 /// so an agent holding a placeholder can hit it; say who can fix it and how.
 pub const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes without anyone using this Mac";
 
-#[cfg(not(feature = "e2e"))]
-const KEYCHAIN_SERVICE: &str = "com.staunch.muya.vault";
-#[cfg(feature = "e2e")]
-const KEYCHAIN_SERVICE: &str = "com.staunch.muya.e2e.vault";
-const KEYCHAIN_ACCOUNT: &str = "master-key";
-
-/// Bit flags proven against the `security-framework` 3.7.0 source
-/// (`passwords_options.rs`): `OR` means EITHER constraint satisfies the gate.
-fn biometric_or_passcode_flags() -> security_framework::passwords::AccessControlOptions {
-    use security_framework::passwords::AccessControlOptions as F;
-    F::BIOMETRY_CURRENT_SET | F::DEVICE_PASSCODE | F::OR
-}
-
-// D17: an e2e build runs with HOME redirected, and these calls go through the default keychain lookup (this item
-// lives in the data-protection keychain, which has no path to name), so the e2e vault never touches a keychain.
-fn e2e_no_keychain() -> Result<(), String> {
-    if cfg!(feature = "e2e") {
-        return Err("Touch ID unlock is not available in this test build".into());
-    }
-    Ok(())
-}
-
-/// Write `key` to the Keychain under the biometry-or-passcode gate. Deletes any
-/// existing item first — access-control attributes are safest set on a fresh
-/// insert rather than relying on `SecItemUpdate`'s partial-attribute semantics
-/// (see PRD §2 "Re-key uyumu").
-fn keychain_store_key(key: &[u8; KEY_LEN]) -> Result<(), String> {
-    e2e_no_keychain()?;
-    use security_framework::passwords::{
-        delete_generic_password_options, set_generic_password_options, PasswordOptions,
-    };
-    let _ = delete_generic_password_options(PasswordOptions::new_generic_password(
-        KEYCHAIN_SERVICE,
-        KEYCHAIN_ACCOUNT,
-    ));
-    let mut opts = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
-    opts.use_protected_keychain();
-    opts.set_access_control_options(biometric_or_passcode_flags());
-    set_generic_password_options(key, opts).map_err(|e| format!("Keychain write failed: {e}"))
-}
-
-/// Read the cached key back. This is the call that triggers the OS Touch
-/// ID/passcode prompt (nothing on our side drives biometry directly).
-fn keychain_load_key() -> Result<[u8; KEY_LEN], String> {
-    e2e_no_keychain()?;
-    use security_framework::passwords::{generic_password, PasswordOptions};
-    let mut opts = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
-    opts.use_protected_keychain();
-    let bytes = generic_password(opts).map_err(|e| {
-        e.message()
-            .unwrap_or_else(|| "Touch ID unlock is not available".to_string())
-    })?;
-    bytes.try_into().map_err(|_| {
-        "Keychain-cached key has the wrong length — re-enable Touch ID unlock".to_string()
-    })
-}
-
-fn keychain_delete_key() -> Result<(), String> {
-    e2e_no_keychain()?;
-    use security_framework::passwords::{delete_generic_password_options, PasswordOptions};
-    delete_generic_password_options(PasswordOptions::new_generic_password(
-        KEYCHAIN_SERVICE,
-        KEYCHAIN_ACCOUNT,
-    ))
-    .or_else(|e| {
-        // Already gone is fine — "disable" is idempotent.
-        if e.message().unwrap_or_default().contains("not found") {
-            Ok(())
-        } else {
-            Err(format!("Keychain delete failed: {e}"))
-        }
-    })
-}
-
 /// `~/.claude/muya-vault-prefs.json` — deliberately its OWN file, not the shared
 /// `muya-settings.json` debug-logging uses: that file's writer overwrites the
 /// whole document with only its own keys (no merge), so sharing it would risk
 /// silently erasing the other setting on every save.
 fn vault_prefs_path() -> Result<PathBuf, String> {
-    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-    Ok(Path::new(&home).join(".claude/muya-vault-prefs.json"))
+    Ok(files::beside(&default_store_path()?, files::PREFS))
 }
 
 fn set_biometric_pref(enabled: bool) -> Result<(), String> {
@@ -513,27 +519,9 @@ pub fn credstore_biometric_available() -> bool {
     }
 }
 
-/// Whether THIS app can see the vault's Keychain item. Looks at attributes only and never asks for the secret or for
-/// authentication, so it cannot raise the Touch ID prompt and decrypts nothing. Classic Muya's item is written into
-/// classic's own keychain access group, so Native normally cannot see it until the user unlocks once with the master
-/// password and Native writes its own (unlock itself is not wired in this build: S6).
+/// Whether THIS app can see the vault's Keychain item; never raises the Touch ID prompt.
 pub fn keychain_item_visible() -> Result<bool, String> {
-    e2e_no_keychain()?;
-    use security_framework::item::{ItemClass, ItemSearchOptions};
-    let mut q = ItemSearchOptions::new();
-    q.class(ItemClass::generic_password())
-        .service(KEYCHAIN_SERVICE)
-        .account(KEYCHAIN_ACCOUNT)
-        .load_attributes(true)
-        .skip_authenticated_items(true)
-        .ignore_legacy_keychains();
-    match q.search() {
-        Ok(found) => Ok(!found.is_empty()),
-        Err(e) if e.code() == -25300 => Ok(false), // errSecItemNotFound
-        // errSecInteractionNotAllowed / errSecAuthFailed: the item exists but is gated.
-        Err(e) if e.code() == -25308 || e.code() == -25293 => Ok(true),
-        Err(e) => Err(format!("Keychain probe failed: {e}")),
-    }
+    keychain::visible(&default_store_path()?)
 }
 
 /// The first-launch-after-switch notice: classic had Touch ID unlock on, but Native cannot read that Keychain item.
@@ -545,14 +533,15 @@ pub fn touchid_reenable_needed() -> bool {
 /// to already be unlocked (by master password) — this is an explicit opt-in
 /// action, never automatic.
 pub fn credstore_enable_biometric_unlock(state: &CredStore) -> Result<(), String> {
+    let path = default_store_path()?;
     let guard = state.0.lock().map_err(|_| "state poisoned")?;
     let u = guard.as_ref().ok_or("store is locked")?;
-    keychain_store_key(&u.key)?;
+    keychain::store_key(&path, &u.key)?;
     set_biometric_pref(true)
 }
 
 pub fn credstore_disable_biometric_unlock() -> Result<(), String> {
-    keychain_delete_key()?;
+    keychain::delete_key(&default_store_path()?)?;
     set_biometric_pref(false)
 }
 
@@ -561,22 +550,33 @@ pub fn credstore_disable_biometric_unlock() -> Result<(), String> {
 /// is near-instant once Touch ID/passcode is satisfied.
 pub async fn credstore_unlock_biometric(state: &CredStore) -> Result<(), String> {
     let path = default_store_path()?;
-    let unlocked = tokio::task::spawn_blocking(move || -> Result<Unlocked, String> {
-        let key = keychain_load_key()?;
-        let blob = read_blob(&path)?;
-        let plaintext = Zeroizing::new(open(&key, &blob.nonce, &blob.ciphertext)?);
-        let data: StoreData =
-            serde_json::from_slice(&plaintext).map_err(|e| format!("store decode: {e}"))?;
-        Ok(Unlocked {
-            key: Zeroizing::new(key),
-            kdf: blob.kdf,
-            data,
-        })
-    })
-    .await
-    .map_err(|e| format!("unlock task failed: {e}"))??;
-    *state.0.lock().map_err(|_| "state poisoned")? = Some(unlocked);
-    Ok(())
+    for first in [true, false] {
+        let from = path.clone();
+        let found = tokio::task::spawn_blocking(move || open_with_touch_id(&from, first))
+            .await
+            .map_err(|e| format!("unlock task failed: {e}"))??;
+        if install(&path, state, found)? {
+            return Ok(());
+        }
+    }
+    Err(OVERTAKEN.into())
+}
+
+fn open_with_touch_id(path: &Path, first: bool) -> Result<Found, String> {
+    let key = Zeroizing::new(keychain::load_key(path)?);
+    let blob = read_blob(path)?;
+    // Only a file that no longer has this key's password makes the key stale. It stays for a file that an older copy of Muya
+    // brought back, and while a change that overtook this unlock may still be writing the new key.
+    let keep = !first || marker::is_superseded(path, &blob.kdf.salt);
+    let stale = open(&key, &blob.nonce, &blob.ciphertext).is_err();
+    if stale && !keep {
+        for problem in keychain::turn_off(path) {
+            crate::debuglog::log(&format!("[vault] {problem}"));
+        }
+    }
+    let found = open_blob(blob, key)?;
+    files::hooks::point(path, "unlock-read");
+    Ok(found)
 }
 
 /// Export the master password itself to `dest` (0600). The app never persists
@@ -604,11 +604,8 @@ pub fn credstore_import_key(
     let bytes = std::fs::read(&src_path).map_err(|e| format!("read key file: {e}"))?;
     let key_text =
         String::from_utf8(bytes).map_err(|_| "key file is not valid UTF-8 text".to_string())?;
-    let path = default_store_path()?;
-    let mut guard = state.0.lock().map_err(|_| "state poisoned")?;
-    let u = guard.as_mut().ok_or("store is locked")?;
     let id = new_id();
-    u.data.credentials.push(Credential {
+    let key = Credential {
         id: id.clone(),
         label,
         username,
@@ -617,9 +614,11 @@ pub fn credstore_import_key(
         description: String::new(),
         group: String::new(),
         key_passphrase: None,
-    });
-    seal_to_path(&path, &u.key, &u.kdf, &u.data)?;
-    Ok(id)
+    };
+    edit_store(state, &default_store_path()?, "store is locked", |data| {
+        data.credentials.push(key);
+        Ok(Edit::Write(id))
+    })
 }
 
 /// Import ANY secret kind (password/token/api_key/key) from a file as a new
@@ -657,11 +656,8 @@ pub fn credstore_import_secret(
     let bytes = std::fs::read(&src_path).map_err(|e| format!("read file: {e}"))?;
     let raw = String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8 text".to_string())?;
     let secret = Zeroizing::new(trim_imported_secret(&secret_kind, raw));
-    let path = default_store_path()?;
-    let mut guard = state.0.lock().map_err(|_| "state poisoned")?;
-    let u = guard.as_mut().ok_or("store is locked")?;
     let id = new_id();
-    u.data.credentials.push(Credential {
+    let imported = Credential {
         id: id.clone(),
         label,
         username,
@@ -670,9 +666,11 @@ pub fn credstore_import_secret(
         description,
         group,
         key_passphrase: None,
-    });
-    seal_to_path(&path, &u.key, &u.kdf, &u.data)?;
-    Ok(id)
+    };
+    edit_store(state, &default_store_path()?, "store is locked", |data| {
+        data.credentials.push(imported);
+        Ok(Edit::Write(id))
+    })
 }
 
 /// Export a stored credential's secret (password or key) to `dest` (0600). The
@@ -736,34 +734,24 @@ pub fn credstore_export(dest: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Change the master password: re-encrypt the whole store under a new key. The
-/// original blob stays intact until the atomic rename succeeds (PM4/AC1.5). On
-/// success the in-memory session is refreshed with the new key. KDF runs
-/// off-thread (twice: unlock-old + derive-new) so the UI never blocks.
-///
-/// Faz 1 note: when the Keychain-cached key is added, this command must also
-/// update/invalidate that item so Touch-ID unlock never uses a stale key.
+/// The same change for classic's command, with the derivations off the command executor.
 pub async fn credstore_rekey(
     old_master: String,
     new_master: String,
     state: &CredStore,
 ) -> Result<(), String> {
     let path = default_store_path()?;
-    let old = Zeroizing::new(old_master.into_bytes());
-    let new = Zeroizing::new(new_master.into_bytes());
-    let unlocked = tokio::task::spawn_blocking(move || {
-        rekey_at(&path, &old, &new)?;
-        unlock_at(&path, &new)
-    })
-    .await
-    .map_err(|e| format!("kdf task failed: {e}"))??;
-    // Keep Touch ID working after a master-password change: re-key means the
-    // encryption key changed, so a stale Keychain-cached key would silently fail
-    // (or worse, decrypt garbage) on the next biometric unlock. PRD AC5.
-    if credstore_biometric_available() {
-        let _ = keychain_store_key(&unlocked.key);
+    change::check(&old_master, &new_master)?;
+    let (old, new) = (Zeroizing::new(old_master.into_bytes()), Zeroizing::new(new_master.into_bytes()));
+    let from = path.clone();
+    let keys = tokio::task::spawn_blocking(move || change::derive(&from, &old, &new))
+        .await
+        .map_err(|e| format!("kdf task failed: {e}"))??;
+    let changed = change::finish(&path, state, &keys, change::start())?;
+    let touch_id = changed.touch_id.and_then(Result::err).map(|e| format!("Touch ID unlock was turned off: {e}"));
+    for note in changed.notes.into_iter().chain(touch_id) {
+        crate::debuglog::log(&format!("[vault] {note}"));
     }
-    *state.0.lock().map_err(|_| "state poisoned")? = Some(unlocked);
     Ok(())
 }
 
@@ -843,93 +831,85 @@ fn add_credential_at(
     if !valid_secret_kind(&kind) {
         return Err("kind must be 'password', 'key', 'token', or 'api_key'".into());
     }
-    let mut guard = store.0.lock().map_err(|_| "state poisoned")?;
-    let u = guard
-        .as_mut()
-        .ok_or(LOCKED_MSG)?;
-    // CREATE-ONLY: reject a name collision instead of overwriting (injected-agent
-    // protection). Match on `label`, which is the agent-facing secret name.
-    if u.data.credentials.iter().any(|c| c.label == label) {
-        return Err(format!("a secret named '{label}' already exists"));
-    }
-    let id = new_id();
-    let cred = Credential {
-        id,
-        label,
-        username: String::new(),
-        secret_kind: kind,
-        secret: Zeroizing::new(value),
-        description,
-        group: String::new(),
-        key_passphrase: None,
-    };
-    let meta = CredMeta {
-        id: cred.id.clone(),
-        label: cred.label.clone(),
-        username: cred.username.clone(),
-        secret_kind: cred.secret_kind.clone(),
-        description: cred.description.clone(),
-        group: cred.group.clone(),
-    };
-    u.data.credentials.push(cred);
-    seal_to_path(path, &u.key, &u.kdf, &u.data)?;
-    Ok(meta)
+    edit_store(store, path, LOCKED_MSG, |data| {
+        // CREATE-ONLY: reject a name collision instead of overwriting (injected-agent
+        // protection). Match on `label`, which is the agent-facing secret name.
+        if data.credentials.iter().any(|c| c.label == label) {
+            return Err(format!("a secret named '{label}' already exists"));
+        }
+        let cred = Credential {
+            id: new_id(),
+            label,
+            username: String::new(),
+            secret_kind: kind,
+            secret: Zeroizing::new(value),
+            description,
+            group: String::new(),
+            key_passphrase: None,
+        };
+        let meta = CredMeta {
+            id: cred.id.clone(),
+            label: cred.label.clone(),
+            username: cred.username.clone(),
+            secret_kind: cred.secret_kind.clone(),
+            description: cred.description.clone(),
+            group: cred.group.clone(),
+        };
+        data.credentials.push(cred);
+        Ok(Edit::Write(meta))
+    })
 }
 
 pub fn credstore_cred_upsert(cred: CredInput, state: &CredStore) -> Result<String, String> {
-    let path = default_store_path()?;
-    let mut guard = state.0.lock().map_err(|_| "state poisoned")?;
-    let u = guard.as_mut().ok_or("store is locked")?;
-    if !valid_secret_kind(&cred.secret_kind) {
-        return Err("secretKind must be 'password', 'key', 'token', or 'api_key'".into());
-    }
-    let id = match cred.id.filter(|s| !s.is_empty()) {
-        Some(existing) => {
-            let slot = u
-                .data
-                .credentials
-                .iter_mut()
-                .find(|c| c.id == existing)
-                .ok_or("credential not found")?;
-            slot.label = cred.label;
-            slot.username = cred.username;
-            slot.secret_kind = cred.secret_kind;
-            slot.secret = cred.secret;
-            slot.description = cred.description;
-            slot.group = cred.group;
-            // An edit that does not mention a key passphrase keeps the stored one.
-            slot.key_passphrase = cred.key_passphrase.or_else(|| slot.key_passphrase.take());
-            existing
+    edit_store(state, &default_store_path()?, "store is locked", |data| {
+        if !valid_secret_kind(&cred.secret_kind) {
+            return Err("secretKind must be 'password', 'key', 'token', or 'api_key'".into());
         }
-        None => {
-            let id = new_id();
-            u.data.credentials.push(Credential {
-                id: id.clone(),
-                label: cred.label,
-                username: cred.username,
-                secret_kind: cred.secret_kind,
-                secret: cred.secret,
-                description: cred.description,
-                group: cred.group,
-                key_passphrase: cred.key_passphrase,
-            });
-            id
-        }
-    };
-    seal_to_path(&path, &u.key, &u.kdf, &u.data)?;
-    Ok(id)
+        let id = match cred.id.filter(|s| !s.is_empty()) {
+            Some(existing) => {
+                let slot = data
+                    .credentials
+                    .iter_mut()
+                    .find(|c| c.id == existing)
+                    .ok_or("credential not found")?;
+                slot.label = cred.label;
+                slot.username = cred.username;
+                slot.secret_kind = cred.secret_kind;
+                slot.secret = cred.secret;
+                slot.description = cred.description;
+                slot.group = cred.group;
+                // An edit that does not mention a key passphrase keeps the stored one.
+                slot.key_passphrase = cred.key_passphrase.or_else(|| slot.key_passphrase.take());
+                existing
+            }
+            None => {
+                let id = new_id();
+                data.credentials.push(Credential {
+                    id: id.clone(),
+                    label: cred.label,
+                    username: cred.username,
+                    secret_kind: cred.secret_kind,
+                    secret: cred.secret,
+                    description: cred.description,
+                    group: cred.group,
+                    key_passphrase: cred.key_passphrase,
+                });
+                id
+            }
+        };
+        Ok(Edit::Write(id))
+    })
 }
 
 pub fn credstore_cred_remove(id: String, state: &CredStore) -> Result<(), String> {
-    let path = default_store_path()?;
-    let mut guard = state.0.lock().map_err(|_| "state poisoned")?;
-    let u = guard.as_mut().ok_or("store is locked")?;
-    let before = u.data.credentials.len();
-    u.data.credentials.retain(|c| c.id != id);
-    if u.data.credentials.len() == before {
-        return Err("credential not found".into());
-    }
-    seal_to_path(&path, &u.key, &u.kdf, &u.data)
+    edit_store(state, &default_store_path()?, "store is locked", |data| {
+        let before = data.credentials.len();
+        data.credentials.retain(|c| c.id != id);
+        if data.credentials.len() == before {
+            return Err("credential not found".into());
+        }
+        Ok(Edit::Write(()))
+    })
 }
 
 /// An unlocked store sealed to `dir`, used by this thread's default-path operations.
@@ -995,24 +975,14 @@ pub(crate) fn gateway_oauth_set(
     name: &str,
     value: Option<Zeroizing<String>>,
 ) -> Result<(), String> {
-    let path = default_store_path()?;
-    let mut guard = store.0.lock().map_err(|_| "state poisoned")?;
-    let vault = guard.as_mut().ok_or(LOCKED_MSG)?;
-    let previous = match value {
-        Some(value) => vault.data.gateway_oauth.insert(name.to_owned(), value),
-        None => match vault.data.gateway_oauth.remove(name) {
-            Some(previous) => Some(previous),
-            None => return Ok(()),
-        },
-    };
-    if let Err(error) = seal_to_path(&path, &vault.key, &vault.kdf, &vault.data) {
-        match previous {
-            Some(value) => { vault.data.gateway_oauth.insert(name.to_owned(), value); }
-            None => { vault.data.gateway_oauth.remove(name); }
+    edit_store(store, &default_store_path()?, LOCKED_MSG, |data| {
+        match value {
+            Some(value) => drop(data.gateway_oauth.insert(name.to_owned(), value)),
+            None if data.gateway_oauth.remove(name).is_none() => return Ok(Edit::Nothing(())),
+            None => {}
         }
-        return Err(error);
-    }
-    Ok(())
+        Ok(Edit::Write(()))
+    })
 }
 
 pub(crate) fn model_secret(store: &CredStore, id: &str) -> Result<Option<ModelSecret>, String> {
@@ -1023,22 +993,13 @@ pub(crate) fn model_secret(store: &CredStore, id: &str) -> Result<Option<ModelSe
 
 /// Writes or removes one entry and gives back what was there, so that the caller can take the write back.
 pub(crate) fn model_secret_set(store: &CredStore, id: &str, value: Option<ModelSecret>) -> Result<Option<ModelSecret>, String> {
-    let path = default_store_path()?;
-    let mut guard = store.0.lock().map_err(|_| "state poisoned")?;
-    let vault = guard.as_mut().ok_or(LOCKED_MSG)?;
-    let put = |map: &mut std::collections::BTreeMap<String, ModelSecret>, value: Option<ModelSecret>| match value {
-        Some(value) => map.insert(id.to_owned(), value),
-        None => map.remove(id),
-    };
-    if value.is_none() && !vault.data.model_providers.contains_key(id) {
-        return Ok(None);
-    }
-    let previous = put(&mut vault.data.model_providers, value);
-    if let Err(error) = seal_to_path(&path, &vault.key, &vault.kdf, &vault.data) {
-        put(&mut vault.data.model_providers, previous);
-        return Err(error);
-    }
-    Ok(previous)
+    edit_store(store, &default_store_path()?, LOCKED_MSG, |data| match value {
+        Some(value) => Ok(Edit::Write(data.model_providers.insert(id.to_owned(), value))),
+        None => Ok(match data.model_providers.remove(id) {
+            Some(previous) => Edit::Write(Some(previous)),
+            None => Edit::Nothing(None),
+        }),
+    })
 }
 
 /// The value of the entry with exactly this id (`keyFrom`): names are not matched.
@@ -1113,57 +1074,53 @@ fn edit_credential_at(
             return Err("kind must be 'password', 'key', 'token', or 'api_key'".into());
         }
     }
-    let mut guard = store.0.lock().map_err(|_| "state poisoned")?;
-    let u = guard
-        .as_mut()
-        .ok_or(LOCKED_MSG)?;
-    let idx = u
-        .data
-        .credentials
-        .iter()
-        .position(|c| c.label == reference || c.id == reference)
-        .ok_or_else(|| {
-            format!("no stored secret named '{reference}' — use add_secret to create it first")
-        })?;
-    if let Some(n) = edit.new_name.as_deref() {
-        if n.trim().is_empty() {
-            return Err("newName must not be empty".into());
-        }
-        if u.data
+    edit_store(store, path, LOCKED_MSG, |data| {
+        let idx = data
             .credentials
             .iter()
-            .enumerate()
-            .any(|(i, c)| i != idx && c.label == n)
-        {
-            return Err(format!("a secret named '{n}' already exists"));
+            .position(|c| c.label == reference || c.id == reference)
+            .ok_or_else(|| {
+                format!("no stored secret named '{reference}' — use add_secret to create it first")
+            })?;
+        if let Some(n) = edit.new_name.as_deref() {
+            if n.trim().is_empty() {
+                return Err("newName must not be empty".into());
+            }
+            if data
+                .credentials
+                .iter()
+                .enumerate()
+                .any(|(i, c)| i != idx && c.label == n)
+            {
+                return Err(format!("a secret named '{n}' already exists"));
+            }
         }
-    }
-    let cred = &mut u.data.credentials[idx];
-    if let Some(v) = edit.value {
-        cred.secret = Zeroizing::new(v);
-    }
-    if let Some(n) = edit.new_name {
-        cred.label = n.trim().to_string();
-    }
-    if let Some(d) = edit.description {
-        cred.description = d;
-    }
-    if let Some(k) = edit.kind {
-        cred.secret_kind = k;
-    }
-    if let Some(g) = edit.group {
-        cred.group = g.trim().to_string();
-    }
-    let meta = CredMeta {
-        id: cred.id.clone(),
-        label: cred.label.clone(),
-        username: cred.username.clone(),
-        secret_kind: cred.secret_kind.clone(),
-        description: cred.description.clone(),
-        group: cred.group.clone(),
-    };
-    seal_to_path(path, &u.key, &u.kdf, &u.data)?;
-    Ok(meta)
+        let cred = &mut data.credentials[idx];
+        if let Some(v) = edit.value {
+            cred.secret = Zeroizing::new(v);
+        }
+        if let Some(n) = edit.new_name {
+            cred.label = n.trim().to_string();
+        }
+        if let Some(d) = edit.description {
+            cred.description = d;
+        }
+        if let Some(k) = edit.kind {
+            cred.secret_kind = k;
+        }
+        if let Some(g) = edit.group {
+            cred.group = g.trim().to_string();
+        }
+        let meta = CredMeta {
+            id: cred.id.clone(),
+            label: cred.label.clone(),
+            username: cred.username.clone(),
+            secret_kind: cred.secret_kind.clone(),
+            description: cred.description.clone(),
+            group: cred.group.clone(),
+        };
+        Ok(Edit::Write(meta))
+    })
 }
 
 /// Cheap unlock probe for the SSH broker's `open` gate: true when the store is
