@@ -82,6 +82,12 @@ impl Look {
     }
 }
 
+/// How much of `line` is in the box, counted without spaces, if that is its beginning and nothing else.
+pub fn rest_of(text: &str, line: &str) -> Option<usize> {
+    let t = squeeze(text);
+    squeeze(line).starts_with(&t).then(|| t.chars().count())
+}
+
 fn squeeze(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
@@ -113,9 +119,13 @@ fn claude(s: &Screen) -> Look {
     // A line of status that the operator chose can stand in the place of "esc to interrupt".
     out.busy |= lines[..start].iter().rev().take(12).any(|l| l.starts_with(['·', '✢', '✳', '✶', '✻', '✽', '*']) && l.contains('…'));
     let below = lines[end + 1..].join("\n").to_lowercase();
-    out.asks |= ["to cancel", "to confirm", "to select", "to clear input", "again to", "shell mode", "normal", "visual"].iter().any(|w| below.contains(w));
+    out.asks |= ["to cancel", "to confirm", "to select", "to clear input", "again to", "shell mode", "-- normal", "-- visual"].iter().any(|w| below.contains(w));
     let rows: Vec<&[Cell]> = s.rows[start + 1..end].iter().enumerate().map(|(i, r)| if i == 0 { r.get(1..).unwrap_or_default() } else { &r[..] }).collect();
-    if s.rows[start + 1..end].first().and_then(|r| r.first()).is_some_and(|c| c.text == "❯") {
+    // Claude draws its cursor itself, as an inverse cell, and none while the terminal has no focus: so a box without one can be right,
+    // but not one with the cursor somewhere else.
+    let inverse = |from: usize, to: usize| s.rows[from..to].iter().flatten().any(|c| c.inverse);
+    let elsewhere = s.cursor.is_some_and(|(_, y)| !(start + 1..end).contains(&usize::from(y))) || !inverse(start + 1, end) && inverse(end + 1, s.rows.len());
+    if !elsewhere && s.rows[start + 1..end].first().and_then(|r| r.first()).is_some_and(|c| c.text == "❯") {
         out.text = Some(typed(&rows));
     }
     out
@@ -130,7 +140,8 @@ fn codex(s: &Screen) -> Look {
     let end = top + lines[top..].iter().position(|l| l.trim().is_empty()).unwrap_or(lines.len() - top);
     let below: Vec<&String> = lines[end..].iter().filter(|l| !l.trim().is_empty()).collect();
     let status = below.iter().map(|l| l.to_lowercase()).collect::<Vec<_>>().join("\n");
-    out.asks = below.len() > 1 || ["enter", "esc", "again to", "shell mode", "normal"].iter().any(|w| status.contains(w)) || all.contains("press enter to");
+    // Whole words: the row also names the folder, which can be `data-center`.
+    out.asks = below.len() > 1 || status.split_whitespace().any(|w| ["enter", "esc", "normal"].contains(&w)) || ["again to", "shell mode"].iter().any(|w| status.contains(w)) || all.contains("press enter to");
     if s.cursor.is_some_and(|(x, y)| x >= 2 && (top..end).contains(&usize::from(y))) {
         let rows: Vec<&[Cell]> = s.rows[top..end].iter().map(|r| r.get(1..).unwrap_or_default()).collect();
         out.text = Some(typed(&rows));
@@ -138,21 +149,42 @@ fn codex(s: &Screen) -> Look {
     out
 }
 
-/// opencode's box is the last block with a line on its left; its last row names the agent, and `╹` closes it.
+/// opencode's box, by its form (read from the code inside opencode 2.4.6; the excerpts of 1.18.32 have the same): a line `┃` on the left, an
+/// empty row, the text, an empty row, a row about the agent, the edge `╹▀▀▀`, and a row of hints. The agent can have any name. The box
+/// has the cursor only while nothing else takes the keys: a dialog, a viewer or a question takes it away.
 fn opencode(s: &Screen) -> Look {
     let lines = s.lines();
     let seen = muya_core::opencode::parse_screen(&lines);
-    let mut out = Look { text: None, busy: seen.busy, asks: seen.permission.is_some() };
-    let Some(end) = lines.iter().rposition(|l| l.trim_start().starts_with("╹▀")) else { return out };
-    let start = lines[..end].iter().rposition(|l| !l.trim_start().starts_with('┃')).map_or(0, |i| i + 1);
-    let names_agent = |l: &String| ["Build · ", "Plan · "].iter().any(|w| l.trim_start().trim_start_matches('┃').trim_start().starts_with(w));
-    // Nothing may stand below but the footer; a dialog or a list has keys of its own there or no such footer.
-    let below: Vec<&String> = lines[end + 1..].iter().filter(|l| !l.trim().is_empty()).collect();
-    let rest = below.len() == 1 && below[0].contains("ctrl+p commands");
-    if end < start + 2 || !names_agent(&lines[end - 1]) || !rest || s.cursor.is_some_and(|(_, y)| !(start..end - 1).contains(&usize::from(y))) {
+    let lost = ["Reconnecting to the server automatically.", "Your session will resume automatically."];
+    let mut out = Look { text: None, busy: seen.busy, asks: seen.permission.is_some() || lines.iter().any(|l| lost.iter().any(|w| l.contains(w))) };
+    let Some((cx, cy)) = s.cursor.map(|(x, y)| (usize::from(x), usize::from(y))) else { return out };
+    let cell = |x: usize, y: usize| s.rows.get(y).and_then(|r| r.get(x)).map_or("", |c| c.text.as_str());
+    let blank = |x: usize, y: usize| cell(x, y).trim().is_empty();
+    let Some((x, end)) = (0..cx).filter(|x| cell(*x, cy) == "┃").find_map(|x| {
+        let end = (cy..s.rows.len()).find(|y| cell(x, *y) != "┃")?;
+        // A theme without a background has no edge there, but an empty row.
+        ((cell(x, end) == "╹" && cell(x + 1, end) == "▀") || s.rows[end].iter().all(|c| c.text.trim().is_empty())).then_some((x, end))
+    }) else {
+        return out;
+    };
+    let top = (0..cy).rev().find(|y| cell(x, *y) != "┃").map_or(0, |y| y + 1);
+    // What stands beside the box is not in it: the edge is as wide as the box.
+    let edge = s.rows[end][x + 1..].iter().take_while(|c| c.text == "▀").count();
+    let right = if edge > 0 { x + 1 + edge } else { s.rows[end].len() };
+    let empty = |y: usize| (x + 1..right).all(|x| blank(x, y));
+    let hints = s.rows.get(end + 1).map(|r| text(&r[x.min(r.len())..right.min(r.len())])).unwrap_or_default();
+    let mut words = hints.split_whitespace();
+    // The same row says `esc interrupt`, `esc again to interrupt`, `esc exit shell mode`, or `esc close` below the search box, which is
+    // drawn like this one. The blocks are what moves during a turn; the words can be cut off in a narrow window.
+    if words.clone().any(|w| w == "esc") {
+        out.asks |= !hints.contains("interrupt");
+        out.busy |= hints.contains("interrupt");
+    }
+    out.busy |= words.next().is_some_and(|w| w.starts_with(['■', '⬝']) || w == "[⋯]");
+    if end < top + 4 || !empty(top) || !empty(end - 2) || empty(end - 1) || !(top + 1..end - 2).contains(&cy) {
         return out;
     }
-    let rows: Vec<&[Cell]> = s.rows[start..end - 1].iter().map(|r| r.iter().position(|c| c.text == "┃").and_then(|i| r.get(i + 1..)).unwrap_or_default()).collect();
+    let rows: Vec<&[Cell]> = s.rows[top + 1..end - 2].iter().map(|r| r.get(x + 1..right.min(r.len())).unwrap_or_default()).collect();
     out.text = Some(typed(&rows));
     out
 }

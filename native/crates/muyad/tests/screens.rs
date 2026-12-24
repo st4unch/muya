@@ -7,7 +7,9 @@ fn dir() -> PathBuf {
 }
 
 fn screen(name: &str) -> Screen {
-    draw(&std::fs::read_to_string(dir().join(format!("{name}.vt"))).unwrap(), 100, 30)
+    // The width stands at the end of the name where it is not 100.
+    let cols = name.rsplit('-').next().and_then(|n| n.parse().ok()).unwrap_or(100);
+    draw(&std::fs::read_to_string(dir().join(format!("{name}.vt"))).unwrap(), cols, if cols < 100 { 24 } else { 30 })
 }
 
 const LINE: &str = "[Muya] Background agent \"build\" (0123456789abcdef0123456789abcdef) finished. Read it with read_background_agents.";
@@ -34,6 +36,23 @@ const ALL: &[(&str, &str)] = &[
     ("claude/rebuilt-permission-mcp", "dialog"),
     ("claude/rebuilt-plan", "not recognised"),
     ("claude/rebuilt-question", "dialog"),
+    ("claude/empty-light", ""),
+    ("claude/empty-unfocused", ""),
+    ("claude/empty-80", ""),
+    ("claude/empty-60", ""),
+    ("claude/empty-status-line", ""),
+    ("claude/line-pasted-60", "text in the box"),
+    ("claude/vim-insert", ""),
+    // Claude does not say that it is in this mode; a paste goes into the box all the same.
+    ("claude/vim-normal", ""),
+    ("claude/vim-visual", "dialog"),
+    ("codex/empty-80", ""),
+    ("codex/empty-60", ""),
+    ("codex/empty-no-status-line", ""),
+    ("codex/empty-status-line", ""),
+    ("codex/empty-folder", ""),
+    ("codex/line-pasted-60", "text in the box"),
+    ("codex/vim-normal", "dialog"),
     ("codex/empty-placeholder", ""),
     ("codex/draft", "text in the box"),
     ("codex/draft-lines", "dialog"),
@@ -58,6 +77,30 @@ const ALL: &[(&str, &str)] = &[
     ("opencode/rebuilt-menu", "not recognised"),
     ("opencode/rebuilt-picker", "not recognised"),
     ("opencode/rebuilt-editor", "not recognised"),
+    ("opencode/rebuilt-empty-custom-agent", ""),
+    ("opencode/rebuilt-2.4.6-empty", ""),
+    ("opencode/rebuilt-2.4.6-empty-80", ""),
+    ("opencode/rebuilt-2.4.6-empty-60", ""),
+    ("opencode/rebuilt-2.4.6-empty-42", ""),
+    ("opencode/rebuilt-2.4.6-empty-no-hints", ""),
+    ("opencode/rebuilt-2.4.6-empty-no-background", ""),
+    ("opencode/rebuilt-2.4.6-empty-sidebar-140", ""),
+    ("opencode/rebuilt-2.4.6-draft", "text in the box"),
+    ("opencode/rebuilt-2.4.6-home", "text in the box"),
+    ("opencode/rebuilt-2.4.6-busy", "busy"),
+    ("opencode/rebuilt-2.4.6-busy-armed", "busy"),
+    ("opencode/rebuilt-2.4.6-busy-cut-42", "busy"),
+    ("opencode/rebuilt-2.4.6-shell-mode", "dialog"),
+    ("opencode/rebuilt-2.4.6-menu", "text in the box"),
+    ("opencode/rebuilt-2.4.6-find", "dialog"),
+    ("opencode/rebuilt-2.4.6-permission", "dialog"),
+    ("opencode/rebuilt-2.4.6-permission-reject", "not recognised"),
+    ("opencode/rebuilt-2.4.6-question", "not recognised"),
+    ("opencode/rebuilt-2.4.6-question-own-answer", "not recognised"),
+    ("opencode/rebuilt-2.4.6-composer", "text in the box"),
+    ("opencode/rebuilt-2.4.6-picker", "not recognised"),
+    ("opencode/rebuilt-2.4.6-dialog", "not recognised"),
+    ("opencode/rebuilt-2.4.6-reconnecting", "dialog"),
 ];
 
 #[test]
@@ -92,12 +135,38 @@ fn the_screen_of_another_program_is_never_ready() {
 
 #[test]
 fn a_line_in_the_box_is_told_from_a_line_with_more() {
-    for name in ["claude/line-pasted", "codex/line-pasted"] {
+    for name in ["claude/line-pasted", "codex/line-pasted", "claude/line-pasted-60", "codex/line-pasted-60"] {
         let (program, _) = name.split_once('/').unwrap();
         assert!(look(program, &screen(name)).holds_only(LINE), "{name}");
         assert!(!look(program, &screen(name)).holds_only(&LINE[1..]), "{name}");
     }
     assert_eq!(look("claude", &screen("claude/draft-lines")).text.as_deref(), Some("one\ntwo\nthree"));
+}
+
+/// What a program prints below Claude is set in by two columns; whoever prints past that has the cursor of the real screen against it.
+#[test]
+fn a_box_that_a_program_printed_is_not_claudes() {
+    let rule = "─".repeat(100);
+    let look = |vt: String| look("claude", &draw(&vt, 100, 30)).holds();
+    let boxed = |x: usize, after: &str| format!("\x1b[?25l\x1b[5;{x}H{rule}\x1b[6;{x}H❯ \x1b[7;{x}H{rule}{after}");
+    assert_eq!(look(boxed(1, "")), None, "the control: as Claude draws it without focus");
+    assert_eq!(look(boxed(3, "")), Some("not recognised"));
+    assert_eq!(look(boxed(1, "\x1b[12;3Hname: \x1b[7m \x1b[0m")), Some("not recognised"), "Claude's own cursor is in another field");
+    assert_eq!(look(boxed(1, "\x1b[12;3H\x1b[?25h")), Some("not recognised"), "the terminal's cursor is elsewhere");
+}
+
+/// opencode's agents are named by whoever uses it, and a name says nothing about whether a line may be typed.
+#[test]
+fn the_name_of_an_opencode_agent_decides_nothing() {
+    for (name, why) in ALL.iter().filter(|(n, _)| n.starts_with("opencode/")) {
+        let vt = std::fs::read_to_string(dir().join(format!("{name}.vt"))).unwrap();
+        for agent in ["Build", "Find", "Shell", "esc", "日本", "Permission granted"] {
+            let cols = name.rsplit('-').next().and_then(|n| n.parse().ok()).unwrap_or(100);
+            let s = draw(&["Reviewer", "Build", "Release notes"].iter().fold(vt.clone(), |v, a| v.replace(&format!("{a} · "), &format!("{agent} · "))), cols, if cols < 100 { 24 } else { 30 });
+            assert_eq!(look("opencode", &s).holds().unwrap_or(""), *why, "{name} with {agent}");
+        }
+    }
+    assert_eq!(look("opencode", &screen("opencode/rebuilt-2.4.6-draft")).text.as_deref(), Some("half a sentence\nand more"));
 }
 
 /// The 874 screens of real Claude versions that the state parser is tested with; they have text only.
