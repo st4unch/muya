@@ -31,7 +31,9 @@ Search by meaning (embeddings), archived sessions, files on another Mac, an inde
 4. Order: all words in one message, then the phrase in order, the name, the number of hits, and how recent it is.
 5. The page shows two passages per card with the words marked and the number of hits. While a search is active the flat list is in this order; grouping by project stays as chosen.
 6. The preview opens at the best passage, with the messages around it, and steps through the hits. It works for OpenCode too.
-7. MCP: `search_history {query, agent?, folder?, days?, limit?}` returns the same results without the caller's own session. `read_history {session, message?, limit?}` reads around a passage.
+7. MCP: `search_history {query, agent?, folder?, all_folders?, days?, tool_output?, limit?}` returns the same results without the caller's own session. `read_history {session, message?, folder?, all_folders?, tool_output?, limit?}` reads around a passage.
+   Since 5.0.29 an agent gets by default only its own folder and no tool output; values of the Password Store are masked before anything is matched, counted or cut (`masking: "patterns"` while it is locked);
+   one search at a time, at most 10 s, then `complete: false` with the newest first; `unreadable` names what could not be read; `notes` says what was left out.
 
 ## 5. How it fits in
 
@@ -44,7 +46,7 @@ Search by meaning (embeddings), archived sessions, files on another Mac, an inde
 
 ## 6. Contract
 
-`sessions.search {query, sessions:[{id, cwd, path?, name?, agent?}], all}` -> `[{sessionId, agent, path?, snippet, matchCount, score, passages:[{message, role: "user|assistant|tool", at?, snippet}]}]`.
+`sessions.search {query, sessions:[{id, cwd, path?, name?, agent?}], all, filter?: {agent?, folder?, name?, id?, since?, keep?}, report?}` -> with `report` `{matches, total, complete, unreadable, late}`, else `[{sessionId, agent, path?, snippet, matchCount, score, passages:[{message, role: "user|assistant|tool|session", at?, snippet}]}]`.
 `sessions.around {id, agent, path?, message?, limit}` -> `{messages:[{message, role, at?, text}], earlier, later}`. No `message`: the end. App only.
 `message` is the line in a transcript or the sequence number in OpenCode. Both only grow, so a passage stays valid while the conversation goes on.
 
