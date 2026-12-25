@@ -82,9 +82,9 @@ const ALL: &[(&str, &str)] = &[
     ("opencode/rebuilt-2.4.6-empty", ""),
     ("opencode/rebuilt-2.4.6-empty-80", ""),
     ("opencode/rebuilt-2.4.6-empty-60", ""),
-    ("opencode/rebuilt-2.4.6-empty-42", ""),
-    ("opencode/rebuilt-2.4.6-empty-no-hints", ""),
-    ("opencode/rebuilt-2.4.6-empty-no-background", ""),
+    ("opencode/rebuilt-2.4.6-empty-42", "not recognised"),
+    ("opencode/rebuilt-2.4.6-empty-no-hints", "not recognised"),
+    ("opencode/rebuilt-2.4.6-empty-no-background", "not recognised"),
     ("opencode/rebuilt-2.4.6-empty-sidebar-140", ""),
     ("opencode/rebuilt-2.4.6-draft", "text in the box"),
     ("opencode/rebuilt-2.4.6-home", "text in the box"),
@@ -102,6 +102,37 @@ const ALL: &[(&str, &str)] = &[
     ("opencode/rebuilt-2.4.6-picker", "not recognised"),
     ("opencode/rebuilt-2.4.6-dialog", "not recognised"),
     ("opencode/rebuilt-2.4.6-reconnecting", "dialog"),
+    ("opencode/rebuilt-2.4.6-shell-mode-42", "dialog"),
+    ("opencode/rebuilt-2.4.6-shell-mode-cut-42", "not recognised"),
+    ("opencode/rebuilt-2.4.6-shell-mode-no-hints", "not recognised"),
+    ("opencode/rebuilt-2.4.6-shell-mode-long-folder", "not recognised"),
+    ("opencode/rebuilt-2.4.6-shell-mode-folder-named-as-a-hint", "not recognised"),
+    ("opencode/rebuilt-2.4.6-find-42", "dialog"),
+    ("opencode/rebuilt-2.4.6-find-cut-42", "not recognised"),
+    ("opencode/rebuilt-2.4.6-find-no-hints", "not recognised"),
+    ("opencode/rebuilt-2.4.6-find-long-folder", "not recognised"),
+    ("opencode/rebuilt-2.4.6-empty-long-folder", "not recognised"),
+    ("claude/empty-42", ""),
+    ("claude/shell-mode-80", "dialog"),
+    ("claude/shell-mode-60", "dialog"),
+    ("claude/shell-mode-42", "dialog"),
+    ("claude/hash-42", "text in the box"),
+    ("claude/history-search-80", "not recognised"),
+    ("claude/history-search-60", "not recognised"),
+    ("claude/history-search-42", "not recognised"),
+    ("claude/vim-visual-42", "dialog"),
+    ("codex/empty-42", ""),
+    ("codex/shell-mode-80", "not recognised"),
+    ("codex/shell-mode-60", "not recognised"),
+    ("codex/shell-mode-42", "not recognised"),
+    ("codex/shell-mode-bare-42", "not recognised"),
+    ("codex/hash-42", "text in the box"),
+    ("codex/history-search-80", "not recognised"),
+    ("codex/history-search-60", "not recognised"),
+    ("codex/history-search-42", "not recognised"),
+    ("codex/vim-normal-42", "dialog"),
+    ("codex/vim-normal-bare-42", "dialog"),
+    ("codex/vim-visual-42", "dialog"),
 ];
 
 #[test]
@@ -154,6 +185,26 @@ fn a_box_that_a_program_printed_is_not_claudes() {
     assert_eq!(look(boxed(3, "")), Some("not recognised"));
     assert_eq!(look(boxed(1, "\x1b[12;3Hname: \x1b[7m \x1b[0m")), Some("not recognised"), "Claude's own cursor is in another field");
     assert_eq!(look(boxed(1, "\x1b[12;3H\x1b[?25h")), Some("not recognised"), "the terminal's cursor is elsewhere");
+}
+
+/// The mark that tells opencode's shell mode and search box from the box for prompts can be cut off at any column.
+#[test]
+fn an_opencode_box_whose_hints_are_cut_is_never_ready() {
+    let (row, wide) = ("\x1b[24;1H", 80);
+    let screen = |about: &str, hints: &str| {
+        draw(&format!("\x1b[19;3H┃\x1b[20;3H┃\x1b[21;3H┃\x1b[22;3H┃  {about}\x1b[23;3H╹{}{row}  {hints}\x1b[20;6H", "▀".repeat(70)), wide, 24)
+    };
+    let holds = |about: &str, hints: &str| look("opencode", &screen(about, hints)).holds();
+    let prompts = "/tmp/w:main  8.2K (4%)  tab agents  ctrl+p commands";
+    assert_eq!(holds("Reviewer · Big Pickle", prompts), None, "the control");
+    for (about, hints) in [("Shell", "/tmp/w:main  esc exit shell mode"), ("Find · 1 of 3", "enter next  shift+enter previous  esc close"), ("Reviewer · Big Pickle", prompts)] {
+        for n in 0..hints.len() - usize::from(hints == prompts) {
+            assert!(holds(about, &hints[..n]).is_some(), "{about}: {}", &hints[..n]);
+        }
+    }
+    // A theme without a background draws no edge; any block with an empty row above and below would do.
+    let bare = |about: &str| look("opencode", &draw(&format!("\x1b[19;3H┃\x1b[20;3H┃\x1b[21;3H┃\x1b[22;3H┃  {about}{row}  {prompts}\x1b[20;6H"), wide, 24)).holds();
+    assert_eq!((bare("Reviewer · Big Pickle"), bare("enter submit")), (Some("not recognised"), Some("not recognised")));
 }
 
 /// opencode's agents are named by whoever uses it, and a name says nothing about whether a line may be typed.
