@@ -1344,6 +1344,16 @@ mod operator_only_tests {
     #[cfg(feature = "test-hooks")]
     #[test]
     fn only_the_operator_sees_the_last_change_in_the_vault_status() {
+        // `HOME` counts for the whole process, so the check runs in one of its own.
+        const INSIDE: &str = "MUYA_TEST_LAST_CHANGE";
+        if std::env::var_os(INSIDE).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let me = "rpc::operator_only_tests::only_the_operator_sees_the_last_change_in_the_vault_status";
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", me]).env("HOME", home.path()).env(INSIDE, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
         let rpc = Rpc::new(schedules::ScheduleState::client());
         let status = |caller| rpc.call_as(caller, "vault.status", "{}", &AtomicBool::new(false)).unwrap();
         assert!(status(crate::rpc_bridge::Caller::Operator).get("lastChange").is_some());

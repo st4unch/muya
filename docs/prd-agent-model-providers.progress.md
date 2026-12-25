@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 prd: docs/prd-agent-model-providers.md
 started: 2026-12-24
 tier_acknowledged: config
@@ -10,15 +10,15 @@ phases:
     checkpoint: "4945026"
     retries: 0
   phase-2:
-    status: in_progress
+    status: done
     checkpoint: "b2dc0a8"
     retries: 0
   phase-3:
-    status: in_progress
+    status: done
     checkpoint: "2299f1c"
     retries: 0
   phase-4:
-    status: in_progress
+    status: done
     checkpoint: "92892b3"
     retries: 0
 ---
@@ -128,6 +128,13 @@ All in PRD §15.5 (D1 to D20). Not open to redesign: no Claude plan sign-in, bri
   `applying_a_sync_does_not_echo_changed`.
 - The arguments and environment names of a Pi start without a provider (AC-23).
 - The tool list golden and its hash (AC-46).
+
+## Closing run (2026-12-25, everything merged, code of `236964f`)
+- Rust: 1886 passed, 6 failed. Two were faults of new test setups and are repaired. The others fail under load or now and then, on 5.0.27 too:
+  `mass_delete_waits_for_confirm`, `an_item_that_takes_too_long…`, two of `vault_sync::watch`. Swift: 631 passed.
+- Live checks without a failure: background agents 122, agent configuration 191, change of the master password 40, vault unlock 7, secrets 14,
+  model providers 8 suites with the real Pi. Classic opens a vault after a change.
+- Not tried: a real OSIRIS address with its key; a Pi sign-in with ChatGPT; a real screen of OpenCode 2.
 
 ## Open items
 - PRD §17, questions 1 and 3, each owned by an agent with a default.

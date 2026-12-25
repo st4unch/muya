@@ -125,7 +125,7 @@ impl Daemon {
             .spawn()
             .unwrap();
         self.muyad = Some(muyad);
-        wait_until("muyad and its broker", SOON, || m.exists() && UnixStream::connect(&b).is_ok());
+        wait_until("muyad and its broker", SOON, || UnixStream::connect(&m).is_ok() && UnixStream::connect(&b).is_ok());
     }
 
     pub fn end_ptyd(&mut self) {
