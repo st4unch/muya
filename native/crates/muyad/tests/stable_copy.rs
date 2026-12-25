@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// FNV-1a suffix of the full advertised tool list.
-const TOOLS_HASH: &str = "6b1504e9";
+const TOOLS_HASH: &str = "a3c8a1da";
 
 fn sidecar() -> PathBuf {
     let native = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

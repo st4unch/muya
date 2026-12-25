@@ -283,6 +283,21 @@ private func sessionsPolishTests() {
         check(SessionQuery.parse("branch=main zebra").text == "zebra", "free text stays")
     }
 
+    test("the search sends the page's filters and says what is missing") {
+        var f = SessionFilters(); f.agent = .codex; f.date = .week
+        let sent = SessionsLogic.searchFilter(.parse("zebra path=/w/shop name=bill id=ab branch=main"), f, live: ["l1"], now: now, calendar: utc)
+        check(sent["agent"] as? String == "codex" && sent["folder"] as? String == "/w/shop" && sent["name"] as? String == "bill" && sent["id"] as? String == "ab", "\(sent)")
+        check(sent["since"] as? Int64 == nowMs - 7 * dayMs && sent["keep"] as? [String] == ["l1"], "\(sent)")
+        check(SessionsLogic.searchFilter(.parse("zebra"), SessionFilters(), live: [], now: now).keys.sorted() == ["keep"], "no filter, nothing left out")
+
+        let m: [[String: Any]] = [["sessionId": "a", "snippet": "zebra", "matchCount": 1]]
+        check(SearchReport(m).matches.keys.sorted() == ["a"] && SearchReport(m).note == nil, "the answer of an older daemon")
+        let r = SearchReport(["matches": m, "total": 340, "complete": true, "unreadable": ["opencode", "claude x: larger than 512 MB"], "late": false] as [String: Any])
+        check(r.note == "best 1 of 340 matches · OpenCode's conversations could not be read · 1 session could not be read", r.note ?? "nil")
+        check(SearchReport(["matches": m, "total": 1, "late": true] as [String: Any]).note == "OpenCode's conversations are still being read", "late")
+        check(MarkedText(json: ["message": 1, "role": "session", "text": "x"])!.who("claude") == "Message", "not the person's word")
+    }
+
     test("agent and date filters") {
         let es = [rich("cl", at: nowMs - 3600_000), rich("cx", agent: "codex", at: nowMs - 2 * dayMs), rich("oc", agent: "opencode", at: nowMs - 10 * dayMs), rich("old", at: nowMs - 40 * dayMs)]
         func ids(_ agent: SessionFilters.Agent, _ date: SessionFilters.Recency) -> [String] {

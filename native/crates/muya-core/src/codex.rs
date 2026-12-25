@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -189,10 +190,19 @@ pub fn list_sessions() -> Vec<AgentSession> {
     })
 }
 
+static LISTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the last time that Codex was asked for its list it gave one. `list_sessions` itself cannot tell.
+pub(crate) fn listed() -> bool {
+    LISTED.load(Ordering::Relaxed)
+}
+
 fn list_sessions_uncached() -> Option<Vec<AgentSession>> {
-    request("thread/list", json!({"limit": 100, "currentAccountOnly": true}))
+    let rows = request("thread/list", json!({"limit": 100, "currentAccountOnly": true}))
         .ok()
-        .and_then(|result| result["data"].as_array().map(|threads| threads.iter().filter_map(map_thread).collect()))
+        .and_then(|result| result["data"].as_array().map(|threads| threads.iter().filter_map(map_thread).collect()));
+    LISTED.store(rows.is_some(), Ordering::Relaxed);
+    rows
 }
 
 pub fn transcript(id: &str) -> Result<String, String> {

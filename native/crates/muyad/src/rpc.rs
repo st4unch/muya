@@ -154,6 +154,11 @@ struct SearchParams {
     /// Also search every other conversation of the three agents, live ones included.
     #[serde(default)]
     all: bool,
+    #[serde(default)]
+    filter: muya_core::history_search::Filter,
+    /// Answer with the matches and what is not among them, instead of the matches alone.
+    #[serde(default)]
+    report: bool,
 }
 
 #[derive(Deserialize)]
@@ -759,7 +764,10 @@ impl Rpc {
             return Err("BadRequest: folder_access.probe is app-only".into());
         }
         // Tab names are the app's: no agent needs other sessions' titles.
-        if matches!(method, "sessions.titles" | "sessions.rename") && caller != crate::rpc_bridge::Caller::Operator {
+        // What was said is masked for agents, and only the tools search_history and read_history do that.
+        if matches!(method, "sessions.titles" | "sessions.rename" | "sessions.search" | "sessions.around" | "sessions.history" | "sessions.export" | "sessions.transcript"
+            | "sessions.archive" | "sessions.archived" | "sessions.restore")
+            && caller != crate::rpc_bridge::Caller::Operator {
             return Err(format!("BadRequest: {method} is app-only"));
         }
         if matches!(method, "gateway.search_models" | "gateway.search_test" | "gateway.search_status")
@@ -814,8 +822,8 @@ impl Rpc {
             }
             "sessions.search" => {
                 let p: SearchParams = parse(params)?;
-                let found = muya_core::history_search::search_page(&p.query, &p.sessions, p.all, cancel);
-                to_value(&found)
+                let found = muya_core::history_search::search_page(&p.query, &p.sessions, p.all, &p.filter, cancel);
+                if p.report { to_value(&found) } else { to_value(&found.matches) }
             }
             "sessions.around" => {
                 let p: AroundParams = parse(params)?;
@@ -1407,6 +1415,22 @@ mod operator_only_tests {
             assert_eq!(e, format!("BadRequest: {m} is app-only"));
             let e = rpc.call_as(crate::rpc_bridge::Caller::Operator, m, "{}", &cancel).unwrap_err();
             assert!(!e.contains("app-only"), "{m}: {e}");
+        }
+    }
+
+    /// The answers of these hold what was said as it is; for agents it is masked and scoped by the tools of the broker.
+    #[test]
+    fn an_agent_caller_is_refused_what_the_page_does_with_histories() {
+        let rpc = Rpc::new(schedules::ScheduleState::client());
+        let cancel = AtomicBool::new(false);
+        for m in ["sessions.search", "sessions.around", "sessions.history", "sessions.export", "sessions.transcript", "sessions.archive", "sessions.archived", "sessions.restore"] {
+            let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, r#"{"agents":[]}"#, &cancel).unwrap_err();
+            assert_eq!(e, format!("BadRequest: {m} is app-only"));
+            // These two take anything and would read the real histories; tests/rpc.rs asks them as the app.
+            if !matches!(m, "sessions.history" | "sessions.archived") {
+                let e = rpc.call_as(crate::rpc_bridge::Caller::Operator, m, "[1]", &cancel).unwrap_err();
+                assert!(!e.contains("app-only"), "{m}: {e}");
+            }
         }
     }
 

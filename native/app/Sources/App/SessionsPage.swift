@@ -63,7 +63,9 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
 
     /// Past sessions of every agent, as the daemon listed them (Claude rows have a transcript file, the others do not).
     private(set) var entries: [HistoryEntry] = []
-    private(set) var matches: [String: ContentMatch]?
+    private(set) var matches: [String: ContentMatch]? { didSet { if matches == nil { report = nil } } }
+    /// What the last search says is not among its matches.
+    private(set) var report: SearchReport?
     private var nodes: [SessionNode] = []
     private var debounce: Timer?
     private var searchReq: UInt64 = 0
@@ -209,6 +211,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
 
     /// Changes the filter bar choices, remembers them and redraws the list.
     func setFilters(_ change: (inout SessionFilters) -> Void) {
+        let before = filters
         change(&filters)
         store.prefs.set("sessionsAgent", filters.agent.rawValue)
         store.prefs.set("sessionsDate", filters.date.rawValue)
@@ -217,6 +220,11 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         dateSeg.selected = SessionFilters.Recency.allCases.firstIndex(of: filters.date) ?? 0
         groupSwitch.isOn = filters.groupByProject
         applyFilter()
+        // The daemon filters before it cuts, so other filters are another search.
+        if query.contentTerm != nil, before.agent != filters.agent || before.date != filters.date {
+            matches = nil
+            startSearchIfNeeded()
+        }
     }
 
     // MARK: Data
@@ -310,7 +318,8 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         } else {
             empty.stringValue = entries.isEmpty ? "No transcript history." : "No matching sessions."
             empty.isHidden = !shown.isEmpty || !liveShown.isEmpty
-            status.stringValue = statusText(shown: shown.count) + (liveShown.isEmpty ? "" : " · \(liveShown.count) running") + (agentError.map { " · \($0)" } ?? "")
+            status.toolTip = report?.unreadable.isEmpty == false ? report?.unreadable.joined(separator: "\n") : nil
+            status.stringValue = statusText(shown: shown.count) + (report?.note.map { " · \($0)" } ?? "") + (liveShown.isEmpty ? "" : " · \(liveShown.count) running") + (agentError.map { " · \($0)" } ?? "")
         }
         updateButtons()
     }
@@ -381,13 +390,18 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         searching = true
         applyFilter()
         let refs = searchScope().map { ["id": $0.sessionId, "cwd": $0.cwd, "path": $0.path, "agent": $0.agent, "name": $0.name ?? ""] }
+        let live = (agentRows + liveCodexRows).map(\.sessionId)
         // all: every conversation of the three agents, so a session that is running now and one that is no longer listed match too.
-        searchReq = store.call("sessions.search", ["query": term, "sessions": refs, "all": true]) { [weak self] r in
+        // Of those no branch is known.
+        let params: [String: Any] = ["query": term, "sessions": refs, "all": query.branch.isEmpty, "report": true,
+                                     "filter": SessionsLogic.searchFilter(query, filters, live: live, now: Date())]
+        searchReq = store.call("sessions.search", params) { [weak self] r in
             guard let self, serial == self.searchSerial else { return }
             self.searching = false
             self.searchReq = 0
             if case let .success(v) = r, v is NSNull == false {
-                self.matches = Dictionary(jsonObjects(v).compactMap(ContentMatch.init(json:)).map { ($0.sessionId, $0) }, uniquingKeysWith: { a, _ in a })
+                let report = SearchReport(v)
+                (self.matches, self.report) = (report.matches, report)
             } else if case let .failure(e) = r {
                 self.status.stringValue = "Search failed: \(describe(e))"
             }
