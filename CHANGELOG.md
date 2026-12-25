@@ -32,6 +32,7 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **"Copy from Password Store" in the provider form** did nothing when it was clicked.
 - **Muya fits a 14-inch display.** A window from a larger display is brought fully onto the smaller one, and dialogs are no longer higher than their window.
 - **Terminals no longer repeat or break lines** after the window, a panel or a tab changed their size.
+- **A tab you renamed in Muya follows Claude again.** The name given last counts: a later `/rename`, or a new name on the Sessions page, reaches the open tab.
 - **A session restart is no longer lost** when something looked at it at the same moment.
 - **A note deleted while it was being synced** no longer comes back.
 - **The Sessions page applies its filters to the whole search,** and says which conversations it could not read.

@@ -258,6 +258,23 @@ func runFaz4eTests() {
         check(ClaudeTitleLogic.isAutoName("api-7", cwd: "/w/api") && ClaudeTitleLogic.isAutoName("api", cwd: "/w/api/"), "auto names")
         check(!ClaudeTitleLogic.isAutoName("api-v2", cwd: "/w/api") && !ClaudeTitleLogic.isAutoName("api-", cwd: "/w/api") && !ClaudeTitleLogic.isAutoName("web-1", cwd: "/w/api"), "not auto")
     }
+    test("claude title: after a rename in Muya the tab follows only a name given later") {
+        let r = row([:]), other = row(["sessionId": "sid-2"])
+        func after(_ seen: String?, _ title: String?, _ row: AgentRow) -> ClaudeTitleLogic.Marked { ClaudeTitleLogic.afterMuyaRename(seen: seen, title: title, row: row) }
+        guard case let .note(old) = after(nil, "old", r) else { return check(false, "the name Claude has at the rename is noted") }
+        check(after(old, "old", r) == .keep, "unchanged: the Muya name stays")
+        check(after(old, " later ", r) == .follow("later"), "a later /rename wins")
+        check(after(old, nil, r) == .keep, "a title that cannot be read changes nothing")
+        guard case let .note(none) = after(nil, nil, r) else { return check(false, "no name yet is noted too") }
+        check(after(none, "first", r) == .follow("first"), "the first /rename after it wins")
+        guard case .note = after(old, "theirs", other) else { return check(false, "another conversation in the tab is noted, not followed") }
+        guard case .note = after(old, "api-3", r) else { return check(false, "an auto name is noted, not followed") }
+        var s = SessionUIState(); s.migrated = SessionUIState.marker
+        let u = "11111111-2222-4333-8444-555555555555"
+        s.rekey("7:9", to: u); s.renamed = [u]; s.titleSeen = ["7:9": old]; s.rekey("7:9", to: u)
+        check(SessionUIState.decode(s.encoded()) == .ok(s) && s.titleSeen == [u: old], "kept over a restart and a new key")
+        s.forget(u); check(s.titleSeen.isEmpty, "gone with the session")
+    }
     test("claude title: the tab's session is the one live top-level row under its shell, by a safe id") {
         let under: (Int32, Int32) -> Bool = { pid, shell in pid == shell + 1 }
         let a = row([:]), sub = row(["sessionId": "sid-2", "parentSessionId": "sid-1"]), done = row(["sessionId": "sid-3", "status": "stopped"])
