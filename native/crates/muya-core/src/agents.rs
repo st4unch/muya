@@ -69,12 +69,12 @@ fn resolve_claude_bin() -> String {
     candidates.into_iter().next().unwrap_or_else(|| "claude".to_string())
 }
 
-/// The first `claude` that accepts `probe` (e.g. `["plugin", "--help"]`) with exit 0. Same
-/// candidate order as `claude_bin`, but for a capability other than `agents --json` — the
+/// The newest `claude` that accepts `probe` (e.g. `["plugin", "--help"]`) with exit 0, chosen like
+/// `claude_bin`: a forgotten old install may come first and know the command too. The
 /// plugin commands need a CLI that has them, whichever one `agents` picked. Not cached (rare,
 /// operator-triggered calls).
 pub fn claude_bin_supporting(probe: &[&str]) -> Option<String> {
-    claude_candidates().into_iter().find(|c| {
+    pick_capable_claude(&claude_candidates(), |c| {
         Command::new(c)
             .args(probe)
             .stdin(std::process::Stdio::null())

@@ -36,10 +36,10 @@ fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
     }
 }
 
-/// Knows `plugin` (and logs every call); the login-shell/`~/.local/bin` candidate.
+/// Knows `plugin` (and logs every call); the `~/.local/bin` candidate. Newer than any real Claude of this Mac, which the login shell may name.
 const NEW_CLAUDE: &str = r#"#!/bin/sh
 case "$1" in
-  --version) echo "2.1.300 (Claude Code)";;
+  --version) echo "999.0.0 (Claude Code)";;
   agents) echo '[]';;
   plugin) if [ "$2" = "--help" ]; then exit 0; fi
           echo "$@" >> "$HOME/plugin.log"
