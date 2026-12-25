@@ -22,8 +22,11 @@ const MCP: [&str; 4] = ["mcp_list_servers", "search_tools", "describe_tool", "ru
 /// Only for an agent in a tab: they can never be attached.
 pub const PROVIDER_TOOLS: [&str; 2] = ["model_provider_propose", "background_agent_models"];
 
+/// What was said in other conversations is the operator's: it could go to any model a background agent runs on.
+pub const HISTORY_TOOLS: [&str; 2] = ["search_history", "read_history"];
+
 fn known() -> impl Iterator<Item = &'static ToolMeta> {
-    MUYA_TOOL_META.iter().chain(&NATIVE_TOOL_META).filter(|m| m.name != "muya_agent" && !super::manager::OPS.contains(&m.name) && !super::crew_run::OPS.contains(&m.name) && !PROVIDER_TOOLS.contains(&m.name))
+    MUYA_TOOL_META.iter().chain(&NATIVE_TOOL_META).filter(|m| m.name != "muya_agent" && !super::manager::OPS.contains(&m.name) && !super::crew_run::OPS.contains(&m.name) && !PROVIDER_TOOLS.contains(&m.name) && !HISTORY_TOOLS.contains(&m.name))
 }
 
 fn group(id: &str) -> Vec<&'static str> {
@@ -140,6 +143,9 @@ impl Guest {
         if PROVIDER_TOOLS.contains(&tool) {
             return Err("FORBIDDEN: a background agent cannot propose or list model providers.".into());
         }
+        if HISTORY_TOOLS.contains(&tool) {
+            return Err("FORBIDDEN: a background agent cannot search or read past conversations. Whoever started you can put what you need into the task.".into());
+        }
         if self.id.is_empty() {
             return Err("FORBIDDEN: this process was separated from what started it, so Muya cannot tell whether a background agent did. Run it without detaching it.".into());
         }
@@ -177,6 +183,20 @@ mod provider_tool_tests {
             }
             for tool in PROVIDER_TOOLS {
                 assert!(check(&[tool.to_string()], files).is_err(), "{tool}");
+            }
+        }
+    }
+    #[test]
+    fn no_background_agent_gets_past_conversations() {
+        for files in [Files::Read, Files::Check, Files::Change] {
+            for tool in HISTORY_TOOLS {
+                for given in ["all", "sessions"] {
+                    assert!(!names(&[given.to_string()], files).contains(&tool), "{given} {tool}");
+                }
+                assert!(check(&[tool.to_string()], files).is_err(), "{tool}");
+                // A list kept from an older Muya can still name it.
+                let guest = Guest { id: "one".into(), pid: 2, cwd: String::new(), files, given: vec!["all".into(), tool.into()] };
+                assert!(guest.allows(tool, || true).unwrap_err().contains("past conversations"), "{tool}");
             }
         }
     }

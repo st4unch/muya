@@ -2984,6 +2984,10 @@ async fn handle_read_session<H: BrokerHost>(host: &H, req: &BrokerReq) -> String
         Ok(Err(e)) => return err_resp(e),
         Err(e) => return err_resp(format!("read task failed: {e}")),
     };
+    // A background agent may run on a model of any provider: it reads what it opened itself and no other conversation.
+    if req.caller.starts_with("background:") && !agent_session_owned_by(&s.name, &req.caller) {
+        return err_resp("FORBIDDEN: a background agent can only read sessions and terminals that it opened itself.");
+    }
     if let Some(tid) = shell_terminal_id(&s.id) {
         let tab_kind = if s.agent.is_empty() { "shell".to_string() } else { s.agent.clone() };
         // A plain shell has no transcript: hand back what its terminal shows, scrollback included.
@@ -7330,6 +7334,24 @@ mod tests {
         let v = broker_call(&h, json!({"op":"send_to_session","target":"k-shell","text":"hello"}), "boss").await;
         assert_eq!(v["ok"], false, "{v}");
         assert!(v["error"].as_str().unwrap().contains("plain shell"), "{v}");
+    }
+
+    #[tokio::test]
+    async fn a_background_agent_reads_only_what_it_opened() {
+        let _serial = IDENTITY_TESTS.lock().await;
+        let h = term_host(vec![term(71, "bg-own", "shell", None, None), term(72, "bg-other", "shell", None, None)]);
+        register_agent_session("bg-own", "background:one");
+        let read = |target: &'static str, who: &'static str| broker_call(&h, json!({"op":"read_session","target":target}), who);
+        let own = read("bg-own", "background:one").await;
+        assert!(!own["error"].as_str().unwrap_or_default().contains("FORBIDDEN"), "{own}");
+        for (target, who) in [("bg-other", "background:one"), ("bg-own", "background:two")] {
+            let v = read(target, who).await;
+            assert!(v["error"].as_str().unwrap_or_default().contains("FORBIDDEN"), "{target} {who}: {v}");
+        }
+        // An agent in a tab reads as before.
+        let v = read("bg-other", "sess-tab").await;
+        assert!(!v["error"].as_str().unwrap_or_default().contains("FORBIDDEN"), "{v}");
+        release_agent_session("bg-own");
     }
 
     #[tokio::test]
