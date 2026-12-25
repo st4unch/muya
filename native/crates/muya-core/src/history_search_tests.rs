@@ -508,4 +508,12 @@ fn speed() {
         let n = h.search(q).len();
         println!("{q:16} {n:4} sessions {:6} ms", t.elapsed().as_millis());
     }
+    // As an agent, with a store of 100 values.
+    let values: Vec<(String, String)> = (0..100).map(|i| (format!("v{i}"), format!("stored-value-{i}"))).collect();
+    let mask = store(&values.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect::<Vec<_>>());
+    for (q, tools) in [("pangolin", Tools::None), ("server error", Tools::None), ("server error", Tools::None), ("pangolin", Tools::All), ("server error", Tools::All)] {
+        let t = std::time::Instant::now();
+        let o = search_in(&h.places, &Search { query: q, sessions: &[], all: true, filter: &Filter::default(), view: &agent(&mask, tools), threads: 4, patience: DEADLINE / 2, stop: &|| t.elapsed() >= DEADLINE });
+        println!("agent, tool output {}: {q:16} {:4} sessions {:6} ms, complete: {}", tools == Tools::All, o.total, t.elapsed().as_millis(), o.complete);
+    }
 }
