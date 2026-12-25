@@ -9,7 +9,7 @@ import json, re, subprocess, sys, pathlib
 NATIVE = pathlib.Path(__file__).resolve().parent.parent
 # Ghostty / libghostty-vt is built by zig outside cargo's view: listed by hand (progress doc S2 ext).
 EXTRA = [
-    ("libghostty-vt (Ghostty core)", "pinned commit a887df4", "MIT", "https://github.com/ghostty-org/ghostty"),
+    ("libghostty-vt (Ghostty core)", "pinned commit a887df4, with native/patches/ghostty-soft-wrap.patch", "MIT", "https://github.com/ghostty-org/ghostty"),
     ("Highway", "vendored in Ghostty", "Apache-2.0 OR BSD-3-Clause", "https://github.com/google/highway"),
     ("simdutf", "vendored in Ghostty", "Apache-2.0 OR MIT", "https://github.com/simdutf/simdutf"),
     ("Zig compiler_rt", "linked by Ghostty build", "MIT", "https://github.com/ziglang/zig"),
