@@ -36,6 +36,7 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Good to know
 
 - Model providers and entries handed to agents are not known to Muya 5.0.27 and older. Do not go back to one of these after you set them up.
+  Muya 5.0.28 can use the providers, but forgets which agent added them.
 
 ## [5.0.28] - 2026-12-25
 
