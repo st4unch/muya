@@ -1,7 +1,7 @@
 import AppKit
 
 /// The MCP page's server data and the actions on a server. It is not drawn: `McpServersView` lists `serverRows` and the
-/// inspector calls the actions here; the Gateway tab shows `replyFormatContent`. Every load and reply ends in `onChange`.
+/// inspector calls the actions here. Every load and reply ends in `onChange`.
 @MainActor
 final class GatewayManager: NSObject {
     let service: ResourcesService
@@ -9,13 +9,6 @@ final class GatewayManager: NSObject {
     var hostWindow: () -> NSWindow? = { nil }
     private var window: NSWindow? { hostWindow() }
     private(set) var notice = ""
-    private let replyFormats = ["toon", "json"]
-    private let replyFormatPicker = ThemedSegmented(options: ["TOON", "JSON"])
-    private let replyFormatError = Kit.label("", size: 12, color: Theme.dynamic(.dangerText), lines: 0)
-    private var replyFormat: String?
-    private var savingReplyFormat = false
-    private var replyFormatSave = 0
-    var replyFormatState: String { savingReplyFormat ? "saving" : replyFormat ?? "unavailable" }
     private var revision = 0
     private(set) var records: [[String: Any]] = []
     private(set) var editor: GatewayServerEditor?
@@ -30,31 +23,12 @@ final class GatewayManager: NSObject {
     private(set) var loadError: String?
     /// The servers, clients or notice changed: the lists redraw.
     var onChange: (() -> Void)?
-    /// The Reply format row of the Gateway tab (a title, the TOON / JSON switch and its error line).
-    private(set) var replyFormatContent: NSView = NSView()
-
     /// The built-in entry, the managed servers and the other clients' servers, in the list's stable order.
     var serverRows: [McpRow] { McpPageLogic.rows(servers: records, clients: clientRows, health: health) }
 
     init(service: ResourcesService) {
         self.service = service
         super.init()
-        let formatTitle = "MCP tool reply format"
-        replyFormatPicker.setAccessibilityLabel(formatTitle)
-        replyFormatPicker.onChange = { [weak self] i in
-            guard let self else { return }
-            self.pickReplyFormat(self.replyFormats[i])
-        }
-        let formatHelp = ThemedText.helper("TOON uses fewer tokens. JSON restores structured replies.")
-        let formatRow = ModalLayout.settingRow(title: formatTitle, helper: nil, helperField: formatHelp,
-                                              control: replyFormatPicker)
-        let formatContent = Kit.vstack([formatRow, replyFormatError], spacing: 4)
-        NSLayoutConstraint.activate([
-            formatRow.widthAnchor.constraint(equalTo: formatContent.widthAnchor),
-            formatHelp.trailingAnchor.constraint(equalTo: replyFormatPicker.leadingAnchor, constant: -16),
-        ])
-        replyFormatContent = formatContent
-        refreshReplyFormat()
         NotificationCenter.default.addObserver(self, selector: #selector(notice(_:)), name: .gatewayNotice, object: nil)
     }
 
@@ -75,12 +49,6 @@ final class GatewayManager: NSObject {
     func load(refreshHealth: Bool = false) {
         revision += 1
         let request = revision
-        let saved = replyFormatSave
-        service.gatewayMode { [weak self] reply in
-            guard let self, self.revision == request, self.replyFormatSave == saved, !self.savingReplyFormat else { return }
-            self.replyFormat = self.format(from: reply)
-            self.refreshReplyFormat()
-        }
         service.gateway("servers", [:]) { [weak self] reply in
             guard let self, self.revision == request else { return }
             if case let .failure(error) = reply { self.loading = false; self.loadError = error.message }
@@ -94,42 +62,6 @@ final class GatewayManager: NSObject {
                 if refreshHealth || !self.healthRequested { self.refreshClientHealth() }
             }
         }
-    }
-
-    private func format(from reply: Result<Any, RpcFailure>) -> String? {
-        guard case let .success(value) = reply,
-              let prefs = value as? [String: Any],
-              let format = prefs["mcpReplyFormat"] as? String,
-              replyFormats.contains(format) else { return nil }
-        return format
-    }
-
-    func pickReplyFormat(_ requested: String) {
-        guard replyFormats.contains(requested), !savingReplyFormat, replyFormat != nil else {
-            refreshReplyFormat()
-            return
-        }
-        savingReplyFormat = true
-        replyFormatSave += 1
-        replyFormatError.stringValue = ""
-        refreshReplyFormat()
-        service.setMCPReplyFormat(requested) { [weak self] reply in
-            guard let self else { return }
-            self.savingReplyFormat = false
-            if let saved = self.format(from: reply), saved == requested {
-                self.replyFormat = saved
-            } else {
-                self.replyFormatError.stringValue = "Could not save the MCP tool reply format."
-            }
-            self.refreshReplyFormat()
-        }
-    }
-
-    private func refreshReplyFormat() {
-        replyFormatPicker.selected = replyFormat.flatMap { replyFormats.firstIndex(of: $0) } ?? 0
-        replyFormatPicker.isEnabled = !savingReplyFormat && replyFormat != nil
-        replyFormatPicker.alphaValue = replyFormatPicker.isEnabled ? 1 : 0.5
-        replyFormatError.isHidden = replyFormatError.stringValue.isEmpty
     }
 
     // MARK: Test Connection

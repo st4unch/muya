@@ -173,6 +173,44 @@ func runMcpRedesignTests() {
         check(!(McpActivityLogic.response(c) ?? "S3cr3t").contains("S3cr3t") && !McpActivityLogic.safeJSON(c).contains("resultPreview"), "preview masked, not copied")
     }
 
+    test("McpRedesignTests: the gateway draft keeps what is stored and what was changed apart") {
+        func values(_ m: String, _ f: String, _ model: [String: String]? = nil) -> [String: Any] {
+            var d: [String: Any] = ["mcpToolMode": m, "mcpReplyFormat": f, "keepRunningInBackground": true]
+            if let model { d["mcpSearchModel"] = model }
+            return d
+        }
+        let haiku = ["cli": "claude", "model": "haiku", "effort": "low", "mode": "weak"]
+        var d = McpGatewayDraft()
+        d.set(mode: "compact")
+        check(!d.isChanged && d.shown == nil, "nothing can be changed before the settings are known")
+        d.load(McpGatewayValues(values("full", "toon"))!)
+        d.set(mode: "compact")
+        check(d.isChanged && d.stored?.mode == "full" && d.shown?.mode == "compact", "the stored mode stays what it is")
+        check(d.parameters.count == 1 && d.parameters["mcpToolMode"] as? String == "compact", "only the changed key is sent")
+        d.set(mode: "full"); check(!d.isChanged && d.parameters.isEmpty, "changing back is no change")
+        d.set(mode: "compact"); d.load(McpGatewayValues(values("full", "json", haiku))!)
+        check(d.shown?.format == "json" && d.shown?.model?.model == "haiku" && d.shown?.mode == "compact" && d.changedElsewhere(.mode) == nil, "untouched fields follow a change made elsewhere")
+        check(d.parameters.count == 1, "and are not written back")
+        d.set(format: "toon"); d.load(McpGatewayValues(values("full", "toon", haiku))!)
+        check(!d.isTouched(.format) && d.isTouched(.mode), "a field stored elsewhere with the same choice is no change any more")
+        var e = McpGatewayDraft(); e.load(McpGatewayValues(values("full", "toon", haiku))!)
+        e.set(model: nil)
+        check(e.parameters["mcpSearchModel"] is NSNull, "Off is sent as null")
+        var other = haiku; other["model"] = "sonnet"
+        e.load(McpGatewayValues(values("full", "toon", other))!)
+        check(e.shown?.model == nil && e.changedElsewhere(.model)?.hasPrefix("Changed elsewhere to Claude sonnet.") == true, "a change under the draft is told: \(e.changedElsewhere(.model) ?? "-")")
+        // saving
+        var s = McpGatewayDraft(); s.load(McpGatewayValues(values("full", "toon"))!)
+        s.set(mode: "compact"); s.set(format: "json")
+        let sent = s; s.set(mode: "full"); s.set(mode: "compact")
+        check(s.saved(sent, reply: values("compact", "json")).isEmpty && !s.isChanged && s.stored?.mode == "compact", "a save that is confirmed clears the draft")
+        s.set(mode: "full"); s.set(format: "toon"); let second = s
+        check(s.saved(second, reply: ["mcpToolMode": "full"]) == [.format], "a key the daemon does not answer is not saved")
+        var t = McpGatewayDraft(); t.load(McpGatewayValues(values("full", "toon"))!); t.set(mode: "compact"); let third = t; t.set(format: "json")
+        check(t.saved(third, reply: values("compact", "toon")).isEmpty && t.isChanged && t.shown?.format == "json", "what changed while saving stays a change")
+        t.reset(); check(!t.isChanged && t.shown?.mode == "compact", "Reset goes back to what is stored")
+    }
+
     test("McpRedesignTests: warnings have a group and a severity, missing sources are counted apart") {
         var s = InventorySnapshot(json: ["tools": [["tool": "claude", "installed": true, "version": "2.1"], ["tool": "codex", "installed": false]],
                                          "sources": [["id": "a", "tool": "claude", "path": "/w/.mcp.json", "status": "ok"], ["id": "b", "tool": "claude", "path": "/w/none.json", "status": "missing"]],

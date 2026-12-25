@@ -53,6 +53,50 @@ extension DebugServer {
             guard let t = McpSubtab.named(arg) else { return "error: mcp-subtab overview|configuration|tools|diagnostics" }
             servers.select(subtab: t)
             return "ok"
+        case "mcp-inventory":
+            // mcp-inventory [sources|warnings|none] opens a panel; compare <a> <b>, only on|off; answers what the tab shows
+            guard let v = page.inventoryView else { return "error: no inventory" }
+            let w = arg.split(separator: " ").map(String.init)
+            switch w.first {
+            case "sources", "warnings", "none": v.debugPanel(w[0])
+            case "compare" where w.count == 3: v.debugCompare.debugPick(w[1], w[2])
+            case "only": v.debugCompare.debugOnly(w.last == "on")
+            default: break
+            }
+            v.window?.layoutIfNeeded()
+            return json(["drawer": v.debugDrawer, "rows": v.list.rows.count, "cut": v.list.debugCut, "empty": v.emptyText, "compare": v.debugCompare.debugLines])
+        case "mcp-activity":
+            // mcp-activity [open <n>|close|query <text>|outcome <code>|minutes <n>|sort <column>|clear]; answers what the tab shows
+            guard let v = page.activityView else { return "error: no activity" }
+            let w = arg.split(separator: " ", maxSplits: 1).map(String.init), x = w.count > 1 ? w[1] : ""
+            switch w.first {
+            case "open": v.debugOpen(Int(x))
+            case "close": v.debugOpen(nil)
+            case "query": v.debugFilter { $0.query = x }
+            case "outcome": v.debugFilter { $0.outcome = x }; v.load()
+            case "minutes": v.debugFilter { $0.minutes = Int(x) ?? 0 }
+            case "sort": v.list.onSort?(x)
+            case "clear": v.clearFilters()
+            default: break
+            }
+            v.window?.layoutIfNeeded()
+            return json(v.debugInfo)
+        case "mcp-gateway":
+            // mcp-gateway [mode <m>|format <f>|pick <cli> <model> <when>|off|reset|save|test|reload]: changes stay a draft until save
+            guard let v = page.gatewayView else { return "error: no gateway" }
+            let w = arg.split(separator: " ").map(String.init), s = page.gatewaySettings
+            switch w.first {
+            case "mode" where w.count == 2: s.edit { $0.set(mode: w[1]) }
+            case "format" where w.count == 2: s.edit { $0.set(format: w[1]) }
+            case "pick" where w.count == 4: if !v.debugPick(cli: w[1], model: w[2], mode: w[3]) { return "error: not offered" }
+            case "off": v.debugOff()
+            case "reset": s.reset()
+            case "save": s.save()
+            case "test": s.test()
+            case "reload": s.load()
+            default: break
+            }
+            return json(v.debugInfo)
         case "mcp-query": servers.setQuery(arg); return "ok"
         case "mcp-sort":
             // mcp-sort <server|workspace|owner|connection|status|enabled>: a click on that title

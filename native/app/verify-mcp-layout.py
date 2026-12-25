@@ -189,6 +189,20 @@ check(debug("gw-mode compact") == "ok" and until(lambda: "Gateway · Compact" in
 debug("gw-mode full")
 until(lambda: "Gateway · Full" in state()["tabTitle"])
 check(shot("gateway", "dark") and shot("gateway", "light"), "AC7 Gateway screenshots")
+gw = lambda arg="": jdebug("mcp-gateway " + arg)
+info = gw("mode compact")
+check(info["changed"] and info["save"] and info["reset"] and info["shownMode"] == "compact" and info["state"] == "Unsaved changes", "AC15 a pick is a draft: " + json.dumps(info))
+check("Gateway · Full" in state()["tabTitle"] and "gateway mode=full" in "gateway " + debug("gw-card").splitlines()[0].replace("position=tabs ", ""), "AC15 the title keeps the stored mode: " + state()["tabTitle"])
+check(shot("gateway-draft", "dark"), "Gateway draft screenshot")
+debug("mcp-tab servers"); debug("mcp-tab gateway")
+check(gw()["changed"], "AC15 leaving the tab keeps the draft")
+info = gw("reset")
+check(not info["changed"] and not info["save"] and not info["reset"] and info["shownMode"] == "full", "AC15 Reset goes back, Save is off without changes")
+gw("format json"); gw("save")
+check(until(lambda: gw()["state"] == "Saved" and debug("gw-reply-format-state") == "json"), "AC15 Save stores the reply format")
+gw("format toon"); gw("save")
+check(until(lambda: debug("gw-reply-format-state") == "toon"), "and stores it back")
+check(info["narrowestText"] >= 260, "AC14 no text is squeezed: " + str(info["narrowestText"]))
 
 # --- 6. Activity tab ---------------------------------------------------------------------------------------------------------------
 debug("mcp-tab activity")
@@ -199,6 +213,16 @@ check(until(lambda: 1 <= debug("gw-card").count("\nrow\t") <= 4) and "outcome=ok
 check(shot("activity-errors", "dark"), "AC7 Activity (errors only) screenshot")
 debug("mcp-errors off")
 check(shot("activity", "dark") and shot("activity", "light"), "AC7 Activity screenshots")
+info = jdebug("mcp-activity")
+check(info["rows"] == 8 and not info["cut"], "AC12 eight recorded calls are eight rows: " + json.dumps(info)[:240])
+debug("mcp-errors on"); debug("mcp-activity open 0")
+info = jdebug("mcp-activity")
+check(info["drawer"] and "argsSummary" not in info["copy"] and "resultPreview" not in info["copy"] and "outcome" in info["copy"], "AC13 a call opens its details; Copy holds neither arguments nor the answer: " + json.dumps(info)[:300])
+check(shot("activity-details", "dark") and shot("activity-details", "light"), "Activity details screenshots")
+debug("mcp-activity close"); debug("mcp-activity clear")
+check(jdebug("mcp-activity query zzz")["empty"].startswith("No call matches"), "a search without a hit says so")
+debug("mcp-activity clear")
+check(until(lambda: jdebug("mcp-activity")["rows"] == 8), "Clear brings every call back")
 
 # --- 7. Inventory tab ---------------------------------------------------------------------------------------------------------------
 debug("mcp-tab inventory")
@@ -206,8 +230,23 @@ check(until(lambda: "state=ready" in debug("inv-state") or "state=" in debug("in
 check(state()["workspaceFilter"], "AC1 the Inventory tab shows its workspace filter in List")
 check(debug("inv-view compare") == "ok" and not state()["workspaceFilter"], "AC1 Compare hides the workspace filter (it spans every root)")
 check(shot("inventory-compare", "dark"), "AC7 Inventory Compare screenshot")
+cmp = jdebug("mcp-inventory compare alpha beta-with")["compare"]
+check(any(l.startswith("Workspace=alpha|") and l.endswith("|different") for l in cmp) and any(l.startswith("Command=") and l.endswith("|same") for l in cmp), "Compare marks what differs between two entries of one name: " + json.dumps(cmp)[:300])
+check(any(l == "Arguments=Not reported|Not reported|same" for l in cmp), "what the scan does not read is Not reported, not a difference")
+check(shot("inventory-compare", "light"), "Compare screenshot, light")
+check(all(l.endswith("|different") for l in jdebug("mcp-inventory only on")["compare"]), "Show differences only hides the rest")
+debug("mcp-inventory only off")
 check(debug("inv-view list") == "ok" and state()["workspaceFilter"], "AC1 List brings the workspace filter back")
 check(shot("inventory", "dark") and shot("inventory", "light"), "AC7 Inventory screenshots")
+check(jdebug("mcp-inventory")["cut"] == [], "no Inventory cell cuts a text that has room")
+for name in ("sources", "warnings"):
+    if jdebug("mcp-inventory " + name)["drawer"]:
+        check(shot("inventory-" + name, "dark"), f"the scan's {name} open in the drawer")
+debug("mcp-inventory none")
+debug("inv-click 0")
+check(jdebug("mcp-inventory")["drawer"] != "", "a click opens the entry's details")
+check(shot("inventory-details", "dark") and shot("inventory-details", "light"), "Inventory details screenshots")
+debug("mcp-inventory none")
 
 # --- 8. search, owner filter and count ------------------------------------------------------------------------------------------
 debug("mcp-tab servers")

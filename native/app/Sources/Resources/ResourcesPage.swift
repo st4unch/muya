@@ -154,7 +154,6 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         if scope == .mcp { return [.mcps] }
         return ResourceTab.allCases.filter { $0 != .mcps && (inventoryMode == .inventory || $0 != .plugins) }
     }
-    private let mcpCount = NSTextField(labelWithString: "")
 
     private let search = NSSearchField()
     private let refresh = ThemedButton("Refresh", style: .ghost)
@@ -162,10 +161,8 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private let tabs = ThemedSegmented(options: ResourceTab.allCases.map(\.title))
     private let kinds = ThemedSegmented(options: ["Skills", "MCPs"])
     private let listStack = NSStackView()
-    /// Gateway cards scroll with the list and live outside the rebuilt rows (PRD D18).
     private let listColumn = NSStackView()
-    private(set) lazy var gatewayCard = GatewayCardView(service: service)
-    private(set) lazy var modelSearchCard = ModelSearchCard(service: service)
+    private(set) lazy var gatewaySettings = McpGatewaySettings(service: service)
     private(set) lazy var gatewayManager = GatewayManager(service: service)
     /// Servers an agent added that wait for approval, at the top of the MCP page (zero height when none).
     let pendingApprovals = PendingApprovalsView()
@@ -174,8 +171,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private(set) var serversView: McpServersView?
     private(set) var activityView: McpActivityView?
     private(set) var gatewayView: McpGatewayView?
-    /// The inventory list, its bar and its detail: the whole page on Resources, the Inventory tab on the MCP page.
-    private let inventoryContainer = NSView()
+    private(set) var inventoryView: McpInventoryView?
     #if MUYA_TEST_HOOKS
     func revealModelSearch() {
         mcpLayout?.select(.gateway)
@@ -184,12 +180,14 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     #endif
     var listRowsView: NSView { listStack }
     /// Whether the Inventory tab shows its workspace filter (it hides in Compare, which reads every root).
-    var workspaceFilterVisible: Bool { !workspaceButton.isHidden }
+    #if MUYA_TEST_HOOKS
+    var workspaceFilterVisible: Bool { inventoryView?.workspaceFilterVisible ?? !workspaceButton.isHidden }
+    #endif
     private let listScroll = NSScrollView()
     private let detail = NSView()
     private var rows: [String: ResourceRow] = [:]
     /// The detail pane (test hooks inspect its scroll view).
-    var detailView: NSView { detail }
+    var detailView: NSView { inventoryView?.drawer ?? detail }
 
     init(service: ResourcesService, model: ResourcesModel, scope: ResourcesScope = .resources) {
         self.service = service
@@ -201,11 +199,8 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         // The model loads at its own construction; a page draws from what it holds and again on every change (D4).
         model.observe(change: { [weak self] in self?.modelChanged() }, connect: { [weak self] in
             guard let self, self.scope == .mcp else { return }
-            self.gatewayCard.load()
-            if self.shown {
-                self.modelSearchCard.load()
-                self.gatewayManager.load()
-            }
+            self.activityView?.load(); self.gatewaySettings.load()
+            if self.shown { self.gatewayManager.load() }
         })
         NotificationCenter.default.addObserver(self, selector: #selector(windowFocused), name: NSWindow.didBecomeKeyNotification, object: nil)
     }
@@ -227,9 +222,11 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
             for v in [make, bring, add] as [NSView] { accessory.addArrangedSubview(v) }
             titleBar.insertArrangedSubview(McpGlyph(.network, size: 17, color: Theme.dynamic(.accent)), at: 0)
             titleBar.setCustomSpacing(9, after: titleBar.arrangedSubviews[0])
-        } else {
-            for v in [search, refresh, create] as [NSView] { accessory.addArrangedSubview(v) }
+            buildMcpFrame()
+            render()
+            return
         }
+        for v in [search, refresh, create] as [NSView] { accessory.addArrangedSubview(v) }
         tabs.onChange = { [weak self] i in guard let self else { return }; self.select(tab: self.visibleTabs[safe: i] ?? .skills) }
         kinds.onChange = { [weak self] i in self?.marketKind = i; self?.selectedKey = nil; self?.scheduleMarket(immediately: true); self?.render() }
         tabs.setAccessibilityLabel("Resource type"); kinds.setAccessibilityLabel("Marketplace section")
@@ -239,9 +236,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         statusLine.setAccessibilityLabel("Inventory status")
         statusLine.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let tabsRow = Kit.hstack([tabs, kinds, NSView()], spacing: 12)
-        mcpCount.font = .systemFont(ofSize: 11); mcpCount.textColor = Theme.dynamic(.textMuted); mcpCount.setAccessibilityLabel("MCP count")
-        tabsRow.isHidden = scope == .mcp
-        barTools.setViews((scope == .mcp ? [search, mcpCount] : []) + [workspaceButton, viewMode, NSView(), statusLine] + (scope == .mcp ? [refresh] : []), in: .leading); barTools.orientation = .horizontal; barTools.spacing = 12; barTools.alignment = .centerY
+        barTools.setViews([workspaceButton, viewMode, NSView(), statusLine], in: .leading); barTools.orientation = .horizontal; barTools.spacing = 12; barTools.alignment = .centerY
         barStack.setViews([tabsRow, barTools], in: .leading); barStack.orientation = .vertical; barStack.alignment = .leading; barStack.spacing = 6
         tabsRow.translatesAutoresizingMaskIntoConstraints = false; barTools.translatesAutoresizingMaskIntoConstraints = false
         tabsRow.widthAnchor.constraint(equalTo: barStack.widthAnchor).isActive = true; barTools.widthAnchor.constraint(equalTo: barStack.widthAnchor).isActive = true
@@ -260,8 +255,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         listScroll.setAccessibilityLabel("Resources list")
         flipped.widthAnchor.constraint(equalTo: listScroll.contentView.widthAnchor).isActive = true
         let divider = Kit.divider(), vdivider = Kit.verticalDivider()
-        // On the MCP page the inventory is one tab of four: it lives in its own container, not straight in the page.
-        let host: NSView = scope == .mcp ? inventoryContainer : content
+        let host = content
         for v in [bar, divider, listScroll, vdivider, detail] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; host.addSubview(v) }
         detail.wantsLayer = false
         NSLayoutConstraint.activate([
@@ -271,7 +265,6 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
             vdivider.leadingAnchor.constraint(equalTo: listScroll.trailingAnchor), vdivider.topAnchor.constraint(equalTo: divider.bottomAnchor), vdivider.bottomAnchor.constraint(equalTo: host.bottomAnchor), vdivider.widthAnchor.constraint(equalToConstant: 1),
             detail.leadingAnchor.constraint(equalTo: vdivider.trailingAnchor), detail.trailingAnchor.constraint(equalTo: host.trailingAnchor), detail.topAnchor.constraint(equalTo: divider.bottomAnchor), detail.bottomAnchor.constraint(equalTo: host.bottomAnchor),
         ])
-        if scope == .mcp { buildMcpFrame() }
         render()
     }
 
@@ -282,19 +275,33 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         pendingApprovals.configure(service: service)
         pendingApprovals.insets = NSEdgeInsets(top: 12, left: 16, bottom: 0, right: 16)
         let servers = McpServersView(service: service, manager: gatewayManager)
-        let activity = McpActivityView(card: gatewayCard, manager: gatewayManager)
-        let gateway = McpGatewayView(card: gatewayCard, manager: gatewayManager, modelSearch: modelSearchCard)
-        let layout = McpLayoutView(pending: pendingApprovals, servers: servers, inventory: inventoryContainer, activity: activity, gateway: gateway)
+        let activity = McpActivityView(service: service, manager: gatewayManager)
+        let gateway = McpGatewayView(settings: gatewaySettings)
+        let inventory = McpInventoryView()
+        let layout = McpLayoutView(pending: pendingApprovals, servers: servers, inventory: inventory, activity: activity, gateway: gateway)
         serversView = servers; activityView = activity; gatewayView = gateway; mcpLayout = layout
         servers.onCount = { [weak layout] n in layout?.setCount(.servers, n) }
         layout.setCount(.servers, servers.allRows.count)
-        gatewayCard.onChange = { [weak self] in self?.mcpLayout?.setGatewayMode(self?.gatewayCard.knownMode) }
+        inventoryView = inventory
+        inventory.onCount = { [weak layout] n in layout?.setCount(.inventory, n) }
+        inventory.onQuery = { [weak self] q in self?.setQuery(q) }
+        inventory.onWorkspace = { [weak self] root in self?.setWorkspace(root) }
+        inventory.onComparing = { [weak self] on in self?.comparing = on; self?.render() }
+        inventory.onSelect = { [weak self] key in self?.selectedKey = key; self?.render() }
+        inventory.onRefresh = { [weak self] in self?.model.reload(); self?.refreshInventory() }
+        inventory.managed = { [weak self] in self?.gatewayManager.serverRows ?? [] }
+        gateway.onChange = { [weak self] in
+            guard let self else { return }
+            // The title tells the stored mode, never the draft.
+            self.mcpLayout?.setGatewayMode(self.gatewaySettings.unavailable ? nil : self.gatewaySettings.stored?.mode)
+            self.mcpLayout?.unsaved = self.gatewaySettings.hasChanges
+        }
         layout.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(layout)
         NSLayoutConstraint.activate([layout.topAnchor.constraint(equalTo: content.topAnchor), layout.leadingAnchor.constraint(equalTo: content.leadingAnchor), layout.trailingAnchor.constraint(equalTo: content.trailingAnchor), layout.bottomAnchor.constraint(equalTo: content.bottomAnchor)])
     }
 
-    override func didShow() { shown = true; model.reload(); model.loadInventory(); if scope == .mcp { pendingApprovals.load(); gatewayCard.load(); modelSearchCard.load(); gatewayManager.load() } }
+    override func didShow() { shown = true; model.reload(); model.loadInventory(); if scope == .mcp { pendingApprovals.load(); activityView?.load(); gatewaySettings.load(); gatewayManager.load() } }
     override func didHide() { shown = false }
 
     // MARK: Data
@@ -312,7 +319,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
 
     /// The Refresh button: a manual scan; the change event (or this reply's number) brings the new rows.
     func refreshInventory() {
-        if scope == .mcp { gatewayCard.load(); modelSearchCard.load(); gatewayManager.load() }
+        if scope == .mcp { activityView?.load(); gatewaySettings.load(); gatewayManager.load() }
         model.refreshInventory()
     }
 
@@ -320,7 +327,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     @objc func windowFocused() {
         guard shown else { return }
         model.loadInventory()
-        if scope == .mcp { modelSearchCard.load(); gatewayManager.load() }
+        if scope == .mcp { gatewaySettings.load(); gatewayManager.load() }
     }
 
     func fetchRaw(_ name: String) { model.fetchRaw(name) }
@@ -351,7 +358,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         tab = t; selectedKey = nil; fileText = nil; fileError = nil
         tabs.selected = visibleTabs.firstIndex(of: t) ?? 0
         if t == .marketplace { scheduleMarket(immediately: true) }
-        if t == .mcps, scope == .mcp { gatewayCard.load() }
+        if t == .mcps, scope == .mcp { activityView?.load(); gatewaySettings.load() }
         render()
     }
 
@@ -366,7 +373,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     func controlTextDidChange(_ obj: Notification) { setQuery(search.stringValue) }
 
     /// Keys of the rows now listed, in order (test hooks).
-    var visibleKeys: [String] { listStack.arrangedSubviews.compactMap { v in rows.first { $0.value === v }?.key } }
+    var visibleKeys: [String] { inventoryView?.list.rows.map(\.key) ?? listStack.arrangedSubviews.compactMap { v in rows.first { $0.value === v }?.key } }
 
     func setKind(_ k: Int) { marketKind = k; selectedKey = nil; scheduleMarket(immediately: true); render() }
 
@@ -435,6 +442,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     // MARK: Selection
 
     func select(key: String) {
+        if let inventoryView { inventoryView.open(key); return }
         selectedKey = key; fileText = nil; fileError = nil
         if inventoryMode == .inventory, tab != .marketplace {
             // D25: never the key as a path; only the scanner-set `file` of a file-backed row is read.
@@ -466,20 +474,29 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         switch t { case .skills: return legacy.skills.count; case .agents: return legacy.agents.count; case .hooks: return legacy.hooks.count; case .mcps: return legacy.mcps.count; default: return 0 }
     }
 
+    /// The MCP page: its Inventory tab draws the model itself.
+    private func renderInventoryTab(_ view: McpInventoryView) {
+        let fallback = inventoryMode != .inventory
+        let legacy = fallback ? ResourcesLogic.filtered(resources, tab: .mcps, query: query).mcps : nil
+        renderedRows = legacy.map { $0.map { RenderedRow(key: "\($0.agent):\($0.name)", tool: $0.agent, kind: "mcp", name: $0.name, origin: "-", state: "-") } }
+            ?? inventory.map { InventoryLogic.items($0, tab: .mcps, root: workspace, query: query).map { it in
+                RenderedRow(key: it.id, tool: it.tool, kind: it.kind, name: it.name, origin: InventoryLogic.originLabel(it), state: InventoryLogic.stateLabel(InventoryLogic.effectiveState(it, in: workspace)))
+            } } ?? []
+        view.update(McpInventoryState(snapshot: inventory, legacy: legacy, error: fallback ? error : inventory == nil ? inventoryError : nil, loading: fallback ? loading : inventoryLoading,
+                                      query: query, workspace: workspace, comparing: comparing && !fallback, selected: selectedKey))
+        listBuilds = view.list.builds; lastListBuildMs = view.list.lastBuildMs
+    }
+
     private func render() {
+        if let inventoryView { renderInventoryTab(inventoryView); return }
         let counts = ResourcesLogic.filtered(resources, tab: tab, query: query)
         tabs.options = visibleTabs.map { t in t == .marketplace ? t.title : (tab == .marketplace ? t.title : "\(t.title)  \(count(t, counts))") }
-        if scope == .mcp { mcpCount.stringValue = "MCPs \(count(.mcps, counts))" }
         tabs.selected = visibleTabs.firstIndex(of: tab) ?? 0
         kinds.isHidden = tab != .marketplace; kinds.selected = marketKind
         search.placeholderString = tab == .marketplace ? "Search the marketplace…" : "Search…"
         refresh.isEnabled = inventoryMode == .inventory ? !inventoryLoading : !loading
         let inventoryTools = inventoryMode == .inventory && tab != .marketplace
-        if scope == .mcp {
-            for v in [workspaceButton, viewMode, statusLine] as [NSView] { v.isHidden = !inventoryTools }
-            // Compare reads every root, so the workspace filter has nothing to say there; it comes back with List.
-            workspaceButton.isHidden = !inventoryTools || comparing
-        } else { barTools.isHidden = !inventoryTools }
+        barTools.isHidden = !inventoryTools
         workspaceButton.title = "Workspace: " + (workspace.map { ($0 as NSString).lastPathComponent } ?? "All") + "  ⌄"
         viewMode.selected = comparing ? 1 : 0
         statusLine.stringValue = inventory.map { s in
@@ -676,8 +693,8 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     }
 
     #if MUYA_TEST_HOOKS
-    var barHeight: CGFloat { barStack.frame.height }
-    var detailHeight: CGFloat { detail.frame.height }
+    var barHeight: CGFloat { inventoryView?.barHeight ?? barStack.frame.height }
+    var detailHeight: CGFloat { inventoryView?.list.frame.height ?? detail.frame.height }
     #endif
 
     /// Item x workspace: a filled dot when active there, a hollow dot (state label as tooltip) when present but not active, a dash when it does not apply.
