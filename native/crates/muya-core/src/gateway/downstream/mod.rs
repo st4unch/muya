@@ -760,11 +760,13 @@ pub trait OAuthVault: VaultAccess + Send {
         name: &str,
         value: Option<Zeroizing<String>>,
     ) -> std::result::Result<(), String>;
-    /// Writes only while the entry is still `seen`; `false` when another copy of Muya has saved another one.
+    /// Takes over what another copy of Muya has saved; best effort.
+    fn oauth_refresh(&self);
+    /// Writes only while there is an entry, and with `seen` only while it is that one; `false` when nothing was written.
     fn oauth_replace(
         &self,
         name: &str,
-        seen: &str,
+        seen: Option<&str>,
         value: Option<Zeroizing<String>>,
     ) -> std::result::Result<bool, String>;
     fn oauth_entries(&self) -> Vec<(String, Zeroizing<String>)>;
@@ -781,10 +783,13 @@ impl OAuthVault for crate::credstore::CredStore {
     ) -> std::result::Result<(), String> {
         crate::credstore::gateway_oauth_set(self, name, value)
     }
+    fn oauth_refresh(&self) {
+        crate::credstore::refresh(self);
+    }
     fn oauth_replace(
         &self,
         name: &str,
-        seen: &str,
+        seen: Option<&str>,
         value: Option<Zeroizing<String>>,
     ) -> std::result::Result<bool, String> {
         crate::credstore::gateway_oauth_replace(self, name, seen, value)

@@ -1103,7 +1103,7 @@ impl Rpc {
                 // First, so that an ended change is already in `lastChange`.
                 let changing = self.changing.now();
                 let file = credstore::credstore_file_facts();
-                Ok(json!({
+                let mut status = json!({
                     "initialized": s.initialized,
                     "unlocked": s.unlocked,
                     // Touch ID is offered only when it was turned on AND this app can see its own Keychain item
@@ -1113,8 +1113,12 @@ impl Rpc {
                     "saltDigest": file.salt_digest,
                     "earlierPassword": file.earlier_password,
                     "changing": changing,
-                    "lastChange": self.changing.last(),
-                }))
+                });
+                // Its notes are for the one who changed the password.
+                if caller == crate::rpc_bridge::Caller::Operator {
+                    status["lastChange"] = self.changing.last();
+                }
+                Ok(status)
             }
             // The master password (or the Touch ID request) arrives over the owner-only, peer-checked daemon
             // socket and never leaves this process; the derived key is wiped on `vault.lock`.
@@ -1334,6 +1338,17 @@ mod operator_only_tests {
             assert!(e.contains("operator-only"), "{m}: {e}");
         }
         assert!(!vault_operator_only("vault.list") && !vault_operator_only("vault.status"));
+    }
+
+    // Only with test-hooks: a build with them refuses the account's home and has no Keychain.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn only_the_operator_sees_the_last_change_in_the_vault_status() {
+        let rpc = Rpc::new(schedules::ScheduleState::client());
+        let status = |caller| rpc.call_as(caller, "vault.status", "{}", &AtomicBool::new(false)).unwrap();
+        assert!(status(crate::rpc_bridge::Caller::Operator).get("lastChange").is_some());
+        let other = status(crate::rpc_bridge::Caller::Agent);
+        assert!(other.get("lastChange").is_none() && other["changing"] == false, "{other}");
     }
 
     #[test]

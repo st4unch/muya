@@ -742,6 +742,52 @@ fn a_save_does_not_write_back_a_key_that_another_copy_replaced() {
     assert!(on_disk(&f, &id).is_none() && on_disk(&f, &second).is_some());
 }
 
+/// Another copy moves the provider while this save waits for the vault, so the second look refuses what the first one allowed.
+#[test]
+fn a_refused_save_ends_no_agents_access() {
+    let (f, fake) = (fx(), Fake::start(true));
+    let id = f.add(&fake.url(), false);
+    let _grant = f.grant(&id).unwrap();
+    let grants = || f.providers.proxy().status().grants;
+    let hooks = f.dir.path().join("MUYA_TEST_VAULT");
+    std::fs::create_dir(&hooks).unwrap();
+    std::fs::write(hooks.join("pause-P2"), "").unwrap();
+    let (folder, theirs) = (f.dir.path().to_owned(), id.clone());
+    let other = std::thread::spawn(move || {
+        credstore::test_use_folder(&folder);
+        let store = credstore::test_second_holder(&folder);
+        let mut entry = credstore::model_secret(&store, &theirs).unwrap().unwrap();
+        entry.destination.base_url = "https://moved.example.test/v1".into();
+        credstore::model_secret_set(&store, &theirs, Some(entry)).unwrap();
+    });
+    while !hooks.join("reached-P2").exists() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // After the look before the checks has given up (2 s), and before the write does (4 s).
+    let release = std::thread::spawn({ let pause = hooks.join("pause-P2"); move || { std::thread::sleep(Duration::from_secs(3)); std::fs::remove_file(pause).unwrap() } });
+    assert_eq!(code(f.edit(&id, json!({"key": "other"}))), "KEY_REQUIRED");
+    release.join().unwrap();
+    other.join().unwrap();
+    assert_eq!(grants(), 1);
+
+    // Neither do a vault or a settings file that cannot be written, also for a removal.
+    let (f, fake) = (fx(), Fake::start(true));
+    let id = f.add(&fake.url(), false);
+    let _grant = f.grant(&id).unwrap();
+    let grants = || f.providers.proxy().status().grants;
+    let hooks = f.dir.path().join("MUYA_TEST_VAULT");
+    std::fs::create_dir(&hooks).unwrap();
+    std::fs::write(hooks.join("fail-rename"), "").unwrap();
+    assert!(f.edit(&id, json!({"key": "other"})).is_err() && f.providers.remove(&id, false).is_err());
+    std::fs::remove_file(hooks.join("fail-rename")).unwrap();
+    std::fs::set_permissions(f.state(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = [f.edit(&id, json!({"key": "other"})).is_err(), f.edit(&id, json!({"provider": {"enabled": false}})).is_err(), f.providers.remove(&id, false).is_err()];
+    std::fs::set_permissions(f.state(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!((refused, grants()), ([true; 3], 1));
+    f.edit(&id, json!({"key": "other"})).unwrap();
+    assert_eq!(grants(), 0);
+}
+
 /// What was checked and what is written are two looks at the vault: the second decides, and an undo spares a later entry.
 #[test]
 fn a_provider_entry_is_planned_from_what_the_vault_has_at_that_moment() {

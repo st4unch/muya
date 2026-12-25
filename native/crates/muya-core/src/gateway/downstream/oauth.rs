@@ -278,7 +278,7 @@ impl Gateway {
                             .as_ref()
                             .is_some_and(|saved| config_matches(record, saved))
                 }) {
-                    let _ = vault.oauth_replace(&name, &value, None);
+                    let _ = vault.oauth_replace(&name, Some(&value), None);
                 }
             }
             state
@@ -576,6 +576,8 @@ impl Gateway {
         let Ok(vault) = self.oauth_vault() else {
             return;
         };
+        // Another copy of Muya may have renewed: some servers end the whole sign-in when a spent refresh token comes again.
+        vault.oauth_refresh();
         let Ok(Some((seen, mut saved))) = read_raw(vault.as_ref(), record) else {
             return;
         };
@@ -628,10 +630,13 @@ impl Gateway {
                 return;
             }
             let written = if has_tokens {
-                write(vault.as_ref(), record, &saved).is_ok()
+                // Not over an entry that was removed during the exchange: the sign-in would come back.
+                let stored = body(&saved).ok().and_then(|body| vault.oauth_replace(name, None, Some(body)).ok());
+                has_tokens = stored != Some(false);
+                stored.is_some()
             } else {
                 // Another copy of Muya may have renewed first and spent the refresh token: then its tokens stay.
-                let expired = body(&saved).ok().and_then(|body| vault.oauth_replace(name, &seen, Some(body)).ok());
+                let expired = body(&saved).ok().and_then(|body| vault.oauth_replace(name, Some(&seen), Some(body)).ok());
                 if let (Some(false), Ok(Some(theirs))) = (expired, read(vault.as_ref(), record)) {
                     has_tokens = !theirs.expired;
                     saved = theirs;
@@ -658,7 +663,7 @@ impl Gateway {
 
 #[cfg(test)]
 mod tests {
-    use super::{expiry_stage, next_warning, DAY, WEEK};
+    use super::{expiry_stage, next_warning, Arc, DAY, WEEK};
 
     #[test]
     fn expiry_boundaries_use_the_injected_clock() {
@@ -734,19 +739,22 @@ mod tests {
         });
     }
 
-    #[test]
-    fn a_failed_renewal_keeps_the_tokens_that_another_copy_has_saved() {
-        use super::*;
-        use crate::credstore;
-        let dir = tempfile::tempdir().unwrap();
-        let vault = Arc::new(credstore::test_store(dir.path()));
-        let gateway = Gateway::open(dir.path(), dir.path()).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
-            // The refresh token was spent by the other copy, so the server refuses it.
+    /// A signed-in server "mail" whose token endpoint runs `meanwhile` with the vault folder and then gives `answer`.
+    struct Renewal {
+        dir: tempfile::TempDir,
+        vault: Arc<crate::credstore::CredStore>,
+        gateway: Arc<super::Gateway>,
+        record: super::Record,
+        server: wiremock::MockServer,
+    }
+
+    impl Renewal {
+        async fn new(status: u16, answer: super::Value, meanwhile: impl Fn(&Renewed) + Send + Sync + 'static) -> Self {
+            use super::*;
+            let dir = tempfile::tempdir().unwrap();
+            let vault = Arc::new(crate::credstore::test_store(dir.path()));
+            let gateway = Gateway::open(dir.path(), dir.path()).unwrap();
             let server = wiremock::MockServer::start().await;
-            let refusal = wiremock::ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"}));
-            wiremock::Mock::given(wiremock::matchers::method("POST")).respond_with(refusal).mount(&server).await;
             let definition: crate::gateway::downstream::Definition = serde_json::from_value(
                 json!({"name": "mail", "kind": "remote", "url": format!("{}/mcp", server.uri()), "auth": {"method": "oauth"}}),
             )
@@ -755,35 +763,115 @@ mod tests {
             gateway.put(definition, Some(&consent)).unwrap();
             gateway.attach_oauth(Handle::current(), vault.clone());
             let record = gateway.record("mail").unwrap();
-            let saved = |access: &str| -> Saved {
-                serde_json::from_value(json!({
-                    "definition": record.consent.definition_hash, "consent_at": record.consent.at, "resource": format!("{}/mcp", server.uri()),
-                    "issuer": server.uri(), "token_url": format!("{}/token", server.uri()),
-                    "registration": {"client_id": "id", "issuer": server.uri()},
-                    "access": access, "refresh": "refresh", "expires_at": now() + 3600, "refresh_at": now() + 3000,
-                }))
-                .unwrap()
+            let seen = Renewed { folder: dir.path().to_owned(), gateway: gateway.clone(), record: record.clone(), uri: server.uri() };
+            let respond = move |_: &wiremock::Request| {
+                crate::credstore::test_use_folder(&seen.folder);
+                meanwhile(&seen);
+                wiremock::ResponseTemplate::new(status).set_body_json(answer.clone())
             };
-            let renew = || async {
-                let task = {
-                    let mut state = gateway.state.lock().unwrap();
-                    let task = new_task(&mut state);
-                    state.oauth.entry("mail".into()).or_default().timer = Some(task.clone());
-                    task
-                };
-                gateway.oauth_renew(&record, &task).await;
+            wiremock::Mock::given(wiremock::matchers::method("POST")).respond_with(respond).mount(&server).await;
+            Self { dir, vault, gateway, record, server }
+        }
+
+        fn saved(&self, tokens: &str) -> super::Saved {
+            saved(&self.record, &self.server.uri(), tokens)
+        }
+
+        async fn run(&self) {
+            let task = {
+                let mut state = self.gateway.state.lock().unwrap();
+                let task = super::new_task(&mut state);
+                state.oauth.entry("mail".into()).or_default().timer = Some(task.clone());
+                task
             };
-            write(vault.as_ref(), &record, &saved("first")).unwrap();
-            write(&credstore::test_second_holder(dir.path()), &record, &saved("theirs")).unwrap();
-            renew().await;
-            for holder in [vault.as_ref(), &credstore::test_second_holder(dir.path())] {
-                let kept = read(holder, &record).unwrap().unwrap();
+            self.gateway.oauth_renew(&self.record, &task).await;
+        }
+
+        /// The entry in the file.
+        fn on_disk(&self) -> Option<super::Saved> {
+            super::read(&crate::credstore::test_second_holder(self.dir.path()), &self.record).unwrap()
+        }
+    }
+
+    /// What the token endpoint may touch while the renewal waits for it.
+    struct Renewed {
+        folder: std::path::PathBuf,
+        gateway: Arc<super::Gateway>,
+        record: super::Record,
+        uri: String,
+    }
+
+    fn saved(record: &super::Record, uri: &str, tokens: &str) -> super::Saved {
+        serde_json::from_value(serde_json::json!({
+            "definition": record.consent.definition_hash, "consent_at": record.consent.at, "resource": format!("{uri}/mcp"),
+            "issuer": uri, "token_url": format!("{uri}/token"), "registration": {"client_id": "id", "issuer": uri},
+            "access": tokens, "refresh": format!("{tokens}-refresh"), "expires_at": super::now() + 3600, "refresh_at": super::now() + 3000,
+        }))
+        .unwrap()
+    }
+
+    fn block(f: impl std::future::Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+    }
+
+    #[test]
+    fn a_failed_renewal_keeps_the_tokens_that_another_copy_has_saved() {
+        use super::*;
+        use crate::credstore::test_second_holder;
+        block(async {
+            // The refresh token is spent by the other copy at that moment, so the server refuses it.
+            let once = std::sync::Once::new();
+            let r = Renewal::new(400, json!({"error": "invalid_grant"}), move |during| {
+                once.call_once(|| write(&test_second_holder(&during.folder), &during.record, &saved(&during.record, &during.uri, "theirs")).unwrap());
+            })
+            .await;
+            write(r.vault.as_ref(), &r.record, &r.saved("first")).unwrap();
+            r.run().await;
+            for kept in [r.on_disk().unwrap(), read(r.vault.as_ref(), &r.record).unwrap().unwrap()] {
                 assert_eq!((kept.access.as_str(), kept.expired), ("theirs", false));
             }
-            assert_eq!(gateway.oauth_secrets(&record).unwrap()[0].1.as_str(), "theirs");
+            assert_eq!(r.gateway.oauth_secrets(&r.record).unwrap()[0].1.as_str(), "theirs");
             // Nobody has saved since: now the server needs a sign-in.
-            renew().await;
-            assert!(read(vault.as_ref(), &record).unwrap().unwrap().expired);
+            r.run().await;
+            assert!(r.on_disk().unwrap().expired);
+        });
+    }
+
+    fn fresh() -> super::Value {
+        serde_json::json!({"access_token": "fresh", "token_type": "Bearer", "expires_in": 3600, "refresh_token": "next"})
+    }
+
+    #[test]
+    fn a_renewal_sends_the_refresh_token_that_another_copy_has_saved() {
+        use super::*;
+        block(async {
+            let r = Renewal::new(200, fresh(), |_| {}).await;
+            write(r.vault.as_ref(), &r.record, &r.saved("first")).unwrap();
+            write(&crate::credstore::test_second_holder(r.dir.path()), &r.record, &r.saved("rotated")).unwrap();
+            r.run().await;
+            let sent = r.server.received_requests().await.unwrap();
+            let body = String::from_utf8(sent[0].body.clone()).unwrap();
+            assert!(sent.len() == 1 && body.contains("refresh_token=rotated-refresh"), "{body}");
+            assert_eq!(r.on_disk().unwrap().access.as_str(), "fresh");
+        });
+    }
+
+    #[test]
+    fn a_sign_in_removed_during_its_renewal_does_not_come_back() {
+        use super::*;
+        block(async {
+            let removers: [fn(&Renewed); 2] = [
+                |during| crate::credstore::test_second_holder(&during.folder).oauth_set("mail", None).unwrap(),
+                |during| during.gateway.delete_oauth("mail"),
+            ];
+            for (n, remove) in removers.into_iter().enumerate() {
+                let r = Renewal::new(200, fresh(), remove).await;
+                write(r.vault.as_ref(), &r.record, &r.saved("first")).unwrap();
+                r.run().await;
+                assert!(r.on_disk().is_none(), "remover {n}");
+                assert_eq!(r.gateway.oauth_secrets(&r.record).unwrap_err().kind, "auth_expired", "remover {n}");
+                assert_eq!(r.gateway.list()["servers"][0]["status"], "needs_login", "remover {n}");
+            }
         });
     }
 }
