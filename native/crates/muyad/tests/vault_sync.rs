@@ -701,11 +701,14 @@ fn mass_delete_waits_for_confirm() {
     for i in 0..10 {
         a.put(&format!("m{i}.md"), format!("note {i}"));
     }
+    // Asked for: macOS can report file changes later than any limit here, and this test is not about the watcher.
+    b.rpc("notes_sync.sync_now", json!({})).unwrap();
     until("ten on b", 20, || (0..10).all(|i| b.has(&format!("m{i}.md"), format!("note {i}"))));
     quiet(&mut a, &mut b);
     for i in 1..10 {
         a.rm(&format!("m{i}.md"));
     }
+    b.rpc("notes_sync.sync_now", json!({})).unwrap();
     until("b shows the held count", 30, || b.device(&a)["needs_delete_confirm"] == json!(9));
     assert!((0..10).all(|i| b.get(&format!("m{i}.md")).is_some()), "nothing deleted yet");
 

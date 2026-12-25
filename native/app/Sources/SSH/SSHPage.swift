@@ -423,7 +423,7 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
     /// False on a Mac with no store yet: there is no password to type, so the create flow keeps its "Unlock…" button.
     private var storeInitialized = true
     let unlockCard = UnlockCard()
-    var notice = VaultNotice() { didSet { noticeView.text = notice.text } }
+    var notice = VaultNotice() { didSet { noticeView.text = notice.text; noticeView.hasOK = notice.hasOK } }
     private let noticeView = VaultNoticeView()
     private static let collapsedKey = "muya.vault.collapsed"
     private var collapsed: Set<String> {
@@ -447,6 +447,7 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
         importCredButton.onClick = { [weak self] in self?.beginImport(key: false) }
         exportBackupButton.onClick = { [weak self] in self?.exportBackup() }
         moreButton.onClick = { [weak self] in self?.showMore() }
+        noticeView.onOK = { [weak self] in self?.noticeSeen() }
         // Row 1: status on the left, actions on the right (classic). Row 2: the search field, full width. Below 760 px the
         // two ghost buttons drop their words and keep their icon / tooltip so the row never overflows.
         toolbar.orientation = .vertical; toolbar.alignment = .leading; toolbar.spacing = 12
@@ -518,6 +519,13 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
         }
         syncUnlockCard()
         rebuild()
+    }
+
+    private func noticeSeen() {
+        hub.service.putBackSeen(notice.putBack) { [weak self] r in
+            if case let .failure(e) = r { self?.showMessage(e.message, error: true) }
+            self?.reload()
+        }
     }
 
     /// Whether the inline card is what the locked Password Store shows (an existing store, locked).
@@ -787,6 +795,7 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
         case "lock": lockTapped(); return "ok"
         case "changepw": if unlockCard.isHidden { hub.changeMasterPassword() } else { unlockCard.onChangePassword?() }; return "ok"
         case "notice": return notice.text ?? "none"
+        case "notice-ok": guard notice.hasOK else { return "error: no OK" }; noticeSeen(); return "ok"
         case "new": beginNew(); return "ok"
         case "import": beginImport(key: p.count == 2 && p[1] == "key"); return "ok"
         case "formset":   // formset <id> <value>
@@ -805,7 +814,7 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
             guard p.count == 2, let s = rows.first(where: { $0.label == p[1] }) else { return "error: no such secret" }
             switch act { case "show": toggleReveal(s); case "copy": copy(s); case "edit": beginEdit(s); default: hub.service.remove(id: s.id) { [weak self] _ in self?.hub.reloadAll() } }   // no confirmation sheet from the debug socket
             return "ok"
-        default: return "error: ssh-secret show|copy|edit|delete <label> | lock | collapse <group> | rows | layout | changepw | notice"
+        default: return "error: ssh-secret show|copy|edit|delete <label> | lock | collapse <group> | rows | layout | changepw | notice | notice-ok"
         }
     }
     #endif

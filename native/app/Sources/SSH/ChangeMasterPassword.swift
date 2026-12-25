@@ -26,6 +26,16 @@ enum ChangeMasterPassword {
     static let unconfirmed = "Muya could not confirm the change. Lock the store, then try the new password; if it fails, use the old one."
     static let earlierNotice = "This store opened with an earlier master password. Another copy of Muya replaced the file; entries added since the change may be missing. Quit other copies and change the password again."
 
+    /// Names only. A name can be any text, so it is kept to one short line and cannot pass for a part of the notice.
+    static func putBackNotice(_ names: [String]) -> String {
+        let short = names.prefix(5).map { n in
+            let line = n.components(separatedBy: .whitespacesAndNewlines.union(.controlCharacters)).filter { !$0.isEmpty }.joined(separator: " ")
+            return "“\(line.count > 40 ? line.prefix(40) + "…" : line)”"
+        }
+        let list = short.joined(separator: ", ") + (names.count > 5 ? " and \(names.count - 5) more" : "")
+        return "An older copy of Muya overwrote the store. Muya put back: \(list). If you removed one of them in the older copy, delete it here again. Quit the older copy."
+    }
+
     /// 2 s for another copy that is saving, plus ten times what a change takes in a release build (0.12 s at most in ten runs).
     static let limit: TimeInterval = 2 + 10 * 0.12
 
@@ -174,11 +184,14 @@ final class MasterPasswordChange {
     }
 }
 
-/// The notice that stays on the page: an unconfirmed change until the store is opened again, else the earlier password (D6).
+/// The notice that stays on the page: an unconfirmed change until the store is opened again, else the earlier password (D6), else
+/// what was put back, which the operator takes away.
 struct VaultNotice {
     private var unconfirmed = false, seenClosed = false, earlier = false
+    private(set) var putBack: [String] = []
 
-    var text: String? { unconfirmed ? ChangeMasterPassword.unconfirmed : earlier ? ChangeMasterPassword.earlierNotice : nil }
+    var text: String? { unconfirmed ? ChangeMasterPassword.unconfirmed : earlier ? ChangeMasterPassword.earlierNotice : putBack.isEmpty ? nil : ChangeMasterPassword.putBackNotice(putBack) }
+    var hasOK: Bool { !unconfirmed && !earlier && !putBack.isEmpty }
 
     mutating func ended(_ o: ChangeMasterPassword.Outcome) {
         switch o {
@@ -193,6 +206,7 @@ struct VaultNotice {
 
     mutating func read(_ st: SSHService.VaultStatus) {
         earlier = st.earlierPassword
+        putBack = st.putBack
         if !st.unlocked { seenClosed = true } else if seenClosed { unconfirmed = false }
     }
 }

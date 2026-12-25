@@ -144,6 +144,23 @@ for _ in $(seq 20); do [[ "$(dbg "rail SSH")" == ok* ]] && break; sleep 1; done;
 expect "after the next start the store is as it was, open" "$(dbg ssh-state)" "rows=2"
 lock; unlock "$THIRD"; waitfor "rows=2"; expect "and the change was finished without the app" "$(dbg ssh-state)" "rows=2"
 
+echo "--- an older copy saves what it had when it was unlocked"
+O=$TMPDIR/older-home; mkdir -p "$O/.claude"; cp "$VAULT" "$O/.claude/muya-ssh-vault.enc"
+expect "a secret is replaced here" "$(rpc vault.update '{"reference": "lab-router", "secret": "test-value-9"}')" "ok"
+expect "and one is added" "$(rpc vault.add '{"label": "lab-new", "secretKind": "token", "secret": "test-value-8"}')" "ok"
+HOME=$O MUYA_TEST_MASTER=$THIRD "$CLASSIC" add from-older test-value-7 Lab older >/dev/null && cp "$O/.claude/muya-ssh-vault.enc" "$VAULT" || fail "the older copy did not save"
+lock; unlock "$THIRD"; waitfor "rows=4"; sleep 1
+expect "nothing is lost on either side" "$(dbg ssh-state)" "rows=4"
+dbg "ssh-secret show lab-router" >/dev/null; sleep 1; expect "the replaced secret keeps its new value" "$(dbg "ssh-secret rows")" "test-value-9"
+N=$(dbg "ssh-secret notice")
+expect "the page names what was put back" "$N" "An older copy of Muya overwrote the store. Muya put back: "
+expect "the replaced one" "$N" "“lab-router”"; expect "the added one" "$N" "“lab-new”"; nexpect "no other" "$N" "lab-db"; nexpect "no value" "$N" "test-value"
+both "put-back"
+dbg "window 900 760" >/dev/null; sleep 0.6; both "put-back-narrow"; dbg "window 1280 860" >/dev/null
+lock; unlock "$THIRD"; waitfor "rows=4"; sleep 1; expect "it stays until it was read" "$(dbg "ssh-secret notice")" "“lab-router”"
+expect "OK takes it away" "$(dbg "ssh-secret notice-ok")" "ok"; sleep 1; expect "it is gone" "$(dbg "ssh-secret notice")" "none"
+lock; unlock "$THIRD"; waitfor "rows=4"; sleep 1; expect "for good" "$(dbg "ssh-secret notice")" "none"
+
 echo "--- no trace of a password"
 ls "$DEV"/*.log >/dev/null 2>&1 && pass "there are logs to search" || fail "no logs"
 HITS=$(grep -rlaE 'SENTINEL|horse' "$DEV" "$TALK" 2>/dev/null)

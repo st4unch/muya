@@ -1707,6 +1707,11 @@ mod tests {
         std::fs::write(d.vault.path().join(name), text).unwrap();
     }
 
+    /// What the watcher tells the host. The real one tells it as well, but macOS can take 20 s for that on a busy Mac.
+    fn vault_changed(d: &Dev) {
+        d.host.0.tx.send(Cmd::LocalChange).unwrap();
+    }
+
     fn has(d: &Dev, name: &str, text: &str) -> bool {
         std::fs::read_to_string(d.vault.path().join(name)).is_ok_and(|t| t == text)
     }
@@ -2454,8 +2459,14 @@ mod tests {
         let (a, b) = pair(Mode::Realtime);
         wait("the first rounds are over", 15, || [&a, &b].iter().all(|d| d.host.status().stats.rounds >= 1 && d.host.status().state == HostState::Idle));
         put(&b, "from-b.md", "written on b");
+        vault_changed(&b);
         wait("note reaches a", 15, || has(&a, "from-b.md", "written on b"));
-        // Long enough for a's watcher to see the write the sync made and for any echo to travel back.
+        // a's own round can bring the note before b has claimed.
+        wait("b claimed and a knows", 15, || b.host.status().claim_confirmed && a.host.status().active.as_deref() == Some("beta"));
+        wait("a told b", 15, || b.host.status().stats.changed_received >= 1);
+        vault_changed(&a);
+        vault_changed(&b);
+        // Long enough for any echo to travel back.
         std::thread::sleep(Duration::from_millis(1500));
         let (sa, sb) = (a.host.status(), b.host.status());
         assert_eq!(sa.stats.claims_sent, 0, "a must not take its own sync write for an edit: {sa:?}");
@@ -2469,10 +2480,12 @@ mod tests {
     fn a_local_edit_while_passive_claims_and_notifies() {
         let (a, b) = pair(Mode::Realtime);
         put(&b, "first.md", "1");
+        vault_changed(&b);
         wait("first note reaches a", 15, || has(&a, "first.md", "1"));
         // a's sync can fetch the note before b's watcher fires; b's claim then lands after a's edit and wins.
         wait("b claimed and a knows", 15, || b.host.status().claim_confirmed && a.host.status().active.as_deref() == Some("beta"));
         put(&a, "second.md", "2");
+        vault_changed(&a);
         wait("second note reaches b", 15, || has(&b, "second.md", "2"));
         wait("a took over", 10, || a.host.status().this_is_active && !b.host.status().this_is_active);
         assert_eq!(b.host.status().active.as_deref(), Some("alpha"));
@@ -2498,6 +2511,8 @@ mod tests {
         b.host.sync_now().unwrap();
         wait("b has all ten", 15, || (0..10).all(|i| has(&b, &format!("n{i}.md"), &format!("note {i}"))));
         wait("first round done", 10, || b.host.status().state == HostState::Idle);
+        // Only a note that a has synced itself can be deleted there; before that, b's copy is a new note to a.
+        wait("a has pulled as well", 15, || device(&a, &b).last_report.is_some());
         for i in 1..10 {
             std::fs::remove_file(a.vault.path().join(format!("n{i}.md"))).unwrap();
         }

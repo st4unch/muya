@@ -306,7 +306,7 @@ pub fn vault_operator_only(method: &str) -> bool {
     matches!(
         method,
         "vault.reveal" | "vault.save" | "vault.remove" | "vault.add" | "vault.update" | "vault.export_backup" | "vault.export_master" | "vault.export_cred" | "vault.import_key" | "vault.import_secret"
-            | "vault.change_password" | "vault.init" | "vault.unlock" | "vault.lock" | "vault.activity" | "vault.touchid.enable" | "vault.touchid.disable"
+            | "vault.change_password" | "vault.init" | "vault.unlock" | "vault.lock" | "vault.activity" | "vault.put_back_seen" | "vault.touchid.enable" | "vault.touchid.disable"
     )
 }
 
@@ -325,6 +325,11 @@ struct VaultUnlockParams {
     /// After a master-password unlock, also turn Touch ID on (writes this app's own Keychain item).
     #[serde(default, rename = "enableTouchId")]
     enable_touch_id: bool,
+}
+
+#[derive(Deserialize)]
+struct VaultNamesParams {
+    names: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1126,9 +1131,10 @@ impl Rpc {
                     "earlierPassword": file.earlier_password,
                     "changing": changing,
                 });
-                // Its notes are for the one who changed the password.
+                // Its notes are for the one who changed the password, and what was put back is for the operator to check.
                 if caller == crate::rpc_bridge::Caller::Operator {
                     status["lastChange"] = self.changing.last();
+                    status["putBack"] = json!(credstore::put_back_labels(&self.vault));
                 }
                 Ok(status)
             }
@@ -1140,6 +1146,10 @@ impl Rpc {
             "vault.activity" => {
                 self.idle.touch();
                 Ok(Value::Null)
+            }
+            "vault.put_back_seen" => {
+                let p: VaultNamesParams = crate::rpc_vault::parse(params)?;
+                credstore::put_back_seen(&self.vault, &p.names).map(|()| Value::Null)
             }
             "vault.init" => {
                 let p: VaultMasterParams = crate::rpc_vault::parse(params)?;
@@ -1345,7 +1355,7 @@ mod operator_only_tests {
             assert!(!e.contains("operator-only"), "{m}: {e}");
         }
         // Without the operator's half: some of these work without parameters, and a unit test has no home of its own.
-        for m in ["vault.change_password", "vault.init", "vault.unlock", "vault.lock", "vault.activity", "vault.touchid.enable", "vault.touchid.disable"] {
+        for m in ["vault.change_password", "vault.init", "vault.unlock", "vault.lock", "vault.activity", "vault.put_back_seen", "vault.touchid.enable", "vault.touchid.disable"] {
             let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, "{}", &cancel).unwrap_err();
             assert!(e.contains("operator-only"), "{m}: {e}");
         }
@@ -1368,9 +1378,10 @@ mod operator_only_tests {
         }
         let rpc = Rpc::new(schedules::ScheduleState::client());
         let status = |caller| rpc.call_as(caller, "vault.status", "{}", &AtomicBool::new(false)).unwrap();
-        assert!(status(crate::rpc_bridge::Caller::Operator).get("lastChange").is_some());
+        let mine = status(crate::rpc_bridge::Caller::Operator);
+        assert!(mine.get("lastChange").is_some() && mine.get("putBack").is_some());
         let other = status(crate::rpc_bridge::Caller::Agent);
-        assert!(other.get("lastChange").is_none() && other["changing"] == false, "{other}");
+        assert!(other.get("lastChange").is_none() && other.get("putBack").is_none() && other["changing"] == false, "{other}");
     }
 
     #[test]
