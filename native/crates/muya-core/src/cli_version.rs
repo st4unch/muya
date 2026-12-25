@@ -267,6 +267,8 @@ mod tests {
         c.kill().unwrap();
         c.wait().unwrap();
     }
+
+    #[test]
     fn an_agent_is_known_by_its_own_name_and_not_by_an_argument() {
         let is = |exe: &str, argv: &[&str], kind: &str| is_agent(&Proc { pid: 1, exe: exe.into(), argv: argv.iter().map(|a| a.to_string()).collect(), started: 0 }, kind);
         assert!(is("/x/share/claude/versions/2.1.358", &["claude", "--resume", "a"], "claude"), "installed by its own installer");
