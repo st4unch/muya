@@ -959,7 +959,7 @@ def adding_checks():
     check("pending" in said_ or "waits" in said_, "with the choice off it is a proposal", said_)
     until(lambda: row("Named proxy").get("state") == "pending")
     open_review("Named proxy")
-    check(until(lambda: review().get("key") == "from-store") and review()["suggested"] == "Key: entry gateway-key, chosen by the agent", "the review names the entry the agent chose, and it is chosen", review())
+    check(until(lambda: review().get("key") == "from-store") and review()["suggested"] == "Key: entry “gateway-key”, chosen by the agent", "the review names the entry the agent chose, and it is chosen", review())
     shots("review-suggested")
     audits("review with the agent's entry")
     dbg("cfg-review cancel")

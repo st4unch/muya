@@ -223,7 +223,7 @@ func runAgentsAddTests() {
     }
     test("agents that add: the review names the entry the agent chose") {
         check(AgentConfigLogic.suggestedKeyLine(record()) == nil, "none")
-        check(AgentConfigLogic.suggestedKeyLine(record(["suggestedSecret": "e1", "suggestedSecretName": "gateway-key"])) == "Key: entry gateway-key, chosen by the agent", "named")
+        check(AgentConfigLogic.suggestedKeyLine(record(["suggestedSecret": "e1", "suggestedSecretName": "gateway-key"])) == "Key: entry “gateway-key”, chosen by the agent", "named")
         check(AgentConfigLogic.suggestedKeyLine(record(["suggestedSecret": "e1", "suggestedSecretName": NSNull()]))!.contains("Unlock"), "unknown while locked")
     }
     test("a save asks the server first only when that can say something") {
