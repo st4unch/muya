@@ -62,6 +62,8 @@ fn start(tag: &str, sessions: &str) -> Env {
         &format!("#!/bin/sh\necho '{sessions}'\n"),
     );
     script(&env.home.join("bin/opencode"), "#!/bin/sh\necho '[]'\n");
+    // A Codex that starts but lists nothing. Without it a Codex installed on this Mac would be asked.
+    script(&env.home.join("bin/codex"), "#!/bin/sh\n[ \"$2\" = --help ]\n");
     let muyad = Command::new(env!("CARGO_BIN_EXE_muyad"))
         .env_clear()
         .env("HOME", &env.home)
