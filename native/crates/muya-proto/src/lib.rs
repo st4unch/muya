@@ -23,7 +23,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const PROTO_MAJOR: u16 = 1;
-pub const PROTO_MINOR: u16 = 5;
+pub const PROTO_MINOR: u16 = 6;
 /// Oldest minor of the same major a server still serves. A hello below it is `Incompatible`.
 pub const MINOR_FLOOR: u16 = 0;
 /// First minor that understands [`Control::Detach`].
@@ -36,6 +36,8 @@ pub const MINOR_UPGRADE: u16 = 3;
 pub const MINOR_HANDOFF: u16 = 4;
 /// `FolderProbe` / `FolderProbeResult` (PRD folder-access): the daemon asks macOS for one protected folder.
 pub const MINOR_FOLDER_ACCESS: u16 = 5;
+/// First minor that understands [`Control::Resized`].
+pub const MINOR_RESIZED: u16 = 6;
 /// The folder names a `FolderProbe` may carry; the daemons derive the paths themselves (D8).
 pub const PROBE_FOLDERS: [&str; 3] = ["documents", "desktop", "downloads"];
 /// The statuses a `FolderProbeResult` may carry.
@@ -198,6 +200,9 @@ pub enum Control {
     /// `Attach` resumes with a fresh snapshot. Lets the app keep a VT replica only for visible sessions.
     Detach { id: u64 },
     Resize { id: u64, cols: u16, rows: u16 },
+    /// (minor >= 6, muyad -> app) The output after this message is for this size, the output before it for the size before.
+    /// Sent to a connection that streams the session, and before each snapshot.
+    Resized { id: u64, cols: u16, rows: u16 },
     /// Repaint request after a lossy re-adopt: ptyd jiggles the size (SIGWINCH).
     Resync { id: u64 },
     Signal { id: u64, signal: i32 },
@@ -408,6 +413,7 @@ pub fn min_minor(c: &Control) -> u16 {
         | Control::Parked { .. }
         | Control::NotParked => MINOR_HANDOFF,
         Control::FolderProbe { .. } | Control::FolderProbeResult { .. } => MINOR_FOLDER_ACCESS,
+        Control::Resized { .. } => MINOR_RESIZED,
         _ => 0,
     }
 }
@@ -640,7 +646,15 @@ mod tests {
     #[test]
     fn hello_wire_format_is_stable() {
         let json = serde_json::to_string(&hello(Role::Muyad, "b")).unwrap();
-        assert_eq!(json, r#"{"type":"hello","major":1,"minor":5,"role":"muyad","build":"b"}"#);
+        assert_eq!(json, r#"{"type":"hello","major":1,"minor":6,"role":"muyad","build":"b"}"#);
+    }
+
+    #[test]
+    fn resized_needs_minor_6_and_has_a_stable_shape() {
+        let c = Control::Resized { id: 3, cols: 100, rows: 30 };
+        assert_eq!((PROTO_MINOR, min_minor(&c)), (6, 6));
+        assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"type":"resized","id":3,"cols":100,"rows":30}"#);
+        assert_eq!(needs_minor(&c, 5).is_some(), true);
     }
 
     /// `Detach` is a minor-1 addition: it round-trips, and a minor-0 hello still negotiates.
@@ -823,7 +837,6 @@ mod tests {
     /// AC1: the folder probe pair is a 1.5 message and has a stable shape.
     #[test]
     fn folder_probe_pair_needs_minor_5_and_has_stable_shapes() {
-        assert_eq!(PROTO_MINOR, 5);
         let probe = Control::FolderProbe { folder: "documents".into() };
         let result = Control::FolderProbeResult { folder: "desktop".into(), status: "granted".into(), bundle_id: "com.staunch.muya.ptyd".into() };
         assert_eq!(min_minor(&probe), 5);

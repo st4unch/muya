@@ -73,7 +73,7 @@ final class ScheduledPromptSheet: NSObject, NSTableViewDataSource, NSTableViewDe
         resetForm()
         reloadList()
         runner.onChange = { [weak self] in self?.reloadList() }
-        parent.beginSheet(window)
+        parent.beginFittedSheet(window)
     }
 
     private func build() {

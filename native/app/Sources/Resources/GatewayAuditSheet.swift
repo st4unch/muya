@@ -39,7 +39,7 @@ final class GatewayAuditSheet {
         panel.isReleasedWhenClosed = false
         panel.onCancel = { [weak self] in self?.close() }
         self.panel = panel
-        host.beginSheet(panel)
+        host.beginFittedSheet(panel)
         load()
     }
 

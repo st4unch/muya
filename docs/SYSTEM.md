@@ -135,9 +135,11 @@ Dependency direction: app → `muyad` → `muya-ptyd`. Neither daemon depends on
 | app ↔ `muyad` | Unix socket, framed (`crates/muya-proto`) | hello/welcome with `major.minor`; control frames + `Rpc` | peer code-signature check (`crates/muya-peer`) |
 | `muyad` ↔ `muya-ptyd` | Unix socket `ptyd.sock` (mode 0600), same framing | `Spawn`, `List`, `Attach` (ring replay + mode restore sequence), `Resize`, `Resync`, `Signal`, `Close`, `Upgrade` | signed-peer check, peers inside a session refused |
 
-Protocol version today: **1.5** (`crates/muya-proto/src/lib.rs`, `PROTO_MINOR`). Same major is served down to `MINOR_FLOOR = 0`; a message above the minor a peer announced is refused (`needs_minor`); another major yields the version-skew error and the app's restart dialog (AC19 of `docs/prd-native-rewrite.md`).
+Protocol version today: **1.6** (`crates/muya-proto/src/lib.rs`, `PROTO_MINOR`). Same major is served down to `MINOR_FLOOR = 0`; a message above the minor a peer announced is refused (`needs_minor`); another major yields the version-skew error and the app's restart dialog (AC19 of `docs/prd-native-rewrite.md`).
 
 Minor 5 (`docs/prd-folder-access.md`) adds the folder-access probe: `FolderProbe { folder }` (muyad -> ptyd, role `Muyad` only, `folder` is `documents` | `desktop` | `downloads`, answered at once with `Ok`) and the unsolicited `FolderProbeResult { folder, status, bundle_id }` (`status`: `granted` | `denied` | `missing` | `error` | `skipped` | `interrupted`), sent only to the requesting connection and only if it announced minor >= 5; it has its own arm in muyad's `read_ptyd` and never enters `replies`. The app reaches it through the app-only muyad RPC `folder_access.probe({folder, process: "ptyd" | "muyad"})` -> `{process, status, bundle_id}` (`unavailable` when ptyd announced a minor below 5). The listing runs on its own thread with a 120 s deadline; a pending probe is answered `interrupted` before `Upgrade` or `Handoff` acts. The daemons compute the folder paths from the passwd home, answer `skipped` unless `$HOME` is that home, and use an inert prober in test, `test-hooks` and e2e builds (`crates/muya-peer/src/folder_probe.rs`).
+
+Minor 6 adds `Resized { id, cols, rows }` (muyad -> app, unsolicited): the size of a session's terminal, sent before `Attached` and after every resize at its place in the output stream. The app's copy (`Replica.swift`) changes size only on that frame, never on its own, so both break and join wrapped lines at the same byte. An older muyad sends none; the app then resizes its copy when it asks for the size, as before. An app below minor 6 is not sent the frame.
 
 ### 15.3 Session lifecycle (today)
 
@@ -188,6 +190,8 @@ Terminal output is not persisted anywhere today (AC23 of `docs/prd-native-rewrit
 - ptyd ids restart at 1 and pids are reused: `id:pid` is not an identity across a ptyd restart.
 - Dev copies are not a "managed install"; the takeover branch runs in a test only with `MUYA_TEST_EXPECT_MUYAD` / `MUYA_TEST_EXPECT_PTYD` (`app/Sources/App/Onboarding.swift:284`).
 - Verify scripts must use a throwaway `HOME` and their own sockets (`app/run-dev.sh`) and kill only pids they started; the operator's running Muya is never touched.
+- A program is told one size per change that lasts (`Sources/Logic/SettledSizes.swift`), and none while a page covers the terminal: a program that repaints itself in the normal screen (Claude without its full-screen mode) leaves one more copy of its screen in the scrollback for each size it hears about.
+- libghostty-vt is built with `native/patches/ghostty-soft-wrap.patch`: upstream keeps the soft-wrap marks of a row erased by `CSI 2 K` and of rows reused after `CSI 3 J`, and the next resize then joins rows that do not belong together. `scripts/ghostty-env.sh` keys the build by the patch's hash and stops when a newer Ghostty does not take it.
 
 ### 15.8 MCP sidecar and broker
 

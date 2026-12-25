@@ -184,7 +184,7 @@ final class FormSheet: NSObject, NSComboBoxDelegate {
     func present(on parent: NSWindow) {
         self.parent = parent
         fit()
-        parent.beginSheet(window)
+        parent.beginFittedSheet(window)
         window.makeFirstResponder(window.initialFirstResponder)
     }
 

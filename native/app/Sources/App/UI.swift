@@ -352,6 +352,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private(set) var wakeCount = 0
     private(set) var lastWakeResync: (sessionsBefore: Int, sessionsAfter: Int, seconds: Double)?
 
+    private var screenFit: ScreenFit?
     init(store: Store) {
         self.store = store
         agents = AgentService(home: store.home)
@@ -379,6 +380,8 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         window.contentView = frameView
         wireTile(tileView.tiles[0])
         window.center()
+        window.fitOntoScreen()
+        screenFit = ScreenFit { [weak self] in self.map { [$0.window, $0.settings.window] } ?? [] }
         // A copy started by an update stays invisible until the copy it replaces has quit (SwitchTakeover).
         if !SwitchTakeover.startsHidden(args: Array(CommandLine.arguments.dropFirst())) { window.makeKeyAndOrderFront(nil) }
         window.makeFirstResponder(terminal)
@@ -1090,7 +1093,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     private func gridChanged(_ view: TerminalView, _ cols: Int, _ rows: Int) {
-        if !gridMode { store.grid = (cols, rows) }
+        if !gridMode, !store.areTerminalsCovered { store.grid = (cols, rows) }
         if let s = view.session { store.ensureSize(s, cols: cols, rows: rows); view.requestDraw() }
         updateChrome()
     }

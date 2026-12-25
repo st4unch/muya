@@ -978,6 +978,7 @@ impl Muyad {
                         return;
                     }
                     announced = muya_proto::hello_minor(hello);
+                    out.minor.store(announced, std::sync::atomic::Ordering::Relaxed);
                     if let Control::Hello { role: r, .. } = hello {
                         role = Some(*r);
                     }
@@ -1142,7 +1143,10 @@ impl Muyad {
             Control::Attach { id } => {
                 let key = Arc::as_ptr(out) as usize;
                 let out = out.clone();
-                let sink: actor::Sink = Arc::new(move |f: &Frame| out.write(&f.encode()));
+                let sink: actor::Sink = Arc::new(move |f: &Frame| match f {
+                    Frame::Control(c) if muya_proto::min_minor(c) > out.minor.load(std::sync::atomic::Ordering::Relaxed) => true,
+                    f => out.write(&f.encode()),
+                });
                 // The actor sends Attached + snapshot itself, so no live frame can overtake them.
                 match self.ask(id, |reply| Cmd::Subscribe { key, sink, reply }) {
                     Some(()) => Control::Ok,
@@ -2428,11 +2432,13 @@ pub(crate) struct ClientOut {
     stream: Mutex<UnixStream>,
     dead: std::sync::atomic::AtomicBool,
     events: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
+    /// What this connection announced: it gets no newer message.
+    minor: std::sync::atomic::AtomicU16,
 }
 
 impl ClientOut {
     fn new(stream: UnixStream) -> Arc<Self> {
-        Arc::new(ClientOut { stream: Mutex::new(stream), dead: Default::default(), events: Mutex::new(None) })
+        Arc::new(ClientOut { stream: Mutex::new(stream), dead: Default::default(), events: Mutex::new(None), minor: Default::default() })
     }
 
     /// Writes one whole frame; `false` (and the connection shut down) when that failed or already had.

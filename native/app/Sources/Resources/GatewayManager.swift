@@ -371,7 +371,7 @@ final class GatewayServerEditor: NSObject {
         panel.onCancel = { [weak self] in self?.close() }
         dialog = panel
         showForm()
-        host.beginSheet(panel)
+        host.beginFittedSheet(panel)
     }
 
     private func close() {

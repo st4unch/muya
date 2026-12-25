@@ -725,7 +725,7 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
     func present(on window: NSWindow) {
         parent = window
         scrim = ModalScrim(over: window) {}
-        window.beginSheet(panel) { _ in }
+        window.beginFittedSheet(panel)
         panel.makeFirstResponder(role == nil ? name : task)
     }
 

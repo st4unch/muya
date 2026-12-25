@@ -96,7 +96,7 @@ final class BackgroundRoleForm: NSObject {
 
     func present(on window: NSWindow) {
         parent = window; scrim = ModalScrim(over: window) {}
-        window.beginSheet(panel) { _ in }
+        window.beginFittedSheet(panel)
     }
     func close() {
         scrim?.remove(); scrim = nil

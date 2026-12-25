@@ -63,7 +63,7 @@ public final class ThemedSelect: NSControl {
     private var textFont: NSFont { ThemeFont.sans(13) }
     public override var intrinsicContentSize: NSSize {
         let widest = titles.map { ($0 as NSString).size(withAttributes: [.font: textFont]).width }.max() ?? 40
-        return NSSize(width: ceil(widest) + 34, height: 30)
+        return NSSize(width: ceil(widest) + (plain ? 34 : 40), height: 30)   // draw leaves 39 beside the text
     }
     public override func draw(_ dirtyRect: NSRect) {
         if !plain { fillRounded(bounds.insetBy(dx: 0.5, dy: 0.5), radius: 7, fill: Theme.dynamic(.bgInput), stroke: Theme.dynamic(.borderControl)) }

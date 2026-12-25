@@ -40,8 +40,9 @@ final class Dialogs {
         panel.onCancel = { [weak self] in self?.dismiss() }
         let s = ModalScrim(over: host) { [weak self] in self?.dismiss() }
         s.attach(panel)
+        panel.fitHeight(over: host)
         let f = host.frame
-        panel.setFrameOrigin(NSPoint(x: f.midX - width / 2, y: f.midY - height / 2 + 40))
+        panel.setFrameOrigin(NSPoint(x: f.midX - width / 2, y: min(f.midY - panel.frame.height / 2 + 40, f.maxY - panel.frame.height)))
         panel.makeKeyAndOrderFront(nil)
         current = panel; scrim = s; primary = action
         panel.onDefault = { [weak action] in action?.onClick?() }

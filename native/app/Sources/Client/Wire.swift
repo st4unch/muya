@@ -4,9 +4,11 @@
 import Foundation
 
 public let protoMajor: UInt16 = 1
-public let protoMinor: UInt16 = 4
+public let protoMinor: UInt16 = 6
 /// First server minor that understands `detach`.
 public let minorDetach: UInt16 = 1
+/// First minor whose daemon says where in the output a new size begins (`resized`).
+public let minorResized: UInt16 = 6
 /// First server minor that understands `rpc` / `rpc_cancel`.
 public let minorRpc: UInt16 = 2
 /// First server minor that understands `upgrade` / `upgrading` and reports `cwd` in its session list (AC19).
@@ -73,6 +75,8 @@ public enum Control: Equatable, Sendable {
     case detach(id: UInt64)
     case attached(id: UInt64, startSeq: UInt64, endSeq: UInt64, modes: String)
     case resize(id: UInt64, cols: UInt16, rows: UInt16)
+    /// The output after this is for this size, the output before it for the size before (minor 6, from muyad).
+    case resized(id: UInt64, cols: UInt16, rows: UInt16)
     case close(id: UInt64)
     case key(id: UInt64, key: String, mods: UInt16, text: String?)
     case paste(id: UInt64, text: String)
@@ -130,6 +134,7 @@ extension Control {
         case let .detach(id): return ["type": "detach", "id": id]
         case let .attached(id, start, end, modes): return ["type": "attached", "id": id, "start_seq": start, "end_seq": end, "modes": modes]
         case let .resize(id, cols, rows): return ["type": "resize", "id": id, "cols": Int(cols), "rows": Int(rows)]
+        case let .resized(id, cols, rows): return ["type": "resized", "id": id, "cols": Int(cols), "rows": Int(rows)]
         case let .close(id): return ["type": "close", "id": id]
         case let .key(id, key, mods, text):
             var d: [String: Any] = ["type": "key", "id": id, "key": key, "mods": Int(mods)]
@@ -215,6 +220,7 @@ extension Control {
         case "detach": return .detach(id: try num("id"))
         case "attached": return .attached(id: try num("id"), startSeq: try num("start_seq"), endSeq: try num("end_seq"), modes: (obj["modes"] as? String) ?? "")
         case "resize": return .resize(id: try num("id"), cols: try num("cols"), rows: try num("rows"))
+        case "resized": return .resized(id: try num("id"), cols: try num("cols"), rows: try num("rows"))
         case "close": return .close(id: try num("id"))
         case "key": return .key(id: try num("id"), key: try str("key"), mods: try num("mods"), text: obj["text"] as? String)
         case "paste": return .paste(id: try num("id"), text: try str("text"))

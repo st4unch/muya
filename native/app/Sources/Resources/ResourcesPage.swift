@@ -595,7 +595,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         let opencode = ThemedButton("Install in opencode", style: .ghost)
         opencode.onClick = { [weak self] in self?.installPlugin(agent: "opencode") }
         opencode.isEnabled = !pluginInstalling
-        var views: [NSView] = [title, body, Kit.hstack([b, codex, opencode], spacing: 8)]
+        var views: [NSView] = [title, body, Kit.hstack([b, codex], spacing: 8), opencode]   // three do not fit beside each other in the list's column
         if let r = pluginResult {
             let l = NSTextField(wrappingLabelWithString: (r.ok ? "✓ " : "✗ ") + r.message); l.font = .systemFont(ofSize: 11); l.textColor = Theme.dynamic(r.ok ? .successText : .dangerText); views.append(l)
         }
@@ -858,7 +858,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
             self?.createWith(kind: k, request: req, agent: ["claude", "codex", "opencode"][agent.selected])
         }
         createSheet = sheet
-        win.beginSheet(sheet)
+        win.beginFittedSheet(sheet)
     }
 }
 

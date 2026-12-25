@@ -268,7 +268,7 @@ func runTakeoverPolicyTests() {
         check(out.first?.item == .raw(Data("ab".utf8)) && out[2].item == .key(key: "enter", mods: 0, text: nil), "items kept")
         check(h.isEmpty && h.bytes.isEmpty && h.hold(1, .paste(big)), "drained: bound reset")
     }
-    test("the app announces protocol 1.4") {
-        check(protoMinor == minorHandoff && minorHandoff == 4 && protoMinor >= minorUpgrade, "minor \(protoMinor)")
+    test("the app announces protocol 1.6") {
+        check(protoMinor == minorResized && minorHandoff == 4 && protoMinor >= minorUpgrade, "minor \(protoMinor)")
     }
 }

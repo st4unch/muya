@@ -58,7 +58,8 @@ enum LayoutAudit {
             needed = t.bounds.size   // a text view scrolls; its own size is what it needs
         case let b as NSButton:
             text = b.title
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            // The magnifier of a search field has a title of its own that is never drawn.
+            guard b.imagePosition != .imageOnly, !(b.superview is NSSearchField), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             truncates = [.byTruncatingTail, .byTruncatingHead, .byTruncatingMiddle].contains(b.lineBreakMode)
             let big = CGFloat.greatestFiniteMagnitude
             needed = b.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: big, height: big)) ?? .zero
@@ -111,9 +112,45 @@ enum LayoutAudit {
         "[\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))×\(Int(r.height))]"
     }
 
+    /// Buttons and pop-ups that draw their own title, narrower than it: the title runs over the neighbour or is cut.
+    private static func drawn(_ v: NSView) -> [String] {
+        guard !v.isHidden, v.alphaValue > 0.05 else { return [] }
+        var out: [String] = []
+        if v is ThemedButton || v is ModalButton || (v as? ThemedSelect)?.plain == false, v.bounds.width > 1, v.intrinsicContentSize.width > v.bounds.width + (v is ThemedSelect ? 1 : 16) {   // 16 of a button's 24 are air
+            let title = (v as? ThemedButton)?.title ?? (v as? ModalButton)?.title ?? (v as? ThemedSelect)?.titleOfSelectedItem ?? ""
+            out.append("CLIPPED '\(one(title))' needs \(Int(v.intrinsicContentSize.width))pt of width, has \(Int(v.bounds.width)) in \(place(v))")
+        }
+        return out + v.subviews.flatMap(drawn)
+    }
+
+    /// Labels and controls that reach over the edge of the window, and a sheet higher or wider than the window it hangs on
+    /// (420 is the height a sheet keeps on a very low window): on a display of the window's size they are out of reach.
+    private static func outside(_ win: NSWindow, _ root: NSView) -> [String] {
+        var out: [String] = []
+        let edge = root.convert(root.bounds, to: nil).insetBy(dx: -1, dy: -1)
+        func walk(_ v: NSView) {
+            guard !v.isHidden, v.alphaValue > 0.05 else { return }
+            if v is NSControl, !(v is NSScroller), v.bounds.width > 1, v.bounds.height > 1 {
+                var r = v.convert(v.bounds, to: nil), clip = v.superview
+                while let c = clip {
+                    if c is NSClipView { r = r.intersection(c.convert(c.bounds, to: nil)) }
+                    clip = c.superview
+                }
+                if r.width > 1, r.height > 1, !edge.contains(r) { out.append("OUTSIDE '\(one((v as? NSTextField)?.stringValue ?? v.accessibilityLabel() ?? ""))' \(box(r)) of \(box(edge)) in \(place(v))") }
+            }
+            v.subviews.forEach(walk)
+        }
+        walk(root)
+        if let host = win.sheetParent, win.frame.height > max(420, host.frame.height) + 1 || win.frame.width > host.frame.width + 1 {
+            out.append("OUTSIDE sheet \(box(win.frame)) on a window of \(box(host.frame))")
+        }
+        return out
+    }
+
     /// `text-audit` for one window: a count line, then one line per fault.
     /// overlap = two labels sharing more than a hairline of space; clipped = a wrapping label
-    /// that is not tall enough for its own text; cut = a single-line label that has to truncate.
+    /// that is not tall enough for its own text; cut = a single-line label that has to truncate;
+    /// outside = a label or control over the window's edge.
     static func report(_ win: NSWindow, name: String) -> String {
         guard let root = win.contentView else { return "window=\(name) items=0" }
         root.layoutSubtreeIfNeeded()   // measure what is on screen now, not a layout that is still pending
@@ -135,8 +172,10 @@ enum LayoutAudit {
                 if a.truncates { cut.append(line) } else { clipped.append(line) }
             }
         }
-        var lines = ["window=\(name) items=\(all.count) overlaps=\(overlaps.count) clipped=\(clipped.count) cut=\(cut.count)"]
-        lines += overlaps + clipped + cut
+        clipped += drawn(root)
+        let outside = self.outside(win, root)
+        var lines = ["window=\(name) items=\(all.count) overlaps=\(overlaps.count) clipped=\(clipped.count) cut=\(cut.count) outside=\(outside.count)"]
+        lines += overlaps + clipped + outside + cut
         return lines.joined(separator: "\n")
     }
 }

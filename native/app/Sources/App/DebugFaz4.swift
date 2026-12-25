@@ -386,10 +386,23 @@ extension DebugServer {
             if arg == "text" { return jsonString((t.accessibilityValue() as? String) ?? "") }
             return "role=AXTextArea label=\(t.accessibilityLabel() ?? "") chars=\(t.accessibilityNumberOfCharacters()) visible=\(NSStringFromRange(t.accessibilityVisibleCharacterRange()))"
         case "text-audit":
-            // text-audit [main|settings]: text that lands on top of other text, or does not fit its box.
-            // No argument = the key window, so an open sheet audits itself.
-            let tw: NSWindow = arg == "settings" ? c.settings.window : arg == "main" ? c.window : (NSApp.keyWindow ?? c.window)
+            // text-audit [main|settings|top]: text that lands on top of other text, does not fit its box, or is outside the window.
+            // No argument = the key window, so an open sheet audits itself. top = the sheet or dialog in front (an app that may not
+            // activate has no key window).
+            if arg == "top", topDialog() == nil { return "error: no dialog" }
+            let tw: NSWindow = arg == "top" ? topDialog()! : arg == "settings" ? c.settings.window : arg == "main" ? c.window : (NSApp.keyWindow ?? c.window)
             return LayoutAudit.report(tw, name: arg.isEmpty ? "key" : arg)
+        case "press-label":   // press-label <label>: the first enabled button with it, in the dialog in front, else on the page
+            var found: (() -> Void)?
+            func look(_ v: NSView) {
+                guard found == nil, !v.isHidden else { return }
+                if let b = v as? ModalButton, b.isEnabled, b.title == arg || b.accessibilityLabel() == arg { found = b.onClick }
+                if let b = v as? ThemedButton, b.isEnabled, b.title == arg || b.accessibilityLabel() == arg { found = b.onClick }
+                v.subviews.forEach(look)
+            }
+            if let root = (topDialog() ?? c.window).contentView { look(root) }
+            guard let found else { return "error: no such button" }
+            found(); return "ok"
         case "ax-tree": return axTree(dump: arg == "dump")
         case "ax-audit":
             // ax-audit [settings]: controls of the key window (or of the Settings window) without an accessibility label.
@@ -402,6 +415,15 @@ extension DebugServer {
             return "controls=\(total) unlabelled=\(bad.count)" + (bad.isEmpty ? "" : "\n" + bad.joined(separator: "\n"))
         default: return nil
         }
+    }
+
+    /// The sheet or dialog in front of the main window; nil = none is open.
+    private func topDialog() -> NSWindow? {
+        let c = controller
+        var w: NSWindow = c.settings.window.isVisible ? c.settings.window : c.window
+        while let s = w.attachedSheet { w = s }
+        if w !== c.window { return w }
+        return NSApp.windows.first { $0.isVisible && ($0 is DialogPanel || $0 === c.inspector.reviewWindow) }
     }
 
     /// Walks the views the way the Accessibility API sees them: every control that takes input or shows a
