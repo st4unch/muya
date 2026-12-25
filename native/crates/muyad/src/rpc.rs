@@ -401,10 +401,14 @@ impl Rpc {
         self
     }
 
+    pub fn tester(&self) -> Option<std::sync::Arc<muya_core::background::provider_test::Tester>> {
+        self.tester.clone()
+    }
+
     /// `background.config.*` (docs/prd-agent-model-providers.md §7.1); the caller was checked to be the app.
     fn config_call(&self, method: &str, params: &str) -> Result<Value, String> {
         use muya_core::background::provider_test::{CancelReq, TestReq};
-        use muya_core::background::providers::{ClaudeSignInReq, DefaultReq, IdReq, SaveReq};
+        use muya_core::background::providers::{ClaudeSignInReq, DefaultReq, GetReq, IdReq, SaveReq};
         // Parsed straight into the typed request, so that a key is never held in a value tree. serde's own text is not
         // shown: it quotes what it could not read.
         fn read<T: serde::de::DeserializeOwned + Default>(params: &str) -> Result<T, String> {
@@ -419,12 +423,22 @@ impl Rpc {
         match method {
             "background.config.claudeSignIn" => p.claude_sign_in(read::<ClaudeSignInReq>(params)?.on).map(empty),
             "background.config.test" => tester()?.test(read::<TestReq>(params)?),
+            "background.config.check" => tester()?.check(read::<TestReq>(params)?),
             "background.config.models" => tester()?.models(read::<TestReq>(params)?),
             "background.config.testCancel" => {
                 tester()?.cancel(&read::<CancelReq>(params)?.test_id);
                 Ok(json!({}))
             }
-            "background.config.get" => Ok(p.get(self.background.as_ref().map(|m| m.roles().builtin_pi_models()).unwrap_or_default())),
+            "background.config.get" => {
+                let q: GetReq = read(params)?;
+                let all = p.get(self.background.as_ref().map(|m| m.roles().builtin_pi_models()).unwrap_or_default());
+                if q.seen {
+                    p.seen();
+                }
+                Ok(all)
+            }
+            "background.config.agentsAdd" => p.set_agents_add(read::<ClaudeSignInReq>(params)?.on).map(empty),
+            "background.config.share" => p.share(&read::<IdReq>(params)?.id).map(empty),
             "background.config.import" => Ok(p.import()),
             "background.config.save" => p.save(read::<SaveReq>(params)?),
             "background.config.approve" => p.approve(read::<SaveReq>(params)?),
@@ -448,7 +462,7 @@ impl Rpc {
                 Ok(json!({}))
             }
             #[cfg(feature = "test-hooks")]
-            "background.config.testStatus" => Ok(json!({ "grants": p.proxy().status().grants, "heldKeys": p.held_keys() })),
+            "background.config.testStatus" => Ok(json!({ "grants": p.proxy().status().grants, "heldKeys": p.held_keys(), "waitingKeys": p.waiting_keys(), "handedCopies": p.handed().masks().len() })),
             other => Err(format!("unknown method {other}")),
         }
     }
@@ -1404,7 +1418,7 @@ mod operator_only_tests {
             "background.get", "background.config.get", "background.config.import", "background.config.save", "background.config.approve",
             "background.config.remove", "background.config.enable", "background.config.setDefault", "background.config.place",
             "background.config.reject", "background.config.endAccess", "background.config.claudeSignIn", "background.config.test",
-            "background.config.models", "background.config.testCancel", "background.config.testStatus",
+            "background.config.models", "background.config.check", "background.config.agentsAdd", "background.config.share", "background.config.testCancel", "background.config.testStatus",
         ];
         // A call that is added must be added above.
         let routed = include_str!("rpc.rs").lines().filter_map(|l| l.trim().strip_prefix('"')?.split_once("\" =>").map(|(m, _)| m));

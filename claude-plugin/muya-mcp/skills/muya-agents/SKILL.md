@@ -46,6 +46,12 @@ Muya tab and gets no line: look now and then, or use `waitSeconds` when nothing 
   the agent tokens in every request. They run outside its sandbox. `planner` and `recheck` get only the ones that read.
   When its answer names a tool it lacks, attach it with `send_to_background_agent(target, text, tools)` while it is idle or
   closed: it goes on with its conversation.
+- `secrets` names the Password Store entries it may use, at most 16. It names them like you do and is not shown the values;
+  it can use no other entry, also not through an SSH server or operation. It then has `http_request`, `list_secrets` and
+  `model_provider_propose`; attach `run_with_secrets` by name if it needs one in a program. Not together with `all`, `secrets`,
+  `sessions` or `schedules`. An agent decides where it sends an entry, so give only what it may use freely.
+  `run_crew(secrets)` gives them to the members that may change files. They end with the agent or run, after a day, and
+  when Muya restarts: hand them on again with `send_to_background_agent(target, text, secrets)`.
 - `engine`: `claude` (default) or `pi` (the operator's ChatGPT plan, other sign-ins set up in Pi, or their model
   providers). If `pi` is refused because it is not installed or not signed in, tell the operator to set it up on Muya's
   Agents page; you cannot do it for them.

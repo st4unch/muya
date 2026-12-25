@@ -133,6 +133,9 @@ struct StoreData {
     // Keys of model providers (docs/prd-agent-model-providers.md §6). Like the map above, never listed or resolved.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     model_providers: std::collections::BTreeMap<String, ModelSecret>,
+    // Agents may add model providers on their own (docs/prd-autonomous-model-providers.md §6). Here, because agents can write the settings file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    agents_add: bool,
     // Set by every save of a Muya that first takes over what the file has. An older one drops it, and with it whatever it did not know of.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     takes_over: bool,
@@ -1043,6 +1046,18 @@ pub(crate) fn model_secret(store: &CredStore, id: &str) -> Result<Option<ModelSe
     let guard = store.0.lock().map_err(|_| "state poisoned")?;
     let vault = guard.as_ref().ok_or(LOCKED_MSG)?;
     Ok(vault.data.model_providers.get(id).cloned())
+}
+
+/// Whether agents may add model providers on their own.
+pub(crate) fn agents_add(store: &CredStore) -> Result<bool, String> {
+    let guard = store.0.lock().map_err(|_| "state poisoned")?;
+    Ok(guard.as_ref().ok_or(LOCKED_MSG)?.data.agents_add)
+}
+
+pub(crate) fn set_agents_add(store: &CredStore, on: bool) -> Result<(), String> {
+    edit_store(store, &default_store_path()?, LOCKED_MSG, |data| {
+        if std::mem::replace(&mut data.agents_add, on) == on { Ok(Edit::Nothing(())) } else { Ok(Edit::Write(())) }
+    })
 }
 
 /// Writes or removes one entry and gives back what was there, so that the caller can take the write back.

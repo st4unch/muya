@@ -114,6 +114,9 @@ pub struct Run {
     pub owner_tab: Option<OwnerTab>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice_due: Option<Due>,
+    /// It was given Password Store entries; the list itself is in memory only (`handed`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub limited: bool,
 }
 
 /// A crew that was added.
@@ -133,6 +136,8 @@ pub struct RunReq {
     /// Only these steps; empty = all.
     pub only: Vec<String>,
     pub project_rules: bool,
+    /// Names of Password Store entries that members who may change something can use.
+    pub secrets: Vec<String>,
     /// Only Muya itself knows it.
     #[serde(skip)]
     pub owner_tab: Option<OwnerTab>,
@@ -500,6 +505,12 @@ impl Crews {
     }
 
     fn save_runs(&self, g: &Inner) -> Result<(), String> {
+        // Every change of a state comes by here, so the right to the entries ends with the run.
+        if let Some(handed) = self.agents.providers().map(|p| p.handed()) {
+            for r in g.runs.iter().filter(|r| r.limited && matches!(r.state, RunState::Done | RunState::Stopped)) {
+                handed.end(&super::handed::run_key(&r.id));
+            }
+        }
         let b = serde_json::to_vec(&g.runs).map_err(|e| e.to_string())?;
         atomic_write(&self.cfg.dir.join("crew-runs.json"), &b).inspect_err(|e| crate::debuglog::log(&format!("[crews] runs not saved: {e}")))
     }
@@ -981,8 +992,24 @@ impl Crews {
                 s.after = steps.iter().map(|x| &x.id).filter(|x| before.contains(x.as_str()) && q.only.contains(x)).cloned().collect();
             }
         }
+        let handed = self.agents.providers().map(|p| p.handed());
+        let entries = if q.secrets.is_empty() {
+            vec![]
+        } else {
+            if matches!(who, Who::Operator) {
+                return Err("FORBIDDEN: only a session in a Muya tab can hand on Password Store entries.".into());
+            }
+            for m in &crew.members {
+                let files = roles::find(&m.role).map_or(m.files, |r| r.files);
+                if files != Files::Read {
+                    super::tools::beside_list(&m.tools).map_err(|e| format!("Member \"{}\": {e}", m.id))?;
+                }
+            }
+            handed.ok_or("Password Store entries cannot be handed on here.")?.resolve(&q.secrets)?
+        };
         let r = Run {
             id: new_id(),
+            limited: !entries.is_empty(),
             items: crew.steps.iter().map(|s| Item { step: s.clone(), ..Default::default() }).collect(),
             crew,
             goal: q.goal.trim().into(),
@@ -997,7 +1024,8 @@ impl Crews {
             owner_tab: q.owner_tab.clone().filter(|_| matches!(who, Who::Agent(_))),
             ..Default::default()
         };
-        let v = view(&r);
+        let mut v = view(&r);
+        let id = r.id.clone();
         {
             let mut g = self.lock();
             if g.runs.iter().filter(|r| r.state.is_active()).count() >= 10 {
@@ -1012,6 +1040,15 @@ impl Crews {
             if let Err(e) = self.save_runs(&g) {
                 g.runs.pop();
                 return Err(e);
+            }
+            // Under the lock that a member needs to start.
+            if let Some(handed) = handed.filter(|_| !entries.is_empty()) {
+                v["secrets"] = json!(entries.iter().map(|e| e.label.clone()).collect::<Vec<_>>());
+                if let Err(e) = handed.give(&super::handed::run_key(&id), entries) {
+                    g.runs.pop();
+                    let _ = self.save_runs(&g);
+                    return Err(e);
+                }
             }
         }
         self.wake.notify_all();
@@ -1028,12 +1065,20 @@ impl Crews {
     }
 
     pub fn view(&self, who: Who, id: &str) -> Result<Value, String> {
-        Self::mine(&mut self.lock(), who, id).map(|r| view(r))
+        Self::mine(&mut self.lock(), who, id).map(|r| self.view_with(r))
+    }
+
+    fn view_with(&self, r: &Run) -> Value {
+        let mut v = view(r);
+        if r.limited {
+            v["secrets"] = json!(self.agents.providers().and_then(|p| p.handed().labels(&super::handed::run_key(&r.id))).unwrap_or_default());
+        }
+        v
     }
 
     /// Newest first.
     pub fn runs(&self, who: Who) -> Vec<Value> {
-        self.lock().runs.iter().rev().filter(|r| matches!(who, Who::Operator) || matches!(who, Who::Agent(s) if s == r.owner)).map(view).collect()
+        self.lock().runs.iter().rev().filter(|r| matches!(who, Who::Operator) || matches!(who, Who::Agent(s) if s == r.owner)).map(|r| self.view_with(r)).collect()
     }
 
     pub fn stop(&self, who: Who, id: &str) -> Result<(), String> {
@@ -1225,7 +1270,7 @@ fn work_files(cwd: &str, own: &[PathBuf]) -> BTreeMap<String, u64> {
 }
 
 fn seat(r: &Run, m: &Member) -> Seat {
-    Seat { run: r.id.clone(), crew: r.crew.name.clone(), text: m.does.clone(), files: m.files }
+    Seat { run: r.id.clone(), crew: r.crew.name.clone(), text: m.does.clone(), files: m.files, owner: Some(r.owner.clone()), limited: r.limited }
 }
 
 /// Without the definition: whoever wants it asks for the crew.

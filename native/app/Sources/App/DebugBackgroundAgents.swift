@@ -24,7 +24,7 @@ extension DebugServer {
         case "bg-crews":
             page.layoutSubtreeIfNeeded()
             return json(["crews": page.crewRows.map { ["name": $0.crew.name, "line": $0.crew.line, "delete": !$0.delete.isHidden] as [String: Any] }, "form": page.crewForm != nil, "runs": page.runCards.map { k -> [String: Any] in
-                ["crew": k.run.crew, "state": k.run.stateLabel, "progress": k.run.progress, "lines": k.lines, "note": k.noteText, "error": k.errorText, "ask": k.run.ask?.hint ?? "", "width": Int(k.frame.width), "height": Int(k.frame.height), "goal": k.run.goal]
+                ["crew": k.run.crew, "place": k.placeText, "state": k.run.stateLabel, "progress": k.run.progress, "lines": k.lines, "note": k.noteText, "error": k.errorText, "ask": k.run.ask?.hint ?? "", "width": Int(k.frame.width), "height": Int(k.frame.height), "goal": k.run.goal]
             }])
         case "bg-crew":   // bg-crew new | row <n> <start|change|delete> | run <n> <stop|remove|fold|send> | type <n> <text> | text|folder <v> | step <n> | go | cancel | error
             let v = w.count > 1 ? arg.split(separator: " ", maxSplits: 1).map(String.init)[1] : "", n = w.count > 1 ? Int(w[1]) ?? 0 : 0, what = w.count > 2 ? w[2] : ""

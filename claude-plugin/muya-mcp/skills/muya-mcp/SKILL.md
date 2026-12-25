@@ -46,7 +46,7 @@ a group** — you need real names/aliases, and guessing is never allowed (see be
 | Use a secret inside a script you wrote | `run_with_secrets` (or `muyactl secret exec --env VAR=name -- cmd` in a session shell) |
 | Run an operator-pinned command (aws/kubectl/git...) that uses a secret I never see | `list_operations` → `run_operation` |
 | Put an MCP server in Muya's gateway (remote https or local command) so every agent can use it | `mcp_add_server` — a credential is a vault secret NAME + `sendAs` (`bearer`, `header:<Name>`, `query:<param>`), never a value; then `mcp_update_server` / `mcp_list_servers` / `mcp_remove_server` |
-| Add a model server (company proxy, OpenAI/Anthropic-compatible) for Muya's background agents, or see which models exist | `model_provider_propose` (waits for the operator, never a key) / `background_agent_models` |
+| Add a model server (company proxy, OpenAI/Anthropic-compatible) for Muya's background agents, or see which models exist | `model_provider_propose` (names a stored key, never holds one) / `background_agent_models` |
 | Put a plan/PRD on the operator's Kanban board | `track_plan` |
 | Run a Claude prompt on a timer (daily / weekdays / every N min), or check how a scheduled one went | `schedules_list` → `schedule_create` / `schedule_history` |
 
@@ -258,19 +258,28 @@ Muya's gateway (`search_tools` / `run_tool`). Check `mcp_list_servers` first.
 Use these when the operator wants Muya's background agents to use a model server, for example "add our proxy to
 Muya" or "use the model you are using for Muya's agents too". Check `background_agent_models` first.
 
-- `model_provider_propose(name, api, url, models, auth?, headerNames?, note?)` — `api` is `openai-completions`,
+- `model_provider_propose(name, api, url, models?, secret?, auth?, headerNames?, note?)` — `api` is `openai-completions`,
   `openai-responses` or `anthropic-messages`; `url` is the base address; `models` is `[{id, contextWindow?,
   maxTokens?}]`; `auth` is `bearer` (default), `x-api-key` or `none`; `headerNames` are names only.
 - **Never send a key, token or header value**, in any argument. A proposal that holds one is refused and not kept.
-  Do not read a key from a config file to pass it on: the operator types it in Muya.
-- **It only waits.** Tell the operator to approve it in Muya › Agents › Configuration and enter the key there. Until then
-  no agent can be started with it, and Muya contacts nothing. You cannot edit, approve, enable or remove a provider.
+  Name the stored entry in `secret` (`list_secrets`). When the operator gives you a key in the chat and says to add it,
+  store it with `add_secret` first, then name it; say that the key stays in this conversation and suggest a new one later.
+  Do not read a key from a config file on your own.
+- **What comes back** depends on the operator's choice in Muya › Agents › Configuration › "Agents may add model providers":
+  - *On their own:* Muya checks the server with the key, up to 45 seconds. `ready` = it is added and tested; start an
+    agent with one of the `models` it names. `choose_models` = you left `models` out: call again with ids from the list.
+    `failed` = nothing is stored; `checks` says why. Correct that and call again, at most 10 times in 10 minutes.
+  - *Ask me each time:* `pending`. Tell the operator to approve it on that page. Muya contacts nothing until then.
+- What you added serves you, your background agents and your crews, until the operator presses "Use for all agents".
+  You cannot edit, approve, enable or remove a provider.
+- `VAULT_LOCKED`: ask the operator to unlock the Password Store. Do not try again in a loop.
 - Proposing the same name again replaces your waiting proposal. A name another provider has is refused. At most 3 of
   your proposals and 8 in all wait at once; one that is not reviewed is dropped after 7 days.
 - Under `providers`, `background_agent_models` gives the model names as `start_background_agent` takes them
   (`engine: "pi"`, `model`) and each provider's state: `ready` can be used; `pending` waits for approval; `disabled`, `needs_key`, `changed_outside` and
   `locked` need the operator.
-- Both need a verified agent in a Muya tab. Background agents cannot use them.
+- Both need a verified agent in a Muya tab. A background agent can add a provider only with an entry it was given
+  (`secrets` of `start_background_agent` or `run_crew`).
 
 ## track_plan
 

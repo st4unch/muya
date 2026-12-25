@@ -32,7 +32,7 @@ const SOCKET: &str = "model.sock";
 const MAX_BUFFER: usize = 64 << 10;
 const MAX_ERROR_BODY: usize = 64 << 10;
 const MAX_HEADER_VALUE: usize = 8 << 10;
-const REMOVED: &[u8] = b"[removed]";
+pub(super) const REMOVED: &[u8] = b"[removed]";
 const UNAVAILABLE: &str = "Muya could not open its model connection.";
 // Per process, so that one caller never takes the connections of the other runs.
 const PER_PROCESS: usize = 6;

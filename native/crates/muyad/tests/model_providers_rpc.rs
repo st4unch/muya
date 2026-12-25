@@ -140,7 +140,7 @@ fn ac66_the_answers_equal_the_example_files() {
     (edit["id"], edit["shown"]) = (id.clone(), rev);
     assert_eq!(f.config("save", edit.clone()).unwrap()["provider"]["name"], "New name");
     assert!(f.config("save", edit).unwrap_err().starts_with("CHANGED: "));
-    let grant = f.providers.grant(id.as_str().unwrap(), "example-model", "run-1").unwrap();
+    let grant = f.providers.grant(id.as_str().unwrap(), "example-model", "run-1", "").unwrap();
     assert_eq!(f.config("testStatus", json!({})).unwrap(), example("testStatus.json"));
     drop(grant);
     for (method, params) in [("enable", json!({"id": id, "on": false})), ("setDefault", json!({"model": ""})), ("endAccess", json!({})), ("remove", json!({"id": id}))] {
@@ -210,7 +210,7 @@ fn ac57_key_from_copies_the_entry_and_nothing_shows_it() {
         .config("save", json!({"provider": {"name": "Example proxy", "api": "openai-completions", "baseUrl": url, "models": [{"id": rig::MODEL}]}, "keyFrom": entry}))
         .unwrap();
     let id = saved["provider"]["id"].as_str().unwrap().to_string();
-    let grant = f.providers.grant(&id, rig::MODEL, "run-1").unwrap();
+    let grant = f.providers.grant(&id, rig::MODEL, "run-1", "").unwrap();
     grant.bind(std::process::id() as i32).unwrap();
     let body = json!({"model": rig::MODEL, "stream": true, "messages": [{"role": "user", "content": "hello"}]}).to_string();
     let got = rig::post(f.providers.proxy().socket(), &format!("/m/{id}/chat/completions"), &["content-type: application/json"], body.as_bytes()).unwrap();
@@ -251,15 +251,15 @@ fn ac54_ac64_the_apps_lock_and_end_access_go_through() {
     request["keepWhileLocked"] = json!(true);
     let id = f.config("save", request).unwrap()["provider"]["id"].as_str().unwrap().to_string();
     let status = |f: &mut Fixture| f.config("testStatus", json!({})).unwrap();
-    let start = |f: &Fixture| f.providers.grant(&id, "example-model", "run-1").map_err(|r| r.text);
+    let start = |f: &Fixture| f.providers.grant(&id, "example-model", "run-1", "").map_err(|r| r.text);
 
     // Idle lock: the run and the held key stay, and a new run starts.
     let _run = start(&f).unwrap();
     assert!(muyad::vault_idle::check(&f.vault, &muyad::vault_idle::IdleClock::new(), std::time::Duration::from_secs(3600), std::time::Duration::from_secs(900), &Arc::downgrade(&f.m)));
-    assert_eq!(status(&mut f), json!({"grants": 1, "heldKeys": 1}));
+    assert_eq!(status(&mut f), json!({"grants": 1, "heldKeys": 1, "waitingKeys": 0, "handedCopies": 0}));
     drop(start(&f).unwrap());
     f.config("endAccess", json!({})).unwrap();
-    assert_eq!(status(&mut f), json!({"grants": 0, "heldKeys": 0}));
+    assert_eq!(status(&mut f), json!({"grants": 0, "heldKeys": 0, "waitingKeys": 0, "handedCopies": 0}));
     assert_eq!(start(&f).err().unwrap(), credstore::LOCKED_MSG);
 
     // The app's unlock takes the copy; its Lock drops it.
@@ -267,14 +267,14 @@ fn ac54_ac64_the_apps_lock_and_end_access_go_through() {
     assert_eq!(status(&mut f)["heldKeys"], 1);
     let _run = start(&f).unwrap();
     f.rpc("vault.lock", json!({})).unwrap();
-    assert_eq!(status(&mut f), json!({"grants": 0, "heldKeys": 0}));
+    assert_eq!(status(&mut f), json!({"grants": 0, "heldKeys": 0, "waitingKeys": 0, "handedCopies": 0}));
     assert!(start(&f).is_err());
 
     // With the store open, end access also locks it.
     f.rpc("vault.unlock", json!({"master": "pw"})).unwrap();
     f.config("endAccess", json!({})).unwrap();
     assert!(!credstore::is_unlocked(&f.vault));
-    assert_eq!(status(&mut f), json!({"grants": 0, "heldKeys": 0}));
+    assert_eq!(status(&mut f), json!({"grants": 0, "heldKeys": 0, "waitingKeys": 0, "handedCopies": 0}));
 }
 
 #[test]

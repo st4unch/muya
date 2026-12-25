@@ -68,6 +68,9 @@ public struct BackgroundAgent: Equatable, Sendable {
     public let role: String, note: String, touched: [String], tools: [String]
     /// The crew it works for; empty = none.
     public let crew: String
+    /// Names of the Password Store entries it was given.
+    public let secrets: [String]
+    public var keysText: String { secrets.isEmpty ? "" : "  ·  may use: \(secrets.joined(separator: ", "))" }
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String, let name = json["name"] as? String, let state = State(rawValue: json["state"] as? String ?? "") else { return nil }
@@ -82,6 +85,7 @@ public struct BackgroundAgent: Equatable, Sendable {
         hasHistory = json["hasHistory"] as? Bool ?? false; projectRules = json["projectRules"] as? Bool ?? false
         role = json["role"] as? String ?? ""; note = json["note"] as? String ?? ""; touched = json["touched"] as? [String] ?? []; tools = json["tools"] as? [String] ?? []
         crew = (json["seat"] as? [String: Any])?["crew"] as? String ?? ""
+        secrets = json["secrets"] as? [String] ?? []
         let cwd = self.cwd
         asks = (json["asks"] as? [[String: Any]] ?? []).compactMap { BackgroundAsk(agentID: id, agentName: name, cwd: cwd, json: $0) }
     }

@@ -30,15 +30,16 @@ extension DebugServer {
             var out: [String: Any] = [
                 "view": page.viewSwitch.selected == 1 ? "config" : "agents", "hint": page.hintText, "banner": view.bannerText, "unlock": !view.unlock.isHiddenOrHasHiddenAncestor,
                 "claude": page.claudeStatus, "claudeStep": page.claudeStep.isHidden ? "" : page.claudeStep.title, "claudeSwitch": view.claudeSwitch.isOn, "claudeSwitchEnabled": view.claudeSwitch.isEnabled,
-                "default": view.defaultText, "defaults": view.defaultModel.titles, "empty": view.emptyText, "errors": view.errorTexts, "endEnabled": view.endAccess.isEnabled,
+                "default": view.defaultText, "defaults": view.defaultModel.titles, "empty": view.emptyText, "mode": view.mode.titleOfSelectedItem ?? "", "modeEnabled": view.mode.isEnabled, "news": view.newsText, "errors": view.errorTexts, "endEnabled": view.endAccess.isEnabled,
                 "rows": view.rows.map { r in ["name": r.record.name, "id": r.record.id, "state": r.record.state, "text": r.text, "on": r.toggle.isOn,
-                                             "buttons": [("review", r.review), ("test", r.test), ("edit", r.edit), ("remove", r.remove)].filter { !$0.1.isHiddenOrHasHiddenAncestor && $0.1.isEnabled }.map(\.0)] as [String: Any] },
+                                             "buttons": [("review", r.review), ("share", r.share), ("test", r.test), ("edit", r.edit), ("remove", r.remove)].filter { !$0.1.isHiddenOrHasHiddenAncestor && $0.1.isEnabled }.map(\.0)] as [String: Any] },
                 "waiting": view.waiting.map(\.text),
             ]
             if let s = view.importSheet { out["import"] = s.debugState }
             out["imported"] = view.importedText
             out["links"] = ProviderReview.links(view)
             out["revealed"] = view.waiting.filter { view.inView($0.id) }.map(\.id)
+            out["rowsInView"] = view.rows.map(\.record).filter { view.inView($0.id) }.map(\.name)
             if let f = view.form { out["form"] = f.debugState }
             if let r = view.review { out["review"] = r.debugState }
             if let a = view.ask ?? (view.form?.childSheet as? AskSheet) ?? (view.review?.childSheet as? AskSheet) {
@@ -67,7 +68,7 @@ extension DebugServer {
             if first == "waiting" { return press(view.waiting.first { $0.text.hasPrefix(rest + "|") }?.review) }
             guard let r = named(rest) else { return "error: no such provider" }
             switch first {
-            case "review": return press(r.review); case "test": return press(r.test); case "edit": return press(r.edit); case "remove": return press(r.remove)
+            case "review": return press(r.review); case "share": return press(r.share); case "test": return press(r.test); case "edit": return press(r.edit); case "remove": return press(r.remove)
             case "toggle": guard r.toggle.isEnabled else { return "error: switch disabled" }; r.toggle.isOn.toggle(); r.toggle.onChange?(r.toggle.isOn); return "ok"
             case "suggest": return press(r.tests.apply); case "cancel-test": return press(r.tests.cancel)
             default: return "error: cfg-press"
@@ -93,6 +94,7 @@ extension DebugServer {
             case "cancel-test": return press(f.tests.cancel)
             case "suggest": return press(f.tests.apply)
             case "save": return press(f.save)
+            case "off": return press(f.saveOff)
             case "cancel": return press(f.cancel)
             case "unlock": return press(f.unlock)
             case "copy": return press(f.secrets.copy)
@@ -107,7 +109,7 @@ extension DebugServer {
             case "headers": r.debugHeaders(rest); return "ok"
             case "plain": r.plain.isOn.toggle(); return "ok"
             case "scroll": r.debugScroll(rest); return "ok"
-            case "approve": return press(r.approve); case "reject": return press(r.reject); case "cancel": return press(r.cancel)
+            case "approve": return press(r.approve); case "off": return press(r.saveOff); case "unlock": return press(r.unlock); case "reject": return press(r.reject); case "cancel": return press(r.cancel)
             default: return "error: cfg-review"
             }
         case "cfg-ask":   // cfg-ask <confirm|cancel>
@@ -115,6 +117,9 @@ extension DebugServer {
             if first == "cancel" { a.panel.onCancel?(); return "ok" }
             if first == "pick" { guard let s = a.accessory as? ThemedSelect, s.titles.indices.contains(Int(rest) ?? -1) else { return "error: nothing to pick" }; s.selected = Int(rest) ?? 0; return s.titles.joined(separator: "|") }
             return press(a.confirm)
+        case "cfg-mode":   // cfg-mode <0|1>: ask me, on their own
+            guard view.mode.isEnabled, let i = Int(first), view.mode.titles.indices.contains(i) else { return "error: not offered" }
+            view.mode.selected = i; view.mode.onChange?(i); return "ok"
         case "cfg-default":   // cfg-default <title of the entry>
             guard let i = view.defaultModel.titles.firstIndex(of: arg), !view.defaultModel.disabled.contains(i), view.defaultModel.isEnabled else { return "error: not offered" }
             view.defaultModel.selected = i; view.defaultModel.onChange?(i); return "ok"

@@ -246,6 +246,9 @@ fn main() {
             }
         })
     });
+    if let (Some(b), Some(t)) = (&background, rpc.tester()) {
+        b.set_tester(t);
+    }
     let crews = background.as_ref().zip(muyad.state_dir()).map(|(b, dir)| {
         let weak = std::sync::Arc::downgrade(&muyad);
         muya_core::background::crew_run::Crews::open(muya_core::background::crew_run::Config::standard(&dir), b.clone(), move || {

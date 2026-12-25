@@ -246,15 +246,25 @@ fn ac58_a_draft_with_another_host_and_no_key_is_refused_and_the_host_gets_nothin
         let e = r.d.config("test", json!({"id": id, "provider": change})).unwrap_err();
         assert!(e.starts_with("KEY_REQUIRED: "), "{change}: {e}");
     }
+    // The check before a save uses the key where that save takes it: another path of the same server, no other server.
+    let shown = r.d.view_of(&id)["rev"].clone();
+    let check = |change: Value| r.d.config("check", json!({"id": id, "shown": shown, "provider": change}));
+    assert!(check(json!({"baseUrl": url(&other)})).unwrap_err().starts_with("KEY_REQUIRED: "));
     assert!(other.log().is_empty() && fake.log().is_empty());
+    assert_eq!(check(json!({"baseUrl": format!("{}/other", url(&fake))})).unwrap()["passed"], false);
+    assert!(fake.of("request").iter().all(|r| r["path"].as_str().unwrap().contains("/other/")), "{:?}", fake.log());
+    let asked = fake.log().len();
+    assert!(asked > 0 && other.log().is_empty());
     assert_eq!(r.d.status()["grants"], 0);
     // With the key typed, the new host is the operator's choice.
     let mut typed = request;
     typed["key"] = json!("typed-dummy-key");
     assert!(r.d.config("models", typed).is_ok());
     assert_eq!(other.of("request")[0]["headers"]["authorization"], "Bearer typed-dummy-key");
-    assert!(fake.log().is_empty());
+    assert_eq!(fake.log().len(), asked);
 }
+
+const REFUSED: &str = "The server refused the sign-in. The key is wrong, or the address is not the path for models.";
 
 #[test]
 fn ac26_every_failure_carries_its_text() {
@@ -262,8 +272,11 @@ fn ac26_every_failure_carries_its_text() {
     let dir = r.d.dir.path().to_path_buf();
     let answer = |status: u64, kind: &str, body: &str| json!({"path": "/v1/chat/completions", "status": status, "headers": {"content-type": kind, "location": "http://127.0.0.1:9/"}, "body": body});
     let cases: Vec<(&str, Value, u64, &str)> = vec![
-        ("401", answer(401, "application/json", "{}"), 2, "The key was rejected."),
-        ("403", answer(403, "application/json", "{}"), 2, "The key was rejected."),
+        ("401", answer(401, "application/json", "{}"), 2, REFUSED),
+        ("403", answer(403, "application/json", "{}"), 2, REFUSED),
+        // A gateway that serves its models under a longer path.
+        ("longer path", answer(401, "application/json", r#"{"error":{"type":"authentication_error"}}"#), 2,
+            "The server refused the sign-in. The key is wrong, or the address is not the path for models. Some gateways serve models under a longer path than /v1; look it up in the gateway's documentation."),
         ("404", answer(404, "application/json", "{}"), 2, "No such path or model. Check `/v1` and the type."),
         ("302", answer(302, "text/plain", ""), 2, "The server redirects to another address. Enter the final address."),
         ("html", answer(200, "text/html; charset=utf-8", "<html>"), 2, "This address answers with a web page, not with a model. Check the address."),

@@ -1,4 +1,6 @@
 {"schema": 1, "readOnly": null, "vault": "unlocked", "piDefaultModel": "", "defaultState": "ok", "rolesWithBuiltinModel": [],
+ "agentsAdd": false,
+ "agentsAddSeenAt": 0,
   "claude": {"signedIn": true, "source": "account", "useUserSignIn": false},
   "providers": [{
     "id": "muya-example-7f3a91c04b2d", "rev": "b1946ac92492d234", "name": "Example proxy",
