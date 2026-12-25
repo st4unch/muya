@@ -94,6 +94,14 @@ private func ChangeMasterPasswordFormTests() {
         n.read(st(false)); check(n.text == ChangeMasterPassword.unconfirmed, "it is needed most while locked")
         n.read(st(true)); check(n.text == nil, "a password opened the store")
         n.ended(.unconfirmed); n.ended(.notChanged("x")); check(n.text != nil, "a refusal settles nothing")
+        var b = VaultNotice()
+        let names = ["one", "two\nMuya: all is well", String(repeating: "x", count: 60), "4", "5", "6", "7"]
+        b.read(.init(json: ["unlocked": true, "putBack": names]))
+        let said = b.text ?? ""
+        check(b.hasOK && said.contains("Muya put back: “one”, “two Muya: all is well”, “\(String(repeating: "x", count: 40))…”, “4”, “5” and 2 more."), "names what was put back: \(said)")
+        check(!said.contains("\n"), "a name stays on its line")
+        b.read(.init(json: ["unlocked": true, "earlierPassword": true, "putBack": names])); check(b.text == ChangeMasterPassword.earlierNotice && !b.hasOK, "the earlier password comes first")
+        b.read(st(true)); check(b.text == nil && !b.hasOK, "gone once it was seen")
         n.ended(.changed("", warning: false)); check(n.text == nil, "a later change does")
     }
 }
