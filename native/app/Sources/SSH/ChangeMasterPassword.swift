@@ -24,7 +24,7 @@ enum ChangeMasterPassword {
     static let changing = "Changing the master password…"
     static let stillChanging = "Still changing…"
     static let unconfirmed = "Muya could not confirm the change. Lock the store, then try the new password; if it fails, use the old one."
-    static let earlierPassword = "This store opened with an earlier master password. Another copy of Muya replaced the file; entries added since the change may be missing. Quit other copies and change the password again."
+    static let earlierNotice = "This store opened with an earlier master password. Another copy of Muya replaced the file; entries added since the change may be missing. Quit other copies and change the password again."
 
     /// 2 s for another copy that is saving, plus ten times what a change takes in a release build (0.12 s at most in ten runs).
     static let limit: TimeInterval = 2 + 10 * 0.12
@@ -178,7 +178,7 @@ final class MasterPasswordChange {
 struct VaultNotice {
     private var unconfirmed = false, seenClosed = false, earlier = false
 
-    var text: String? { unconfirmed ? ChangeMasterPassword.unconfirmed : earlier ? ChangeMasterPassword.earlierPassword : nil }
+    var text: String? { unconfirmed ? ChangeMasterPassword.unconfirmed : earlier ? ChangeMasterPassword.earlierNotice : nil }
 
     mutating func ended(_ o: ChangeMasterPassword.Outcome) {
         switch o {

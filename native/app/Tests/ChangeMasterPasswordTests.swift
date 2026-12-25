@@ -74,7 +74,7 @@ private func ChangeMasterPasswordFormTests() {
             "There is no way to recover a forgotten master password.",
         ], "D11")
         check(ChangeMasterPassword.unconfirmed == "Muya could not confirm the change. Lock the store, then try the new password; if it fails, use the old one.", "D8")
-        check(ChangeMasterPassword.earlierPassword == "This store opened with an earlier master password. Another copy of Muya replaced the file; entries added since the change may be missing. Quit other copies and change the password again.", "D6")
+        check(ChangeMasterPassword.earlierNotice == "This store opened with an earlier master password. Another copy of Muya replaced the file; entries added since the change may be missing. Quit other copies and change the password again.", "D6")
         check(ChangeMasterPassword.stillChanging == "Still changing…", "D8 wait")
     }
 
@@ -88,7 +88,7 @@ private func ChangeMasterPasswordFormTests() {
         func st(_ unlocked: Bool, earlier: Bool = false) -> SSHService.VaultStatus { .init(json: ["unlocked": unlocked, "earlierPassword": earlier]) }
         var n = VaultNotice()
         n.read(st(true)); check(n.text == nil, "nothing to say")
-        n.read(st(true, earlier: true)); check(n.text == ChangeMasterPassword.earlierPassword, "earlier password")
+        n.read(st(true, earlier: true)); check(n.text == ChangeMasterPassword.earlierNotice, "earlier password")
         n.ended(.unconfirmed)
         n.read(st(true)); check(n.text == ChangeMasterPassword.unconfirmed, "a reload does not take it away")
         n.read(st(false)); check(n.text == ChangeMasterPassword.unconfirmed, "it is needed most while locked")

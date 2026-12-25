@@ -22,7 +22,7 @@ enum SSHMethod {
     static let psmpList = "ssh.psmp.list", psmpSave = "ssh.psmp.save", psmpDelete = "ssh.psmp.delete"
     static let connect = "ssh.connect"
     static let cyberarkSearch = "cyberark.accounts.search"
-    static let vaultList = "vault.list", vaultUnlock = "vault.unlock", vaultAdd = "vault.add", vaultUpdate = "vault.update", vaultReveal = "vault.reveal", vaultSave = "vault.save", vaultRemove = "vault.remove", vaultLock = "vault.lock", exportBackup = "vault.export_backup", exportCred = "vault.export_cred", exportMaster = "vault.export_master", importKey = "vault.import_key", importSecret = "vault.import_secret", touchIdEnable = "vault.touchid.enable", touchIdDisable = "vault.touchid.disable", vaultStatus = "vault.status", vaultInit = "vault.init", vaultChangePassword = "vault.change_password"
+    static let vaultList = "vault.list", vaultUnlock = "vault.unlock", vaultAdd = "vault.add", vaultUpdate = "vault.update", vaultReveal = "vault.reveal", vaultSave = "vault.save", vaultRemove = "vault.remove", vaultLock = "vault.lock", exportBackup = "vault.export_backup", exportCred = "vault.export_cred", exportMaster = "vault.export_master", importKey = "vault.import_key", importSecret = "vault.import_secret", touchIdEnable = "vault.touchid.enable", touchIdDisable = "vault.touchid.disable", vaultStatus = "vault.status", vaultInit = "vault.init", vaultChangeMaster = "vault.change_password"
 }
 
 @MainActor
@@ -128,7 +128,7 @@ final class SSHService {
 
     /// One call without a time limit of its own; `MasterPasswordChange` decides what a missing answer means.
     func changePassword(current: SecretBuffer, new: SecretBuffer, _ done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) {
-        rpc.call(SSHMethod.vaultChangePassword, ["current": current.reveal(), "new": new.reveal()], done: done)
+        rpc.call(SSHMethod.vaultChangeMaster, ["current": current.reveal(), "new": new.reveal()], done: done)
         current.wipe(); new.wipe()
     }
 
@@ -254,7 +254,7 @@ final class FakeSSHRpc: SSHRpc {
         if method == SSHMethod.vaultAdd || method == SSHMethod.vaultUpdate || method == SSHMethod.vaultSave { lastSecretParam = params["secret"] as? String }
         if mode == .unwired { return done(.failure(RpcFailure(message: "unknown method '\(method)'"))) }
         let vaultCall = method.hasPrefix("vault.") || method == SSHMethod.cyberarkSearch
-        if mode == .locked, vaultCall, ![SSHMethod.vaultUnlock, SSHMethod.vaultStatus, SSHMethod.vaultChangePassword].contains(method) { return done(.failure(RpcFailure(message: "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes without anyone using this Mac"))) }
+        if mode == .locked, vaultCall, ![SSHMethod.vaultUnlock, SSHMethod.vaultStatus, SSHMethod.vaultChangeMaster].contains(method) { return done(.failure(RpcFailure(message: "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes without anyone using this Mac"))) }
         switch method {
         case SSHMethod.connect:
             lastConnect = params["id"] as? String
@@ -284,7 +284,7 @@ final class FakeSSHRpc: SSHRpc {
             done(.success(accounts.filter { a in ["name", "address", "username", "safe"].contains { (a[$0] as? String ?? "").lowercased().contains(q) } }))
         case SSHMethod.vaultList: done(.success(secrets.map { $0.filter { $0.key != "_value" } }))
         case SSHMethod.vaultStatus: done(.success(["initialized": true, "unlocked": mode != .locked, "biometricAvailable": touchId, "saltDigest": "\(changes)", "earlierPassword": false, "changing": false]))
-        case SSHMethod.vaultChangePassword:
+        case SSHMethod.vaultChangeMaster:
             // The mock's current password is "current".
             guard params["current"] as? String == "current" else { return done(.failure(RpcFailure(message: ChangeMasterPassword.wrongCurrent))) }
             changes += 1
