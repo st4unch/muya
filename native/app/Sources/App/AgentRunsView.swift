@@ -159,13 +159,14 @@ final class AgentRunsView: NSView, NSTextFieldDelegate {
 
     private func arrange() {
         let none = rows.isEmpty, nothing = none && selected == nil, wide = isWide
-        empty.isHidden = !(nothing && loaded)
-        if nothing {
+        // Beside open details an empty list still says why it is empty.
+        empty.isHidden = !(none && loaded && (nothing || wide))
+        if none {
             let searching = !search.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
             emptyTitle.stringValue = searching ? "No run matches" : items.isEmpty ? "No background agents yet" : tab == .running ? "Nothing is running" : "No history yet"
             emptyHelp.stringValue = searching ? "Try another word, or look in the other tab." : items.isEmpty ? "Start an agent or a crew here, or ask an agent to hand work to one." : tab == .running ? "What ended is under History." : "Runs that ended are listed here."
         }
-        listScroll.isHidden = nothing || (!wide && selected != nil)
+        listScroll.isHidden = none || (!wide && selected != nil)
         detailsPane.isHidden = nothing || (!wide && selected == nil)
         rule.isHidden = nothing || !wide
         needsLayout = true
@@ -173,7 +174,7 @@ final class AgentRunsView: NSView, NSTextFieldDelegate {
     override func layout() {
         super.layout()
         let b = box.bounds.insetBy(dx: 1, dy: 1), left = (b.width * 0.46).rounded()
-        empty.frame = b
+        empty.frame = isWide && !detailsPane.isHidden ? NSRect(x: b.minX, y: b.minY, width: left, height: b.height) : b
         if isWide {
             listScroll.frame = NSRect(x: b.minX, y: b.minY, width: left, height: b.height)
             rule.frame = NSRect(x: b.minX + left, y: b.minY, width: 1, height: b.height)
