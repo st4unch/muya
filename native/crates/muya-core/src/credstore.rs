@@ -994,15 +994,15 @@ pub(crate) fn gateway_oauth_set(
     })
 }
 
-/// Like `gateway_oauth_set`, but only while the entry is still `seen`. `false`: it is another one now and was left alone.
+/// Like `gateway_oauth_set`, but only while there is an entry, and with `seen` only while it is that one. `false`: left alone.
 pub(crate) fn gateway_oauth_replace(
     store: &CredStore,
     name: &str,
-    seen: &str,
+    seen: Option<&str>,
     value: Option<Zeroizing<String>>,
 ) -> Result<bool, String> {
     edit_store(store, &default_store_path()?, LOCKED_MSG, |data| {
-        if data.gateway_oauth.get(name).is_none_or(|now| now.as_str() != seen) {
+        if data.gateway_oauth.get(name).is_none_or(|now| seen.is_some_and(|seen| now.as_str() != seen)) {
             return Ok(Edit::Nothing(false));
         }
         match value {
