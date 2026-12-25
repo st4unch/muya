@@ -448,7 +448,7 @@ final class BackgroundAgentCard: NSView, NSTextFieldDelegate {
         replyHost.addArrangedSubview(copy)
     }
     private func showPlace() {
-        place.stringValue = "\(agent.startedBy)  ·  \(agent.cwd)  ·  \(ScheduleFormat.relTime(ms: agent.changedMs, now: Date()))" + (agent.projectRules ? "  ·  project rules" : "") + (agent.tools.isEmpty ? "" : "  ·  Muya tools: \(agent.tools.joined(separator: ", "))") + (agent.spent.map { "  ·  \($0)" } ?? "")
+        place.stringValue = "\(agent.startedBy)  ·  \(agent.cwd)  ·  \(ScheduleFormat.relTime(ms: agent.changedMs, now: Date()))" + (agent.projectRules ? "  ·  project rules" : "") + (agent.tools.isEmpty ? "" : "  ·  Muya tools: \(agent.tools.joined(separator: ", "))") + agent.keysText + (agent.spent.map { "  ·  \($0)" } ?? "")
         place.toolTip = place.stringValue
     }
 

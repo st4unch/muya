@@ -35,6 +35,11 @@ public struct ModelProviderRecord: Equatable, Sendable {
     public let compat: [String: CompatValue], source: String, proposedBy: String, note: String, lastTest: [TestCheck]?, usedBy: [String]
     /// The one field that is still coming from the engine: "never had a key" and "the vault entry is gone" look alike without it.
     public let keyLost: Bool
+    /// The tab or agent that added it, empty = the operator; until `shared` only that session and the operator can use it.
+    public let addedBy: String, addedAt: Int64, shared: Bool
+    /// The Password Store entry a proposing agent named: its id, and its name while the store is open.
+    public let suggestedKey: String?, suggestedKeyName: String
+    public var onlyForItsSession: Bool { !addedBy.isEmpty && !shared }
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String, let name = json["name"] as? String else { return nil }
@@ -53,6 +58,11 @@ public struct ModelProviderRecord: Equatable, Sendable {
         } }
         usedBy = json["usedBy"] as? [String] ?? []
         keyLost = json["keyLost"] as? Bool ?? false
+        let added = json["addedBy"] as? [String: Any]
+        let who = added?["session"] as? String ?? ""
+        addedBy = added == nil ? "" : who.isEmpty ? "an agent" : who
+        addedAt = (added?["at"] as? NSNumber)?.int64Value ?? 0; shared = json["shared"] as? Bool ?? false
+        suggestedKey = json["suggestedSecret"] as? String; suggestedKeyName = json["suggestedSecretName"] as? String ?? ""
     }
 }
 
@@ -67,6 +77,8 @@ public struct AgentConfig: Equatable, Sendable {
     public let rolesWithBuiltinModel: [RoleWithModel]
     public let claude: ClaudeSignInState
     public let providers: [ModelProviderRecord]
+    /// Whether agents add model providers on their own, and when the page last showed what they added.
+    public let agentsAdd: Bool, agentsAddSeenAt: Int64
 
     public init?(reply: Any) {
         guard let j = reply as? [String: Any], let list = j["providers"] as? [[String: Any]] else { return nil }
@@ -81,12 +93,15 @@ public struct AgentConfig: Equatable, Sendable {
         let c = j["claude"] as? [String: Any] ?? [:]
         claude = ClaudeSignInState(signedIn: c["signedIn"] as? Bool ?? false, source: c["source"] as? String ?? "none", host: c["host"] as? String ?? "", useUserSignIn: c["useUserSignIn"] as? Bool ?? false)
         providers = list.compactMap(ModelProviderRecord.init(json:))
+        agentsAdd = j["agentsAdd"] as? Bool ?? false; agentsAddSeenAt = (j["agentsAddSeenAt"] as? NSNumber)?.int64Value ?? 0
     }
 
     public var vaultLocked: Bool { vault == "locked" }
     public func provider(_ id: String) -> ModelProviderRecord? { providers.first { $0.id == id } }
     /// Proposals and providers that need the operator's review before they work.
     public var waiting: [ModelProviderRecord] { providers.filter { AgentConfigLogic.needsReview($0) } }
+    /// What agents added since the page was last open.
+    public var newlyAdded: [ModelProviderRecord] { providers.filter { !$0.addedBy.isEmpty && $0.addedAt > agentsAddSeenAt } }
     public var customDefault: Bool { !piDefaultModel.isEmpty }
 }
 
@@ -146,6 +161,28 @@ public struct ImportResult: Equatable, Sendable {
 
     public static func title(_ client: String) -> String { ["codex": "Codex", "opencode": "opencode", "claude": "Claude Code"][client] ?? client }
     public static func words(_ result: String) -> String { ["found": "Found", "nothing found": "Nothing found", "format not recognised": "Format not recognised"][result] ?? result }
+}
+
+/// What `background.config.check` answered: the check before a save or an approval.
+public struct ProviderCheck: Equatable, Sendable {
+    public let id: String, passed: Bool, run: ProviderTestRun
+    public init?(reply: Any) {
+        guard let j = reply as? [String: Any], let id = j["checkId"] as? String, let passed = j["passed"] as? Bool else { return nil }
+        self.id = id; self.passed = passed
+        var run = ProviderTestRun(testId: id)
+        let checks = j["checks"] as? [[String: Any]] ?? []
+        // A setting to try belongs to the check that failed.
+        let failed = checks.lastIndex { $0["outcome"] as? String == "failed" }
+        for (i, c) in checks.enumerated() {
+            var e = c
+            e["testId"] = id
+            if i == failed, let s = j["suggestedCompat"] { e["suggestedCompat"] = s }
+            run.apply(e)
+        }
+        run.done = true
+        self.run = run
+    }
+    public var why: String { "\(AgentConfigLogic.checkFailed) \(run.lines.sorted { $0.key < $1.key }.last { $0.value.outcome == "failed" }?.value.text ?? "")".trimmed }
 }
 
 /// The progress of one test, from the `background-config-test` events.
@@ -290,6 +327,18 @@ public struct ProviderDraft: Sendable {
         return p
     }
 
+    /// Whether a save has to ask the server first: only when where, how or what it asks may differ from what is stored.
+    public func needsCheck(_ old: ModelProviderRecord?) -> Bool {
+        // Without a key there is nothing to ask the server with: it is saved, and the review asks for the key.
+        guard let old else { return !(usesKey && key.isEmpty && keyFrom == nil) }
+        guard old.enabled, old.state != "needs_key" else { return false }
+        var p: [String: Any] = [:]
+        secrets(into: &p)
+        return !p.isEmpty || !Set(patch(old).keys).isDisjoint(with: ["api", "baseUrl", "auth", "network", "plainHttp", "headerNames", "models", "compat"])
+    }
+    /// An imported provider saved without its key waits for the review, which asks for the header values with it.
+    private var waitsForKey: Bool { source != "manual" && usesKey && key.isEmpty && keyFrom == nil }
+
     /// What can be told before asking the daemon, by form field.
     public func problems(_ old: ModelProviderRecord?, needModels: Bool = true) -> [String: String] {
         var out: [String: String] = [:]
@@ -303,8 +352,7 @@ public struct ProviderDraft: Sendable {
         if names.contains("") { out["headers"] = "Give every header a name, or remove it." }
         else if names.count != Set(names).count { out["headers"] = "Each header name can be used once." }
         else if names.count > 16 { out["headers"] = "There can be at most 16 headers." }
-        // An imported provider saved without its key waits for the review, which asks for the header values with it.
-        else if old == nil && headers.contains(where: { $0.value.isEmpty }) && !(source != "manual" && usesKey && key.isEmpty && keyFrom == nil) { out["headers"] = "Enter a value for every header." }
+        else if old == nil && headers.contains(where: { $0.value.isEmpty }) && !waitsForKey { out["headers"] = "Enter a value for every header." }
         if needModels { if let why = modelProblem() { out["models"] = why } }
         return out
     }
@@ -351,6 +399,38 @@ public enum AgentConfigLogic {
         let one = BackgroundAsk.visible(String(name.prefix(64))).split(whereSeparator: \.isNewline).joined(separator: " ")
         return "An agent proposed the model provider \(one). Review it under Agents › Configuration; it does nothing until you approve."
     }
+    // Providers that agents add on their own (docs/prd-autonomous-model-providers.md §8).
+    public static let agentsAddTitle = "Agents may add model providers"
+    public static let agentsAddChoices = ["Ask me each time", "On their own"]
+    public static let agentsAddHelp = "They name an entry of the Password Store and never see its value. Muya tests the model first and tells you. A background agent can use the entries it was given for up to a day, also after the store locked itself; Lock ends that at once."
+    public static let checkFailed = "The server did not pass the check, so nothing was saved."
+    public static let offConfirm = "Switch them off"
+    /// After the operator took the permission back: what agents added and still works, or nil.
+    public static func offQuestion(_ c: AgentConfig) -> (ids: [String], text: String)? {
+        let all = c.providers.filter { !$0.addedBy.isEmpty && $0.enabled }
+        guard !all.isEmpty else { return nil }
+        return (all.map(\.id), "Agents no longer add providers. These they added still work: \(all.map(\.name).joined(separator: ", ")).")
+    }
+    public static func addedLine(_ p: ModelProviderRecord) -> String? {
+        p.addedBy.isEmpty ? nil : "Added by \(oneLine(p.addedBy))" + (p.shared ? "" : ", only for that session")
+    }
+    public static func newlyAddedLine(_ c: AgentConfig) -> String? {
+        let all = c.newlyAdded
+        return all.isEmpty ? nil : "Added by agents since you last looked: \(all.map { oneLine($0.name) }.joined(separator: ", "))."
+    }
+    /// The review: which entry the agent named. The name is unknown while the store is locked.
+    public static func suggestedKeyLine(_ p: ModelProviderRecord) -> String? {
+        guard p.suggestedKey != nil else { return nil }
+        return p.suggestedKeyName.isEmpty ? "The agent chose an entry of the Password Store. Unlock it to see which one." : "Key: entry \(p.suggestedKeyName), chosen by the agent"
+    }
+    public static func addedNotice(name: String, session: String, server: String) -> String {
+        "\(oneLine(session)) added the model provider \(oneLine(name)) (\(oneLine(server))). Only that session can use it until you release it under Agents › Configuration."
+    }
+    public static func attemptNotice(name: String, session: String, server: String) -> String {
+        "\(oneLine(session)) tried to add the model provider \(oneLine(name)) (\(oneLine(server))). The check failed and nothing was stored."
+    }
+    /// An agent's text for one line of Muya's own.
+    private static func oneLine(_ s: String) -> String { BackgroundAsk.visible(String(s.prefix(128))).split(whereSeparator: \.isNewline).joined(separator: " ") }
     public static let keyStoredHint = "Leave empty to keep the stored key"
     public static let thisMacWarning = "This address is this Mac itself. Anything that listens on that port gets the key and your work."
 

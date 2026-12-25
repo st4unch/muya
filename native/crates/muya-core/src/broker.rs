@@ -900,6 +900,9 @@ struct BrokerReq {
     caller: String,
     #[serde(skip)]
     caller_pid: Option<i32>,
+    /// The list of handed Password Store entries that binds this caller (`background::handed`); None = it may name any.
+    #[serde(skip)]
+    list: Option<String>,
     #[serde(default)]
     text: Option<String>,
     /// `compact_session`: optional focus text appended after `/compact`.
@@ -1243,8 +1246,9 @@ fn substitute_for<H: BrokerHost>(
     verified: bool,
     prompt: Option<&crate::pty_state::PromptState>,
     allowed: Option<&str>,
+    list: Option<&str>,
 ) -> Result<String, String> {
-    substitute_with(host, text, verified, prompt, allowed, &known_server_hosts)
+    substitute_with(host, text, verified, prompt, allowed, &known_server_hosts, list)
 }
 
 /// [`substitute_for`] with the lookup of the configured server hosts injected (tests).
@@ -1255,6 +1259,7 @@ fn substitute_with<H: BrokerHost>(
     prompt: Option<&crate::pty_state::PromptState>,
     allowed: Option<&str>,
     hosts_of: &dyn Fn() -> Vec<String>,
+    list: Option<&str>,
 ) -> Result<String, String> {
     if crate::secret_refs::names_in(text).is_empty() {
         return Ok(text.to_string());
@@ -1263,32 +1268,55 @@ fn substitute_with<H: BrokerHost>(
         return Err("secret placeholders need a verified Muya session: this caller could not be tied to a Claude session".into());
     }
     let mut resolve = |name: &str| -> Result<Zeroizing<String>, String> {
-        if !secret_exists(host, name)? {
-            return Err(format!("no secret named '{name}' (see list_secrets)"));
-        }
+        let value = value_for(host, list, name)?;
         if allowed != Some(name) {
             crate::pty_state::secret_gate(name, prompt, &hosts_of())?;
         }
-        host.vault_secret_for_ref(name)
+        Ok(value)
     };
     crate::secret_refs::substitute(text, &mut resolve).map(|z| z.as_str().to_string())
+}
+
+fn handed<H: BrokerHost>(host: &H) -> Option<&crate::background::handed::Handed> {
+    host.background().and_then(|m| m.providers()).map(|p| p.handed())
+}
+
+/// The value behind a name that a caller gave. The one place for it: `list` binds a background agent that was given
+/// single entries (docs/prd-autonomous-model-providers.md §7.6), so no caller can be left out by accident.
+fn value_for<H: BrokerHost>(host: &H, list: Option<&str>, name: &str) -> Result<Zeroizing<String>, String> {
+    match list {
+        Some(list) => handed(host).ok_or("Password Store entries cannot be handed on here.")?.value(list, name),
+        None if !secret_exists(host, name)? => Err(format!("no secret named '{name}' (see list_secrets)")),
+        None => host.vault_secret_for_ref(name),
+    }
+}
+
+/// The entry that an operation or an SSH server uses. Which one stands in a file, and a file can be edited, so a
+/// background agent that was given single entries gets it only when it is one of those.
+fn value_for_config<H: BrokerHost>(host: &H, list: Option<&str>, reference: &str) -> Result<Zeroizing<String>, String> {
+    if list.is_some() {
+        return value_for(host, list, reference);
+    }
+    if !host.vault_is_unlocked() {
+        return Err(crate::credstore::LOCKED_MSG.into());
+    }
+    host.vault_secret_for_ref(reference)
 }
 
 /// Resolves every placeholder in `text` (no prompt gate: the value goes into a child's env or
 /// stdin, never into a terminal or a command line). Names used are pushed to `used`.
 fn resolve_for_child<H: BrokerHost>(
     host: &H,
+    list: Option<&str>,
     text: &str,
     used: &mut Vec<String>,
 ) -> Result<Zeroizing<String>, String> {
     let mut resolve = |name: &str| -> Result<Zeroizing<String>, String> {
-        if !secret_exists(host, name)? {
-            return Err(format!("no secret named '{name}' (see list_secrets)"));
-        }
+        let value = value_for(host, list, name)?;
         if !used.iter().any(|u| u == name) {
             used.push(name.to_string());
         }
-        host.vault_secret_for_ref(name)
+        Ok(value)
     };
     crate::secret_refs::substitute(text, &mut resolve)
 }
@@ -1360,7 +1388,8 @@ async fn handle_run_with_secrets<H: BrokerHost>(host: &H, req: &mut BrokerReq) -
     // Only a call that names a secret needs the vault open; a plain command runs while it is locked.
     let uses_secret = req.env.iter().flatten().any(|(_, v)| !crate::secret_refs::names_in(v).is_empty())
         || req.stdin.as_deref().is_some_and(|t| !crate::secret_refs::names_in(t).is_empty());
-    if uses_secret && !host.vault_is_unlocked() {
+    // With a list the copies of handed entries count too, and `value_for` says what is missing.
+    if uses_secret && req.list.is_none() && !host.vault_is_unlocked() {
         return err_resp(crate::credstore::LOCKED_MSG);
     }
     let cwd = match req.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
@@ -1376,13 +1405,13 @@ async fn handle_run_with_secrets<H: BrokerHost>(host: &H, req: &mut BrokerReq) -
                 "env name '{k}' is not allowed (letters, digits, _; no LD_/DYLD_ prefix)"
             ));
         }
-        match resolve_for_child(host, &v, &mut used) {
+        match resolve_for_child(host, req.list.as_deref(), &v, &mut used) {
             Ok(val) => env.push((k, val)),
             Err(e) => return err_resp(e),
         }
     }
     let stdin = match req.stdin.as_deref() {
-        Some(t) => match resolve_for_child(host, t, &mut used) {
+        Some(t) => match resolve_for_child(host, req.list.as_deref(), t, &mut used) {
             Ok(v) => Some(v),
             Err(e) => return err_resp(e),
         },
@@ -1483,11 +1512,15 @@ async fn handle_http_request<H: BrokerHost>(host: &H, req: &mut BrokerReq) -> St
         .flatten()
         .chain(req.headers.iter().flatten().map(|(_, v)| v.as_str()))
         .any(|t| !crate::secret_refs::names_in(t).is_empty());
-    if uses_secret && !host.vault_is_unlocked() {
+    // With a list the copies of handed entries count too, and `value_for` says what is missing.
+    if uses_secret && req.list.is_none() && !host.vault_is_unlocked() {
         return err_resp(crate::credstore::LOCKED_MSG);
     }
+    if req.list.is_some() && !uses_secret {
+        return err_resp("FORBIDDEN: this agent can send requests only with a Password Store entry it was given. Put {{muya-secret:NAME}} into the url, a header or the body.");
+    }
     let mut used = Vec::new();
-    let url_s = match resolve_for_child(host, url_t.trim(), &mut used) {
+    let url_s = match resolve_for_child(host, req.list.as_deref(), url_t.trim(), &mut used) {
         Ok(v) => v,
         Err(e) => return err_resp(e),
     };
@@ -1500,7 +1533,7 @@ async fn handle_http_request<H: BrokerHost>(host: &H, req: &mut BrokerReq) -> St
     }
     let mut headers = reqwest::header::HeaderMap::new();
     for (k, v) in req.headers.clone().unwrap_or_default() {
-        let val = match resolve_for_child(host, &v, &mut used) {
+        let val = match resolve_for_child(host, req.list.as_deref(), &v, &mut used) {
             Ok(v) => v,
             Err(e) => return err_resp(e),
         };
@@ -1514,7 +1547,7 @@ async fn handle_http_request<H: BrokerHost>(host: &H, req: &mut BrokerReq) -> St
         headers.insert(name, value);
     }
     let body = match req.body.as_deref() {
-        Some(t) => match resolve_for_child(host, t, &mut used) {
+        Some(t) => match resolve_for_child(host, req.list.as_deref(), t, &mut used) {
             Ok(v) => Some(v),
             Err(e) => return err_resp(e),
         },
@@ -1574,17 +1607,33 @@ fn secret_exists<H: BrokerHost>(host: &H, name: &str) -> Result<bool, String> {
 /// Replaces any real secret value in a response with its placeholder. Works on the raw strings
 /// inside the JSON (before serialization escapes them) and also catches common encodings.
 fn redact_resp<H: BrokerHost>(host: &H, resp: String) -> String {
-    if !host.vault_is_unlocked() {
-        return resp;
-    }
-    let Ok(metas) = host.vault_list_meta() else {
-        return resp;
-    };
+    redact_with(all_secrets(host), resp)
+}
+
+/// Runs a call that uses entries. What was readable before it is masked too: a lock or the end of a list in the middle
+/// of a long call would otherwise let a value through that the call was given.
+async fn redacted<H: BrokerHost>(host: &H, call: impl std::future::Future<Output = String>) -> String {
+    let mut secrets = all_secrets(host);
+    let resp = call.await;
+    secrets.extend(all_secrets(host));
+    redact_with(secrets, resp)
+}
+
+fn all_secrets<H: BrokerHost>(host: &H) -> Vec<(String, Zeroizing<String>)> {
     let mut secrets = Vec::new();
-    for m in metas {
+    for m in host.vault_list_meta().ok().filter(|_| host.vault_is_unlocked()).unwrap_or_default() {
         if let Ok(v) = host.vault_secret_for_ref(&m.label) {
             secrets.push((m.label, v));
         }
+    }
+    // Copies of handed entries are used while the store is locked, so they are masked then too.
+    secrets.extend(handed(host).map(|h| h.masks()).unwrap_or_default());
+    secrets
+}
+
+fn redact_with(secrets: Vec<(String, Zeroizing<String>)>, resp: String) -> String {
+    if secrets.is_empty() {
+        return resp;
     }
     match serde_json::from_str::<serde_json::Value>(&resp) {
         Ok(mut v) => {
@@ -1709,7 +1758,7 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
         }
     }
     if matches!(req.op.as_str(), "model_provider_propose" | "background_agent_models") {
-        return providers_ops::handle(host, &req.op, line, pid).await;
+        return redact_resp(host, providers_ops::handle(host, &req.op, line, pid, guest.as_ref()).await);
     }
     let scoped_read = req.op == "read_resource" && req.resource_args.as_ref()
         .is_some_and(|a| a.get("load_id").is_some() || a.get("relative_path").is_some());
@@ -1770,6 +1819,7 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
         }
     }
     req.caller_pid = pid;
+    req.list = guest.as_ref().and_then(|g| g.list.clone());
 
     if matches!(req.op.as_str(), "search_history" | "read_history") {
         let (args, own, search) = (req.resource_args.take().unwrap_or_else(|| json!({})), req.caller.clone(), req.op == "search_history");
@@ -1911,9 +1961,9 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
                 }
             }
         }
-        "run" => redact_resp(host, handle_run(host, &servers, &req).await),
-        "run_with_secrets" => redact_resp(host, handle_run_with_secrets(host, &mut req).await),
-        "http_request" => redact_resp(host, handle_http_request(host, &mut req).await),
+        "run" => redacted(host, handle_run(host, &servers, &req)).await,
+        "run_with_secrets" => redacted(host, handle_run_with_secrets(host, &mut req)).await,
+        "http_request" => redacted(host, handle_http_request(host, &mut req)).await,
         "scp" => handle_scp(host, &servers, &req).await,
         "send" => handle_send(host, &req),
         "open_session" => handle_open_session(host, &req).await,
@@ -1936,7 +1986,7 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
             .to_string(),
         "close_session" => handle_close_session(host, &req).await,
         "session_open" => handle_session_open(host, &servers, &req).await,
-        "session_exec" => redact_resp(host, handle_session_exec(host, &req).await),
+        "session_exec" => redacted(host, handle_session_exec(host, &req)).await,
         "session_close" => handle_session_close(host, &req).await,
         // Agentic-SSH — register a NEW server the agent can then ssh_open/ssh_run
         // (PRD ssh-agent-add-server). All guardrails live in `agent_add_server_in`:
@@ -2068,6 +2118,10 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
         },
         // Faz 3.1 — secret-operation broker (AC12/AC15). These do not touch SSH
         // servers; they surface stored-secret metadata + operator-defined ops.
+        "list_secrets" if req.list.is_some() => {
+            let names = handed(host).and_then(|h| h.labels(req.list.as_deref().unwrap_or_default())).unwrap_or_default();
+            json!({"ok": true, "secrets": names.iter().map(|n| json!({ "name": n })).collect::<Vec<_>>()}).to_string()
+        }
         "list_secrets" => {
             match host.vault_list_meta() {
                 Ok(metas) => {
@@ -2139,10 +2193,14 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
             };
             // The agent never sees the value: it gets a placeholder that Muya swaps for the real
             // secret when it is typed/run (ssh_send, ssh_run, ssh_session_exec, send_terminal).
-            if !host.vault_is_unlocked() {
+            if req.list.is_none() && !host.vault_is_unlocked() {
                 return err_resp(crate::credstore::LOCKED_MSG);
             }
-            match secret_exists(host, name) {
+            let there = match req.list.as_deref() {
+                Some(list) => handed(host).ok_or_else(|| "Password Store entries cannot be handed on here.".to_string()).and_then(|h| h.entry(list, name)).map(|_| true),
+                None => secret_exists(host, name),
+            };
+            match there {
                 Ok(true) => json!({
                     "ok": true,
                     "value": crate::secret_refs::placeholder(name),
@@ -2251,12 +2309,9 @@ async fn handle_run_operation<H: BrokerHost>(host: &H, req: &BrokerReq) -> Strin
     // store must be unlocked — a locked store yields a clear error, no secret.
     let secret: Option<Zeroizing<String>> = match op.secret_id.as_deref() {
         Some(reference) if !reference.is_empty() => {
-            if !host.vault_is_unlocked() {
-                return err_resp(crate::credstore::LOCKED_MSG);
-            }
             // Ops reference the secret by the NAME the operator gave it (label) or
             // by id — not the internal hex id alone. secret_for_ref resolves either.
-            match host.vault_secret_for_ref(reference) {
+            match value_for_config(host, req.list.as_deref(), reference) {
                 Ok(s) => Some(s),
                 Err(e) => return err_resp(e),
             }
@@ -2352,7 +2407,7 @@ fn handle_send<H: BrokerHost>(host: &H, req: &BrokerReq) -> String {
     }
     // The ssh tab's PTY is not visible to the broker: only the secret of the server this tab opened.
     let allowed = session_cred(session_id);
-    let text = match substitute_for(host, text, !is_unverified(req), None, allowed.as_deref()) {
+    let text = match substitute_for(host, text, !is_unverified(req), None, allowed.as_deref(), req.list.as_deref()) {
         Ok(t) => t,
         Err(e) => return err_resp(e),
     };
@@ -3454,7 +3509,7 @@ async fn handle_send_to_session<H: BrokerHost>(host: &H, req: &BrokerReq) -> Str
                 .ok()
                 .and_then(|tid| prompt_state_of(host, tid))
         };
-        let text = match substitute_for(host, &text, !is_unverified(req), prompt.as_ref(), None) {
+        let text = match substitute_for(host, &text, !is_unverified(req), prompt.as_ref(), None, req.list.as_deref()) {
             Ok(t) => keys_enter(&t),
             Err(e) => {
                 release(host);
@@ -3524,7 +3579,7 @@ fn send_to_shell<H: BrokerHost>(
     } else {
         prompt_state_of(host, tid)
     };
-    let text = match substitute_for(host, text, !is_unverified(req), prompt.as_ref(), None) {
+    let text = match substitute_for(host, text, !is_unverified(req), prompt.as_ref(), None, req.list.as_deref()) {
         Ok(t) => keys_enter(&t),
         Err(e) => return err_resp(e),
     };
@@ -4128,7 +4183,7 @@ fn handle_send_terminal<H: BrokerHost>(host: &H, req: &BrokerReq) -> String {
     } else {
         prompt_state_of(host, t.id)
     };
-    let text = match substitute_for(host, &text, !is_unverified(req), prompt.as_ref(), None) {
+    let text = match substitute_for(host, &text, !is_unverified(req), prompt.as_ref(), None, req.list.as_deref()) {
         Ok(t) => t,
         Err(e) => return err_resp(e),
     };
@@ -4210,7 +4265,7 @@ fn handle_broadcast<H: BrokerHost>(host: &H, req: &BrokerReq) -> String {
         );
     }
     let text = if deliver == "keys" {
-        match substitute_for(host, &text, !is_unverified(req), None, None) {
+        match substitute_for(host, &text, !is_unverified(req), None, None, req.list.as_deref()) {
             Ok(t) => t,
             Err(e) => return err_resp(e),
         }
@@ -4307,7 +4362,7 @@ async fn handle_session_open<H: BrokerHost>(
         }
         OpenResolution::Ok(s) => s,
     };
-    let secret = match resolve_injectable_secret(host, server, "ssh_session_open").await {
+    let secret = match resolve_injectable_secret(host, server, "ssh_session_open", req.list.as_deref()).await {
         Ok(s) => s,
         Err(e) => return err_resp(e),
     };
@@ -4352,6 +4407,7 @@ async fn handle_session_exec<H: BrokerHost>(host: &H, req: &BrokerReq) -> String
         !is_unverified(req),
         None,
         allowed.as_deref(),
+        req.list.as_deref(),
     ) {
         Ok(c) => c,
         Err(e) => return err_resp(e),
@@ -4456,7 +4512,7 @@ async fn handle_run<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
     // Resolve the injectable secret entirely in Rust. `prompt` sources have no
     // stored password to inject, so a non-interactive run cannot authenticate.
     let secret: Option<Zeroizing<String>> =
-        match resolve_injectable_secret(host, server, "ssh_run").await {
+        match resolve_injectable_secret(host, server, "ssh_run", req.list.as_deref()).await {
             Ok(s) => s,
             Err(e) => return err_resp(e),
         };
@@ -4587,10 +4643,11 @@ async fn resolve_injectable_secret<H: BrokerHost>(
     host: &H,
     server: &Server,
     tool_name: &str,
+    list: Option<&str>,
 ) -> Result<Option<Zeroizing<String>>, String> {
     match server.credential_source.kind.as_str() {
         "local" => {
-            if !host.vault_is_unlocked() {
+            if list.is_none() && !host.vault_is_unlocked() {
                 return Err(
                     crate::credstore::LOCKED_MSG.into(),
                 );
@@ -4607,8 +4664,9 @@ async fn resolve_injectable_secret<H: BrokerHost>(
                 .map(str::trim)
                 .filter(|r| !r.is_empty())
                 .ok_or("server uses the local store but no credential is selected")?;
-            host.vault_secret_for_ref(reference).map(Some)
+            value_for_config(host, list, reference).map(Some)
         }
+        "cyberark" if list.is_some() => Err("FORBIDDEN: an agent that was given single Password Store entries cannot use a CyberArk account.".into()),
         "cyberark" => {
             let acct = server
                 .credential_source
@@ -4701,7 +4759,7 @@ async fn handle_scp<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
     };
 
     let secret: Option<Zeroizing<String>> =
-        match resolve_injectable_secret(host, server, "ssh_scp").await {
+        match resolve_injectable_secret(host, server, "ssh_scp", req.list.as_deref()).await {
             Ok(s) => s,
             Err(e) => return err_resp(e),
         };
@@ -6712,14 +6770,13 @@ mod tests {
                 true,
                 Some(&st(false, "alice@10.0.0.5's password:")),
                 None,
-                &hosts,
-            )
+                &hosts, None)
             .unwrap();
             assert!(ok == "hunter2-secret" || ok == "agent-made-pw");
         }
         // echo ON (a shell: `echo {{..}}|rev`, curl ...): refused, even when the line looks like a prompt
         for line in ["alice@10.0.0.5's password:", "$ echo "] {
-            let e = substitute_with(&h, t, true, Some(&st(true, line)), None, &hosts).unwrap_err();
+            let e = substitute_with(&h, t, true, Some(&st(true, line)), None, &hosts, None).unwrap_err();
             assert!(
                 e.contains("can only be typed into a password prompt"),
                 "{e}"
@@ -6732,8 +6789,7 @@ mod tests {
             true,
             Some(&st(false, "root@evil.example's password:")),
             None,
-            &hosts,
-        )
+            &hosts, None)
         .unwrap_err();
         assert!(e.contains("does not name"), "{e}");
         // no terminal state at all (ssh_run, keys, broadcast): refused
@@ -6743,12 +6799,11 @@ mod tests {
             true,
             None,
             None,
-            &hosts
-        )
+            &hosts, None)
         .is_err());
         // unknown secret
         assert!(
-            substitute_with(&h, "{{muya-secret:nope}}", true, None, Some("nope"), &hosts).is_err()
+            substitute_with(&h, "{{muya-secret:nope}}", true, None, Some("nope"), &hosts, None).is_err()
         );
     }
 
@@ -6762,8 +6817,7 @@ mod tests {
                 true,
                 None,
                 Some("mine"),
-                &hosts
-            )
+                &hosts, None)
             .unwrap(),
             "x agent-made-pw"
         );
@@ -6774,8 +6828,7 @@ mod tests {
             true,
             None,
             Some("mine"),
-            &hosts
-        )
+            &hosts, None)
         .is_err());
         let e = substitute_with(
             &h,
@@ -6783,12 +6836,11 @@ mod tests {
             false,
             None,
             Some("mine"),
-            &hosts,
-        )
+            &hosts, None)
         .unwrap_err();
         assert!(e.contains("verified"), "{e}");
         assert_eq!(
-            substitute_with(&h, "no placeholder", false, None, None, &hosts).unwrap(),
+            substitute_with(&h, "no placeholder", false, None, None, &hosts, None).unwrap(),
             "no placeholder"
         );
     }
@@ -6835,7 +6887,7 @@ mod tests {
         server.connection_type = "psmp".into();
         server.psmp_profile_id = Some("p1".into());
         server.credential_source.local_cred_id = Some("psmp-vault".into());
-        let got = resolve_injectable_secret(&host, &server, "ssh_run")
+        let got = resolve_injectable_secret(&host, &server, "ssh_run", None)
             .await
             .expect("by name")
             .expect("some");
@@ -6843,14 +6895,14 @@ mod tests {
 
         // ...and an id still works, since the Servers page stores one.
         host.vault = vec![("other".into(), String::new(), "x".into())];
-        let e = resolve_injectable_secret(&host, &server, "ssh_run")
+        let e = resolve_injectable_secret(&host, &server, "ssh_run", None)
             .await
             .unwrap_err();
         assert!(e.contains("no stored secret named") || e.contains("locked"), "{e}");
 
         // Blank means "nothing selected", not a lookup for the empty string.
         server.credential_source.local_cred_id = Some("   ".into());
-        let e = resolve_injectable_secret(&host, &server, "ssh_run")
+        let e = resolve_injectable_secret(&host, &server, "ssh_run", None)
             .await
             .unwrap_err();
         assert!(e.contains("no credential is selected"), "{e}");

@@ -123,17 +123,31 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
     var onOpenProposal: ((String) -> Void)?
     private var proposal = ""
 
-    /// An agent proposed a model provider. The notice carries its name and nothing else of the proposal.
-    func modelProvider(_ payload: String) {
+    /// An agent proposed a model provider, added one, or tried to. The notice carries its name, who, and the server; no other text of the agent.
+    func modelProvider(_ event: String, payload: String) {
         guard !disabled, let data = payload.data(using: .utf8), let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let id = fields["id"] as? String, let name = fields["name"] as? String else { return }
+              let name = fields["name"] as? String else { return }
+        let session = fields["session"] as? String ?? "An agent", server = fields["server"] as? String ?? ""
+        let title: String, body: String, id: String
+        switch event {
+        case "muya://model-provider-proposed":
+            guard let given = fields["id"] as? String else { return }
+            (title, body, id) = ("Model provider proposed", AgentConfigLogic.proposalNotice(name), given)
+        case "muya://model-provider-added":
+            guard let given = fields["id"] as? String else { return }
+            (title, body, id) = ("Model provider added", AgentConfigLogic.addedNotice(name: name, session: session, server: server), given)
+        case "muya://model-provider-attempt":
+            // Nothing was stored, so a click only opens the page.
+            (title, body, id) = ("Model provider not added", AgentConfigLogic.attemptNotice(name: name, session: session, server: server), "attempt-\(UUID().uuidString)")
+        default: return
+        }
         proposal = id
-        let index = posted.count, body = AgentConfigLogic.proposalNotice(name)
-        posted.append((0, "Model provider proposed", body, "pending"))
+        let index = posted.count
+        posted.append((0, title, body, "pending"))
         guard let center else { posted[index].outcome = "no-bundle"; return }
         let add: @Sendable () -> Void = {
             let c = UNMutableNotificationContent()
-            c.title = "Model provider proposed"; c.body = body; c.userInfo = ["modelProvider": id]; c.threadIdentifier = "muya-model-provider"
+            c.title = title; c.body = body; c.userInfo = ["modelProvider": id]; c.threadIdentifier = "muya-model-provider"
             center.add(UNNotificationRequest(identifier: "model-provider-\(id)", content: c, trigger: nil))
         }
         let mayAsk = mayAskForPermission

@@ -7,9 +7,12 @@
 mod daemon;
 #[path = "common/model_rig.rs"]
 mod rig;
+#[path = "common/model_tabs.rs"]
+mod tabs;
 
 use daemon::{Daemon, Options};
 use muya_proto::{Control, Decoder, Frame, Role};
+use tabs::*;
 use rig::{wait_until, Provider, KEY, MODEL, SOON};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -18,217 +21,6 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-const HOST: &str = "models.example.test";
-/// The tail of every made-up key, which must be found nowhere afterwards.
-const MARK: &str = "SENTINELpropose0815abcdef";
-
-/// The stand-in `claude`: its session list is a file of the test, and a background run calls Muya's tools on request.
-const CLAUDE: &str = r#"#!/bin/sh
-case "$1" in
-  agents) cat "$HOME/registry" 2>/dev/null || echo '[]'; exit 0;;
-  --help) echo '--replay-user-messages --permission-prompts --strict-mcp-config --setting-sources'; exit 0;;
-  auth) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;;
-esac
-while IFS= read -r line; do
-  uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
-  case "$line" in *'"type":"user"'*) echo '{"type":"user","isReplay":true,"uuid":"'$uuid'"}';; esac
-  case "$line" in *PROVIDERCALLS*) SIDECAR --agent < "$HOME/calls" > "$HOME/agent-out";; esac
-  case "$line" in *'"type":"user"'*) echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}';; esac
-done
-"#;
-
-fn sidecar() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name("muya-ssh-mcp")
-}
-
-/// A shell in a tab that sends what the test puts beside it, so that its requests come from inside the tab.
-struct Tab {
-    at: PathBuf,
-    n: std::cell::Cell<u32>,
-}
-
-impl Tab {
-    fn run(&self, ext: &str, input: &str) -> String {
-        self.n.set(self.n.get() + 1);
-        let (name, tmp) = (format!("c{}", self.n.get()), self.at.join("next.tmp"));
-        std::fs::write(&tmp, input).unwrap();
-        std::fs::rename(&tmp, self.at.join(format!("{name}.{ext}"))).unwrap();
-        let out = self.at.join(format!("{name}.out"));
-        wait_until("an answer in the tab", SOON, || out.exists());
-        std::fs::read_to_string(out).unwrap()
-    }
-
-    fn op(&self, op: &str, arguments: Value) -> Value {
-        let out = self.run("req", &format!("{}\n", json!({"op": op, "arguments": arguments})));
-        serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("not JSON: {out}"))
-    }
-
-    fn propose(&self, arguments: Value) -> Value {
-        self.op("model_provider_propose", arguments)
-    }
-
-    /// A call through the real MCP sidecar: the text and whether it is an error.
-    fn tool(&self, name: &str, arguments: Value) -> (String, bool) {
-        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
-        let out = self.run("mcp", &format!("{call}\n"));
-        let v = out.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["id"] == 1).unwrap_or_else(|| panic!("no reply: {out}"));
-        let texts: Vec<&str> = v["result"]["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect();
-        (texts.join("\n"), v["result"]["isError"] == true)
-    }
-}
-
-struct World {
-    d: Daemon,
-    dns: PathBuf,
-    events: Arc<Mutex<Vec<(String, Value)>>>,
-    app: UnixStream,
-    spawned: std::sync::mpsc::Receiver<u64>,
-    registry: std::cell::RefCell<Vec<Value>>,
-    /// Holds the lookup file of the daemon; removed with the test.
-    _names: tempfile::TempDir,
-}
-
-fn entry(session: &str, pid: i32, name: &str) -> Value {
-    json!({"sessionId": session, "pid": pid, "kind": "interactive", "cwd": "/tmp", "name": name, "status": "idle"})
-}
-
-fn world() -> World {
-    world_with(String::new())
-}
-
-fn world_with(zshenv: String) -> World {
-    world_limited(zshenv, "")
-}
-
-fn world_limited(zshenv: String, limits: &str) -> World {
-    let names = rig::short_dir();
-    let dns = rig::dns_file(names.path(), json!({ HOST: ["127.0.0.1"] }));
-    let mut d = Daemon::start(Options { env: vec![("MUYA_TEST_MODEL_DNS", dns.display().to_string()), ("MUYA_TEST_MODEL_LIMITS", limits.into())], zshenv, ..Default::default() });
-    // Everything runs with the debug log switched on, so that "in no log" covers it.
-    std::fs::create_dir_all(d.home().join(".claude")).unwrap();
-    std::fs::write(d.home().join(".claude/muya-settings.json"), r#"{"debugLogging":true}"#).unwrap();
-    d.restart();
-    let claude = d.home().join("bin/claude");
-    std::fs::write(&claude, CLAUDE.replace("SIDECAR", sidecar().to_str().unwrap())).unwrap();
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // A session Claude knows but that runs in no tab of this daemon.
-    let registry = vec![entry("sess-S", std::process::id() as i32, "Outside")];
-
-    // The app: it stays attached and notes the events.
-    let mut app = UnixStream::connect(d.path("m.sock")).unwrap();
-    app.write_all(&Frame::Control(muya_proto::hello(Role::App, "propose-test")).encode()).unwrap();
-    let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
-    let (ready, is_ready) = std::sync::mpsc::channel();
-    let (told, spawned) = std::sync::mpsc::channel();
-    let (mut read, seen) = (app.try_clone().unwrap(), events.clone());
-    std::thread::spawn(move || {
-        let (mut dec, mut buf) = (Decoder::default(), [0u8; 65536]);
-        loop {
-            let n = match read.read(&mut buf) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => n,
-            };
-            dec.push(&buf[..n]);
-            while let Ok(Some(frame)) = dec.next_frame() {
-                match frame {
-                    Frame::Control(Control::Welcome { .. }) => drop(ready.send(())),
-                    Frame::Control(Control::Spawned { id, .. }) => drop(told.send(id)),
-                    Frame::Control(Control::Event { name, payload }) => seen.lock().unwrap().push((name, serde_json::from_str(&payload).unwrap_or(Value::Null))),
-                    _ => {}
-                }
-            }
-        }
-    });
-    is_ready.recv_timeout(SOON).expect("welcome");
-    let w = World { d, dns, events, app, spawned, registry: registry.into(), _names: names };
-    w.write_registry();
-    w
-}
-
-impl World {
-    fn write_registry(&self) {
-        std::fs::write(self.d.home().join("registry"), Value::Array(self.registry.borrow().clone()).to_string()).unwrap();
-    }
-
-    /// A tab whose shell is the Claude session `session`, named `name`; None: a tab no agent is known in.
-    fn tab(&self, session: &str, name: Option<&str>) -> Tab {
-        let at = self.d.path(&format!("tab-{session}"));
-        std::fs::create_dir_all(&at).unwrap();
-        let (sock, home, side) = (self.d.path("b.sock").display().to_string(), self.d.home().display().to_string(), sidecar().display().to_string());
-        let script = format!(
-            r#"echo $$ > pid.part; mv pid.part pid
-while :; do
-  for f in *.req; do [ -f "$f" ] || continue; n="${{f%.req}}"; /usr/bin/nc -U -w 15 '{sock}' < "$f" > "$n.part"; rm -f "$f"; mv "$n.part" "$n.out"; done
-  for f in *.mcp; do [ -f "$f" ] || continue; n="${{f%.mcp}}"; HOME='{home}' MUYA_SSH_BROKER_SOCK='{sock}' '{side}' < "$f" > "$n.part"; rm -f "$f"; mv "$n.part" "$n.out"; done
-  sleep 0.05
-done"#
-        );
-        let spawn = Control::Spawn { argv: vec!["/bin/sh".into(), "-c".into(), script], cwd: at.display().to_string(), env: vec![], cols: 80, rows: 24, uuid: None };
-        (&self.app).write_all(&Frame::Control(spawn).encode()).unwrap();
-        self.spawned.recv_timeout(SOON).expect("spawned");
-        wait_until("the tab's shell", SOON, || at.join("pid").exists());
-        let pid: i32 = std::fs::read_to_string(at.join("pid")).unwrap().trim().parse().unwrap();
-        if let Some(name) = name {
-            // Ahead of the test process, which in this harness is an ancestor of every tab.
-            self.registry.borrow_mut().insert(0, entry(session, pid, name));
-            self.write_registry();
-        }
-        Tab { at, n: Default::default() }
-    }
-
-    fn lookups(&self) -> usize {
-        std::fs::read_to_string(format!("{}.log", self.dns.display())).unwrap_or_default().lines().count()
-    }
-
-    fn all(&self) -> Value {
-        self.d.config("get", json!({})).unwrap()
-    }
-
-    fn providers(&self) -> Vec<Value> {
-        self.all()["providers"].as_array().unwrap().clone()
-    }
-
-    fn proposed_events(&self) -> Vec<Value> {
-        self.events.lock().unwrap().iter().filter(|(n, _)| n == "muya://model-provider-proposed").map(|(_, p)| p.clone()).collect()
-    }
-
-    fn stored(&self) -> Vec<u8> {
-        std::fs::read(self.d.state().join("agent-config.json")).unwrap_or_default()
-    }
-
-    fn audit(&self) -> Vec<Value> {
-        let mut rows = vec![];
-        for f in std::fs::read_dir(self.d.home().join(".claude/muya-audit")).into_iter().flatten().flatten() {
-            rows.extend(std::fs::read_to_string(f.path()).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()));
-        }
-        rows
-    }
-}
-
-fn draft(name: &str, url: &str) -> Value {
-    json!({"name": name, "api": "openai-completions", "url": url, "models": [{"id": MODEL}]})
-}
-
-fn remote() -> String {
-    format!("https://{HOST}/v1")
-}
-
-fn with(mut v: Value, more: Value) -> Value {
-    daemon::merge(&mut v, more);
-    v
-}
-
-fn id_of(answer: &Value) -> String {
-    assert_eq!(answer["ok"], true, "{answer}");
-    assert_eq!(answer["status"], "pending", "{answer}");
-    answer["id"].as_str().unwrap().into()
-}
-
-fn error_of(answer: &Value) -> String {
-    assert_eq!(answer["ok"], false, "{answer}");
-    answer["error"].as_str().unwrap().into()
-}
 
 #[test]
 fn ac41_a_proposal_waits_and_nothing_is_contacted_or_looked_up() {
@@ -406,7 +198,7 @@ fn ac44_a_background_agent_with_all_tools_gets_neither_tool() {
     for id in [1, 2] {
         let v = answer(id);
         let said = v["result"]["content"][0]["text"].as_str().unwrap_or_default();
-        assert!(v["result"]["isError"] == true && said.starts_with("FORBIDDEN"), "{id}: {v}");
+        assert!(v["result"]["isError"] == true && (said.starts_with("FORBIDDEN") || said.contains("is not attached")), "{id}: {v}");
     }
     // Through run_tool the tool does not exist for it.
     assert_eq!(answer(3)["result"]["isError"], true);
@@ -536,8 +328,8 @@ fn ac46_the_two_tools_their_arguments_and_the_list() {
     let id = id_of(&tab.propose(draft("Example proxy", &remote())));
     let listed = tab.op("background_agent_models", json!({}));
     assert_eq!(listed["providers"], json!([
-        {"models": [format!("{own}/{MODEL}")], "state": "ready"},
-        {"models": [format!("{id}/{MODEL}")], "state": "pending"},
+        {"models": [format!("{own}/{MODEL}")], "state": "ready", "lastTest": "none", "addedByAgent": false},
+        {"models": [format!("{id}/{MODEL}")], "state": "pending", "lastTest": "none", "addedByAgent": false},
     ]));
     let (said, failed) = tab.tool("background_agent_models", json!({}));
     assert!(!failed && said.contains(&id) && said.contains("pending") && !said.contains("example.test"), "{said}");
@@ -668,7 +460,7 @@ fn the_list_names_each_engines_models_and_nothing_of_the_account() {
         {"model": "opus", "name": "Opus", "description": "Big work", "fullId": "claude-example-2"},
     ]}));
     assert_eq!(all["pi"], json!({"models": [{"model": "openai/example-large", "name": "Large"}], "default": "Pi's own ChatGPT model: leave `model` out"}));
-    assert_eq!(all["providers"], json!([{"models": [format!("{own}/{MODEL}")], "state": "ready"}]));
+    assert_eq!(all["providers"], json!([{"models": [format!("{own}/{MODEL}")], "state": "ready", "lastTest": "none", "addedByAgent": false}]));
     // The look itself: no settings, no tools, nowhere near a project.
     assert_eq!(std::fs::read_to_string(w.d.home().join("look-cwd")).unwrap(), "/\n");
     let args = std::fs::read_to_string(w.d.home().join("look-args")).unwrap();

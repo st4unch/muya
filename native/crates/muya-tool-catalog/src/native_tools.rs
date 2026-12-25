@@ -79,6 +79,7 @@ pub fn native_tools_json() -> Value {
                         "model": { "type": "string", "description": "Leave it out unless the user asked for a certain model or the task clearly needs one. Then take a name from background_agent_models, exactly as listed; prefer an alias, which follows new versions. Default: the engine's own default." },
                         "projectRules": { "type": "boolean", "description": "Also load that folder's CLAUDE.md (pi: AGENTS.md and CLAUDE.md) and, for claude, its project settings. Default false." },
                         "tools": { "type": "array", "items": { "type": "string" }, "description": "Muya tools to attach. Groups: ssh, secrets (used by name, the values stay hidden), mcp (the servers connected to Muya), skills (find and load installed skills), sessions, operations, schedules, bridge, misc; all; or single tool names such as ssh_run. Each costs it tokens, so attach what the task needs. They run outside its sandbox. planner and recheck get only the ones that read. More can be attached later with send_to_background_agent." },
+                        "secrets": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Names of Password Store entries this agent may use, at most 16. It can name no other entry. Attached SSH servers and operations work only with these entries too." },
                         "notify": { "type": "boolean", "description": "Send this session one line when it stops or needs the operator. Default true. The answer says `notify: false` with the reason when this session is in no tab of Muya; look with read_background_agents then." }
                     },
                     "required": ["name", "task", "cwd"],
@@ -105,6 +106,7 @@ pub fn native_tools_json() -> Value {
                     "properties": {
                         "target": { "type": "string", "description": "Name or id of the agent." },
                         "text": { "type": "string", "description": "The message." },
+                        "secrets": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Names of Password Store entries this agent may use, at most 16. It can name no other entry. Attached SSH servers and operations work only with these entries too." },
                         "tools": { "type": "array", "items": { "type": "string" }, "description": "More Muya tools to attach first, as in start_background_agent. The agent must be idle or closed: it is opened again with its conversation." }
                     },
                     "required": ["target", "text"],
@@ -157,6 +159,7 @@ pub fn native_tools_json() -> Value {
                         "name": { "type": "string", "description": "The crew." },
                         "goal": { "type": "string", "description": "What should be true at the end, with the context: the crew sees nothing of your conversation. No secrets." },
                         "cwd": { "type": "string", "description": "Full path of the existing folder it works in." },
+                        "secrets": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Names of Password Store entries members that may change files can use, at most 16. They can name no other entry. Attached SSH servers and operations work only with these entries too." },
                         "only": { "type": "array", "items": { "type": "string" }, "description": "Ids of steps. The others are left out, and nothing waits for them." },
                         "projectRules": { "type": "boolean", "description": "Also load that folder's CLAUDE.md or AGENTS.md. Default false." }
                     },
@@ -257,6 +260,7 @@ pub fn native_tools_json() -> Value {
                         "engine": { "type": "string", "enum": ["claude", "pi"], "description": "Default: the role's choice, else claude." },
                         "model": { "type": "string", "description": "As in start_background_agent." },
                         "tools": { "type": "array", "items": { "type": "string" }, "description": "Muya tools to attach, as in start_background_agent: groups such as ssh, secrets, mcp, skills, or single names." },
+                        "secrets": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Names of Password Store entries this agent may use, at most 16. It can name no other entry. Attached SSH servers and operations work only with these entries too." },
                         "projectRules": { "type": "boolean", "description": "Also load that folder's CLAUDE.md or AGENTS.md. Default false." }
                     },
                     "required": ["task", "cwd"],
@@ -295,19 +299,20 @@ pub fn native_tools_json() -> Value {
             },
             {
                 "name": "model_provider_propose",
-                "description": "Propose a model provider for Muya's background agents (an OpenAI- or Anthropic-compatible server). It only waits: the operator reviews the address in Muya › Agents › Configuration, enters the key there and approves it. Never send a key, token or header value: a proposal that holds one is refused. You cannot edit, approve, enable or remove a provider. Proposing the same name again replaces your waiting proposal. At most 3 of yours and 8 in all wait at once.",
+                "description": "Add a model provider for Pi agents (an OpenAI- or Anthropic-compatible server), or propose one. Name the Password Store entry with its key in `secret`; never send a key itself. Muya tests the server before it stores anything. Without `models` you get the server's list to choose from. The answer says whether it is ready, waits for the operator, or what failed. If the operator typed the key into this chat, store it with add_secret first, and tell them that it stays readable in this conversation's files, so a new key entered in the Password Store is safer. You cannot edit, approve, enable or remove a provider. Proposing the same name again replaces your waiting proposal.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "name": { "type": "string", "description": "Short name of the provider (1-64 characters)." },
                         "api": { "type": "string", "enum": ["openai-completions", "openai-responses", "anthropic-messages"], "description": "The API the server speaks." },
                         "url": { "type": "string", "description": "Base address, https://… (http:// only on this Mac or inside the network). No user name, password or key in it." },
-                        "models": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "contextWindow": { "type": "integer" }, "maxTokens": { "type": "integer" } }, "required": ["id"], "additionalProperties": false }, "description": "The model ids the server offers, at least one." },
+                        "models": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "contextWindow": { "type": "integer" }, "maxTokens": { "type": "integer" } }, "required": ["id"], "additionalProperties": false }, "description": "The model ids to use, up to 4. Can be left out with `secret`." },
+                        "secret": { "type": "string", "description": "Name of a Password Store entry. Never the key itself." },
                         "auth": { "type": "string", "enum": ["bearer", "x-api-key", "none"], "description": "How the key is sent; default bearer. none for a server without a key." },
                         "headerNames": { "type": "array", "items": { "type": "string" }, "description": "Names of extra headers the server needs. The operator enters their values." },
                         "note": { "type": "string", "description": "Why, in a sentence; the operator reads it (200 characters)." }
                     },
-                    "required": ["name", "api", "url", "models"],
+                    "required": ["name", "api", "url"],
                     "additionalProperties": false
                 }
             },

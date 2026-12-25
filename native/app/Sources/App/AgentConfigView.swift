@@ -8,8 +8,8 @@ import AppKit
 final class ProviderRow: NSView {
     private(set) var record: ModelProviderRecord
     private let name = ThemedText.title(""), pill = ThemedPill("", fg: .clear)
-    private let detail = BackgroundAskParts.text(""), tested = BackgroundAskParts.text(""), used = BackgroundAskParts.text(""), error = BackgroundAskParts.text("", ThemeFont.sans(12), .dangerText)
-    let toggle = ThemedSwitch(), test = ModalButton("Test"), edit = ModalButton("Edit"), remove = ModalButton("Remove"), review = ModalButton("Review", style: .primary)
+    private let detail = BackgroundAskParts.text(""), added = BackgroundAskParts.text(""), tested = BackgroundAskParts.text(""), used = BackgroundAskParts.text(""), error = BackgroundAskParts.text("", ThemeFont.sans(12), .dangerText)
+    let toggle = ThemedSwitch(), test = ModalButton("Test"), edit = ModalButton("Edit"), remove = ModalButton("Remove"), review = ModalButton("Review", style: .primary), share = ModalButton("Use for all agents")
     let tests = ProviderTestView()
 
     init(_ p: ModelProviderRecord) {
@@ -20,9 +20,9 @@ final class ProviderRow: NSView {
         for v in [pill, toggle] as [NSView] { v.setContentHuggingPriority(.required, for: .horizontal); v.setContentCompressionResistancePriority(.required, for: .horizontal) }
         let head = Kit.hstack([name, pill, BackgroundAskParts.spacer(), toggle], spacing: 8)
         head.distribution = .fill
-        let buttons = Kit.hstack([review, test, edit, remove, BackgroundAskParts.spacer()], spacing: 8)
-        for b in [review, test, edit, remove] { b.setContentHuggingPriority(.required, for: .horizontal) }
-        let col = BackgroundAskParts.fill([head, detail, tested, used, error, buttons, tests], spacing: 6)
+        let buttons = Kit.hstack([review, share, test, edit, remove, BackgroundAskParts.spacer()], spacing: 8)
+        for b in [review, share, test, edit, remove] { b.setContentHuggingPriority(.required, for: .horizontal) }
+        let col = BackgroundAskParts.fill([head, detail, added, tested, used, error, buttons, tests], spacing: 6)
         Kit.pin(col, in: self)
         setAccessibilityElement(true); setAccessibilityRole(.group)
         show(p)
@@ -35,6 +35,8 @@ final class ProviderRow: NSView {
         let (words, tone) = AgentConfigLogic.state(p)
         BackgroundAgentCard.paint(pill, words, tone == .good ? .good : tone == .bad ? .bad : tone == .busy ? .busy : .quiet)
         detail.stringValue = AgentConfigLogic.detailLine(p); detail.toolTip = p.baseUrl
+        added.stringValue = AgentConfigLogic.addedLine(p) ?? ""; added.isHidden = p.addedBy.isEmpty
+        share.isHidden = !p.onlyForItsSession; share.isEnabled = !readOnly
         tested.stringValue = AgentConfigLogic.lastTestLine(p) ?? ""; tested.isHidden = tested.stringValue.isEmpty
         used.stringValue = "Used by " + p.usedBy.joined(separator: ", "); used.isHidden = p.usedBy.isEmpty
         toggle.isOn = p.enabled; toggle.isEnabled = !readOnly && p.approval != "pending"
@@ -44,11 +46,11 @@ final class ProviderRow: NSView {
         test.isEnabled = !readOnly && !waits && p.state != "disabled"
         edit.isEnabled = !readOnly && p.approval != "pending"; remove.isEnabled = !readOnly
         review.isEnabled = !readOnly
-        for (b, verb) in [(review, "Review"), (test, "Test"), (edit, "Edit"), (remove, "Remove")] { b.setAccessibilityLabel("\(verb) \(p.name)") }
+        for (b, verb) in [(review, "Review"), (share, "Use for all agents:"), (test, "Test"), (edit, "Edit"), (remove, "Remove")] { b.setAccessibilityLabel("\(verb) \(p.name)") }
         setAccessibilityLabel("Model provider \(p.name), \(words)")
     }
     func report(_ why: String) { error.stringValue = why; error.isHidden = why.isEmpty }
-    var text: String { [name.stringValue, pill.text, detail.stringValue, tested.isHidden ? "" : tested.stringValue, used.isHidden ? "" : used.stringValue, error.isHidden ? "" : error.stringValue, tests.text].joined(separator: "|") }
+    var text: String { [name.stringValue, pill.text, detail.stringValue, added.isHidden ? "" : added.stringValue, tested.isHidden ? "" : tested.stringValue, used.isHidden ? "" : used.stringValue, error.isHidden ? "" : error.stringValue, tests.text].joined(separator: "|") }
 }
 
 @MainActor
@@ -65,6 +67,11 @@ final class AgentConfigView: NSView {
     private var defaultIDs: [String] = [""]
     private let defaultHelp = BackgroundAskParts.text("", ThemeFont.sans(12), .textFaint)
     let add = ModalButton("Add provider", style: .primary, icon: .plus, height: 32)
+    let mode = ThemedSelect(AgentConfigLogic.agentsAddChoices)
+    private let modeError = BackgroundAskParts.text("", ThemeFont.sans(12), .dangerText)
+    /// What agents added since the page was last open: it stays until the page is left.
+    private let news = BackgroundAskParts.text("", ThemeFont.sans(12), .warningText)
+    var newsText: String { news.isHidden ? "" : news.stringValue }
     private let empty = BackgroundAskParts.text(AgentConfigLogic.emptyText, ThemeFont.sans(12), .textFaint)
     private let providerHost = NSView()
     private(set) var rows: [ProviderRow] = []
@@ -87,7 +94,7 @@ final class AgentConfigView: NSView {
     var onClaudeSignIn: (() -> Void)?
 
     var bannerText: String { bannerRow.isHidden ? "" : banner.stringValue }
-    var errorTexts: String { [claudeError, endError].filter { !$0.isHidden }.map(\.stringValue).joined(separator: "|") }
+    var errorTexts: String { [claudeError, modeError, endError].filter { !$0.isHidden }.map(\.stringValue).joined(separator: "|") }
     var defaultText: String { "\(defaultModel.titleOfSelectedItem ?? "")|\(defaultHelp.isHidden ? "" : defaultHelp.stringValue)" }
     var emptyText: String { empty.isHidden ? "" : empty.stringValue }
 
@@ -116,6 +123,14 @@ final class AgentConfigView: NSView {
         defaultModel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let defaultBox = ModalLayout.rowsBox([BackgroundAskParts.fill([ThemedText.title("Default model for Pi"), defaultModel, defaultHelp], spacing: 6)], inset: inset)
 
+        mode.setAccessibilityLabel(AgentConfigLogic.agentsAddTitle)
+        mode.onChange = { [weak self] i in self?.pickMode(i == 1) }
+        mode.widthAnchor.constraint(equalToConstant: 170).isActive = true
+        mode.isEnabled = false
+        modeError.isHidden = true; news.isHidden = true
+        let modeRow = BackgroundAskParts.fill([ModalLayout.settingRow(title: AgentConfigLogic.agentsAddTitle, helper: nil, control: mode), BackgroundAskParts.text(AgentConfigLogic.agentsAddHelp, ThemeFont.sans(12), .textFaint), modeError], spacing: 4)
+        let modeBox = ModalLayout.rowsBox([modeRow], inset: inset)
+
         add.onClick = { [weak self] in self?.openForm(nil) }
         add.setContentHuggingPriority(.required, for: .horizontal)
         importButton.onClick = { [weak self] in self?.openImport() }
@@ -129,7 +144,7 @@ final class AgentConfigView: NSView {
         empty.isHidden = true
 
         column.orientation = .vertical; column.alignment = .leading; column.spacing = 10
-        let blocks: [NSView] = [bannerRow, ThemedText.label("Connections"), claudeBox, piBox, defaultBox, ThemedText.label("Model providers"), empty, providerHost, addRow, imported, ThemedText.label("Waiting for you"), waitingHost, endRow]
+        let blocks: [NSView] = [bannerRow, ThemedText.label("Connections"), claudeBox, piBox, defaultBox, ThemedText.label("Model providers"), modeBox, news, empty, providerHost, addRow, imported, ThemedText.label("Waiting for you"), waitingHost, endRow]
         for v in blocks {
             v.translatesAutoresizingMaskIntoConstraints = false
             column.addArrangedSubview(v)
@@ -159,6 +174,8 @@ final class AgentConfigView: NSView {
         unlock.isHidden = !(c.vaultLocked && c.readOnly == nil)
         let readOnly = c.readOnly != nil
         add.isEnabled = !readOnly; importButton.isEnabled = !readOnly
+        mode.selected = c.agentsAdd ? 1 : 0; mode.isEnabled = !readOnly && c.vault != "missing"
+        showNews(c)
         claudeSwitch.isOn = c.claude.useUserSignIn; claudeSwitch.isEnabled = !readOnly
 
         let (choices, selected) = AgentConfigLogic.defaultChoices(c)
@@ -192,6 +209,7 @@ final class AgentConfigView: NSView {
         row.test.onClick = { [weak self, weak row] in guard let row else { return }; self?.test(row.record) }
         row.edit.onClick = { [weak self, weak row] in guard let row else { return }; self?.openForm(row.record) }
         row.remove.onClick = { [weak self, weak row] in guard let row else { return }; self?.remove(row.record) }
+        row.share.onClick = { [weak self, weak row] in guard let row else { return }; self?.run("share", ["id": row.record.id], for: row.record.id) }
         row.review.onClick = { [weak self, weak row] in guard let row else { return }; self?.openReview(row.record) }
         row.tests.onCancel = { [weak self] in self?.center.cancelTest() }
         row.tests.onApply = { [weak self, weak row] s in guard let row else { return }; self?.apply(s, to: row.record) }
@@ -230,14 +248,14 @@ final class AgentConfigView: NSView {
     /// Scrolls to a proposal. It never opens the review: only that click may look its host up.
     func reveal(_ id: String) { revealID = id; showReveal() }
     private func showReveal() {
-        guard let id = revealID, let found = waiting.first(where: { $0.id == id }) else { return }
+        guard let id = revealID, let found = waiting.first(where: { $0.id == id })?.row ?? rows.first(where: { $0.record.id == id }) else { return }
         revealID = nil
         DispatchQueue.main.async { [weak self] in
             self?.window?.layoutIfNeeded()
-            found.row.scrollToVisible(found.row.bounds.insetBy(dx: 0, dy: -24))
+            found.scrollToVisible(found.bounds.insetBy(dx: 0, dy: -24))
         }
     }
-    func inView(_ id: String) -> Bool { waiting.first { $0.id == id }.map { $0.row.visibleRect.height >= $0.row.bounds.height - 1 } ?? false }
+    func inView(_ id: String) -> Bool { (waiting.first { $0.id == id }?.row ?? rows.first { $0.record.id == id }).map { $0.visibleRect.height >= $0.bounds.height - 1 } ?? false }
 
     @objc private func testMoved() {
         for row in rows {
@@ -360,6 +378,38 @@ final class AgentConfigView: NSView {
         // Nothing has changed yet: the list shows the old default until the answer.
         show()
         present(AskSheet(title: "Use \(AgentConfigLogic.modelLabel(model, c) ?? model)?", message: AgentConfigLogic.defaultQuestion(c), confirm: "Use this model", onConfirm: set))
+    }
+
+    // MARK: Agents that add providers
+
+    private func showNews(_ c: AgentConfig) {
+        guard window != nil, !isHiddenOrHasHiddenAncestor, let line = AgentConfigLogic.newlyAddedLine(c) else { return }
+        news.stringValue = line; news.isHidden = false
+        // It is on the screen now; the answer is the same list again and is not needed.
+        store.call("background.config.get", ["seen": true]) { _ in }
+    }
+    override func viewDidHide() { super.viewDidHide(); news.isHidden = true }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); if window == nil { news.isHidden = true } }
+
+    private func pickMode(_ on: Bool, unlocked: Bool = false) {
+        guard let c = center.config, let window else { return }
+        // Nothing has changed yet: the list shows the old choice until the answer.
+        mode.selected = c.agentsAdd ? 1 : 0; modeError.isHidden = true
+        guard on != c.agentsAdd else { return }
+        if c.vaultLocked && !unlocked {
+            return VaultUnlock.run(over: window, store: store) { [weak self] in self?.pickMode(on, unlocked: true) }
+        }
+        center.configure("agentsAdd", ["on": on]) { [weak self] _, e in
+            guard let self else { return }
+            if let e { self.modeError.stringValue = e.sentence; self.modeError.isHidden = false; return }
+            if !on, let left = AgentConfigLogic.offQuestion(c) { self.offerToSwitchOff(left.ids, left.text) }
+        }
+    }
+    private func offerToSwitchOff(_ ids: [String], _ text: String) {
+        guard ask == nil else { return }
+        present(AskSheet(title: "Also switch off the providers agents added?", message: text, confirm: AgentConfigLogic.offConfirm) { [weak self] in
+            for id in ids { self?.run("enable", ["id": id, "on": false], for: id) }
+        })
     }
 
     private func setClaudeSignIn(_ on: Bool) {

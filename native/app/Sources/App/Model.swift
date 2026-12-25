@@ -598,7 +598,7 @@ final class Store: @unchecked Sendable {
                 self.daemonEvent(name, payload)
                 if name == "refresh-changed" { self.refreshAsk() }
                 if name.hasPrefix("muya://gateway-") { self.notifier.gateway(name, payload: payload) }
-                if name == "muya://model-provider-proposed" { self.notifier.modelProvider(payload) }
+                if name.hasPrefix("muya://model-provider-") { self.notifier.modelProvider(name, payload: payload) }
                 NotificationCenter.default.post(name: Store.eventNotification, object: self, userInfo: ["name": name, "payload": payload])
             }
         default: break

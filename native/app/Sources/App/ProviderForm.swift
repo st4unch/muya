@@ -105,6 +105,9 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
     private var loadedChecks: [(id: String, box: ThemedCheckbox)] = []
     private var busy = false
     private var testNote = ""
+    /// The check before a save: running, and what the last one found.
+    private var checking = false, checked: ProviderCheck?
+    let saveOff = ModalButton("Save switched off", height: 32)
 
     /// The form was opened from an import and saved.
     var onImported: (() -> Void)?
@@ -166,7 +169,9 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
         tests.onCancel = { [weak self] in self?.center.cancelTest() }
         tests.onApply = { [weak self] s in self?.applySuggestion(s) }
         frame.add(frame.group("Test", BackgroundAskParts.fill([leading(test), tests], spacing: 8), helper: ThemedText.plainHelper("Sends a few small requests to the server, and lets Pi run one command when it is installed.")))
-        frame.add(summary)
+        saveOff.isHidden = true
+        saveOff.onClick = { [weak self] in self?.submit(closeAgents: false, off: true) }
+        frame.add(BackgroundAskParts.fill([summary, leading(saveOff)], spacing: 8))
         summary.isHidden = true
         for d in draft.headers { addHeaderRow(d) }
         for m in draft.models { addModelRow(m) }
@@ -199,6 +204,7 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
         return t
     }
     private func showErrors(_ all: [String: String], general: String = "") {
+        saveOff.isHidden = true
         for (id, label) in errors { label.stringValue = all[id] ?? ""; label.isHidden = all[id] == nil }
         let rest = ([general] + all.filter { errors[$0.key] == nil }.map(\.value).sorted()).filter { !$0.isEmpty }
         summary.stringValue = rest.joined(separator: "\n"); summary.isHidden = rest.isEmpty
@@ -372,7 +378,7 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
         let d = draft
         let problems = d.problems(original)
         guard problems.isEmpty else { return showErrors(problems) }
-        showErrors([:]); testNote = ""
+        showErrors([:]); testNote = ""; checked = nil
         center.startTest("form", d.testParams(original)) { [weak self] e in self?.report(e) }
     }
     private func applySuggestion(_ s: ProviderTestRun.Suggestion) {
@@ -381,17 +387,45 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
         runTest()
     }
     @objc private func testMoved() {
-        tests.show(center.testOwner == "form" ? center.test : nil, note: testNote)
-        test.isEnabled = center.test?.done != false
+        tests.show(center.testOwner == "form" ? center.test : checked?.run, note: testNote)
+        test.isEnabled = center.test?.done != false && !checking
     }
 
-    private func submit(closeAgents: Bool) {
+    /// `off`: stored switched off, without a server that works.
+    private func submit(closeAgents: Bool, off: Bool = false) {
         guard !busy else { return }
         let d = draft
         let problems = d.problems(original)
         guard problems.isEmpty else { return showErrors(problems) }
         showErrors([:]); busy = true; save.isEnabled = false
+        guard !off, !closeAgents, d.needsCheck(original) else { return store(d, closeAgents: closeAgents, off: off) }
+        center.forgetTest("form")
+        checked = nil; checking = true; save.title = "Checking…"; testMoved()
+        var ask = d.testParams(original)
+        if let original { ask["shown"] = original.rev; ask["provider"] = ask["provider"] ?? [String: Any]() }
+        center.configure("check", ask, reload: false) { [weak self] v, e in
+            guard let self, self.checking else { return }
+            self.checking = false; self.save.title = "Save"
+            @MainActor func stay() { self.busy = false; self.save.isEnabled = true; self.testMoved() }
+            if let e { stay(); return self.refused(e) }
+            guard let c = v.flatMap(ProviderCheck.init(reply:)) else { stay(); return self.report(ConfigFailure("The answer of the check could not be read.")) }
+            self.checked = c
+            guard c.passed else {
+                stay(); self.report(ConfigFailure(c.why)); self.saveOff.reveal()
+                return
+            }
+            self.testMoved()
+            self.store(d, closeAgents: false, off: false)
+        }
+    }
+    private func refused(_ e: ConfigFailure) {
+        if e.code == "VAULT_LOCKED" || e.code == "VAULT_MISSING" { unlock.isHidden = false; unlock.title = e.code == "VAULT_MISSING" ? "Set up Password Store" : "Unlock" }
+        report(e)
+    }
+    private func store(_ d: ProviderDraft, closeAgents: Bool, off: Bool) {
         var params = d.saveParams(original, closeAgents: closeAgents)
+        if off, var p = params["provider"] as? [String: Any] { p["enabled"] = false; params["provider"] = p }
+        if let checked { params["checkId"] = checked.id }
         // Opened while locked and unlocked since: the record it is compared with does not know the option.
         if let original, original.keepWhileLocked == nil, keep.isEnabled, d.auth != "none" || !d.headers.isEmpty { params["keepWhileLocked"] = keep.isOn }
         center.configure("save", params) { [weak self] _, e in
@@ -399,12 +433,11 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
             self.busy = false; self.save.isEnabled = true
             guard let e else { if self.initial.source != "manual" && self.original == nil { self.onImported?() }; return self.close() }
             if e.code == "IN_USE" {
-                let ask = AskSheet(title: "Agents use this provider", message: "Still used by \(e.users). They are closed so that the change can be saved.", confirm: "Close them and save", danger: true) { [weak self] in self?.submit(closeAgents: true) }
+                let ask = AskSheet(title: "Agents use this provider", message: "Still used by \(e.users). They are closed so that the change can be saved.", confirm: "Close them and save", danger: true) { [weak self] in self?.submit(closeAgents: true, off: off) }
                 self.childSheet = ask
                 return ask.present(on: self.panel)
             }
-            if e.code == "VAULT_LOCKED" || e.code == "VAULT_MISSING" { self.unlock.isHidden = false; self.unlock.title = e.code == "VAULT_MISSING" ? "Set up Password Store" : "Unlock" }
-            self.report(e)
+            self.refused(e)
         }
     }
 
@@ -413,6 +446,7 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
         for r in headerRows { r.value.stringValue = "" }
         NotificationCenter.default.removeObserver(self)
         center.forgetTest("form")
+        if checking { checking = false; center.endCheck() }
     }
 
     /// What the form shows, secure fields as set or empty only.
@@ -423,7 +457,7 @@ final class ProviderForm: ConfigSheet, NSTextFieldDelegate {
          "models": modelRows.map { "\($0.id.stringValue)|\($0.context.stringValue)|\($0.output.stringValue)" },
          "loaded": loaded.map(\.id), "notPassed": notPassed.isHidden ? "" : notPassed.stringValue,
          "errors": errors.compactMapValues { $0.isHidden ? nil : $0.stringValue }, "summary": summary.isHidden ? "" : summary.stringValue, "test": tests.text,
-         "compat": compat.mapValues(\.text), "advanced": !advancedList.isHidden, "keyLine": keyHint.isHidden ? "" : keyHint.stringValue]
+         "off": !saveOff.isHidden, "offInView": saveOff.isInView, "save": save.title, "compat": compat.mapValues(\.text), "advanced": !advancedList.isHidden, "keyLine": keyHint.isHidden ? "" : keyHint.stringValue]
     }
     func debugScroll(_ to: String) {
         let views: [String: NSView] = ["name": name, "key": secrets, "models": modelList, "test": tests, "advanced": advancedList, "headers": headerList]
@@ -457,6 +491,9 @@ final class ProviderReview: ConfigSheet {
     private var busy = false
     var onRemove: ((ModelProviderRecord) -> Void)?
     private var shownTexts: [String] = []
+    let saveOff = ModalButton("Save switched off")
+    private var checking = false
+    private let suggested = BackgroundAskParts.text("", ThemeFont.sans(12), .text)
 
     init(_ p: ModelProviderRecord, notice: String = "", store: Store, window: NSWindow?) {
         self.store = store; record = p
@@ -484,7 +521,8 @@ final class ProviderReview: ConfigSheet {
         frame.add(frame.group("Models", line(p.models.map(\.id).joined(separator: "\n"), ThemeFont.mono(12))))
         if p.auth != "none" {
             secrets.onPick = { [weak self] in guard let self else { return }; pickStoreEntry(on: self, store: store, fields: self.secrets) { [weak self] e in self?.fail(e) } }
-            frame.add(frame.group("Key", secrets, helper: ThemedText.plainHelper("Enter it again, even if it was stored before. A stored key is never filled in.")))
+            suggested.stringValue = AgentConfigLogic.suggestedKeyLine(p) ?? ""; suggested.isHidden = p.suggestedKey == nil
+            frame.add(frame.group("Key", BackgroundAskParts.fill([suggested, secrets], spacing: 6), helper: ThemedText.plainHelper("Enter it again, even if it was stored before. A stored key is never filled in.")))
         }
         for header in p.headerNames {
             let v = NSSecureTextField(); v.usesSingleLineMode = true; v.placeholderString = "Value"; v.setSpokenLabel("Value of \(header)")
@@ -497,7 +535,8 @@ final class ProviderReview: ConfigSheet {
         }
         error.isHidden = true
         unlock.isHidden = true; unlock.onClick = { [weak self] in self?.unlockStore() }
-        frame.add(BackgroundAskParts.fill([error, Kit.hstack([unlock, BackgroundAskParts.spacer()])], spacing: 6))
+        saveOff.isHidden = true; saveOff.onClick = { [weak self] in self?.submit(off: true) }
+        frame.add(BackgroundAskParts.fill([error, Kit.hstack([unlock, saveOff, BackgroundAskParts.spacer()], spacing: 8)], spacing: 6))
         panel.contentView = frame.root
         approve.onClick = { [weak self] in self?.submit() }
         cancel.onClick = { [weak self] in self?.close() }
@@ -516,35 +555,61 @@ final class ProviderReview: ConfigSheet {
             self.warning.isHidden = self.place != "this Mac"
             self.plainRow.isHidden = !AgentConfigLogic.needsPlainTick(self.record, place: self.place)
             self.approve.isEnabled = e == nil
+            self.useSuggested()
             if let e { self.fail(e) }
         }
     }
+    /// The entry the agent named is chosen in advance, but never for an address on this Mac: any program can listen there.
+    private func useSuggested() {
+        let p = center.config?.provider(record.id) ?? record
+        guard record.auth != "none", let entry = p.suggestedKey, entry == record.suggestedKey else { return }
+        suggested.stringValue = AgentConfigLogic.suggestedKeyLine(p) ?? ""
+        if p.suggestedKeyName.isEmpty { unlock.isHidden = center.config?.vaultLocked != true; return }
+        guard ["internal network", "internet"].contains(place), secrets.keyFrom == nil, secrets.key.stringValue.isEmpty else { return }
+        secrets.pick(entry, p.suggestedKeyName)
+    }
     private func fail(_ e: ConfigFailure) {
-        error.stringValue = e.sentence; error.isHidden = false
+        saveOff.isHidden = true
+        error.stringValue = e.field == "plainHttp" ? "Tick \"Send the key without encryption\" to use this address, or reject it." : e.sentence; error.isHidden = false
         unlock.isHidden = e.code != "VAULT_LOCKED" && e.code != "VAULT_MISSING"
         unlock.title = e.code == "VAULT_MISSING" ? "Set up Password Store" : "Unlock"
         panel.contentView?.layoutSubtreeIfNeeded(); error.scrollToVisible(error.bounds)
     }
     private func unlockStore() {
-        VaultUnlock.run(over: panel, store: store) { [weak self] in self?.error.isHidden = true; self?.unlock.isHidden = true; self?.center.loadConfig() }
+        VaultUnlock.run(over: panel, store: store) { [weak self] in self?.error.isHidden = true; self?.unlock.isHidden = true; self?.center.loadConfig { self?.useSuggested() } }
     }
 
-    private func submit() {
+    private func submit(off: Bool = false) {
         guard !busy, approve.isEnabled else { return }
-        let edits: [String: Any] = !plainRow.isHidden && plain.isOn ? ["plainHttp": true] : [:]
+        var edits: [String: Any] = !plainRow.isHidden && plain.isOn ? ["plainHttp": true] : [:]
+        if off { edits["enabled"] = false }
         var params: [String: Any] = ["id": record.id, "shown": record.rev, "place": place, "provider": edits]
         if record.auth != "none" {
             if let from = secrets.keyFrom { params["keyFrom"] = from.id } else if !secrets.key.stringValue.isEmpty { params["key"] = secrets.key.stringValue }
         }
         let headers = Dictionary(headerFields.filter { !$0.field.stringValue.isEmpty }.map { ($0.name, $0.field.stringValue) }, uniquingKeysWith: { $1 })
         if !headers.isEmpty { params["headers"] = headers }
+        let ask = params   // the check takes no more than this
         if keep.isOn != (record.keepWhileLocked ?? false) { params["keepWhileLocked"] = keep.isOn }
         // The daemon takes an approval without a key, and the provider would go on waiting for one.
         if record.state == "needs_key" || record.state == "pending" {
             if record.auth != "none" && params["key"] == nil && params["keyFrom"] == nil { return fail(ConfigFailure("KEY_REQUIRED: Enter the key, or copy it from the Password Store.")) }
             if headers.count < record.headerNames.count { return fail(ConfigFailure("KEY_REQUIRED: Enter a value for every header.")) }
         }
-        busy = true; approve.isEnabled = false; error.isHidden = true
+        busy = true; approve.isEnabled = false; error.isHidden = true; saveOff.isHidden = true
+        guard !off, record.enabled else { return send(params) }
+        checking = true; approve.title = "Checking…"
+        center.configure("check", ask, reload: false) { [weak self] v, e in
+            guard let self, self.checking else { return }
+            self.checking = false; self.approve.title = "Approve"
+            if let c = v.flatMap(ProviderCheck.init(reply:)), c.passed { params["checkId"] = c.id; return self.send(params) }
+            self.busy = false; self.approve.isEnabled = true
+            if e?.code == "CHANGED" { self.onChanged?(self.record); return }
+            self.fail(e ?? ConfigFailure(v.flatMap(ProviderCheck.init(reply:))?.why ?? "The answer of the check could not be read."))
+            if e == nil { self.saveOff.reveal() } else { self.saveOff.isHidden = true }
+        }
+    }
+    private func send(_ params: [String: Any]) {
         center.configure("approve", params) { [weak self] _, e in
             guard let self else { return }
             self.busy = false; self.approve.isEnabled = true
@@ -574,11 +639,22 @@ final class ProviderReview: ConfigSheet {
     override func wipe() {
         secrets.wipe()
         for h in headerFields { h.field.stringValue = "" }
+        if checking { checking = false; center.endCheck() }
     }
 
     var debugState: [String: Any] {
         ["title": title, "address": record.baseUrl, "place": placeLine.stringValue, "warning": warning.isHidden ? "" : warning.stringValue, "key": secrets.debug,
-         "approve": approve.isEnabled, "reject": reject.title, "plainShown": !plainRow.isHidden, "links": Self.links(panel.contentView), "error": error.isHidden ? "" : error.stringValue, "texts": shownTexts,
+         "off": !saveOff.isHidden, "offInView": saveOff.isInView, "suggested": suggested.isHidden ? "" : suggested.stringValue, "approve": approve.isEnabled, "reject": reject.title, "plainShown": !plainRow.isHidden, "links": Self.links(panel.contentView), "error": error.isHidden ? "" : error.stringValue, "texts": shownTexts,
          "headers": headerFields.map { ["name": $0.name, "value": $0.field.stringValue.isEmpty ? "empty" : "set"] }]
     }
+}
+
+private extension ModalButton {
+    /// Shows a button that a failure brings up, and scrolls to it: it stands below the text, out of sight in a small window.
+    func reveal() {
+        isHidden = false
+        window?.contentView?.layoutSubtreeIfNeeded()
+        scrollToVisible(bounds.insetBy(dx: 0, dy: -12))
+    }
+    var isInView: Bool { !isHiddenOrHasHiddenAncestor && visibleRect.height >= bounds.height - 1 }
 }

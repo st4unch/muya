@@ -52,7 +52,7 @@ Provider-specific sign-in flows. Limits per entry for tab agents (would change `
 | §7.2, §9, AC-44 | No background agent may propose | One that was given entries may (§7.2); groups and "all" still give nothing |
 | §7.1 | `keyFrom` comes from the app only | or from `muyad` itself, for `secret` |
 | §7.4 | A test runs only on the operator's click; Save does not depend on it | §7.3, §7.4 here; 401 and 403 have the sentence of §7.5 |
-| §7.4 | 60 s for each check, "No answer within 60 seconds." | 30 s for each request, 50 s in all, "No answer in time." for `check` and adding; `test` as it is |
+| §7.4 | 60 s for each check, "No answer within 60 seconds." | 30 s for each request, 45 s in all, "No answer in time." for `check` and adding; `test` as it is |
 | §6 | A provider an agent names is `pending` first | It can be `ready` at once in mode `add` |
 | §9, §7.1 | The audit holds no address and no entry | Lines of an attempt hold entry name, scheme, host and port |
 | AC-41, AC-45, AC-46, §12.5 | Proposal only; "key was rejected" | As §7.1 and §7.5 here. `docs/SYSTEM.md` §15.9 is updated with it |
@@ -184,13 +184,13 @@ Order, the first refusal wins, and nothing is contacted before step 11:
 - Use before *Use for all agents*: checked where every start of a Pi agent gets its grant (a start, the reopening of a closed agent, a crew member, a role's or the default model), on the resolved model, against the record's `owner` or, for a crew member, the `owner` of its run (`Seat.run`), never the member's own record, which is always empty. Allowed if it equals `addedBy.owner`, or if the operator started the agent in the app. A message of a tab to an agent never counts as the operator. Else: "This provider was added by another session. The operator can release it with 'Use for all agents' in Agents › Configuration." A tab that begins a new conversation is another session.
 - 10 attempts in 10 minutes for one owner, 30 for all. An attempt is a call that reaches step 11.
 - One check at a time. A check the operator starts cancels an agent's, which answers `LIMIT` and does not count.
-- 30 s for each request and 50 s in all, less than the 60 s after which common MCP clients give up; then `failed` with "No answer in time. Name fewer models in one call." If the client gave up earlier, step 6 answers the repeated call.
+- 30 s for each request and 45 s in all, less than the 60 s after which common MCP clients give up; then `failed` with "No answer in time. Name fewer models in one call." If the client gave up earlier, step 6 answers the repeated call.
 - Check 2 runs for every model named, check 3 for the first. A suggested setting is applied and checked again, at most twice. Check 4 does not run here.
 - Audit: `model_provider.attempt` before the first connection with caller, entry name, scheme, host and port; `model_provider.add` or `.attempt_failed` after it. Event `muya://model-provider-added` or `-attempt` with name, host and session: one notification each, equal attempts within 10 minutes as one. The page shows what was added since it was last open, because a notification can be missed (`agentsAddSeenAt`, set by `background.config.get` with `seen: true` from the open page).
 
 ### 7.4 App
 
-- `background.config.check` (params of `test`): checks 1 to 3, 50 s in all, answers {`checkId`, `passed`, `checks[]`, `suggestedCompat?`}; cancelled by `testCancel`.
+- `background.config.check` (params of `test`): checks 1 to 3, 45 s in all, answers {`checkId`, `passed`, `checks[]`, `suggestedCompat?`}; cancelled by `testCancel`.
 - `save` and `approve` take an optional `checkId`; its outcome becomes `lastTest` if destination, models and compat are the checked ones and it is less than 5 minutes old, else `lastTest` is dropped.
 - `background.config.agentsAdd` {`on`}: app only, needs the open store. Off: no new adding from then on, held copies are forgotten, and the app offers "Also switch off the providers agents added".
   On a locked store it answers `VAULT_LOCKED`; "End all model access now" works without an unlock.
@@ -214,7 +214,8 @@ It attaches `http_request` and `model_provider_propose`; `run_with_secrets` has 
 - `list_secrets` shows only the list. `add_secret` and `update_secret` are refused.
 - `http_request` needs a handed entry in the request: it is not a way out for an agent without network.
 - **Not together with a list:** "all"; `secrets`, `sessions` and `schedules` named as groups; every tool of `sessions` and `schedules` that is not marked read-only; `add_secret` and `update_secret`. With them the agent could have another session do what it may not. From `secrets`, by name: `http_request` (comes with the list), `run_with_secrets`, `get_secret`, `list_secrets`. Refused at handing and at attaching, with that reason. `run_crew` with `secrets` is refused if a member that may change something has one of them.
-- `ssh`, `mcp` and `operations` can be attached beside a list. They use the credentials stored with that server or operation, which whoever attaches them hands over with them; the tool text says so.
+- `ssh`, `mcp` and `operations` can be attached beside a list. An SSH server or operation works only when the entry it uses is on the list, because which entry that is stands in a file; a CyberArk account is refused, and so is `ssh_open`, whose sign-in happens in the app. An MCP server signs in with the entry the operator connected it with; the agent gets its tools, not the entry.
+- **What it does not mean:** the entry's value is not shown, but an agent decides where it is sent, so it can be read by whoever runs that server. Hand on only what the agent may use freely.
 
 An agent with the group `secrets` and no list works as today.
 
@@ -292,7 +293,7 @@ With the fake server and resolver of the provider PRD §11.1.
 25. **AC-25:** In the same stack `add_secret` followed by the provider call answers `ready`, and a crew run with `secrets` ends with a provider added by a worker.
 26. **AC-26:** One of two named models failing gives `failed` with that `model`. A `checkId` older than 5 minutes or of another destination leaves no `lastTest`. Equal attempts within 10 minutes give one event. `background_agent_models` leaves out what the caller may not use.
 27. **AC-27:** `list_secrets` shows only handed entries; `send_to_background_agent` adds one; a 17th label, an unknown label, and a list together with "all", the groups `secrets`, `sessions` or `schedules`, a writing tool of the last two, `add_secret` or `update_secret` are refused, also for a member of a crew; `run_with_secrets` by name is accepted; adding or changing a server is refused; `http_request` without a handed entry is refused.
-28. **AC-28:** Editing `background-agents.json` or a crew run's file and restarting gives no entry; after a restart the use says that the entries have to be handed again.
+28. **AC-28:** No list of entries is read from a file: after a restart an agent or run that had one has none, and the use says that the entries have to be handed again.
 
 ## 12. Risks
 
@@ -303,7 +304,7 @@ With the fake server and resolver of the provider PRD §11.1.
 | R3 | A server echoes the key to the agent during the check | HIGH | LOW | Fixed sentences, name filter (AC-3) | `mcp-developer` |
 | R4 | Handed keys stay in memory over an idle lock | MEDIUM | MEDIUM | Only in mode `add`, only named entries, at most a day; Lock clears them | `backend-developer` |
 | R5 | The check blocks Save when the server is down | LOW | MEDIUM | "Save switched off" | `frontend-developer` |
-| R6 | The tool call outlives the client's limit | MEDIUM | LOW | 50 s; the repeated call gets the result | `mcp-developer` |
+| R6 | The tool call outlives the client's limit | MEDIUM | LOW | 45 s; the repeated call gets the result | `mcp-developer` |
 | R7 | A server repeats the key in a normal answer of a run | MEDIUM | LOW | As in the provider PRD R12; the run could use the key anyway | `software-architect` |
 | R8 | A key typed into a chat stays in its history | MEDIUM | HIGH | The operator's choice; background agents could read that file; the tool text has the agent say so and suggest a new key | `mcp-developer` |
 
@@ -318,11 +319,11 @@ With the fake server and resolver of the provider PRD §11.1.
 
 ## 13. Edge cases
 
-Two calls with the same name at once: one check runs, the second is refused as busy. Store missing: as locked, with its own text. The entry's name is ambiguous: names are unique in the store. The model list is empty: `failed` with "Type the model names". An provider an agent added that the operator edits counts as kept. A proposal lapses after 7 days, as today. At 16 providers the answer says so and the operator is told once.
+Two calls with the same name at once: one check runs, the second is refused as busy. Store missing: as locked, with its own text. The entry's name is ambiguous: names are unique in the store. The model list is empty: `failed` with "Type the model names". A provider an agent added that the operator edits counts as shared. A proposal lapses after 7 days, as today. At 16 providers the answer says so and the operator is told once.
 
 ## 14. Budget
 
-At most 50 s and about 20 small requests per attempt; no polling; no work while idle.
+At most 45 s and about 20 small requests per attempt; no polling; no work while idle.
 
 ## 15. Out of scope
 

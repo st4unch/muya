@@ -39,6 +39,7 @@ final class CrewRunCard: NSView, NSTextFieldDelegate {
     private var answering = ""
     private var ask: (item: String, hint: String, button: String)? { run.ask(keeping: answering) }
     var lines: [String] { run.items.map { "\($0.mark) \($0.title)|\($0.who)|\($0.detail)" } }
+    var placeText: String { place.stringValue }
     var noteText: String { note.isHidden ? "" : note.stringValue }
     var errorText: String { error.isHidden ? "" : error.stringValue }
 
@@ -78,7 +79,7 @@ final class CrewRunCard: NSView, NSTextFieldDelegate {
         show()
     }
     private func showPlace() {
-        place.stringValue = "\(run.startedBy)  ·  \(run.cwd)  ·  \(ScheduleFormat.relTime(ms: run.endedMs > 0 ? run.endedMs : run.createdMs, now: Date()))" + (run.spent.map { "  ·  \($0)" } ?? "")
+        place.stringValue = "\(run.startedBy)  ·  \(run.cwd)  ·  \(ScheduleFormat.relTime(ms: run.endedMs > 0 ? run.endedMs : run.createdMs, now: Date()))" + run.keysText + (run.spent.map { "  ·  \($0)" } ?? "")
         place.toolTip = place.stringValue
     }
 

@@ -5,13 +5,14 @@ use super::manager::Wanted;
 use super::model_proxy::{Ask, End, Failure, Grant, Reply};
 use super::pi::{ModelAccess, Spec};
 use super::pi_setup::{PiHome, VERSION};
-use super::providers::{pi_entry, Patch, Provider, Providers, Trial};
+use super::providers::{pi_entry, Adder, Patch, Planned, Provider, Providers, Trial};
 use super::roles::Files;
 use super::worker::{cut, Worker};
 use super::{Permission, State};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -37,6 +38,9 @@ pub struct TestReq {
     pub key: Option<Zeroizing<String>>,
     pub key_from: Option<String>,
     pub headers: BTreeMap<String, Zeroizing<String>>,
+    /// For `check` of a saved or proposed provider: the `rev` and the place the operator was shown.
+    pub shown: Option<String>,
+    pub place: Option<String>,
 }
 
 const NO_LIST: &str = "This server gives no model list. Type the model names.";
@@ -60,6 +64,63 @@ fn failed(text: impl Into<String>) -> Stop {
     Stop::Failed(text.into(), None)
 }
 
+const EACH: Duration = Duration::from_secs(30);
+/// For a whole check of an agent or a form: less than the 60 s after which common MCP clients give up.
+const IN_ALL: Duration = Duration::from_secs(45);
+const LATE: &str = "No answer in time.";
+const LATE_AGENT: &str = "No answer in time. Name fewer models in one call.";
+/// How often a setting that the server's error names is changed and tried again.
+const RETRIES: usize = 2;
+const WINDOW: Duration = Duration::from_secs(600);
+const PER_OWNER: usize = 10;
+const FOR_ALL: usize = 30;
+const MAX_LISTED: usize = 100;
+
+/// How long requests may take, and how much of the server's words a text may hold.
+struct Clock {
+    each: Duration,
+    end: Option<Instant>,
+    late: &'static str,
+    /// For an agent: no text of the server.
+    quiet: bool,
+    status: Cell<Option<u16>>,
+}
+
+impl Clock {
+    fn operator(grant: &Grant) -> Self {
+        Self { each: grant.check_time(), end: None, late: "No answer within 60 seconds.", quiet: false, status: Cell::new(None) }
+    }
+
+    fn short(grant: &Grant, quiet: bool) -> Self {
+        let each = grant.check_time().min(EACH);
+        // The same share of a test's shortened time.
+        let all = if each < EACH { each * 3 / 2 } else { IN_ALL };
+        Self { each, end: Some(Instant::now() + all), late: if quiet { LATE_AGENT } else { LATE }, quiet, status: Cell::new(None) }
+    }
+
+    fn left(&self) -> Duration {
+        self.end.map_or(self.each, |end| self.each.min(end.saturating_duration_since(Instant::now())))
+    }
+}
+
+/// What `model_provider_propose` answers, and what the operator is told.
+pub enum Added {
+    Pending(super::providers::Proposed),
+    /// `news`: stored by this call.
+    Ready { id: String, name: String, models: Vec<String>, server: String, news: bool },
+    Choose(Vec<Value>),
+    /// `news`: not the same attempt as one in the last 10 minutes.
+    Failed { name: String, checks: Vec<Value>, server: String, news: bool },
+}
+
+/// `background.config.check`.
+struct Outcome {
+    passed: bool,
+    checks: Vec<Value>,
+    compat: Map<String, Value>,
+    suggested: Option<Value>,
+}
+
 /// What passed, with the cached tokens and the suggestion of check 3.
 #[derive(Default)]
 struct Passed {
@@ -73,57 +134,169 @@ pub struct Tester {
     /// Muya's Pi folder; only the installed program is used from it.
     pi: PathBuf,
     emit: Box<dyn Fn(Value) + Send + Sync>,
-    running: Mutex<Option<(String, CancellationToken)>>,
+    running: Mutex<Option<Running>>,
     next: AtomicU64,
+    /// When each owner's agents tried to add something.
+    attempts: Mutex<Vec<(String, Instant)>>,
+    /// Attempts the operator was told of: caller, name and server.
+    told: Mutex<HashMap<(String, String, String), Instant>>,
+}
+
+struct Running {
+    id: String,
+    cancel: CancellationToken,
+    /// An agent's: it makes room for one of the operator.
+    agent: bool,
 }
 
 /// The one running test; dropping it frees the place.
-struct Turn(Arc<Tester>);
+struct Turn(Arc<Tester>, String);
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        *self.0.lock() = None;
+        let mut running = self.0.lock();
+        // One of the operator may have taken the place already.
+        if running.as_ref().is_some_and(|r| r.id == self.1) {
+            *running = None;
+        }
     }
 }
 
 impl Tester {
     pub fn new(providers: Arc<Providers>, pi: &Path, emit: impl Fn(Value) + Send + Sync + 'static) -> Arc<Self> {
         remove_left_folders();
-        Arc::new(Self { providers, pi: pi.into(), emit: Box::new(emit), running: Mutex::new(None), next: AtomicU64::new(1) })
+        Arc::new(Self { providers, pi: pi.into(), emit: Box::new(emit), running: Mutex::new(None), next: AtomicU64::new(1), attempts: Mutex::default(), told: Mutex::default() })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<(String, CancellationToken)>> {
+    fn lock(&self) -> MutexGuard<'_, Option<Running>> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes the one place. The operator's test ends one of an agent.
+    fn begin(self: &Arc<Self>, agent: bool) -> Result<(Turn, CancellationToken), String> {
+        let (id, cancel) = (format!("t-{}", self.next.fetch_add(1, Ordering::Relaxed)), CancellationToken::new());
+        let mut running = self.lock();
+        match running.as_ref() {
+            Some(r) if r.agent && !agent => r.cancel.cancel(),
+            Some(_) if agent => return Err("LIMIT: Another check is running. Try again in a minute.".into()),
+            Some(_) => return Err("LIMIT: A test is already running. Wait for it, or cancel it.".into()),
+            None => {}
+        }
+        *running = Some(Running { id: id.clone(), cancel: cancel.clone(), agent });
+        Ok((Turn(self.clone(), id), cancel))
     }
 
     /// `background.config.test`: refused here and now, or started; the results come as events.
     pub fn test(self: &Arc<Self>, req: TestReq) -> Result<Value, String> {
-        let (id, cancel) = (format!("t-{}", self.next.fetch_add(1, Ordering::Relaxed)), CancellationToken::new());
-        {
-            let mut running = self.lock();
-            if running.is_some() {
-                return Err("LIMIT: A test is already running. Wait for it, or cancel it.".into());
-            }
-            *running = Some((id.clone(), cancel.clone()));
-        }
-        let turn = Turn(self.clone());
-        let trial = self.providers.trial(req, true)?;
+        let (turn, cancel) = self.begin(false)?;
+        let trial = self.providers.trial(req, true, false)?;
+        let id = turn.1.clone();
         let test_id = id.clone();
         std::thread::Builder::new().name("provider-test".into()).spawn(move || turn.0.clone().run(turn, &test_id, trial, &cancel)).map_err(|e| e.to_string())?;
         Ok(json!({ "testId": id }))
     }
 
-    /// `background.config.testCancel`; a test that is over already is no error.
+    /// `background.config.testCancel`; a test that is over already is no error. Without an id: the check of a form,
+    /// whose id the app has only at its end.
     pub fn cancel(&self, id: &str) {
-        if let Some((_, cancel)) = self.lock().as_ref().filter(|(running, _)| running == id) {
-            cancel.cancel();
+        if let Some(r) = self.lock().as_ref().filter(|r| r.id == id || (id.is_empty() && !r.agent)) {
+            r.cancel.cancel();
         }
+    }
+
+    /// `background.config.check`: checks 1 to 3 of what the form holds, before it is saved.
+    pub fn check(self: &Arc<Self>, req: TestReq) -> Result<Value, String> {
+        self.providers.as_shown(&req)?;
+        let (turn, cancel) = self.begin(false)?;
+        let trial = self.providers.trial(req, true, true)?;
+        let clock = Clock::short(&trial.grant, false);
+        let out = probe(&trial.grant, &trial.provider, &clock, &cancel, false);
+        self.providers.trial_over(&trial.provider.id);
+        if cancel.is_cancelled() {
+            return Err("CANCELLED: The check was cancelled.".into());
+        }
+        let outcome = json!({"at": now_ms(), "checks": out.checks});
+        self.providers.keep_checked(&turn.1, &trial.provider, &trial.provider.compat, outcome);
+        let mut all = json!({"checkId": turn.1, "passed": out.passed, "checks": out.checks});
+        if let Some(s) = out.suggested {
+            all["suggestedCompat"] = s;
+        }
+        Ok(all)
+    }
+
+    /// `model_provider_propose` (docs/prd-autonomous-model-providers.md §7.1).
+    pub fn add(self: &Arc<Self>, args: &Value, who: &Adder) -> Result<Added, String> {
+        let plan = match self.providers.plan(args, who)? {
+            Planned::Proposed(p) => return Ok(Added::Pending(p)),
+            Planned::Ready { id, models } => return Ok(Added::Ready { id, name: String::new(), models, server: String::new(), news: false }),
+            Planned::Check(plan) => *plan,
+        };
+        let (_turn, cancel) = self.begin(true)?;
+        let owner = if who.owner.is_empty() { who.caller.clone() } else { who.owner.clone() };
+        let at = self.count(&owner)?;
+        let grant = self.providers.trial_of(&plan).inspect_err(|_| self.uncount(&owner, at))?;
+        let clock = Clock::short(&grant, true);
+        let (server, name) = (plan.origin(), plan.provider.name.clone());
+        let done = if plan.with_models {
+            let out = probe(&grant, &plan.provider, &clock, &cancel, true);
+            if out.passed { Ok(out) } else { Err(out.checks) }
+        } else {
+            match list(&grant, &plan.provider, &clock, &cancel) {
+                Ok(Some(all)) if all.iter().any(|m| repeats(&plan, &m.to_string())) => Err(vec![json!({"check": 1, "outcome": "failed", "text": "The server repeated the key in its model list, so nothing of it is shown."})]),
+                Ok(Some(all)) if !all.is_empty() => return Ok(Added::Choose(all.into_iter().take(MAX_LISTED).collect())),
+                Ok(_) => Err(vec![json!({"check": 1, "outcome": "failed", "text": "This server gives no model list. Name the models in `models`."})]),
+                Err(Stop::Failed(text, _)) => Err(vec![line(1, "failed", &text, &clock)]),
+                Err(Stop::Cancelled) => Err(vec![]),
+            }
+        };
+        if cancel.is_cancelled() {
+            self.uncount(&owner, at);
+            return Err("LIMIT: The operator started a test, so this check was stopped. Nothing was stored; try again in a minute.".into());
+        }
+        match done {
+            Ok(out) => {
+                let outcome = json!({"at": now_ms(), "checks": out.checks});
+                let (id, models) = self.providers.add_checked(plan, out.compat, outcome)?;
+                Ok(Added::Ready { id, name, models, server, news: true })
+            }
+            Err(checks) => {
+                self.providers.note_failed(&plan);
+                // The operator's Lock ends the grant in the middle of a request.
+                if grant.ended() == Some(End::Locked) {
+                    return Err("VAULT_LOCKED: The operator locked the Password Store. Nothing was stored.".into());
+                }
+                let news = self.is_news(plan.caller(), &name, &server);
+                Ok(Added::Failed { name, checks, server, news })
+            }
+        }
+    }
+
+    /// Counts an attempt, or says that there were too many.
+    fn count(&self, owner: &str) -> Result<Instant, String> {
+        let mut all = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|(_, at)| at.elapsed() < WINDOW);
+        if all.iter().filter(|(o, _)| o == owner).count() >= PER_OWNER || all.len() >= FOR_ALL {
+            return Err(format!("LIMIT: Agents can try {PER_OWNER} times in 10 minutes ({FOR_ALL} for all sessions together). Wait, and look at what the last answers said."));
+        }
+        let now = Instant::now();
+        all.push((owner.into(), now));
+        Ok(now)
+    }
+
+    fn uncount(&self, owner: &str, at: Instant) {
+        self.attempts.lock().unwrap_or_else(|e| e.into_inner()).retain(|(o, t)| o != owner || *t != at);
+    }
+
+    fn is_news(&self, who: &Adder, name: &str, server: &str) -> bool {
+        let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+        told.retain(|_, at| at.elapsed() < WINDOW);
+        told.insert((who.caller.clone(), name.into(), server.into()), Instant::now()).is_none()
     }
 
     /// `background.config.models`: the model names the server lists.
     pub fn models(&self, req: TestReq) -> Result<Value, String> {
-        let trial = self.providers.trial(req, false)?;
-        let listed = list(&trial.grant, &trial.provider, &CancellationToken::new());
+        let trial = self.providers.trial(req, false, false)?;
+        let listed = list(&trial.grant, &trial.provider, &Clock::operator(&trial.grant), &CancellationToken::new());
         self.providers.trial_over(&trial.provider.id);
         match listed {
             Ok(Some(models)) => Ok(json!({ "models": models })),
@@ -140,8 +313,7 @@ impl Tester {
         self.checks(test_id, grant, &provider, hidden, cancel, &mut checks);
         self.providers.trial_over(&run_id);
         if let Some((id, rev)) = saved.filter(|_| !cancel.is_cancelled()) {
-            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-            self.providers.record_test(&id, &rev, json!({"at": at, "checks": checks}));
+            self.providers.record_test(&id, &rev, json!({"at": now_ms(), "checks": checks}));
         }
         // Free before the end is told, so that the next test can follow at once.
         drop(turn);
@@ -171,16 +343,17 @@ impl Tester {
         };
         let running = |check| self.event(test_id, check, "running", &Passed::default());
         let said = |text: &str| Passed { text: text.into(), ..Default::default() };
+        let clock = Clock::operator(&grant);
         running(1);
-        match list(&grant, p, cancel) {
+        match list(&grant, p, &clock, cancel) {
             Ok(Some(_)) => report(1, "passed", Passed::default()),
             Ok(None) => report(1, "skipped", said(NO_LIST)),
             Err(Stop::Failed(text, _)) => report(1, "failed", said(&text)),
             Err(Stop::Cancelled) => return report(1, "skipped", Passed::default()),
         }
-        for (number, check) in [(2, answer as fn(&Grant, &Provider, &CancellationToken) -> Result<Passed, Stop>), (3, tool_call)] {
+        for (number, check) in [(2, answer as Check), (3, tool_call)] {
             running(number);
-            match check(&grant, p, cancel) {
+            match check(&grant, p, &clock, cancel) {
                 Ok(passed) => report(number, "passed", passed),
                 Err(Stop::Failed(text, suggested)) => return report(number, "failed", Passed { text, suggested, cached: None }),
                 Err(Stop::Cancelled) => return report(number, "skipped", Passed::default()),
@@ -266,7 +439,7 @@ fn watch(agent: &Worker, proof: &Path, limit: Duration, cancel: &CancellationTok
             return Err(failed(plain(&why, 300)));
         }
         if Instant::now() >= end {
-            return Err(failed(timed_out()));
+            return Err(failed("No answer within 60 seconds."));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -306,8 +479,93 @@ fn remove_left_folders() {
     }
 }
 
-fn timed_out() -> String {
-    "No answer within 60 seconds.".into()
+/// The proxy has taken the key out of what it hands on; a name it had to change shows that the server repeated the key.
+fn repeats(plan: &super::providers::Plan, text: &str) -> bool {
+    text.as_bytes().windows(super::model_proxy::REMOVED.len()).any(|w| w == super::model_proxy::REMOVED) || plan.leaks(text)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+type Check = fn(&Grant, &Provider, &Clock, &CancellationToken) -> Result<Passed, Stop>;
+
+fn line(check: u8, outcome: &str, text: &str, clock: &Clock) -> Value {
+    let mut line = json!({"check": check, "outcome": outcome});
+    if !text.is_empty() {
+        line["text"] = json!(text);
+    }
+    if let Some(status) = clock.status.get().filter(|s| clock.quiet && outcome == "failed" && *s >= 300) {
+        line["status"] = json!(status);
+    }
+    line
+}
+
+/// Checks 1 to 3 without Pi: 2 for every model, 3 for the first. With `tune` a setting that the server's error names is
+/// changed and tried again.
+fn probe(grant: &Grant, p: &Provider, clock: &Clock, cancel: &CancellationToken, tune: bool) -> Outcome {
+    let mut p = p.clone();
+    let mut out = Outcome { passed: false, checks: vec![], compat: p.compat.clone(), suggested: None };
+    match list(grant, &p, clock, cancel) {
+        Ok(Some(_)) => out.checks.push(line(1, "passed", "", clock)),
+        Ok(None) => out.checks.push(line(1, "skipped", NO_LIST, clock)),
+        Err(Stop::Failed(text, _)) => out.checks.push(line(1, "failed", &text, clock)),
+        Err(Stop::Cancelled) => return out,
+    }
+    let models = p.models.clone();
+    let mut left = if tune { RETRIES } else { 0 };
+    let asks = models.iter().map(|m| (2, answer as Check, m)).chain(models.first().map(|m| (3, tool_call as Check, m)));
+    for (number, check, model) in asks {
+        p.models = vec![model.clone()];
+        let (text, suggested) = loop {
+            match check(grant, &p, clock, cancel) {
+                Ok(passed) => {
+                    // A setting that only makes it cheaper is taken when it works too.
+                    let better = passed.suggested.as_ref().filter(|_| left > 0).map(|s| with_setting(&p, s));
+                    if let Some(better) = better {
+                        left -= 1;
+                        if check(grant, &better, clock, cancel).is_ok() {
+                            p = better;
+                        }
+                    } else if out.suggested.is_none() {
+                        out.suggested = passed.suggested;
+                    }
+                    break (None, None);
+                }
+                Err(Stop::Failed(_, Some(s))) if left > 0 => {
+                    left -= 1;
+                    p = with_setting(&p, &s);
+                }
+                Err(Stop::Failed(text, suggested)) => break (Some(text), suggested),
+                Err(Stop::Cancelled) => return out,
+            }
+        };
+        let failed = text.is_some();
+        let mut line = line(number, if failed { "failed" } else { "passed" }, &text.unwrap_or_default(), clock);
+        if failed && models.len() > 1 {
+            line["model"] = json!(model.id);
+        }
+        // One line for a check that passed for every model.
+        if failed || !out.checks.iter().any(|c| c["check"] == number) {
+            out.checks.push(line);
+        }
+        if failed {
+            out.checks.retain(|c| c["check"] != number || c["outcome"] == "failed");
+            out.suggested = suggested;
+            return out;
+        }
+    }
+    out.passed = true;
+    out.compat = p.compat;
+    out
+}
+
+fn with_setting(p: &Provider, suggested: &Value) -> Provider {
+    let mut p = p.clone();
+    if let Some(field) = suggested["field"].as_str() {
+        p.compat.insert(field.into(), suggested["value"].clone());
+    }
+    p
 }
 
 fn plain(text: &str, max: usize) -> String {
@@ -339,15 +597,19 @@ fn headers(p: &Provider) -> &'static [(&'static str, &'static str)] {
 }
 
 /// One request, and the sentence of §7.4 for everything that is not an answer to work with.
-fn request(grant: &Grant, p: &Provider, ask: Ask, limit: Duration, cancel: &CancellationToken) -> Result<Reply, Stop> {
+fn request(grant: &Grant, p: &Provider, ask: Ask, limit: Duration, clock: &Clock, cancel: &CancellationToken) -> Result<Reply, Stop> {
     let host = host_of(p);
+    clock.status.set(None);
+    if limit.is_zero() {
+        return Err(failed(clock.late));
+    }
     let reply = grant.probe(ask, limit, cancel).map_err(|f| match f {
         Failure::Unreachable { through: false } => failed(format!("Can't reach {host}. Check the address and VPN.")),
         Failure::Unreachable { through: true } => failed(format!("Can't reach {host} through your HTTP proxy.")),
         Failure::Tls => failed("The certificate is not trusted on this Mac."),
         Failure::PlainHttp => failed("This address is no longer inside your network. The key was not sent."),
         Failure::ProxyUnsupported => failed("Your shell sets a SOCKS proxy, which Muya cannot use. Set the network to direct."),
-        Failure::Timeout => failed(timed_out()),
+        Failure::Timeout => failed(clock.late),
         Failure::Ended => failed(match grant.ended() {
             Some(End::Locked) => "The Password Store was locked, so the test stopped.",
             Some(End::SwitchedOff) => "The provider was switched off.",
@@ -355,6 +617,7 @@ fn request(grant: &Grant, p: &Provider, ask: Ask, limit: Duration, cancel: &Canc
         }),
         Failure::Cancelled => Stop::Cancelled,
     })?;
+    clock.status.set(Some(reply.status));
     let why = match reply.status {
         300..=399 => "The server redirects to another address. Enter the final address.",
         401 | 403 => return Err(failed(refused_sign_in(p, &reply.body))),
@@ -374,15 +637,18 @@ fn refused_sign_in(p: &Provider, body: &[u8]) -> String {
     if explained && bare { format!("{base} Some gateways serve models under a longer path than /v1; look it up in the gateway's documentation.") } else { base.into() }
 }
 
-fn server_error(reply: &Reply) -> String {
+fn server_error(reply: &Reply, clock: &Clock) -> String {
+    if clock.quiet {
+        return format!("The server answered with error {}.", reply.status);
+    }
     let said = plain(&String::from_utf8_lossy(&reply.body), 300);
     format!("The server answered with error {}. {said}", reply.status).trim_end().to_string()
 }
 
 /// Check 1: None = the server gives no list.
-fn list(grant: &Grant, p: &Provider, cancel: &CancellationToken) -> Result<Option<Vec<Value>>, Stop> {
+fn list(grant: &Grant, p: &Provider, clock: &Clock, cancel: &CancellationToken) -> Result<Option<Vec<Value>>, Stop> {
     let ask = Ask { path: if messages_api(p) { "/v1/models" } else { "/models" }, headers: headers(p), body: None, done: |_| false };
-    let reply = match request(grant, p, ask, grant.check_time(), cancel) {
+    let reply = match request(grant, p, ask, clock.left(), clock, cancel) {
         // A server without a list is not at fault.
         Err(Stop::Failed(why, _)) if why.starts_with("No such path") => return Ok(None),
         reply => reply?,
@@ -391,7 +657,7 @@ fn list(grant: &Grant, p: &Provider, cancel: &CancellationToken) -> Result<Optio
         return Ok(None);
     }
     if reply.status >= 400 {
-        return Err(failed(server_error(&reply)));
+        return Err(failed(server_error(&reply, clock)));
     }
     let v: Value = serde_json::from_slice(&reply.body).unwrap_or_default();
     let usable = |id: &str| !id.is_empty() && id.len() <= 80 && !id.starts_with('-') && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/[]@".contains(c));
@@ -550,13 +816,13 @@ fn finished(body: &[u8]) -> bool {
 }
 
 /// One streamed request of check 2 or 3, within `limit`.
-fn streamed(grant: &Grant, p: &Provider, tool: bool, limit: Duration, cancel: &CancellationToken) -> Result<Seen, Stop> {
+fn streamed(grant: &Grant, p: &Provider, tool: bool, limit: Duration, clock: &Clock, cancel: &CancellationToken) -> Result<Seen, Stop> {
     let model = &p.models.first().ok_or_else(|| failed("Add a model first."))?.id;
     let (path, sent) = body(p, model, tool);
-    let reply = request(grant, p, Ask { path, headers: headers(p), body: Some(sent), done: finished }, limit, cancel)?;
+    let reply = request(grant, p, Ask { path, headers: headers(p), body: Some(sent), done: finished }, limit, clock, cancel)?;
     if reply.status >= 400 {
         let suggested = (reply.status == 400).then(|| suggestion(p, &pi_entry(p)["compat"], &String::from_utf8_lossy(&reply.body))).flatten();
-        return Err(Stop::Failed(server_error(&reply), suggested));
+        return Err(Stop::Failed(server_error(&reply, clock), suggested));
     }
     let events = reply.kind.starts_with("text/event-stream") || reply.body.starts_with(b"data:") || reply.body.starts_with(b"event:");
     if !events {
@@ -570,16 +836,16 @@ fn streamed(grant: &Grant, p: &Provider, tool: bool, limit: Duration, cancel: &C
 }
 
 /// Check 2: a short streamed answer.
-fn answer(grant: &Grant, p: &Provider, cancel: &CancellationToken) -> Result<Passed, Stop> {
-    streamed(grant, p, false, grant.check_time(), cancel).map(|_| Passed::default())
+fn answer(grant: &Grant, p: &Provider, clock: &Clock, cancel: &CancellationToken) -> Result<Passed, Stop> {
+    streamed(grant, p, false, clock.left(), clock, cancel).map(|_| Passed::default())
 }
 
 /// Check 3: a forced tool call with streamed arguments, twice with the same prefix to see what is cached.
-fn tool_call(grant: &Grant, p: &Provider, cancel: &CancellationToken) -> Result<Passed, Stop> {
-    let end = Instant::now() + grant.check_time();
+fn tool_call(grant: &Grant, p: &Provider, clock: &Clock, cancel: &CancellationToken) -> Result<Passed, Stop> {
+    let end = Instant::now() + clock.left();
     let mut cached = None;
     for _ in 0..2 {
-        let seen = streamed(grant, p, true, end.saturating_duration_since(Instant::now()), cancel)?;
+        let seen = streamed(grant, p, true, end.saturating_duration_since(Instant::now()), clock, cancel)?;
         if !(seen.called && seen.arguments) {
             return Err(failed(NO_CALL));
         }

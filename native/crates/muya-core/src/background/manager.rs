@@ -6,6 +6,7 @@
 use super::notice::{Change, Due, Kind, Notice, OwnerTab, Reason};
 use super::notice::drop_answered;
 use super::pi::{ModelAccess, RunGrant};
+use super::handed::{agent_key, run_key};
 use super::providers::{DefaultModel, Providers, Runs};
 use super::roles::{self, Files, Ready, Roles};
 use super::worker::{Engine, Worker};
@@ -45,6 +46,11 @@ pub struct Seat {
     pub text: String,
     /// Used without a role.
     pub files: Files,
+    /// The session that started the run; the member's own record names none. None: seated by an older Muya, which did
+    /// not note it.
+    pub owner: Option<String>,
+    /// The run was given Password Store entries.
+    pub limited: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +74,10 @@ pub struct Record {
     /// Muya's tools attached to it.
     #[serde(default)]
     pub tools: Vec<String>,
+    /// It was started with `secrets`: it can name only entries on its list, and none once that has ended. The list itself
+    /// is in memory only (`handed`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limited: bool,
     /// Why it runs on another engine than its role prefers.
     #[serde(default)]
     pub note: String,
@@ -123,6 +133,8 @@ pub struct StartReq {
     pub seat: Option<Seat>,
     /// Muya's tools to attach (`tools::check`).
     pub tools: Vec<String>,
+    /// Names of Password Store entries it may use (`handed`).
+    pub secrets: Vec<String>,
     /// Tell the owner when it stops; not given = yes.
     pub notify: Option<bool>,
     /// Only Muya itself knows it.
@@ -151,6 +163,8 @@ pub struct Wanted {
     pub thinking: String,
     /// Some of Muya's tools are attached.
     pub tools: bool,
+    /// The session it works for, for providers that an agent added; empty = the operator.
+    pub owner: String,
     /// Pi only: keeps its `models.json` and its environment.
     pub providers: Option<Arc<Providers>>,
     /// Pi only, for a custom model.
@@ -267,6 +281,7 @@ pub struct Manager {
     awaited: super::Awaited,
     answers: super::notice::Answers,
     bell: super::notice::Bell,
+    tester: std::sync::OnceLock<Arc<super::provider_test::Tester>>,
 }
 
 pub fn now_ms() -> u64 {
@@ -315,6 +330,7 @@ impl Manager {
             awaited: Default::default(),
             answers: Default::default(),
             bell: Default::default(),
+            tester: Default::default(),
         });
         let _ = m.save(&m.lock());
         if let Some(providers) = &m.cfg.providers {
@@ -441,7 +457,7 @@ impl Manager {
         if custom {
             let providers = w.providers.as_ref().ok_or("Muya could not open its model connection.")?;
             let (provider, model) = w.model.split_once('/').ok_or("That is not a model name.")?;
-            let grant = providers.grant(provider, model, run).map_err(|r| r.text)?;
+            let grant = providers.grant(provider, model, run, &w.owner).map_err(|r| r.text)?;
             let api = providers.pi_models().get(provider).and_then(|e| e["api"].as_str().map(str::to_string)).unwrap_or_default();
             w.access = Some(ModelAccess::new(grant, providers.proxy().socket(), provider, model, &api));
         }
@@ -463,7 +479,7 @@ impl Manager {
     }
 
     /// `background_agent_models`: what `model` of a start takes, read live. `engine` empty = all of it.
-    pub fn agent_models(&self, engine: &str) -> Value {
+    pub fn agent_models(&self, engine: &str, owner: &str) -> Value {
         let providers = self.cfg.providers.as_ref();
         let hidden = providers.map(|p| p.hidden_env()).unwrap_or_default();
         let pi_default = match self.default_model() {
@@ -474,7 +490,7 @@ impl Manager {
         let mut all = super::models::answer(engine, self.claude_switch(), &self.pi_home(), &hidden, self.providers_changed(), &pi_default);
         // The operator's providers run with Pi.
         if let Some(providers) = providers.filter(|_| engine != "claude") {
-            all["providers"] = providers.agent_list()["providers"].take();
+            all["providers"] = providers.agent_list(owner)["providers"].take();
         }
         all
     }
@@ -538,6 +554,12 @@ impl Manager {
         let files = role.map(|r| r.files).or(q.seat.as_ref().map(|s| s.files)).unwrap_or_default();
         let permission = if files == Files::Read { Permission::Auto } else { permission };
         let tools = super::tools::check(&q.tools, files)?;
+        // A member that must not change anything gets no entry of its run.
+        let limited = !q.secrets.is_empty() || (files != Files::Read && q.seat.as_ref().is_some_and(|s| s.limited));
+        let entries = self.may_hand(who, &q.secrets, files)?;
+        if limited {
+            super::tools::beside_list(&tools)?;
+        }
         let engine = match chosen.engine.as_str() {
             "" | "claude" => "claude",
             "pi" => "pi",
@@ -558,8 +580,13 @@ impl Manager {
         let cwd = std::fs::canonicalize(q.cwd.trim()).ok().filter(|p| p.is_dir()).ok_or("That folder does not exist.")?;
         let cwd = cwd.to_string_lossy().into_owned();
         let id = new_id();
-        let wanted = Wanted { engine: engine.into(), cwd: cwd.clone(), model: model.into(), project_rules: q.project_rules, permission, files, tools: !tools.is_empty(), ..Default::default() };
+        let wanted = Wanted { engine: engine.into(), cwd: cwd.clone(), model: model.into(), project_rules: q.project_rules, permission, files, tools: !tools.is_empty() || limited, owner: self.works_for(who, q.seat.as_ref()), ..Default::default() };
         let ready = self.prepare(&id, self.with_role(role, q.seat.as_ref(), wanted))?;
+        // Before its process can ask for anything.
+        let handing = Handing(self, id.clone());
+        if !entries.is_empty() {
+            self.handed()?.give(&agent_key(&id), entries)?;
+        }
         let unlisted = (named && engine == "claude" && q.seat.is_none()).then(|| (self.cfg.unlisted)(self.claude_switch(), model)).flatten();
         let note = [note, unlisted.unwrap_or_default()].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" ");
         {
@@ -584,6 +611,7 @@ impl Manager {
                 files,
                 seat: q.seat.clone(),
                 tools,
+                limited,
                 note,
                 touched: vec![],
                 halted: false,
@@ -630,7 +658,69 @@ impl Manager {
             let _ = self.stop(Who::Operator, &id, true);
             return Err(e);
         }
+        std::mem::forget(handing);
         self.view(who, &id)
+    }
+
+    fn handed(&self) -> Result<&super::handed::Handed, String> {
+        self.cfg.providers.as_ref().map(|p| p.handed()).ok_or_else(|| "Password Store entries cannot be handed on here.".into())
+    }
+
+    /// The entries behind `secrets`, if `who` may hand them to an agent with these rights.
+    fn may_hand(&self, who: Who, secrets: &[String], files: Files) -> Result<Vec<super::handed::Entry>, String> {
+        if secrets.is_empty() {
+            return Ok(vec![]);
+        }
+        if matches!(who, Who::Operator) {
+            return Err("FORBIDDEN: only a session in a Muya tab can hand on Password Store entries.".into());
+        }
+        if files == Files::Read {
+            return Err("This agent must not change anything, so it cannot be given Password Store entries.".into());
+        }
+        self.handed()?.resolve(secrets)
+    }
+
+    /// The session an agent works for; a member of a crew works for whoever started the run.
+    fn works_for(&self, who: Who, seat: Option<&Seat>) -> String {
+        match (seat, who) {
+            (Some(s), _) => seat_owner(s),
+            (None, Who::Agent(s)) => s.into(),
+            (None, Who::Operator) => String::new(),
+        }
+    }
+
+    /// Hands more entries to an agent. One that had none gets the tools for it, so it is closed here like in `attach`.
+    pub fn hand(&self, who: Who, target: &str, secrets: &[String]) -> Result<(), String> {
+        let (id, files) = {
+            let g = self.lock();
+            let id = self.find(&g, who, target)?;
+            let r = g.records.iter().find(|r| r.id == id).ok_or("That agent no longer exists.")?;
+            (id.clone(), r.files)
+        };
+        let entries = self.may_hand(who, secrets, files)?;
+        {
+            let mut g = self.lock();
+            let r = g.records.iter().find(|r| r.id == id).ok_or("That agent no longer exists.")?;
+            let had_none = !r.limited;
+            if had_none {
+                super::tools::beside_list(&r.tools)?;
+                if g.running.get(&id).is_some_and(|r| !r.worker.is_ending() && r.worker.snapshot().state != State::Idle) {
+                    return Err("It is still working. Wait until it is idle, or stop it, and hand it the entries then.".into());
+                }
+            }
+            // First, so that a refusal changes nothing.
+            self.handed()?.give(&agent_key(&id), entries)?;
+            if had_none {
+                if let Some(run) = g.running.get_mut(&id).filter(|r| !r.worker.is_ending()) {
+                    run.close();
+                }
+                g.records.iter_mut().filter(|r| r.id == id).for_each(|r| r.limited = true);
+                self.save(&g)?;
+            }
+        }
+        self.sync(&id);
+        (self.changed)();
+        Ok(())
     }
 
     fn with_role(&self, role: Option<&roles::Role>, seat: Option<&Seat>, mut w: Wanted) -> Wanted {
@@ -654,6 +744,9 @@ impl Manager {
             let mut all = r.tools.clone();
             all.extend(tools.iter().cloned());
             let all = super::tools::check(&all, r.files)?;
+            if r.limited {
+                super::tools::beside_list(&all)?;
+            }
             if all == r.tools {
                 return Ok(());
             }
@@ -686,10 +779,19 @@ impl Manager {
         let Some((id, run)) = g.running.iter().find(|(_, r)| chain.contains(&r.worker.pid())) else {
             drop(g);
             chain.pop();
-            return super::lineage::cut_loose(&chain, first).then(|| super::tools::Guest { id: String::new(), pid, cwd: String::new(), files: Files::Read, given: vec![] });
+            return super::lineage::cut_loose(&chain, first).then(|| super::tools::Guest { id: String::new(), pid, cwd: String::new(), files: Files::Read, given: vec![], name: String::new(), owner: String::new(), list: None });
         };
         let r = g.records.iter().find(|r| r.id == *id)?;
-        Some(super::tools::Guest { id: id.clone(), pid: run.worker.pid(), cwd: r.cwd.clone(), files: r.files, given: r.tools.clone() })
+        Some(super::tools::Guest { id: id.clone(), pid: run.worker.pid(), cwd: r.cwd.clone(), files: r.files, given: r.tools.clone(), name: r.name.clone(), owner: owner_of(r), list: r.limited.then(|| list_of(r)) })
+    }
+
+    /// Set once by the daemon, after both exist.
+    pub fn set_tester(&self, tester: Arc<super::provider_test::Tester>) {
+        let _ = self.tester.set(tester);
+    }
+
+    pub fn tester(&self) -> Option<Arc<super::provider_test::Tester>> {
+        self.tester.get().cloned()
     }
 
     pub fn providers(&self) -> Option<&Arc<Providers>> {
@@ -801,7 +903,7 @@ impl Manager {
                     Some(_) => None,
                     None => {
                         let r = g.records.iter().find(|r| r.id == id).ok_or("That agent no longer exists.")?;
-                        let w = Wanted { engine: r.engine.clone(), cwd: r.cwd.clone(), model: r.model.clone(), project_rules: r.project_rules, permission: r.permission, files: r.files, tools: !r.tools.is_empty(), ..Default::default() };
+                        let w = Wanted { engine: r.engine.clone(), cwd: r.cwd.clone(), model: r.model.clone(), project_rules: r.project_rules, permission: r.permission, files: r.files, tools: !r.tools.is_empty() || r.limited, owner: owner_of(r), ..Default::default() };
                         Some((id.clone(), self.with_role(roles::find(&r.role).ok(), r.seat.as_ref(), w)))
                     }
                 }
@@ -836,6 +938,9 @@ impl Manager {
             }
             id
         };
+        if close {
+            let _ = self.handed().map(|h| h.end(&agent_key(&id)));
+        }
         self.sync(&id);
         Ok(())
     }
@@ -857,6 +962,7 @@ impl Manager {
             g.records.retain(|r| r.id != id);
             self.save(&g)?;
         }
+        let _ = self.handed().map(|h| h.end(&agent_key(id)));
         (self.changed)();
         Ok(())
     }
@@ -872,13 +978,16 @@ impl Manager {
         (self.changed)();
     }
 
-    fn view_of(g: &Inner, r: &Record) -> Value {
+    fn view_of(&self, g: &Inner, r: &Record) -> Value {
         let mut v = serde_json::to_value(r).unwrap_or_default();
         if let Some(o) = v.as_object_mut() {
             for k in ["pid", "notify", "noticeDue", "ownerTab"] {
                 o.remove(k);
             }
             o.insert("task".into(), json!(r.task));
+            if r.limited {
+                o.insert("secrets".into(), json!(self.handed().ok().and_then(|h| h.labels(&list_of(r))).unwrap_or_default()));
+            }
             if let Some(run) = g.running.get(&r.id) {
                 let s = run.worker.snapshot();
                 o.insert("asks".into(), json!(s.asks));
@@ -892,13 +1001,13 @@ impl Manager {
     pub fn view(&self, who: Who, target: &str) -> Result<Value, String> {
         let g = self.lock();
         let id = self.find(&g, who, target)?;
-        g.records.iter().find(|r| r.id == id).map(|r| Self::view_of(&g, r)).ok_or_else(|| "That agent no longer exists.".into())
+        g.records.iter().find(|r| r.id == id).map(|r| self.view_of(&g, r)).ok_or_else(|| "That agent no longer exists.".into())
     }
 
     /// Newest first.
     pub fn list(&self, who: Who) -> Vec<Value> {
         let g = self.lock();
-        g.records.iter().rev().filter(|r| matches!(who, Who::Operator) || matches!(who, Who::Agent(s) if s == r.owner)).map(|r| Self::view_of(&g, r)).collect()
+        g.records.iter().rev().filter(|r| matches!(who, Who::Operator) || matches!(who, Who::Agent(s) if s == r.owner)).map(|r| self.view_of(&g, r)).collect()
     }
 
     /// `ring` is called when a notice became due or can be delivered again, possibly with a lock held: it must not call back.
@@ -1010,12 +1119,17 @@ impl Manager {
                 "send_to_background_agent" => {
                     let tools: Option<Vec<String>> = serde_json::from_value(v["tools"].clone()).map_err(|e| format!("`tools` must be a list of names: {e}"))?;
                     let tools = tools.unwrap_or_default();
+                    let secrets: Option<Vec<String>> = serde_json::from_value(v["secrets"].clone()).map_err(|_| "`secrets` must be a list of names.")?;
+                    let secrets = secrets.unwrap_or_default();
                     let text = v["text"].as_str().unwrap_or_default();
                     // A name can stop being clear once the agent is closed to get its tools.
                     let id = self.find(&self.lock(), who, target)?;
                     let target = id.as_str();
                     if !tools.is_empty() && !text.trim().is_empty() {
                         self.attach(who, target, &tools)?;
+                    }
+                    if !secrets.is_empty() && !text.trim().is_empty() {
+                        self.hand(who, target, &secrets)?;
                     }
                     let before = self.due_for(target, tab.as_ref());
                     self.send(who, target, text)?;
@@ -1049,6 +1163,33 @@ impl Manager {
             }
             Err(e) => json!({"ok": false, "error": e}),
         }
+    }
+}
+
+/// The session an agent works for.
+fn owner_of(r: &Record) -> String {
+    r.seat.as_ref().map_or_else(|| r.owner.clone(), seat_owner)
+}
+
+/// An empty owner is the operator, so one that is not known must be somebody else.
+fn seat_owner(s: &Seat) -> String {
+    s.owner.clone().unwrap_or_else(|| "unknown".into())
+}
+
+/// Whose list of handed entries counts for an agent.
+fn list_of(r: &Record) -> String {
+    match &r.seat {
+        Some(s) => run_key(&s.run),
+        None => agent_key(&r.id),
+    }
+}
+
+/// Takes the entries back when a start does not succeed.
+struct Handing<'a>(&'a Manager, String);
+
+impl Drop for Handing<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.handed().map(|h| h.end(&agent_key(&self.1)));
     }
 }
 
@@ -1128,5 +1269,18 @@ fn end_leftover(pid: i32, session_id: &str) {
         kill_group(pid, libc::SIGTERM);
         std::thread::sleep(Duration::from_millis(500));
         kill_group(pid, libc::SIGKILL);
+    }
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::*;
+
+    #[test]
+    fn a_member_seated_by_an_older_muya_does_not_count_as_the_operator() {
+        let owner = |seat: serde_json::Value| seat_owner(&serde_json::from_value(seat).unwrap());
+        assert_eq!(owner(serde_json::json!({"run": "r1", "crew": "Pair"})), "unknown");
+        assert_eq!(owner(serde_json::json!({"run": "r1", "owner": ""})), "", "a run of the operator");
+        assert_eq!(owner(serde_json::json!({"run": "r1", "owner": "sess-A"})), "sess-A");
     }
 }

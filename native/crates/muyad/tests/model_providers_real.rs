@@ -88,7 +88,7 @@ fn pi(dir: &tempfile::TempDir, format: (Api, &str, &str), way: Way) -> Rpc {
     match way {
         Way::Muya { proxy, port, .. } => {
             let providers = providers(&root, proxy, format, port);
-            let grant = providers.grant(id, MODEL, "run-1").unwrap();
+            let grant = providers.grant(id, MODEL, "run-1", "").unwrap();
             wanted.access = Some(ModelAccess::new(grant, proxy.proxy.socket(), id, MODEL, format.1));
             wanted.providers = Some(providers);
         }

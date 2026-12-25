@@ -171,6 +171,8 @@ final class BackgroundCenter {
         guard let id = test?.testId, !id.isEmpty, test?.done == false else { return }
         store.call("background.config.testCancel", ["testId": id]) { _ in }
     }
+    /// The sheet that waited for a check is gone: an empty id means the operator's own one.
+    func endCheck() { store.call("background.config.testCancel", ["testId": ""]) { _ in } }
     func forgetTest(_ owner: String) {
         guard testOwner == owner else { return }
         cancelTest(); test = nil; testOwner = ""; starting += 1

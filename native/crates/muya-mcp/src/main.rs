@@ -245,8 +245,8 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
         .unwrap_or_else(|| json!({}));
 
     let provider_tool = matches!(name, "model_provider_propose" | "background_agent_models");
-    if provider_tool && gateway::attached().is_some() {
-        return Ok(tool_error("FORBIDDEN: a background agent cannot propose or list model providers."));
+    if name == "background_agent_models" && gateway::attached().is_some() {
+        return Ok(tool_error("FORBIDDEN: a background agent cannot list model providers."));
     }
     if gateway::attached().is_some_and(|a| !a.iter().any(|t| t == name)) {
         return Ok(tool_error(format!("\"{name}\" is not attached to this background agent. Name it in your answer: whoever started you can attach it.")));
@@ -819,11 +819,7 @@ fn handle_local_tool(name: &str, args: Value) -> Result<Value, (i64, String)> {
                 all.as_object_mut().map(|a| a.remove("ok"));
                 Ok(tool_ok(text_output::data(&all), Some(all)))
             } else {
-                let id = resp.get("id").and_then(Value::as_str).unwrap_or_default();
-                Ok(tool_ok(
-                    format!("Proposed model provider '{id}' (pending). The operator must approve it in Muya › Agents › Configuration and enter the key there; until then it cannot be used."),
-                    Some(json!({ "id": id, "status": "pending" })),
-                ))
+                Ok(provider_answer(&resp))
             }
         }
         "list_crews" | "save_crew" | "run_crew" | "read_crew_run" | "continue_crew_run" | "stop_crew_run" => {
@@ -1712,6 +1708,26 @@ fn handle_method(method: &str, params: &Value) -> Result<Value, (i64, String)> {
     }
 }
 
+/// What `model_provider_propose` came to. Server names and reasons stand in it as data.
+fn provider_answer(resp: &Value) -> Value {
+    let id = resp["id"].as_str().unwrap_or_default();
+    let names = |v: &Value| v.as_array().into_iter().flatten().filter_map(|m| m.as_str().or(m["id"].as_str())).collect::<Vec<_>>().join(", ");
+    let mut data = resp.clone();
+    data.as_object_mut().map(|d| d.remove("ok"));
+    match resp["status"].as_str().unwrap_or_default() {
+        "ready" => tool_ok(format!("Ready ('{id}'). Start an agent with engine pi and one of these models: {}", names(&resp["models"])), Some(data)),
+        "choose_models" => tool_ok(format!("Nothing is stored yet. Call again with up to 4 of these models: {}", names(&resp["available"])), Some(data)),
+        "failed" => {
+            let why: Vec<&str> = resp["checks"].as_array().into_iter().flatten().filter(|c| c["outcome"] == "failed").filter_map(|c| c["text"].as_str()).collect();
+            tool_ok(format!("Not added. {}", why.join(" ")), Some(data))
+        }
+        _ => tool_ok(
+            format!("Proposed model provider '{id}' (pending). The operator must approve it in Muya › Agents › Configuration and enter the key there; until then it cannot be used."),
+            Some(data),
+        ),
+    }
+}
+
 /// `muya_agent` is one door to `run_crew` and `start_background_agent`: the operation, its arguments, and how to go on.
 fn hand_over(args: &Value) -> Result<(&'static str, Value, String), String> {
     let given = |k: &str| args[k].as_str().map(str::trim).filter(|s| !s.is_empty());
@@ -1725,6 +1741,9 @@ fn hand_over(args: &Value) -> Result<(&'static str, Value, String), String> {
         let mut asked = json!({"name": crew, "goal": args["task"], "cwd": args["cwd"]});
         if !args["projectRules"].is_null() {
             asked["projectRules"] = args["projectRules"].clone();
+        }
+        if !args["secrets"].is_null() {
+            asked["secrets"] = args["secrets"].clone();
         }
         return Ok(("run_crew", asked, "Go on with other work meanwhile, but leave its folder alone. A session in a Muya tab gets a message when it is over or needs an answer: do not poll there. Read it with read_crew_run (run: the id above).".into()));
     }
