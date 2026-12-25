@@ -263,6 +263,8 @@ fn main() {
                 let _ = m.emit_event("background-pi-changed", &serde_json::Value::Null);
             }
         });
+        let old = pi.clone();
+        std::thread::spawn(move || old.tidy());
         rpc = rpc.with_background(b.clone(), c.clone(), pi);
     }
     // A test-hooks build can make the two inventory methods unknown, to exercise the app's fallback.

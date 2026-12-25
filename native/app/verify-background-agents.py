@@ -137,10 +137,36 @@ def touch(name):
     open(HOME + "/" + name, "w").close()
 
 
+def look_again():
+    dbg("rail Control"); dbg("rail Agents"); dbg("cfg-view config")
+
+
+# A Node.js in one of these is found whatever this script takes away.
+OTHER_NODE = any(os.path.exists(d + "/node") for d in ("/opt/homebrew/bin", "/usr/local/bin")) or glob.glob("/opt/homebrew/opt/node@*/bin/node") or glob.glob("/usr/local/n/versions/node/*")
+
+
+def without_node(steps):
+    if OTHER_NODE:
+        print("SKIP this Mac has a Node.js for all users: the row without one is not shown")
+        return
+    os.rename(HOME + "/bin/node", HOME + "/node-away")
+    look_again()
+    steps()
+    os.rename(HOME + "/node-away", HOME + "/bin/node")
+    look_again()
+
+
 dbg("cfg-view config")   # AC-36: the Connections rows moved under Configuration
 check(pi()[0] == "Not installed" and state()["piButtons"] == ["install"] and "170 MB" in pi()[1], "Pi: not installed, says what Install does", state()["pi"])
 check(state()["piWidth"] > 600, "Pi's text uses the width of the row", state()["piWidth"])
 check(not there("npm-args") and not there("codex-asked"), "nothing is downloaded and Codex is not asked before Pi is used")
+def no_node():
+    check(until(lambda: "from nodejs.org" in pi()[1]) and state()["piButtons"] == ["install"] and pi()[2] == "", "without Node.js the row says that Install brings it, and offers it", state()["pi"])
+    shots("pi-no-node")
+
+
+without_node(no_node)
+check(until(lambda: "nodejs.org" not in pi()[1]), "with Node.js nothing about it", state()["pi"])
 start("Early", "x", engine="pi")
 check(until(lambda: "not installed" in dbg("bg-form error")), "an agent on Pi needs Pi", dbg("bg-form error"))
 dbg("bg-form cancel")
@@ -160,6 +186,13 @@ dbg("bg-pi signIn"); until(lambda: pi()[0] == "Signing in")
 touch("browser-done")
 check(until(lambda: pi()[0] == "Signed in") and state()["piButtons"] == ["signOut"], "signed in", state()["pi"])
 check(until(lambda: state()["piUsage"].startswith("5-hour limit 97% used")) and state()["piUsage"].endswith("as Codex reports it"), "what is left of the ChatGPT plan", state()["piUsage"])
+def node_gone():
+    check(until(lambda: pi()[0] == "Node.js is missing") and state()["piButtons"] == ["installNode"], "an installed Pi whose Node.js disappeared offers a new one", state()["pi"])
+    shots("pi-node-gone")
+
+
+without_node(node_gone)
+check(until(lambda: pi()[0] == "Signed in"), "signed in as before once there is one", state()["pi"])
 dbg("cfg-view agents")
 dbg("bg-form open")
 check(dbg("bg-form low") == "", "no warning for a plan with room", dbg("bg-form low"))

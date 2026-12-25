@@ -65,7 +65,7 @@ extension DebugServer {
             guard let a = c.backgroundBar.asks.first else { return "error: no question" }
             return press(c.backgroundBar.buttons["\(a.agentID)/\(a.id)"]?[arg])
         case "bg-claude-step": return press(page.claudeStep)
-        case "bg-pi":   // bg-pi <install|signIn|signOut|cancel|openLink>
+        case "bg-pi":   // bg-pi <install|installNode|updateNode|signIn|signOut|cancel|openLink>
             return press(BackgroundAgentsLogic.Pi.Action(rawValue: arg).flatMap { page.piRow.buttons[$0] })
         case "bg-press":   // bg-press <agent name> <stop|close|remove|fold|send|allow|deny>
             guard w.count >= 2, let k = page.cards.first(where: { $0.agent.name == w[0] }) else { return "error: no such agent" }

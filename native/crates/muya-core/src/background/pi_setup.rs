@@ -3,6 +3,7 @@
 //! The install is a pinned `npm ci` from the lock file in `pi/`: every package is checked against its hash and no install script
 //! runs. The sign-in is Pi's own "Sign in with ChatGPT"; Pi keeps the result in Muya's private folder, and Muya never passes it on.
 
+use super::pi_node::{self, Fail, Found, Release};
 use crate::fsutil::{atomic_write, atomic_write_mode};
 use crate::schedules::{kill_group, login_env};
 use crate::spawn::{pipe_cloexec, spawn_cloexec, wait_timeout, Stdio};
@@ -15,7 +16,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const VERSION: &str = "1.11.0";
-const NODE_MIN: (u32, u32) = (22, 19);
 const PACKAGE: &str = include_str!("pi/package.json");
 const LOCK: &str = include_str!("pi/package-lock.json");
 const GATE: &str = include_str!("pi/gate.js");
@@ -23,16 +23,16 @@ const SEARCH: &str = include_str!("pi/search.sh");
 /// Leads Pi's requests to the model proxy; only for a run with a grant.
 pub const MODEL_FETCH: &str = include_str!("pi/model_fetch.js");
 const CLI: &str = "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
-const NO_NODE: &str = "Pi needs Node.js 22.19 or newer, which was not found. Install it from nodejs.org, then try again.";
+const NO_NODE: &str = "Pi needs Node.js, which is no longer on this Mac. Press Install Node.js in the Pi row on the Agents page.";
 const PROVIDER: &str = "openai";
 
 /// Muya's own folder for Pi: the program, its settings and sign-in, its conversations.
 #[derive(Debug, Clone)]
-pub struct PiHome(PathBuf);
+pub struct PiHome(PathBuf, #[cfg(test)] pub(super) Option<Vec<PathBuf>>);
 
 impl PiHome {
     pub fn new(dir: &Path) -> Self {
-        Self(dir.into())
+        Self(dir.into(), #[cfg(test)] None)
     }
 
     fn app(&self) -> PathBuf {
@@ -86,12 +86,24 @@ impl PiHome {
         }
     }
 
+    /// The Node.js for Pi: one of the operator, else Muya's own. For an install, npm must be there too.
+    fn node(&self, npm: bool) -> Option<Found> {
+        let env = login_env();
+        #[cfg(test)]
+        let places = self.1.clone();
+        #[cfg(not(test))]
+        let places = None;
+        let places = places.unwrap_or_else(|| pi_node::places(env, &dirs_next::home_dir().unwrap_or_default()));
+        let path = env.get("PATH").map_or("", String::as_str);
+        pi_node::find(places, &self.0, |node| !npm || pi_node::npm_for(node, path).is_some())
+    }
+
     /// `node <cli.js>`, or why Pi cannot run.
     pub fn command(&self) -> Result<Vec<String>, String> {
         if !self.installed() {
             return Err("Pi is not installed. Install it on the Agents page first.".into());
         }
-        let node = find_node().ok_or(NO_NODE)?;
+        let node = self.node(false).ok_or(NO_NODE)?.node;
         Ok(vec![node, self.app().join(CLI).to_string_lossy().into_owned()])
     }
 
@@ -103,6 +115,8 @@ impl PiHome {
     /// Without these names of the login shell. What Muya sets itself is added afterwards and so always stays.
     pub fn env_without(&self, node: &str, hidden: &[String]) -> Vec<(String, String)> {
         let login = login_env().iter().filter(|(k, _)| !hidden.contains(k));
+        // Muya's own Node.js is for Pi alone: with it in the PATH, an agent's `npm install -g` would write into it.
+        let node = if Path::new(node).starts_with(&self.0) { "/usr/bin/node" } else { node };
         env_from(login.map(|(k, v)| (k.clone(), v.clone())), node, &self.agent())
     }
 
@@ -167,7 +181,7 @@ impl PiHome {
     }
 }
 
-fn private_dir(d: &Path) -> Result<(), String> {
+pub(super) fn private_dir(d: &Path) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d).map_err(|e| e.to_string())?;
     std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())
@@ -200,26 +214,13 @@ pub fn own_node(node: &str, env: &[(String, String)]) -> (String, bool) {
     (node, quiet)
 }
 
-/// The first `node` that is new enough: the login shell's PATH, then the usual places. Each one is run, not just looked at.
-fn find_node() -> Option<String> {
-    let path = login_env().get("PATH").cloned().unwrap_or_default();
-    node_in(std::env::split_paths(&path).chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from)))
-}
-
+/// The first `node` in these folders that runs and is new enough.
 pub fn node_in(dirs: impl Iterator<Item = PathBuf>) -> Option<String> {
-    dirs.filter(|d| d.is_absolute()).map(|d| d.join("node")).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()).find(|n| {
-        let argv = [n.clone(), "--version".into()];
-        run(&argv, "/", &[], Duration::from_secs(5), |_| {}).is_ok_and(|(ok, out)| ok && new_enough(&out))
-    })
-}
-
-fn new_enough(version: &str) -> bool {
-    let mut n = version.trim().trim_start_matches('v').split('.').map(|x| x.parse::<u32>().unwrap_or(0));
-    (n.next().unwrap_or(0), n.next().unwrap_or(0)) >= NODE_MIN
+    pi_node::first(dirs, (Duration::from_secs(60), Duration::from_secs(5)), |_| true)
 }
 
 /// Runs to the end or to `limit`, whole group included. Gives success and the last 64 KB of stdout and stderr together.
-fn run(argv: &[String], cwd: &str, env: &[(String, String)], limit: Duration, started: impl FnOnce(i32)) -> Result<(bool, String), String> {
+pub(super) fn run(argv: &[String], cwd: &str, env: &[(String, String)], limit: Duration, started: impl FnOnce(i32)) -> Result<(bool, String), String> {
     let (r, w) = pipe_cloexec().map_err(|e| e.to_string())?;
     // SAFETY: both descriptors are fresh from pipe_cloexec and get exactly one owner.
     let (from, to) = unsafe { (File::from_raw_fd(r), File::from_raw_fd(w)) };
@@ -240,7 +241,7 @@ fn run(argv: &[String], cwd: &str, env: &[(String, String)], limit: Duration, st
 }
 
 /// The exit code; None = it was ended, by a signal or because it took too long.
-fn finish(pid: i32, limit: Duration) -> Option<i32> {
+pub(super) fn finish(pid: i32, limit: Duration) -> Option<i32> {
     let code = wait_timeout(pid, Some(limit));
     if code.is_none() {
         kill_group(pid, libc::SIGKILL);
@@ -274,6 +275,8 @@ struct Doing {
     pid: Option<i32>,
     cancelled: bool,
     error: Option<String>,
+    /// The install is at Node.js.
+    fetching_node: bool,
     /// The sign-in page, in case the browser did not open.
     link: Option<String>,
 }
@@ -283,25 +286,45 @@ pub struct PiSetup {
     home: PiHome,
     changed: Box<dyn Fn() + Send + Sync>,
     doing: Mutex<Doing>,
+    release: Release,
 }
 
 impl PiSetup {
     pub fn new(home: PiHome, changed: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
-        Arc::new(Self { home, changed: Box::new(changed), doing: Mutex::default() })
+        Arc::new(Self { home, changed: Box::new(changed), doing: Mutex::default(), release: Release::pinned() })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_release(home: PiHome, release: Release) -> Arc<Self> {
+        Arc::new(Self { home, changed: Box::new(|| {}), doing: Mutex::default(), release })
     }
 
     fn lock(&self) -> MutexGuard<'_, Doing> {
         self.doing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether Install would download Node.js: none is there, or Muya's own copy is older than the pinned one.
+    fn wants_node(&self, found: Option<&Found>) -> bool {
+        found.is_none_or(|f| f.older_than(&self.release))
+    }
+
     pub fn status(&self) -> Value {
-        let node = find_node().is_some();
+        let installed = self.home.installed();
+        let found = self.home.node(!installed);
+        let node = json!({"version": self.release.version, "mb": self.release.mb});
         let d = self.lock();
         json!({
-            "version": VERSION, "installed": self.home.installed(), "node": node, "signedIn": self.home.signed_in(),
+            "version": VERSION, "installed": installed, "node": found.is_some(), "signedIn": self.home.signed_in(),
+            "nodeDownload": self.wants_node(found.as_ref()).then_some(node), "fetchingNode": d.fetching_node,
             "busy": d.job.map(|j| if j == Job::Installing { "installing" } else { "signingIn" }),
-            "error": d.error.clone().or_else(|| (!node).then(|| NO_NODE.to_string())), "link": d.link,
+            "error": d.error, "link": d.link,
         })
+    }
+
+    /// For the start of the service: what a crash or an update left of older downloads.
+    pub fn tidy(&self) {
+        let there = pi_node::find(Vec::new(), &self.home.0, |_| true).and_then(|f| f.own);
+        pi_node::tidy(&self.home.0, there);
     }
 
     fn begin(self: &Arc<Self>, job: Job, work: impl FnOnce(&Self) -> Result<(), String> + Send + 'static) -> Result<(), String> {
@@ -345,15 +368,24 @@ impl PiSetup {
         }
     }
 
+    /// Does what is missing: Node.js, then Pi.
     pub fn install(self: &Arc<Self>) -> Result<(), String> {
         self.begin(Job::Installing, |me| {
-            let node = find_node().ok_or(NO_NODE)?;
-            let npm = npm_for(&node).ok_or("npm was not found next to Node.js. Reinstall Node.js from nodejs.org.")?;
             private_dir(&me.home.0)?;
+            let there = me.home.installed();
+            let mut found = me.home.node(!there);
+            if me.wants_node(found.as_ref()) {
+                found = Some(me.fetch_node()?);
+                if there {
+                    return Ok(());
+                }
+            }
+            let found = found.ok_or(NO_NODE)?;
+            let npm = pi_node::npm_for(&found.node, login_env().get("PATH").map_or("", String::as_str)).ok_or("npm was not found next to Node.js.")?;
             let part = me.home.0.join("app.partial");
             let _ = std::fs::remove_dir_all(&part);
             private_dir(&part)?;
-            let r = me.install_into(&part, &node, &npm);
+            let r = me.install_into(&part, &found, &npm);
             if r.is_err() {
                 let _ = std::fs::remove_dir_all(&part);
             }
@@ -361,10 +393,35 @@ impl PiSetup {
         })
     }
 
-    fn install_into(&self, part: &Path, node: &str, npm: &str) -> Result<(), String> {
+    fn fetch_node(&self) -> Result<Found, String> {
+        let show = |on: bool| {
+            self.lock().fetching_node = on;
+            (self.changed)();
+        };
+        show(true);
+        let running = |pid: Option<i32>| match pid {
+            Some(pid) => self.running(pid),
+            None => self.gone(),
+        };
+        let r = pi_node::install(&self.release, &self.home.0, login_env(), &pi_node::Job { stop: &|| self.lock().cancelled, running: &running });
+        show(false);
+        let found = r.map_err(|f: Fail| f.say())?;
+        pi_node::tidy(&self.home.0, found.own);
+        Ok(found)
+    }
+
+    fn install_into(&self, part: &Path, found: &Found, npm: &Path) -> Result<(), String> {
+        let node = &found.node;
         std::fs::write(part.join("package.json"), PACKAGE).and_then(|()| std::fs::write(part.join("package-lock.json"), LOCK)).map_err(|e| e.to_string())?;
-        let (cwd, env) = (part.to_string_lossy().into_owned(), self.home.env(node));
-        let argv = [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev"].map(String::from);
+        let (cwd, mut env) = (part.to_string_lossy().into_owned(), self.home.env(node));
+        // Who has no Node.js gets no `~/.npm` either. In `part`, so it goes with it.
+        let cache = part.join("npm-cache");
+        if found.own.is_some() {
+            env.retain(|(k, _)| !k.eq_ignore_ascii_case("npm_config_cache"));
+            env.push(("npm_config_cache".into(), cache.to_string_lossy().into_owned()));
+        }
+        let mut argv = pi_node::npm_command(node, npm);
+        argv.extend(["ci", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev"].map(String::from));
         let r = run(&argv, &cwd, &env, Duration::from_secs(15 * 60), |p| self.running(p));
         self.gone();
         let (ok, out) = r?;
@@ -381,6 +438,7 @@ impl PiSetup {
         if self.lock().cancelled {
             return Err("Cancelled.".into());
         }
+        let _ = std::fs::remove_dir_all(&cache);
         let app = self.home.app();
         let _ = std::fs::remove_dir_all(&app);
         std::fs::rename(part, &app).map_err(|e| e.to_string())?;
@@ -488,13 +546,6 @@ impl PiSetup {
         // Muya adds its own entries to the list itself.
         Ok(v["data"]["models"].as_array().into_iter().flatten().filter(|m| !text(m, "provider").starts_with("muya-")).map(|m| json!({"id": format!("{}/{}", text(m, "provider"), text(m, "id")), "name": text(m, "name")})).collect())
     }
-}
-
-/// npm next to this `node`, else the login shell's.
-fn npm_for(node: &str) -> Option<String> {
-    let path = login_env().get("PATH").cloned().unwrap_or_default();
-    let beside = Path::new(node).parent().map(Path::to_path_buf);
-    beside.into_iter().chain(std::env::split_paths(&path)).map(|d| d.join("npm")).find(|p| p.is_absolute() && p.is_file()).map(|p| p.to_string_lossy().into_owned())
 }
 
 /// The sign-in page in Pi's output, once its line is complete.

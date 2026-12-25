@@ -505,7 +505,7 @@ public enum AgentConfigLogic {
         if needsPi, let pi {
             // A custom model needs Pi installed, not the ChatGPT sign-in.
             let needsSignIn = !custom || open.contains { $0.engine == "pi" && !$0.model.hasPrefix("muya-") }
-            if pi.row.status == "Not installed" { out.append("Pi is not installed.") } else if pi.row.tone == .bad && needsSignIn { out.append("Pi is not signed in.") }
+            if pi.row.status == "Not installed" { out.append("Pi is not installed.") } else if pi.row.status == "Node.js is missing" { out.append("Pi needs Node.js.") } else if pi.row.tone == .bad && needsSignIn { out.append("Pi is not signed in.") }
         }
         return out.isEmpty ? nil : out.joined(separator: " ")
     }

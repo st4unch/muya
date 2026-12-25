@@ -157,6 +157,8 @@ func runAgentConfigTests() {
         check(AgentConfigLogic.engineHint(claudeBad: false, pi: pi, config: none, roles: [], agents: []) == nil, "Pi unused: no hint")
         check(AgentConfigLogic.engineHint(claudeBad: true, pi: pi, config: none, roles: [], agents: []) == "Claude is not ready.", "Claude is the default engine")
         check(AgentConfigLogic.engineHint(claudeBad: true, pi: pi, config: config(), roles: [], agents: []) == "Pi is not installed.", "with a custom default Pi is needed, not Claude")
+        let noNode = BackgroundAgentsLogic.pi(["installed": true, "node": false, "signedIn": true, "version": "1"])
+        check(AgentConfigLogic.engineHint(claudeBad: false, pi: noNode, config: config(), roles: [], agents: []) == "Pi needs Node.js.", "a custom model needs Node.js too")
         let signedOut = BackgroundAgentsLogic.pi(["installed": true, "signedIn": false, "version": "1"])
         check(AgentConfigLogic.engineHint(claudeBad: false, pi: signedOut, config: config(), roles: [], agents: []) == nil, "a custom model needs no ChatGPT sign-in")
     }

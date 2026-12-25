@@ -162,7 +162,7 @@ final class BackgroundAgentsPage: PageView {
     }
     private func pi(_ a: BackgroundAgentsLogic.Pi.Action) {
         if a == .openLink { if let u = piRow.state?.link { NSWorkspace.shared.open(u) }; return }
-        store.call("background.pi." + a.rawValue) { [weak self] r in
+        store.call("background.pi." + a.method) { [weak self] r in
             if case let .failure(e) = r { self?.piRow.report(describe(e)) } else { self?.loadPi() }
         }
     }
@@ -558,7 +558,7 @@ final class BackgroundPiRow: NSView {
         buttons.values.forEach { side.removeArrangedSubview($0); $0.removeFromSuperview() }
         buttons = [:]
         for a in p.actions {
-            let b = ModalButton(BackgroundAgentsLogic.Pi.title(a), style: a == .install || a == .signIn ? .primary : .ghost, label: a == .cancel || a == .signOut ? BackgroundAgentsLogic.Pi.title(a) + " (Pi)" : nil)
+            let b = ModalButton(BackgroundAgentsLogic.Pi.title(a), style: a == .install || a == .installNode || a == .signIn ? .primary : .ghost, label: a == .cancel || a == .signOut ? BackgroundAgentsLogic.Pi.title(a) + " (Pi)" : nil)
             b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal)
             b.onClick = { [weak self] in self?.onAction?(a) }
             buttons[a] = b; side.addArrangedSubview(b)

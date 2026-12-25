@@ -52,8 +52,16 @@ func runBackgroundAgentsTests() {
     test("background agents: Pi's row offers only the next step") {
         func p(_ d: [String: Any]) -> BackgroundAgentsLogic.Pi { BackgroundAgentsLogic.pi(["version": "1.2.3", "installed": true, "node": true, "signedIn": false].merging(d) { $1 }) }
         check(p(["installed": false]).actions == [.install] && p(["installed": false]).row.helper.contains("1.2.3"), "install")
-        let bare = p(["installed": false, "node": false, "error": "Pi needs Node.js"])
-        check(bare.actions.isEmpty && bare.problem == "Pi needs Node.js", "no install without Node")
+        let node: [String: Any] = ["version": "26.1.0", "mb": 165]
+        let bare = p(["installed": false, "node": false, "nodeDownload": node])
+        check(bare.actions == [.install] && bare.problem == nil && bare.row.helper.contains("Node.js 26.1.0 (about 165 MB) from nodejs.org"), "without Node.js Install brings it: \(bare.row.helper)")
+        check(!p(["installed": false]).row.helper.contains("nodejs.org"), "with one it says nothing about it")
+        let gone = p(["node": false, "nodeDownload": node, "signedIn": true])
+        check(gone.actions == [.installNode] && gone.row.tone == .bad && gone.row.status == "Node.js is missing", "installed, but its Node.js is gone")
+        let old = p(["nodeDownload": node, "signedIn": true])
+        check(old.actions == [.updateNode, .signOut] && old.row.status == "Signed in" && old.row.helper.contains("26.1.0"), "an old copy still works and can be updated")
+        check([BackgroundAgentsLogic.Pi.Action.install, .installNode, .updateNode, .signIn].map(\.method) == ["install", "install", "install", "signIn"], "one method installs what is missing")
+        check(p(["busy": "installing", "fetchingNode": true, "installed": false]).row.helper.contains("Downloading Node.js"), "says which part is downloaded")
         check(p([:]).actions == [.signIn] && p(["signedIn": true]).actions == [.signOut] && p(["signedIn": true]).row.tone == .good, "sign in and out")
         check(p(["busy": "installing", "installed": false]).actions == [.cancel] && p(["busy": "signingIn"]).actions == [.cancel], "busy: only Cancel")
         check(p(["busy": "signingIn", "link": "https://a.example/x"]).link?.host == "a.example" && p(["busy": "signingIn", "link": "file:///x"]).link == nil, "only a web page is opened")
