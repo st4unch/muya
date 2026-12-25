@@ -1183,6 +1183,8 @@ impl Muyad {
             }
             Control::Resize { id, cols, rows } => {
                 let Some(tx) = self.actor(id) else { return no_session() };
+                // Larger than any display; each new size is written to disk.
+                let (cols, rows) = (cols.clamp(1, 2000), rows.clamp(1, 2000));
                 let _ = tx.send(Cmd::Resize { cols, rows });
                 if let Some(e) = self.sessions.lock().unwrap().get_mut(&id) {
                     (e.info.cols, e.info.rows) = (cols, rows);

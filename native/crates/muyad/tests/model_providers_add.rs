@@ -538,15 +538,45 @@ fn ac9_an_operation_or_ssh_server_brings_no_other_entry() {
     kept_nowhere(&w);
 }
 
+/// Muya is the parent of what `run_with_secrets` starts, not the agent.
+#[test]
+fn ac9_a_program_the_agent_starts_is_held_to_the_list_too() {
+    let w = ready(true);
+    entry_named(&w, "other-key", "SENTINEL-OTHER-1234");
+    let far = json!({"id": "far", "label": "far", "host": "127.0.0.1", "port": 9, "username": "u", "connectionType": "direct", "credentialSource": {"kind": "local", "localCredId": "other-key"}, "agentAccess": true});
+    std::fs::write(w.d.home().join(".claude/muya-ssh-config.json"), json!({"servers": [far]}).to_string()).unwrap();
+    let asks = |request: Value| {
+        // The second shell sets itself apart from the first, as a program that wants to get away would.
+        let script = "/usr/bin/nc -w 8 -U \"$2\" < \"$1\"";
+        let sock = w.d.path("b.sock").display().to_string();
+        let file = w.d.path(&format!("asks-{}", request["op"].as_str().unwrap()));
+        std::fs::write(&file, format!("{request}\n")).unwrap();
+        json!({"command": ["/bin/sh", "-c", "/bin/sh -c \"$0\" sh \"$1\" \"$2\"; true", script, file.display().to_string(), sock], "cwd": w.d.work()})
+    };
+    let tab = w.tab("sess-A", Some("docs tab"));
+    let calls = [
+        ("run_with_secrets", asks(json!({"op": "run", "alias": "far", "command": "true"}))),
+        ("run_with_secrets", asks(json!({"op": "run_with_secrets", "argv": ["/usr/bin/env"], "cwd": w.d.work(), "env": {"K": "{{muya-secret:other-key}}"}}))),
+        ("run_with_secrets", asks(json!({"op": "background_tools"}))),
+    ];
+    let got = guest_calls(&w, &tab, "one", json!({"secrets": ["gateway-key"], "tools": ["run_with_secrets"]}), &calls);
+    assert!(got[0].0.contains("is not attached"), "{}", got[0].0);
+    assert!(got[1].0.contains("FORBIDDEN") && !got[1].0.contains("SENTINEL"), "{}", got[1].0);
+    assert!(got[2].0.contains("run_with_secrets"), "{}", got[2].0);
+    let got = guest_calls(&w, &tab, "two", json!({"secrets": ["gateway-key"], "tools": ["run_with_secrets", "ssh"]}), &calls[..1]);
+    assert!(got[0].0.contains("FORBIDDEN"), "{}", got[0].0);
+}
+
 #[test]
 fn ac18_a_value_stays_masked_when_the_store_is_locked_during_the_call() {
     let w = ready(true);
-    let p = server(&w, "p", json!([{"path": "/v1/echo", "delayMs": 3000, "body": format!("you sent {KEY}")}]));
+    let p = server(&w, "p", json!([{"path": "/v1/echo", "delayMs": 3000, "events": ["one moment", format!("you sent {KEY}")]}]));
     let tab = w.tab("sess-A", Some("a"));
     let call = json!({"method": "GET", "url": format!("{}/echo", at(&p)), "headers": {"x-key": "{{muya-secret:gateway-key}}"}});
     tab.send("mcp", &format!("{}\n", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "http_request", "arguments": call}})));
     wait_until("the request", SOON, || asked(&p) == 1);
     w.d.rpc("vault.lock", json!({})).unwrap();
+    assert!(p.of("event").len() < 2, "locked before the value came back");
     let answer = tab.answer(SOON);
     assert!(answer.contains("you sent") && !answer.contains(KEY), "{answer}");
 }

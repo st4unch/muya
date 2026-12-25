@@ -25,6 +25,9 @@ Before the review closed: AC-20 (form and review), the wording of §7.5 and §7.
 - **The check before a save uses a stored key only where that save would take it:** the same server, not changed outside Muya. A plain test keeps the stricter rule: exactly the stored destination.
 - **The operator's check is bound to what was shown** (`rev`, and the place for a review), like the approval itself.
 - **A crew member seated by an older Muya** has no known owner and does not count as the operator.
+- **A program that `run_with_secrets` starts belongs to the agent that asked for it,** although Muya is its parent: the same tools and entries. When that agent has ended, the program has none. (Found by the review of the merged release.)
+- **The record is compared again under the lock,** right before the key is used for a check. (Same review.)
+- **An approved MCP server keeps using its own credentials** for an agent with single entries: the operator approved server and credential together, and attaching `mcp` is a choice.
 - **Masks are taken before and after a call,** so a lock in the middle lets nothing through.
 
 ## Lessons
