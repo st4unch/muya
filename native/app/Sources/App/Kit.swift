@@ -130,6 +130,7 @@ extension Token {
 class PageView: NSView {
     let titleLabel = Kit.label("", size: 15, bold: true)
     let accessory = NSStackView()
+    let titleBar = NSStackView()
     let content = NSView()
     var onClose: (() -> Void)?
 
@@ -141,7 +142,9 @@ class PageView: NSView {
         let close = Kit.button("Close", self, #selector(closeTapped), label: "Close \(title)")
         close.keyEquivalent = ""
         accessory.orientation = .horizontal; accessory.spacing = 8
-        let bar = Kit.hstack([titleLabel, NSView(), accessory, close], spacing: 12)
+        let bar = titleBar
+        bar.orientation = .horizontal; bar.spacing = 12; bar.alignment = .centerY
+        bar.setViews([titleLabel, NSView(), accessory, close], in: .leading)
         bar.translatesAutoresizingMaskIntoConstraints = false
         content.translatesAutoresizingMaskIntoConstraints = false
         let sep = Kit.divider()

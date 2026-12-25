@@ -160,6 +160,7 @@ time.sleep(0.5)
 s = state()
 print("INFO width", s["width"], "listed", s["listed"], "fully visible", s["fullyVisibleRows"], flush=True)
 check(s["fullyVisibleRows"] >= 10, f"AC4 at 1440 x 900 at least ten server rows are visible: {s['fullyVisibleRows']}")
+check(s["cut"] == [], "no cell cuts a text that has room: " + json.dumps(s["cut"])[:200])
 check(shot("servers", "dark") and shot("servers", "light"), "AC7 Servers screenshots, both themes")
 
 # An agent adds a server: it waits for approval and must stay visible above every tab.
@@ -235,20 +236,20 @@ check(inspector()["visible"] and inspector()["key"] == "builtin:muya", "AC3 Retu
 check(debug("mcp-key escape").startswith("ok handled=true") and not inspector()["visible"], "AC3 Escape closes it")
 check(debug("mcp-key escape").startswith("ok handled=false"), "AC3 Escape with nothing open goes on to the page")
 check(debug("mcp-select muya:managed-fixture") == "ok" and inspector()["visible"] and inspector()["key"] == "muya:managed-fixture", "AC3 a click selects and opens the inspector")
-for sub in ("overview", "tools", "activity", "settings"):
+for sub in ("overview", "configuration", "tools", "diagnostics"):
     check(debug("mcp-subtab " + sub) == "ok" and inspector()["subtab"] == sub, f"AC3 the {sub} sub-tab opens")
-    if sub == "activity":
-        check(until(lambda: len(jdebug("mcp-inspector-detail")["activity"]) >= 3), "the Activity sub-tab lists this server's calls only: " + json.dumps(jdebug("mcp-inspector-detail")["activity"]))
+    if sub == "diagnostics":
+        check(until(lambda: len(jdebug("mcp-inspector-detail")["activity"]) >= 3), "Diagnostics lists this server's calls only: " + json.dumps(jdebug("mcp-inspector-detail")["activity"]))
         check(all("inspect_fixture" in l or "list_things" in l for l in jdebug("mcp-inspector-detail")["activity"]), "no other server's calls leak into it")
     if sub == "tools":
         check("tool" in jdebug("mcp-inspector-detail")["tools"].lower(), "the Tools sub-tab says what is known: " + jdebug("mcp-inspector-detail")["tools"])
 debug("mcp-subtab overview")
 check(shot("inspector-overview", "dark") and shot("inspector-overview", "light"), "AC7 inspector Overview screenshots")
-debug("mcp-subtab settings")
-check(shot("inspector-settings", "dark") and shot("inspector-settings", "light"), "AC7 inspector Settings screenshots")
-debug("mcp-subtab activity")
-check(shot("inspector-activity", "dark"), "AC7 inspector Activity screenshot")
-check(debug("mcp-select client:claude:user:tavily") == "ok" and debug("mcp-subtab settings") == "ok", "a Claude row selects")
+debug("mcp-subtab configuration")
+check(shot("inspector-configuration", "dark") and shot("inspector-configuration", "light"), "AC7 drawer Configuration screenshots")
+debug("mcp-subtab diagnostics")
+check(shot("inspector-diagnostics", "dark"), "AC7 drawer Diagnostics screenshot")
+check(debug("mcp-select client:claude:user:tavily") == "ok" and debug("mcp-subtab configuration") == "ok", "a Claude row selects")
 check(debug("mcp-select muya:agent-added") == "ok" and inspector()["key"] == "muya:agent-added", "a pending row selects (and stays inactive)")
 
 # --- 10. the switch ------------------------------------------------------------------------------------------------------------------

@@ -65,8 +65,10 @@ final class GatewayManager: NSObject {
         }
     }
 
-    func note(_ text: String) {
-        notice = text
+    /// What the notice is: something to look at, or only word that a thing was done.
+    private(set) var noticeTone = McpTone.warn
+    func note(_ text: String, tone: McpTone = .warn) {
+        notice = text; noticeTone = tone
         onChange?()
     }
 
@@ -130,17 +132,65 @@ final class GatewayManager: NSObject {
         replyFormatError.isHidden = replyFormatError.stringValue.isEmpty
     }
 
-    private func refreshClientHealth() {
-        guard clientRows.contains(where: { ($0["source"] as? [String: Any])?["client"] as? String == "claude" }) else { return }
+    // MARK: Test Connection
+
+    /// The last test of a server, by row key. It lives as long as the page.
+    struct TestResult: Equatable { var running = false, tone = McpTone.neutral, text = "", at = Date() }
+    private(set) var tests: [String: TestResult] = [:]
+
+    /// A server Muya runs is asked for its tools, which starts it when it is not running. For Claude's servers Claude is asked.
+    func test(_ r: McpRow) {
+        guard tests[r.key]?.running != true, McpTableLogic.actions(r).contains(.test) else { return }
+        tests[r.key] = TestResult(running: true, text: "Testing…"); onChange?()
+        func done(_ tone: McpTone, _ text: String) { tests[r.key] = TestResult(tone: tone, text: text) }
+        if r.kind == .client {
+            refreshClientHealth { [weak self] error in
+                guard let self else { return }
+                let project = r.clientSource?["project"] as? String
+                if let error { done(.danger, error) }
+                else if let raw = self.health[McpHealthKey(name: r.name, project: project)] { let s = McpPageLogic.healthStatus(raw); done(s.tone, "Claude reports: \(s.text).") }
+                else { done(.neutral, "Claude did not report on this server.") }
+                self.onChange?()
+            }
+            return
+        }
+        service.gateway("server_discover", ["name": r.name]) { [weak self] reply in
+            guard let self else { return }
+            switch reply {
+            case .failure(let e): done(.danger, e.message); self.load()
+            case .success(let v):
+                let entry = ((v as? [String: Any])?["servers"] as? [[String: Any]])?.first { ($0["definition"] as? [String: Any])?["name"] as? String == r.name }
+                let n = entry?["toolCount"] as? Int ?? 0, tools = "\(n) tool\(n == 1 ? "" : "s")"
+                // The daemon leaves a server that runs alone and stops one it started for this.
+                if entry?["status"] as? String == "running" { done(.neutral, "Already running. It was not contacted again. \(tools) known.") } else { done(.ok, "Connected. It offers \(tools).") }
+                self.apply(reply)
+            }
+            self.onChange?()
+        }
+    }
+
+    /// The definition with everything that looks like a credential hidden. Entries of the Password Store appear by name only.
+    func copyConfiguration(_ r: McpRow) {
+        guard let d = r.definition else { return }
+        McpUI.put(McpTableLogic.json(McpTableLogic.safeDefinition(d)))
+        note("The configuration of \(r.name) was copied. Check for credentials before sharing.", tone: .neutral)
+    }
+
+    private func refreshClientHealth(done: @escaping (String?) -> Void = { _ in }) {
+        guard clientRows.contains(where: { ($0["source"] as? [String: Any])?["client"] as? String == "claude" }) else { return done(nil) }
         healthRequested = true
         service.gateway("client_health", [:]) { [weak self] reply in
-            guard let self, case let .success(value) = reply,
-                  let payload = value as? [String: Any], let rows = payload["health"] as? [[String: String]] else { return }
+            guard let self else { return }
+            guard case let .success(value) = reply, let payload = value as? [String: Any], let rows = payload["health"] as? [[String: String]] else {
+                if case let .failure(e) = reply { done(e.message) } else { done("Claude's answer could not be read.") }
+                return
+            }
             self.health = rows.reduce(into: [:]) { result, row in
                 if let name = row["name"], let status = row["status"] {
                     result[McpHealthKey(name: name, project: row["project"])] = status
                 }
             }
+            done(nil)
             self.onChange?()
         }
     }
@@ -153,7 +203,7 @@ final class GatewayManager: NSObject {
             loading = false
             loadError = nil
             records = payload["servers"] as? [[String: Any]] ?? []
-            if let warning = payload["discoveryWarning"] as? String, !warning.isEmpty { notice = warning }
+            if let warning = payload["discoveryWarning"] as? String, !warning.isEmpty { notice = warning; noticeTone = .warn }
             onChange?()
         }
     }

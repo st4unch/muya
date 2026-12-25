@@ -57,7 +57,7 @@ func runMcpPageTests() {
         check(row("client:opencode:user:fixed").status.text == "Unknown", "opencode has no health: Unknown")
         check(row("client:codex:user:docs").status == McpStatus(text: "Disabled", tone: .muted), "a disabled entry says so")
         check(row("muya:agent-added").status.text == "Pending approval" && row("muya:agent-added").pending, "pending")
-        check(row("muya:ElevenLabs").status == McpStatus(text: "Idle", tone: .warn), "managed idle")
+        check(row("muya:ElevenLabs").status == McpStatus(text: "Idle", tone: .neutral), "managed idle is normal, not a warning")
         check(row("builtin:muya").status == McpStatus(text: "Built-in", tone: .neutral), "built-in")
     }
 
@@ -146,8 +146,9 @@ func runMcpPageTests() {
         check(McpPageLogic.restoredOffset(previous: -4, contentHeight: 1000, visibleHeight: 400) == 0, "never negative")
         check(McpTab.title(.gateway, gatewayMode: "compact") == "Gateway · Compact" && McpTab.title(.gateway, gatewayMode: nil) == "Gateway", "mode in the Gateway tab")
         check(McpTab.title(.servers, gatewayMode: "compact") == "Servers", "other tabs keep their name")
+        check(McpTab.title(.servers, gatewayMode: nil, count: 14) == "Servers  14" && McpTab.title(.gateway, gatewayMode: "full", unsaved: true) == "Gateway · Full •", "counts and the mark for unsaved changes")
         check(McpTab.allCases.map(\.title) == ["Servers", "Inventory", "Activity", "Gateway"], "tab order")
-        check(McpSubtab.allCases.map(\.title) == ["Overview", "Tools", "Activity", "Settings"] && McpSubtab.named("settings") == .settings, "sub-tabs")
+        check(McpSubtab.allCases.map(\.title) == ["Overview", "Configuration", "Tools", "Diagnostics"] && McpSubtab.named("diagnostics") == .diagnostics, "sub-tabs")
     }
 
     test("McpPageTests: Activity filters are local") {

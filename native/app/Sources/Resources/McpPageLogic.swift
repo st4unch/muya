@@ -10,9 +10,10 @@ enum McpTab: Int, CaseIterable {
     var title: String { ["Servers", "Inventory", "Activity", "Gateway"][rawValue] }
 
     /// The Gateway tab carries the current tool mode ("Gateway · Compact") once it is known.
-    static func title(_ tab: McpTab, gatewayMode: String?) -> String {
-        guard tab == .gateway, let mode = gatewayMode, !mode.isEmpty else { return tab.title }
-        return "Gateway · " + mode.prefix(1).uppercased() + mode.dropFirst()
+    static func title(_ tab: McpTab, gatewayMode: String?, count: Int? = nil, unsaved: Bool = false) -> String {
+        guard tab == .gateway else { return tab.title + (count.map { "  \($0)" } ?? "") }
+        let mode = gatewayMode ?? ""
+        return tab.title + (mode.isEmpty ? "" : " · " + mode.prefix(1).uppercased() + mode.dropFirst()) + (unsaved ? " •" : "")
     }
 }
 
@@ -20,8 +21,8 @@ enum McpRowKind: String { case builtin, managed, client }
 
 /// The inspector's own tabs for the selected server.
 enum McpSubtab: Int, CaseIterable {
-    case overview, tools, activity, settings
-    var title: String { ["Overview", "Tools", "Activity", "Settings"][rawValue] }
+    case overview, configuration, tools, diagnostics
+    var title: String { ["Overview", "Configuration", "Tools", "Diagnostics"][rawValue] }
     static func named(_ name: String) -> McpSubtab? { allCases.first { $0.title.lowercased() == name.lowercased() } }
 }
 
@@ -84,10 +85,9 @@ enum McpPageLogic {
     static let ownerFilters = [allOwners, "Muya", "Claude", "Codex", "OpenCode"]
     /// Below this content width the inspector becomes an overlay with a Back button.
     static let overlayWidth: CGFloat = 1050
-    static let inspectorWidth: CGFloat = 320
-    /// The inspector while the Tools sub-tab of a server Muya runs is open: wide enough for names, badges and a 2-line description.
-    static let toolsInspectorWidth: CGFloat = 560
-    static let rowHeight: CGFloat = 48
+    /// The drawer beside the table while the Tools of a server Muya runs are open: wide enough for names, badges and a 2-line description.
+    static let toolsDrawerWidth: CGFloat = 560
+    static let rowHeight: CGFloat = 44
     static let activityRecords = 80
 
     // MARK: Rows
@@ -121,7 +121,7 @@ enum McpPageLogic {
     static func managedStatus(_ raw: String) -> McpStatus {
         switch raw {
         case "running": return McpStatus(text: "Running", tone: .ok)
-        case "idle": return McpStatus(text: "Idle", tone: .warn)
+        case "idle": return McpStatus(text: "Idle", tone: .neutral)
         case "disabled": return McpStatus(text: "Disabled", tone: .muted)
         case "needs_login": return McpStatus(text: "Needs login", tone: .warn)
         case "error": return McpStatus(text: "Error", tone: .danger)
@@ -236,9 +236,10 @@ enum McpPageLogic {
 
     static func usesOverlay(width: CGFloat) -> Bool { width < overlayWidth }
 
-    /// The docked inspector's width: wide on Tools of a managed server, the usual 320 pt otherwise.
-    static func dockedInspectorWidth(subtab: McpSubtab, kind: McpRowKind) -> CGFloat {
-        subtab == .tools && kind == .managed ? toolsInspectorWidth : inspectorWidth
+    /// 380 to 480 points; over a table narrower than 700 points it takes the whole width.
+    static func drawerWidth(available w: CGFloat, overlay: Bool, wide: Bool) -> CGFloat {
+        if overlay { return w < 700 ? w : min(max(w * 0.45, 380), 480) }
+        return wide ? toolsDrawerWidth : min(max(w * 0.3, 380), 480)
     }
 
     /// The list's scroll offset after its rows were rebuilt: the old offset, but never past the new end.

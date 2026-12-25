@@ -10,13 +10,18 @@ final class McpLayoutView: NSView {
     private let views: [McpTab: NSView]
     private(set) var tab = McpTab.servers
     private var gatewayMode: String?
+    private var counts: [McpTab: Int] = [:]
+    /// The Gateway tab holds changes that are not saved.
+    var unsaved = false { didSet { if unsaved != oldValue { retitle() } } }
+    static let icons: [GlyphIcon] = [.server, .boxes, .activity, .waypoints]
     /// Told after every tab change (the page refreshes what that tab shows).
     var onSelect: ((McpTab) -> Void)?
 
     init(pending: PendingApprovalsView, servers: NSView, inventory: NSView, activity: NSView, gateway: NSView) {
         views = [.servers: servers, .inventory: inventory, .activity: activity, .gateway: gateway]
         super.init(frame: .zero)
-        tabs.setAccessibilityLabel("MCP sections")
+        tabs.setAccessibilityLabel("MCP sections"); tabs.keyboard = true
+        tabs.drawIcon = { i, ctx, color in Self.icons[i].draw(in: ctx, size: 14, color: color, stroke: 1.75) }
         tabs.onChange = { [weak self] i in self?.select(McpTab(rawValue: i) ?? .servers) }
         let strip = NSView()
         tabs.translatesAutoresizingMaskIntoConstraints = false
@@ -46,10 +51,12 @@ final class McpLayoutView: NSView {
 
     /// "Gateway · Compact" once the daemon told the tool mode.
     func setGatewayMode(_ mode: String?) {
-        gatewayMode = mode
-        tabs.options = McpTab.allCases.map { McpTab.title($0, gatewayMode: mode) }
-        tabs.selected = tab.rawValue
+        gatewayMode = mode; retitle()
     }
+    /// How many rows a tab has without any filter.
+    func setCount(_ t: McpTab, _ n: Int?) { if counts[t] != n { counts[t] = n; retitle() } }
+    private func retitle() { tabs.options = McpTab.allCases.map { McpTab.title($0, gatewayMode: gatewayMode, count: counts[$0], unsaved: unsaved) } }
+    var titles: [String] { tabs.options }
 
     var gatewayTabTitle: String { tabs.options[McpTab.gateway.rawValue] }
 }

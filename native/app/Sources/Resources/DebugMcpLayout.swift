@@ -41,19 +41,40 @@ extension DebugServer {
             servers.select(key: arg, open: true)
             return "ok"
         case "mcp-key":
-            let keys: [String: McpListDocument.Key] = ["up": .up, "down": .down, "return": .enter, "enter": .enter, "escape": .escape]
-            guard let k = keys[arg] else { return "error: mcp-key up|down|return|escape" }
+            let keys: [String: McpTable.Key] = ["up": .up, "down": .down, "return": .enter, "enter": .enter, "escape": .escape, "home": .first, "end": .last, "space": .toggle]
+            guard let k = keys[arg] else { return "error: mcp-key up|down|return|escape|home|end|space" }
             let handled = servers.handleKey(k)
             return "ok handled=\(handled)"
         case "mcp-inspector":
             let i = servers.inspector
-            return json(["visible": servers.inspectorVisible, "key": servers.selectedKey ?? "", "subtab": i.subtab.title.lowercased(), "width": Int(i.frame.width.rounded()),
+            return json(["visible": servers.inspectorVisible, "key": servers.selectedKey ?? "", "subtab": i.subtab.title.lowercased(), "width": Int(i.drawer.frame.width.rounded()),
                          "overlay": servers.inspectorState.overlay, "overlayOpen": servers.inspectorState.overlayOpen])
         case "mcp-subtab":
-            guard let t = McpSubtab.named(arg) else { return "error: mcp-subtab overview|tools|activity|settings" }
+            guard let t = McpSubtab.named(arg) else { return "error: mcp-subtab overview|configuration|tools|diagnostics" }
             servers.select(subtab: t)
             return "ok"
         case "mcp-query": servers.setQuery(arg); return "ok"
+        case "mcp-sort":
+            // mcp-sort <server|workspace|owner|connection|status|enabled>: a click on that title
+            servers.debugSort(arg); return "ok " + (servers.sort.map { "\($0.column) \($0.ascending ? "up" : "down")" } ?? "none")
+        case "mcp-filter":
+            // mcp-filter <workspace|status|connection|enabled> <value>, or clear
+            let w = arg.split(separator: " ", maxSplits: 1).map(String.init), v = w.count > 1 ? w[1] : ""
+            switch w.first {
+            case "workspace": servers.debugSet { $0.workspace = v }
+            case "status": servers.debugSet { $0.status = v }
+            case "connection": servers.debugSet { $0.connection = v }
+            case "enabled": servers.debugSet { $0.enabled = v }
+            case "clear": servers.clearFilters()
+            default: return "error: mcp-filter workspace|status|connection|enabled <value> | clear"
+            }
+            return "ok"
+        case "mcp-action":
+            // mcp-action <action> <key>: the entry of the row's menu
+            let w = arg.split(separator: " ", maxSplits: 1).map(String.init)
+            guard w.count == 2, let r = servers.allRows.first(where: { $0.key == w[1] }) else { return "error: no such row" }
+            guard let a = McpTableLogic.actions(r).first(where: { $0.rawValue == w[0] }) else { return "error: offered are " + McpTableLogic.actions(r).map(\.rawValue).joined(separator: " ") }
+            servers.run(a, r); return "ok"
         case "mcp-owner":
             guard McpPageLogic.ownerFilters.contains(arg) else { return "error: mcp-owner " + McpPageLogic.ownerFilters.joined(separator: "|") }
             servers.setOwner(arg); return "ok"
@@ -66,19 +87,19 @@ extension DebugServer {
         case "mcp-errors":
             page.activityView?.setErrorsOnly(arg == "on"); return "ok"
         case "mcp-inspector-detail":
-            // what the inspector's Activity and Tools sub-tabs show now
+            // what the drawer's Diagnostics and Tools show now
             let i = servers.inspector
             return json(["activity": i.debugActivity?.shownLines ?? [], "tools": i.debugTools?.summary ?? "", "toolFilter": i.debugActivity?.debugToolFilter ?? []])
         case "mcp-activity-tool":
-            // mcp-activity-tool <name>: picks that tool in the Activity sub-tab's filter ("All tools" clears it)
-            guard let a = servers.inspector.debugActivity else { return "error: the Activity sub-tab is not open" }
+            // mcp-activity-tool <name>: picks that tool in the filter of Diagnostics ("All tools" clears it)
+            guard let a = servers.inspector.debugActivity else { return "error: Diagnostics is not open" }
             return a.debugFilter(arg.isEmpty ? "All tools" : arg) ? "ok" : "error: not offered"
         case "mcp-state":
             let c = servers.countText
             return json(["tab": layout.tab.title.lowercased(), "tabTitle": layout.gatewayTabTitle, "query": servers.query, "owner": servers.owner, "count": c,
                          "selection": servers.selectedKey ?? "", "scroll": Int(servers.scrollOffset.rounded()), "listed": servers.visibleRows.count,
                          "selectionVisible": servers.selectionVisible, "fullyVisibleRows": servers.fullyVisibleRowCount, "listBuilds": servers.listBuilds, "width": Int(servers.bounds.width.rounded()),
-                         "banner": servers.bannerText, "workspaceFilter": page.workspaceFilterVisible, "pendingHeight": Int((page.pendingApprovals.isHidden ? 0 : page.pendingApprovals.frame.height).rounded())])
+                         "banner": servers.bannerText, "empty": servers.emptyText, "cut": servers.debugCut, "workspaceFilter": page.workspaceFilterVisible, "pendingHeight": Int((page.pendingApprovals.isHidden ? 0 : page.pendingApprovals.frame.height).rounded())])
         case "mcp-tools", "mcp-tools-refresh", "mcp-tools-query", "mcp-tool-edit", "mcp-tool-editor", "mcp-tool-field", "mcp-tool-save", "mcp-tool-reset",
              "mcp-tool-reset-confirm", "mcp-tool-editor-close", "mcp-tool-editor-scroll", "mcp-tool-test", "mcp-tool-test-run", "mcp-tool-test-state", "mcp-tool-test-card", "mcp-tool-test-close":
             return runToolCommand(cmd, arg, servers: servers)

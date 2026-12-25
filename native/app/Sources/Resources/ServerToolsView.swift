@@ -217,7 +217,7 @@ final class ServerToolsView: NSView, NSSearchFieldDelegate {
                  : "Muya has not asked this server for its tools yet. Discover Tools starts the server and lists what it offers. It calls no tool.")
         case .empty:
             summary = "The server reported no tools."; countLabel.stringValue = ""
-            note("The server started and answered, but it offers no tools. Check its configuration in Settings, then press Refresh.")
+            note("The server started and answered, but it offers no tools. Check its configuration, then press Refresh.")
         case .stale, .ready:
             let all = listing?.tools ?? []
             summary = "\(all.count) tool\(all.count == 1 ? "" : "s") discovered."
@@ -333,6 +333,11 @@ final class ToolRowView: NSView {
         d.font = ThemeFont.sans(12); d.textColor = Theme.dynamic(.textMuted); d.maximumNumberOfLines = 2; d.lineBreakMode = .byTruncatingTail
         d.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         parts.append(d)
+        parts.append(McpDisclosure("Description and arguments", mono: false) {
+            let schema = McpTableLogic.json(t.inputSchema)
+            return McpUI.column([McpUI.text(t.effectiveDescription.isEmpty ? "The server gives no description." : t.effectiveDescription),
+                                 schema.isEmpty || t.inputSchema.isEmpty ? McpUI.text("The server gives no argument schema.") : McpCodeBox(schema, copyLabel: "Copy the schema")], spacing: 6)
+        })
         let s = Kit.vstack(parts, spacing: 6)
         for v in parts { v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true }
         s.translatesAutoresizingMaskIntoConstraints = false; addSubview(s)

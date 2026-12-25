@@ -101,7 +101,11 @@ public final class ThemedButton: NSControl {
             : indigo ? Self.ap(ThemeRaw.indigo300, ThemeRaw.indigo700) : Theme.dynamic(style == .primary ? .primaryFg : style == .danger ? .dangerText : .text)
     }
     public override var isFlipped: Bool { true }
-    public override var acceptsFirstResponder: Bool { true }
+    /// Shows the focus ring when Tab reaches it.
+    public var keyboard = false
+    public override var acceptsFirstResponder: Bool { !keyboard || (isEnabled && !Theme.clicking) }
+    public override var focusRingMaskBounds: NSRect { keyboard ? bounds : .zero }
+    public override func drawFocusRingMask() { if keyboard { NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill() } }
     public override var intrinsicContentSize: NSSize {
         if iconOnly { return NSSize(width: 30, height: 32) }
         let w = (title as NSString).size(withAttributes: [.font: labelFont]).width
@@ -166,6 +170,17 @@ public final class ThemedSegmented: NSControl {
     /// Draws the 14 pt icon before an option, at the origin (not in the compact variant).
     public var drawIcon: ((Int, CGContext, NSColor) -> Void)? { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
     private var iconRoom: CGFloat { drawIcon == nil ? 0 : 21 }
+    /// Tab reaches it, the arrows change it and it shows the focus ring (off: a mouse control, as on the older pages).
+    public var keyboard = false
+    public override var acceptsFirstResponder: Bool { keyboard && isEnabled && !Theme.clicking }
+    public override var focusRingMaskBounds: NSRect { keyboard ? bounds : .zero }
+    public override func drawFocusRingMask() { if keyboard { NSBezierPath(roundedRect: bounds, xRadius: 9, yRadius: 9).fill() } }
+    public override func keyDown(with event: NSEvent) {
+        let step = [123: -1, 124: 1][Int(event.keyCode)]
+        guard keyboard, isEnabled, let step else { super.keyDown(with: event); return }
+        let i = selected + step
+        if options.indices.contains(i) { selected = i; onChange?(i); sendAction(action, to: target) }
+    }
     private var compactFont: NSFont { ThemeFont.sans(12) }
     private func compactWidths() -> [CGFloat] { options.map { ceil(($0 as NSString).size(withAttributes: [.font: compactFont]).width) + 20 } }
     public init(options: [String], selected: Int = 0) {
@@ -201,6 +216,7 @@ public final class ThemedSegmented: NSControl {
         }
     }
     public override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
         let p = convert(event.locationInWindow, from: nil)
         if let i = options.indices.first(where: { segment($0).contains(p) }), i != selected { selected = i; onChange?(i); sendAction(action, to: target) }
     }
@@ -219,6 +235,16 @@ public final class ThemedSwitch: NSControl {
     required init?(coder: NSCoder) { fatalError() }
     public override var isFlipped: Bool { true }
     public override var intrinsicContentSize: NSSize { NSSize(width: 32, height: 18) }
+    /// Tab reaches it, Space turns it and it shows the focus ring.
+    public var keyboard = false
+    public override var acceptsFirstResponder: Bool { keyboard && isEnabled && !Theme.clicking }
+    public override var focusRingMaskBounds: NSRect { keyboard ? bounds : .zero }
+    public override func drawFocusRingMask() { if keyboard { NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: 32, height: 18), xRadius: 9, yRadius: 9).fill() } }
+    public override func keyDown(with event: NSEvent) {
+        guard keyboard, isEnabled, event.keyCode == 49 || event.keyCode == 36 else { super.keyDown(with: event); return }
+        isOn.toggle(); onChange?(isOn); sendAction(action, to: target)
+    }
+    public override func accessibilityPerformPress() -> Bool { guard isEnabled else { return false }; isOn.toggle(); onChange?(isOn); return true }
     public override func draw(_ dirtyRect: NSRect) {
         fillRounded(NSRect(x: 0, y: 0, width: 32, height: 18), radius: 9, fill: Theme.dynamic(isOn ? .accent : .borderControl), stroke: nil)
         let knob = NSRect(x: isOn ? 16 : 2, y: 2, width: 14, height: 14)
@@ -275,4 +301,9 @@ public final class ThemedBox: NSView {
         }
     }
     public override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
+}
+
+extension Theme {
+    /// A mouse press is being handled: a control that takes the keyboard does not take it, and its ring, for a click.
+    static var clicking: Bool { MainActor.assumeIsolated { [.leftMouseDown, .rightMouseDown].contains(NSApp.currentEvent?.type) } }
 }

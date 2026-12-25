@@ -176,8 +176,6 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private(set) var gatewayView: McpGatewayView?
     /// The inventory list, its bar and its detail: the whole page on Resources, the Inventory tab on the MCP page.
     private let inventoryContainer = NSView()
-    private let importServers = ThemedButton("Import", style: .ghost)
-    private let addServer = ThemedButton("Add Server", style: .primary)
     #if MUYA_TEST_HOOKS
     func revealModelSearch() {
         mcpLayout?.select(.gateway)
@@ -222,10 +220,13 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         create.onClick = { [weak self] in self?.showCreate() }; create.setAccessibilityLabel("Create with agent")
         if scope == .mcp {
             // The header actions of the MCP page; the search field and Refresh of the inventory sit in the Inventory tab's bar.
-            create.style = .ghost
-            importServers.onClick = { [weak self] in self?.gatewayManager.openImport() }; importServers.setAccessibilityLabel("Import servers from other clients")
-            addServer.onClick = { [weak self] in self?.gatewayManager.edit(nil) }; addServer.setAccessibilityLabel("Add an MCP server")
-            for v in [create, importServers, addServer] as [NSView] { accessory.addArrangedSubview(v) }
+            let make = McpUI.button("Create with Agent", .sparkles, help: "An agent writes a new MCP server for you in a terminal") { [weak self] in self?.showCreate() }
+            make.quiet = true
+            let bring = McpUI.button("Import", .download, help: "Move servers from Claude, Codex and OpenCode into Muya", label: "Import servers from other clients") { [weak self] in self?.gatewayManager.openImport() }
+            let add = McpUI.button("Add Server", .plus, style: .primary, label: "Add an MCP server") { [weak self] in self?.gatewayManager.edit(nil) }
+            for v in [make, bring, add] as [NSView] { accessory.addArrangedSubview(v) }
+            titleBar.insertArrangedSubview(McpGlyph(.network, size: 17, color: Theme.dynamic(.accent)), at: 0)
+            titleBar.setCustomSpacing(9, after: titleBar.arrangedSubviews[0])
         } else {
             for v in [search, refresh, create] as [NSView] { accessory.addArrangedSubview(v) }
         }
@@ -285,6 +286,8 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         let gateway = McpGatewayView(card: gatewayCard, manager: gatewayManager, modelSearch: modelSearchCard)
         let layout = McpLayoutView(pending: pendingApprovals, servers: servers, inventory: inventoryContainer, activity: activity, gateway: gateway)
         serversView = servers; activityView = activity; gatewayView = gateway; mcpLayout = layout
+        servers.onCount = { [weak layout] n in layout?.setCount(.servers, n) }
+        layout.setCount(.servers, servers.allRows.count)
         gatewayCard.onChange = { [weak self] in self?.mcpLayout?.setGatewayMode(self?.gatewayCard.knownMode) }
         layout.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(layout)
