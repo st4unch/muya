@@ -258,7 +258,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         listScroll.documentView = flipped; listScroll.hasVerticalScroller = true; listScroll.drawsBackground = false; listScroll.borderType = .noBorder
         listScroll.setAccessibilityLabel("Resources list")
         flipped.widthAnchor.constraint(equalTo: listScroll.contentView.widthAnchor).isActive = true
-        let divider = Kit.divider(); let vdivider = NSBox(); vdivider.boxType = .separator
+        let divider = Kit.divider(), vdivider = Kit.verticalDivider()
         // On the MCP page the inventory is one tab of four: it lives in its own container, not straight in the page.
         let host: NSView = scope == .mcp ? inventoryContainer : content
         for v in [bar, divider, listScroll, vdivider, detail] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; host.addSubview(v) }
@@ -671,6 +671,11 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         }
         return (InventoryLogic.snapshotLabel(s, now: nowSecs), tools, attention, s.warnings.map { "\(InventoryLogic.warningLabel($0.code)): \($0.path)" })
     }
+
+    #if MUYA_TEST_HOOKS
+    var barHeight: CGFloat { barStack.frame.height }
+    var detailHeight: CGFloat { detail.frame.height }
+    #endif
 
     /// Item x workspace: a filled dot when active there, a hollow dot (state label as tooltip) when present but not active, a dash when it does not apply.
     private func compareView() -> NSView {

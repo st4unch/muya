@@ -16,24 +16,26 @@ extension DebugServer {
         switch cmd {
         case "bg-state":
             page.layoutSubtreeIfNeeded()
-            return json(["claude": page.claudeStatus, "pi": page.piRow.text, "claudeStep": page.claudeStep.isHidden ? "" : page.claudeStep.title, "claudeUsage": page.claudeUsage.text, "piUsage": page.piRow.usage.text, "piWidth": Int(page.piRow.textWidth), "piButtons": page.piRow.buttons.keys.map(\.rawValue).sorted(), "message": page.messageText, "summary": page.summaryText, "form": page.form != nil, "cards": page.cards.map { k -> [String: Any] in
-                ["name": k.agent.name, "id": k.agent.id, "engine": k.engineText, "state": k.agent.stateLabel, "body": k.agent.body, "place": k.placeText, "placeCut": k.placeIsCut, "task": k.taskText, "hint": k.agent.hint ?? "", "problem": k.agent.problem ?? "", "refusal": k.refusalText, "draft": k.field.stringValue, "height": Int(k.frame.height), "width": Int(k.frame.width),
-                 "open": k.isOpened, "result": k.resultText, "preview": k.previewText, "previewHeight": Int(k.previewHeight), "boxHeight": Int(k.replyBoxHeight), "boxLength": k.replyBoxLength, "boxSelectable": k.replyIsSelectable, "held": k.agent.lastReply.unicodeScalars.count,
-                 "asks": k.askCards.map { ["tool": $0.ask.tool, "detail": $0.ask.detail] }, "buttons": [("stop", k.stop), ("close", k.close), ("remove", k.remove), ("send", k.send)].filter { !$0.1.isHiddenOrHasHiddenAncestor && $0.1.isEnabled }.map(\.0)]
+            return json(["claude": page.claudeStatus, "pi": page.piRow.text, "claudeStep": page.claudeStep.isHidden ? "" : page.claudeStep.title, "claudeUsage": page.claudeUsage.text, "piUsage": page.piRow.usage.text, "piWidth": Int(page.piRow.textWidth), "piButtons": page.piRow.buttons.keys.map(\.rawValue).sorted(), "message": page.messageText, "summary": page.summaryText, "runs": page.runsView.debugState, "form": page.form != nil, "cards": page.cards.map { k -> [String: Any] in
+                ["name": k.agent.name, "id": k.agent.id, "engine": k.engineText, "state": k.agent.stateLabel, "body": k.agent.body, "facts": Dictionary(uniqueKeysWithValues: k.factsView.facts.map { ($0.label, $0.value) }), "factsCut": k.isOpened && k.factsView.isCut, "usage": k.usage.text, "whyNot": k.whyNotText, "task": k.taskText, "hint": k.agent.hint ?? "", "problem": k.agent.problem ?? "", "refusal": k.refusalText, "draft": k.field.stringValue, "height": Int(k.frame.height), "width": Int(k.frame.width),
+                 "open": k.isOpened, "result": k.resultText, "boxHeight": Int(k.replyBoxHeight), "boxLength": k.replyBoxLength, "boxSelectable": k.replyIsSelectable, "held": k.agent.lastReply.unicodeScalars.count,
+                 "asks": k.askCards.map { ["tool": $0.ask.tool, "detail": $0.ask.detail] }, "buttons": [("stop", k.stop), ("close", k.close), ("remove", k.remove), ("again", k.again), ("send", k.send)].filter { !$0.1.isHiddenOrHasHiddenAncestor && $0.1.isEnabled }.map(\.0)]
             }])
         case "bg-crews":
             page.layoutSubtreeIfNeeded()
-            return json(["crews": page.crewRows.map { ["name": $0.crew.name, "line": $0.crew.line, "delete": !$0.delete.isHidden] as [String: Any] }, "form": page.crewForm != nil, "runs": page.runCards.map { k -> [String: Any] in
-                ["crew": k.run.crew, "place": k.placeText, "state": k.run.stateLabel, "progress": k.run.progress, "lines": k.lines, "note": k.noteText, "error": k.errorText, "ask": k.run.ask?.hint ?? "", "width": Int(k.frame.width), "height": Int(k.frame.height), "goal": k.run.goal]
+            return json(["crews": page.crewRows.map { ["name": $0.crew.name, "line": $0.crew.line, "menu": $0.choices.map(\.title), "sub": $0.line.stringValue, "width": Int($0.frame.width)] as [String: Any] }, "form": page.crewForm != nil, "runs": page.runCards.map { k -> [String: Any] in
+                ["crew": k.run.crew, "facts": Dictionary(uniqueKeysWithValues: k.factsView.facts.map { ($0.label, $0.value) }), "usage": k.usage.text, "open": k.superview != nil, "again": !k.again.isHidden, "whyNot": k.whyNotText, "state": k.run.stateLabel, "progress": k.run.progress, "lines": k.lines, "note": k.noteText, "error": k.errorText, "ask": k.run.ask?.hint ?? "", "width": Int(k.frame.width), "height": Int(k.frame.height), "goal": k.run.goal]
             }])
-        case "bg-crew":   // bg-crew new | row <n> <start|change|delete> | run <n> <stop|remove|fold|send> | type <n> <text> | text|folder <v> | step <n> | go | cancel | error
+        case "bg-crew":   // bg-crew new | row <n> <start|change|delete> | run <n> <stop|remove|open|again|send> | type <n> <text> | text|folder <v> | step <n> | go | cancel | error
             let v = w.count > 1 ? arg.split(separator: " ", maxSplits: 1).map(String.init)[1] : "", n = w.count > 1 ? Int(w[1]) ?? 0 : 0, what = w.count > 2 ? w[2] : ""
             switch w.first {
             case "new": return press(page.newCrew)
-            case "row": guard page.crewRows.indices.contains(n) else { return "error: no row" }; let r = page.crewRows[n]; return press(["start": r.start, "change": r.change, "delete": r.delete][what])
-            case "run": guard page.runCards.indices.contains(n) else { return "error: no run" }; let k = page.runCards[n]; k.scrollToVisible(k.bounds); return press(["stop": k.stop, "remove": k.remove, "fold": k.fold, "send": k.send][what])
+            case "row": guard page.crewRows.indices.contains(n) else { return "error: no row" }; let r = page.crewRows[n]
+                if what == "start" { return press(r.start) }
+                guard let go = r.choices.first(where: { $0.title.lowercased().hasPrefix(what) || (what == "change" && $0.title.hasPrefix("New crew")) })?.run else { return "error: not in the menu" }
+                go(); return "ok"
+            case "run": guard page.runCards.indices.contains(n) else { return "error: no run" }; let k = page.runCards[n]; page.runsView.reveal("crew:" + k.run.id); return what == "open" ? "ok" : press(["stop": k.stop, "remove": k.remove, "again": k.again, "send": k.send][what])
             case "type": guard page.runCards.indices.contains(n) else { return "error: no run" }; let k = page.runCards[n]; k.field.stringValue = what; k.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: k.field)); return "ok"
-            case "see": page.crewRows.last?.scrollToVisible(page.crewRows.last!.bounds); return "ok"
             default: break
             }
             guard let f = page.crewForm else { return "error: no form" }
@@ -56,7 +58,8 @@ extension DebugServer {
                 return "ok"
             }
             guard w.count >= 2, let r = page.roleRows.first(where: { $0.role.name == w[0] }) else { return "error: no such role" }
-            return press(w[1] == "start" ? r.start : r.edit)
+            if w[1] == "start" { return press(r.start) }
+            r.choices.first?.run(); return "ok"
         case "bg-bar":
             let b = c.backgroundBar
             b.superview?.layoutSubtreeIfNeeded()
@@ -67,16 +70,26 @@ extension DebugServer {
         case "bg-claude-step": return press(page.claudeStep)
         case "bg-pi":   // bg-pi <install|installNode|updateNode|signIn|signOut|cancel|openLink>
             return press(BackgroundAgentsLogic.Pi.Action(rawValue: arg).flatMap { page.piRow.buttons[$0] })
-        case "bg-press":   // bg-press <agent name> <stop|close|remove|fold|send|allow|deny>
+        case "bg-press":   // bg-press <agent name> <open|shut|stop|close|remove|again|send|allow|deny>; its details open first, as a click on its row does
             guard w.count >= 2, let k = page.cards.first(where: { $0.agent.name == w[0] }) else { return "error: no such agent" }
-            return press(["stop": k.stop, "close": k.close, "remove": k.remove, "fold": k.fold, "send": k.send, "allow": k.askCards.first?.allow, "deny": k.askCards.first?.deny][w[1]] ?? nil)
-        case "bg-scroll":   // bg-scroll <agent name>: its card into view
-            guard let k = page.cards.first(where: { $0.agent.name == arg }) else { return "error: no such agent" }
-            k.debugScrollIntoView(); return "ok"
+            if w[1] == "shut" { return k.isOpened ? press(page.runsView.close) : "error: not open" }
+            page.runsView.reveal("agent:" + k.agent.id)
+            if w[1] == "open" { return "ok" }
+            return press(["stop": k.stop, "close": k.close, "remove": k.remove, "again": k.again, "send": k.send, "allow": k.askCards.first?.allow, "deny": k.askCards.first?.deny][w[1]] ?? nil)
+        case "bg-runs":   // bg-runs tab <running|history> | find [text] | kind <crews|agents> | menu
+            let v = w.count > 1 ? arg.split(separator: " ", maxSplits: 1).map(String.init)[1] : "", r = page.runsView!
+            switch w.first {
+            case "tab": (v == "history" ? r.history : r.running).onClick?()
+            case "find": r.search.stringValue = v; r.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: r.search))
+            case "kind": page.showKind(v == "agents" ? 1 : 0)
+            default: return "error: bg-runs"
+            }
+            return "ok"
         case "bg-copy":   // bg-copy <agent name>: its Copy button, into a pasteboard of the test; answers the length
             guard let k = page.cards.first(where: { $0.agent.name == arg }) else { return "error: no such agent" }
             BackgroundAgentCard.pasteboard = NSPasteboard(name: NSPasteboard.Name("muya.test.background"))
             defer { BackgroundAgentCard.pasteboard = .general }
+            page.runsView.reveal("agent:" + k.agent.id)
             guard press(k.copy) == "ok" else { return "error: no Copy now" }
             return "\(NSPasteboard(name: NSPasteboard.Name("muya.test.background")).string(forType: .string)?.unicodeScalars.count ?? -1)"
         case "bg-type":   // bg-type <agent name> <text>: as if typed in its message field
@@ -95,6 +108,8 @@ extension DebugServer {
                 f.toolButtons.filter { v.split(separator: ",").contains(Substring($0.title)) }.forEach { $0.performClick(nil) }
                 if let b = f.toolButtons.last { b.scrollToVisible(b.bounds.insetBy(dx: 0, dy: -40)) }
                 return f.toolButtons.map { ($0.state == .on ? "+" : "") + $0.title }.joined(separator: ",")
+            case "task-help": return f.taskHelpText
+            case "see-task": return f.task.string
             case "see": return "\(f.role?.name ?? "None")|\(f.name.stringValue)|\(f.engine.options.joined(separator: ","))|\(f.engineID)|\(f.permission.isHiddenOrHasHiddenAncestor ? "fixed" : f.permission.titles.joined(separator: ","))"
             case "pi-model": if let i = f.piModel.titles.firstIndex(of: v), !f.piModel.disabled.contains(i) { f.piModel.selected = i; f.piModel.onChange?(i) }; return f.piModel.titles.joined(separator: ",")
             case "see-pi": return "\(f.piModel.titleOfSelectedItem ?? "")|\(f.engineHelpText)|\(f.rulesNoteText)|\(f.piModel.disabled.sorted().map { f.piModel.titles[$0] }.joined(separator: ","))"
@@ -107,6 +122,13 @@ extension DebugServer {
             return (r.accessibilityChildren() ?? []).compactMap { $0 as? NSAccessibilityElement }.map { e in let f = e.accessibilityFrameInParentSpace(); return "\(e.accessibilityLabel() ?? "") \(Int(f.minY)) \(Int(f.maxY))" }.joined(separator: "\n")
         default: return "error: unknown \(cmd)"
         }
+    }
+}
+
+private extension AgentRunsView {
+    var debugState: [String: Any] {
+        ["tab": tab == .running ? "running" : "history", "running": running.count, "history": history.count, "calls": running.calls, "listHidden": listIsHidden, "detailsHidden": detailsAreHidden, "empty": emptyText, "width": Int(bounds.width), "height": Int(bounds.height),
+         "rows": rows.map { ["name": $0.texts.name, "line": $0.texts.line, "state": $0.texts.state, "time": $0.texts.time, "on": $0.isOn] as [String: Any] }]
     }
 }
 #endif

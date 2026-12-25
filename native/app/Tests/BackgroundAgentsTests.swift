@@ -114,9 +114,9 @@ func runBackgroundAgentsTests() {
         func agent(_ more: [String: Any]) -> BackgroundAgent { BackgroundAgent(json: ["id": "a", "name": "A", "state": "idle"].merging(more) { $1 })! }
         let cut = agent(["lastReply": "abc", "replyLength": 9000]), old = agent(["lastReply": String(repeating: "x", count: 9000)])
         check(cut.replyIsCut && !old.replyIsCut && old.replyLength == 9000, "an older daemon sends the whole reply and no length")
-        check(cut.preview == "abc" && cut.resultLine == nil, "the operator is the reader of their own agent")
+        check(cut.body == "abc" && cut.resultLine == nil, "the operator is the reader of their own agent")
         let handed = agent(["lastReply": "one\ntwo", "owner": "s-1", "ownerName": "docs tab"])
-        check(handed.resultLine == "The result is for docs tab." && handed.preview.isEmpty, handed.resultLine ?? "-")
+        check(handed.resultLine == "The result is for docs tab.", handed.resultLine ?? "-")
         check(agent(["owner": "s-1"]).resultLine == nil, "no result, no line")
         let failed = agent(["state": "failed", "lastReply": "boom", "replyLength": 500, "error": "boom and much more"])
         check(failed.body.isEmpty, "an error that is the reply is said once, also when the list cut it")

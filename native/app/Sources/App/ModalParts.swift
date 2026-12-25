@@ -320,6 +320,8 @@ final class ModalButton: NSControl {
     let height: CGFloat, iconOnly: Bool
     /// Horizontal padding on each side of the label (modalKit ghost button: 12; the compact Settings footer uses less).
     var hpad: CGFloat = 12 { didSet { invalidateIntrinsicContentSize() } }
+    /// With `iconOnly`: on a round button of its own, instead of the bare icon.
+    var round = false { didSet { needsDisplay = true } }
     private var pressed = false
     init(_ title: String, style: ThemedButton.Style = .ghost, icon: GlyphIcon? = nil, height: CGFloat = 28, iconOnly: Bool = false, label: String? = nil) {
         self.title = title; self.style = style; self.icon = icon; self.height = height; self.iconOnly = iconOnly
@@ -332,7 +334,7 @@ final class ModalButton: NSControl {
     override var acceptsFirstResponder: Bool { isEnabled }
     private var labelFont: NSFont { ThemeFont.sans(13, style == .primary ? .semibold : .regular) }
     private var fg: NSColor {
-        if iconOnly { return Theme.dynamic(.textMuted) }
+        if iconOnly { return Theme.dynamic(style == .danger ? .dangerText : round ? .text : .textMuted) }
         return Theme.dynamic(style == .primary ? .primaryFg : style == .danger ? .dangerText : .text)
     }
     override var intrinsicContentSize: NSSize {
@@ -352,6 +354,11 @@ final class ModalButton: NSControl {
             let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
             fill.withAlphaComponent(alpha).setFill(); path.fill()
             if let stroke { stroke.withAlphaComponent(alpha).setStroke(); path.lineWidth = 1; path.stroke() }
+            if pressed { NSColor.black.withAlphaComponent(0.12).setFill(); path.fill() }
+        } else if round {
+            let path = NSBezierPath(ovalIn: bounds.insetBy(dx: 0.5, dy: 0.5))
+            Theme.dynamic(.bgControl).withAlphaComponent(alpha).setFill(); path.fill()
+            Theme.dynamic(.borderControl).withAlphaComponent(alpha).setStroke(); path.lineWidth = 1; path.stroke()
             if pressed { NSColor.black.withAlphaComponent(0.12).setFill(); path.fill() }
         } else if pressed { Theme.dynamic(.bgControl).setFill(); NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill() }
         let color = fg.withAlphaComponent(alpha)

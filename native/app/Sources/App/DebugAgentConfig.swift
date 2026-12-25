@@ -28,7 +28,7 @@ extension DebugServer {
         case "cfg-state":
             page.layoutSubtreeIfNeeded()
             var out: [String: Any] = [
-                "view": page.viewSwitch.selected == 1 ? "config" : "agents", "hint": page.hintText, "banner": view.bannerText, "unlock": !view.unlock.isHiddenOrHasHiddenAncestor,
+                "view": page.isConfig ? "config" : "agents", "hint": page.hintText, "banner": view.bannerText, "unlock": !view.unlock.isHiddenOrHasHiddenAncestor,
                 "claude": page.claudeStatus, "claudeStep": page.claudeStep.isHidden ? "" : page.claudeStep.title, "claudeSwitch": view.claudeSwitch.isOn, "claudeSwitchEnabled": view.claudeSwitch.isEnabled,
                 "default": view.defaultText, "defaults": view.defaultModel.titles, "empty": view.emptyText, "mode": view.mode.titleOfSelectedItem ?? "", "modeEnabled": view.mode.isEnabled, "news": view.newsText, "errors": view.errorTexts, "endEnabled": view.endAccess.isEnabled,
                 "rows": view.rows.map { r in ["name": r.record.name, "id": r.record.id, "state": r.record.state, "text": r.text, "on": r.toggle.isOn,

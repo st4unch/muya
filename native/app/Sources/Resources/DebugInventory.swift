@@ -51,6 +51,9 @@ extension DebugServer {
             p.setWorkspace(arg.isEmpty || arg == "all" ? nil : arg); return "ok workspace=\(p.workspace ?? "all")"
         case "inv-view":
             p.setComparing(arg == "compare"); return "ok"
+        case "inv-heights":
+            p.layoutSubtreeIfNeeded()
+            return "bar=\(Int(p.barHeight)) detail=\(Int(p.detailHeight))"
         case "inv-compare":
             guard let t = tab(arg), let s = p.inventory else { return "error: no inventory or tab" }
             Self.addressedMCP = t == .mcps

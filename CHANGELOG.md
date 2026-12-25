@@ -18,6 +18,8 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A new Agents page.** Crews and ready-made agents are cards you start with one click. Below them are Running and History with a search; the
+  run you pick shows its answer, questions, folder and token usage beside the list. Run again fills in the form with the same settings.
 - **Save and Approve test a provider first.** What does not pass is not saved as ready; you can still save it switched off.
 - **An agent that was given single entries is held to them everywhere,** for SSH servers and operations too.
 - **An agent's search of past conversations stays in its own folder** unless it asks for more, and stored passwords are masked in what it
@@ -26,6 +28,7 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The Resources page** could show an empty page with its buttons spread over it.
 - **"Copy from Password Store" in the provider form** did nothing when it was clicked.
 - **Muya fits a 14-inch display.** A window from a larger display is brought fully onto the smaller one, and dialogs are no longer higher than their window.
 - **Terminals no longer repeat or break lines** after the window, a panel or a tab changed their size.

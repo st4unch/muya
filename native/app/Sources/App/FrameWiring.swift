@@ -30,7 +30,10 @@ extension MainController {
                 pendingBar.configure(service: resourcesService)
             }
         }
-        MainActor.assumeIsolated { backgroundBar.onOpen = { [weak self] in self?.showPage(self?.backgroundPage) } }
+        MainActor.assumeIsolated { backgroundBar.onOpen = { [weak self] id in
+            self?.showPage(self?.backgroundPage)
+            if let id { self?.backgroundPage.runsView.reveal("agent:" + id) }
+        } }
         store.notifier.onOpenBackground = { [weak self] in guard let self else { return }; self.window.makeKeyAndOrderFront(nil); self.showPage(self.backgroundPage) }
         store.notifier.onOpenProposal = { [weak self] id in guard let self else { return }; self.window.makeKeyAndOrderFront(nil); self.showPage(self.backgroundPage); self.backgroundPage.showProposal(id) }
         MainActor.assumeIsolated { store.background.load() }

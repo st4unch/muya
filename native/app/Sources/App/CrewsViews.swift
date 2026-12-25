@@ -1,93 +1,76 @@
-// Crews on the Agents page (docs/prd-agent-crews.md): one row per crew, one card per run with its todo, and the windows that start a run or have
+// Crews on the Agents page (docs/prd-agent-crews.md): one card per crew, the details of a run with its todo, and the windows that start a run or have
 // a crew written from a description.
 
 import AppKit
 
-final class CrewRow: NSView {
+final class CrewRow: AgentTile {
     let crew: Crew
-    let start = ModalButton("Start"), change = ModalButton("Change"), delete = ModalButton("Delete")
 
-    init(_ c: Crew, onStart: @escaping () -> Void, onChange: @escaping () -> Void, onDelete: @escaping () -> Void) {
+    init(_ c: Crew, tint: Theme.Token, onStart: @escaping () -> Void, onChange: @escaping () -> Void, onDelete: @escaping () -> Void) {
         crew = c
-        super.init(frame: .zero)
-        start.onClick = onStart; change.onClick = onChange; delete.onClick = onDelete; delete.isHidden = c.builtIn
-        for (b, word) in [(start, "Start"), (change, "Change"), (delete, "Delete")] {
-            b.setAccessibilityLabel("\(word) \(c.name)")
-            b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal)
-        }
-        if c.builtIn { change.toolTip = "Makes a new crew from this one." }
-        let line = BackgroundAskParts.text(c.line, ThemeFont.sans(12), .textFaint)
-        let texts = BackgroundAskParts.fill([ThemedText.title(c.name), BackgroundAskParts.text(c.description), line], spacing: 3)
-        texts.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let row = Kit.hstack([texts, delete, change, start], spacing: 8); row.distribution = .fill
-        Kit.pin(row, in: self)
+        super.init(kind: .crew, name: c.name, line: "\(c.members) member\(c.members == 1 ? "" : "s")", tint: tint, onStart: onStart,
+                   menu: [(c.builtIn ? "New crew from this one…" : "Change…", onChange)] + (c.builtIn ? [] : [("Delete…", onDelete)]))
+        toolTip = c.description + "\n" + c.line
+        setAccessibilityHelp(toolTip)
     }
     required init?(coder: NSCoder) { fatalError() }
 }
 
-final class CrewRunCard: NSView, NSTextFieldDelegate {
+/// The details of one crew run: its steps, and the field for an answer.
+final class CrewRunCard: RunDetails, NSTextFieldDelegate {
     private(set) var run: CrewRun
     private let center: BackgroundCenter
-    private let name = ThemedText.title(""), progress = BackgroundAskParts.text(""), place = NSTextField(labelWithString: "")
-    private let pill = ThemedPill("", fg: .clear), goal = ThemedText.plainHelper(""), note = BackgroundAskParts.text("", ThemeFont.sans(12), .warningText)
+    private let name = ThemedText.plainHelper(""), progress = BackgroundAskParts.text("")
+    let factsView = FactsView(), usage = TokenUsageView()
+    private let pill = ThemedPill("", fg: .clear), note = BackgroundAskParts.text("", ThemeFont.sans(12), .warningText)
     private let error = BackgroundAskParts.text("", ThemeFont.sans(12), .dangerText)
     private let todo = NSStackView(), composer = NSStackView()
     let field = Kit.field("", label: "Answer")
-    let send = ModalButton("Answer", style: .primary, height: 32), stop = ModalButton("Stop"), remove = ModalButton("Remove"), fold = ModalButton("Details")
-    private var unfolded = false
+    let send = ModalButton("Answer", style: .primary, height: 32), stop = ModalButton("Stop", height: 32), remove = ModalButton("", style: .danger, icon: .trash, height: 32, iconOnly: true, label: "Remove"), again = ModalButton("Run again", icon: .again, height: 32)
+    private let whyNot = BackgroundAskParts.text("", ThemeFont.sans(12), .textFaint)
+    var whyNotText: String { whyNot.isHidden ? "" : whyNot.stringValue }
     /// The item the text in the field is for; empty = nothing is written yet.
     private var answering = ""
     private var ask: (item: String, hint: String, button: String)? { run.ask(keeping: answering) }
     var lines: [String] { run.items.map { "\($0.mark) \($0.title)|\($0.who)|\($0.detail)" } }
-    var placeText: String { place.stringValue }
+    var onAgain: ((CrewRun) -> Void)?
     var noteText: String { note.isHidden ? "" : note.stringValue }
     var errorText: String { error.isHidden ? "" : error.stringValue }
 
     init(_ r: CrewRun, center: BackgroundCenter) {
         run = r; self.center = center
         super.init(frame: .zero)
-        place.font = ThemeFont.mono(11); place.textColor = Theme.dynamic(.textFaint); place.lineBreakMode = .byTruncatingMiddle
-        progress.maximumNumberOfLines = 1; name.lineBreakMode = .byTruncatingTail
-        for l in [place, name] { l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
-        goal.isSelectable = true; goal.textColor = Theme.dynamic(.text)
-        todo.orientation = .vertical; todo.spacing = 6; todo.alignment = .leading
+        progress.maximumNumberOfLines = 1
+        todo.orientation = .vertical; todo.spacing = 8; todo.alignment = .leading
         field.delegate = self; field.target = self; field.action = #selector(submit)
         send.onClick = { [weak self] in self?.submit() }
         stop.onClick = { [weak self] in self?.act("crew.stop") }; remove.onClick = { [weak self] in self?.act("crew.remove") }
-        fold.onClick = { [weak self] in self?.unfolded.toggle(); self?.show() }
-        stop.toolTip = "Ends the run and closes its agents. What they changed stays."; remove.toolTip = "Takes the run off this list."
-        let head = Kit.hstack([name, pill, progress, BackgroundAskParts.spacer(), fold, stop, remove], spacing: 8)
-        for v in [pill, progress, fold, stop, remove] as [NSView] { v.setContentCompressionResistancePriority(.required, for: .horizontal); v.setContentHuggingPriority(.required, for: .horizontal) }
+        again.onClick = { [weak self] in guard let self else { return }; self.onAgain?(self.run) }
+        stop.toolTip = "Ends the run and closes its agents. What they changed stays."; remove.toolTip = "Takes the run off this list."; again.toolTip = "Opens the form with this goal and folder."
         composer.orientation = .horizontal; composer.spacing = 8; composer.distribution = .fill
         composer.addArrangedSubview(FieldBox(field)); composer.addArrangedSubview(send)
         send.setContentHuggingPriority(.required, for: .horizontal)
-        let col = BackgroundAskParts.fill([head, place, goal, todo, note, error, composer], spacing: 8)
-        col.setCustomSpacing(3, after: head)
-        let box = ThemedBox(.card)
-        Kit.pin(col, in: box, insets: NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14))
-        Kit.pin(box, in: self)
-        setAccessibilityElement(true); setAccessibilityRole(.group); setAccessibilityLabel("Run of the crew \(r.crew)")
+        name.stringValue = r.crew
+        compose(body: [RunDetails.head(.crew, name, [pill, progress]), note, error, BackgroundAskParts.fill([RunDetails.label("Goal"), BackgroundAskParts.box(r.goal, limit: 120, label: "Goal")], spacing: 6),
+                       BackgroundAskParts.fill([RunDetails.label("Steps"), todo], spacing: 8), factsView, usage],
+                bar: [whyNot, composer, RunDetails.buttons(remove, [stop, again])], label: "Run of the crew \(r.crew)")
         report(nil); show()
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    /// Whether its crew is still there to run again.
+    var crewExists = true { didSet { if crewExists != oldValue { show() } } }
     func update(_ r: CrewRun) {
-        guard r != run else { return showPlace() }
+        guard r != run else { return }
         run = r
         // The question was answered elsewhere: this text is not for the next one.
         if !answering.isEmpty, ask?.item != answering { field.stringValue = ""; answering = "" }
         show()
     }
-    private func showPlace() {
-        place.stringValue = "\(run.startedBy)  ·  \(run.cwd)  ·  \(ScheduleFormat.relTime(ms: run.endedMs > 0 ? run.endedMs : run.createdMs, now: Date()))" + run.keysText + (run.spent.map { "  ·  \($0)" } ?? "")
-        place.toolTip = place.stringValue
-    }
-
     private func show() {
-        name.stringValue = run.crew; progress.stringValue = run.progress
-        BackgroundAgentCard.paint(pill, run.stateLabel, run.state == .done ? .good : run.state == .needsYou ? .bad : run.state == .stopped ? .quiet : .busy)
-        showPlace()
-        Self.clip(goal, run.goal, lines: unfolded ? 0 : 2)
+        progress.stringValue = run.progress
+        BackgroundAgentCard.paint(pill, run.stateLabel, run.state == .done ? .good : run.state == .needsYou ? .busy : run.state == .stopped ? .quiet : .working)
+        factsView.show(AgentRunsLogic.facts(run)); usage.show(.init(read: run.read, cached: run.cached, written: run.written))
         todo.arrangedSubviews.forEach { todo.removeArrangedSubview($0); $0.removeFromSuperview() }
         for i in run.items {
             let v = line(i); v.translatesAutoresizingMaskIntoConstraints = false
@@ -95,7 +78,8 @@ final class CrewRunCard: NSView, NSTextFieldDelegate {
         }
         note.stringValue = run.note; note.isHidden = run.note.isEmpty
         stop.isHidden = !run.canStop; remove.isHidden = run.isActive
-        fold.title = unfolded ? "Fold" : "Details"; fold.setAccessibilityLabel(unfolded ? "Fold the run of \(run.crew)" : "Show all of the run of \(run.crew)")
+        again.isHidden = !AgentRunsLogic.canRunAgain(run, crewExists: crewExists)
+        whyNot.stringValue = AgentRunsLogic.whyNotAgain(run) ?? ""; whyNot.isHidden = whyNot.stringValue.isEmpty
         composer.isHidden = ask == nil
         if let a = ask {
             field.placeholderAttributedString = NSAttributedString(string: a.hint, attributes: [.font: ThemeFont.sans(13), .foregroundColor: Theme.dynamic(.textFaint)])
@@ -104,18 +88,11 @@ final class CrewRunCard: NSView, NSTextFieldDelegate {
         send.isEnabled = !sending && run.canSend(field.stringValue, keeping: answering)
     }
 
-    private static func clip(_ t: NSTextField, _ s: String, lines: Int) {
-        t.stringValue = lines == 0 ? s : s.split(separator: "\n", omittingEmptySubsequences: true).joined(separator: " ")
-        t.maximumNumberOfLines = lines; t.lineBreakMode = lines == 1 ? .byTruncatingTail : .byWordWrapping; t.cell?.truncatesLastVisibleLine = lines != 0
-        t.toolTip = lines == 0 ? nil : s
-        t.setContentCompressionResistancePriority(.defaultLow, for: .horizontal); t.invalidateIntrinsicContentSize()
-    }
-
     private func line(_ i: CrewItem) -> NSView {
         let token: Theme.Token = switch i.state { case .open: .textFaint; case .working: .warningText; case .done: .successText; case .failed, .blocked: .dangerText }
         let mark = NSTextField(labelWithString: i.mark); mark.font = ThemeFont.sans(13, .semibold); mark.textColor = Theme.dynamic(token); mark.alignment = .center
         mark.widthAnchor.constraint(equalToConstant: 16).isActive = true; mark.setAccessibilityLabel(i.stateWord); mark.toolTip = i.stateWord
-        let title = NSTextField(labelWithString: i.title); title.font = ThemeFont.sans(13); title.textColor = Theme.dynamic(i.state == .open ? .textMuted : .text); title.lineBreakMode = .byTruncatingTail
+        let title = NSTextField(labelWithString: i.title); title.font = ThemeFont.sans(13); title.textColor = Theme.dynamic(i.state == .open ? .textMuted : .text); title.lineBreakMode = .byTruncatingTail; title.toolTip = i.title
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let who = NSTextField(labelWithString: i.who); who.font = ThemeFont.sans(12); who.textColor = Theme.dynamic(.textFaint)
         who.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -123,8 +100,9 @@ final class CrewRunCard: NSView, NSTextFieldDelegate {
         if !i.detail.isEmpty {
             let d = ThemedText.plainHelper(""), stuck = i.state == .blocked || i.state == .failed
             d.isSelectable = true; if stuck { d.textColor = Theme.dynamic(.dangerText) }
-            let proof = unfolded && i.state == .done && !i.proof.isEmpty ? "\n" + i.proof.map { "– \($0)" }.joined(separator: "\n") : ""
-            Self.clip(d, i.detail + proof, lines: unfolded ? 0 : stuck ? 4 : 1)
+            let proof = i.state == .done && !i.proof.isEmpty ? "\n" + i.proof.map { "– \($0)" }.joined(separator: "\n") : ""
+            d.stringValue = i.detail + proof; d.maximumNumberOfLines = 0
+            d.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             rows.append(d)
         }
         let r = Kit.hstack([mark, BackgroundAskParts.fill(rows, spacing: 2)], spacing: 8); r.alignment = .top; r.distribution = .fill
@@ -176,7 +154,7 @@ final class CrewForm: NSObject {
     private var scrim: ModalScrim?
     private var busy = false
 
-    init(_ kind: Kind, center: BackgroundCenter, folder path: String, room: CGFloat) {
+    init(_ kind: Kind, center: BackgroundCenter, folder path: String, goal: String = "", room: CGFloat) {
         self.kind = kind; self.center = center
         let title: String, word: String
         switch kind {
@@ -197,7 +175,7 @@ final class CrewForm: NSObject {
         switch kind {
         case let .start(c):
             frame.add(frame.group("Goal", BackgroundAskParts.textArea(text, label: "Goal", height: 120), helper: ThemedText.plainHelper("What should be true at the end. The crew sees only this text and the folder. It is kept with the run, so put no passwords in it.")))
-            folder.stringValue = path; folder.font = ThemeFont.mono(12)
+            text.string = goal; folder.stringValue = path; folder.font = ThemeFont.mono(12)
             let choose = ModalButton("Choose…", icon: .folderOpen, height: 32, label: "Choose the folder"); choose.onClick = { [weak self] in self?.chooseFolder() }
             let row = Kit.hstack([FieldBox(folder), choose]); row.distribution = .fill
             frame.add(frame.group("Folder", row, helper: ThemedText.plainHelper("The crew changes files here without asking. Do not work in this folder while it runs.")))

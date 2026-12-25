@@ -637,7 +637,7 @@ def idle_checks():
     check(until(lambda: len(fake.of("close")) > closed, 5), "AC-68: one click and its confirmation close the stream", fake.of("close"))
     dbg("cfg-view agents")
     check(until(lambda: card("Waiter").get("state") != "Working"), "the turn ends", card("Waiter"))
-    dbg("bg-press Waiter fold")
+    dbg("bg-press Waiter open")
     dbg("bg-type Waiter again")
     dbg("bg-press Waiter send")
     asked = len(fake.of("request"))
@@ -1037,7 +1037,9 @@ def adding_checks():
     dbg("cfg-view agents")
     shots("crew-entries")
     runs = json.loads(dbg("bg-crews"))["runs"]
-    check(any("may use: gateway-key" in r["place"] for r in runs) or all(r["state"] in ("Done", "Stopped") for r in runs), "the run names the entries it was given while it works", runs)
+    check(any("gateway-key" in r["facts"].get("May use", "") for r in runs) or all(r["state"] in ("Done", "Stopped") for r in runs), "the run names the entries it was given while it works", runs)
+    ended = lambda: next((r for r in json.loads(dbg("bg-crews"))["runs"] if r["crew"] == "Adders" and r["state"] in ("Done", "Stopped")), {})
+    check(until(lambda: ended().get("whyNot"), 60) and not ended()["again"], "a run limited to single entries has no Run again, and says why", ended() or runs)
     dbg("cfg-view config")
 
     # Released to all, then the permission is taken back.

@@ -159,6 +159,8 @@ enum MockData {
                 a("b1", "Test fixer", "waiting", "", ["model": "sonnet", "task": "Run the unit tests of this project and fix what fails. Change only test files.", "tokens": ["read": 26_580, "cached": 24_060, "written": 868], "asks": [["id": "p1", "tool": "Bash", "description": "Run the unit tests", "input": ["command": "npm test -- --run"]]]]),
                 a("b2", "Docs review", "working", "I read the six pages. Two links are broken; I am checking the rest.", ["owner": "c3d4e5f6-0001", "ownerName": "Release work", "tools": ["skills", "mcp"], "task": "Read every page under docs/ and list the links that no longer work.", "tokens": ["read": 143_200, "cached": 121_000, "written": 3_910]]),
                 a("b3", "Totals", "closed", "Wrote total.txt with 42. I checked the sum by hand. Nothing is left."),
+                a("b4", "Key check", "closed", "The key works.", ["owner": "c3d4e5f6-0001", "ownerName": "Release work", "limited": true]),
+                a("b5", "Old role", "closed", "Read three files.", ["role": "auditor"]),
             ] as [[String: Any]]] as [String: Any]
         case "background.crews":
             func s(_ id: String, _ title: String, _ who: String, _ state: String = "open", _ more: [String: Any] = [:]) -> [String: Any] { ["id": id, "title": title, "member": who, "state": state, "tries": state == "open" ? 0 : 1].merging(more) { $1 } }

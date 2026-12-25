@@ -63,14 +63,16 @@ public struct BackgroundAgent: Equatable, Sendable {
     public var replyIsCut: Bool { replyLength > lastReply.unicodeScalars.count }
     /// Whom a session's agent answers: the operator is not its reader.
     public var resultLine: String? { owner.isEmpty || lastReply.isEmpty || body.isEmpty ? nil : "The result is for \(ownerName.isEmpty ? "the session that started it" : ownerName)." }
-    /// The operator's own agent: the start of the reply, for the two lines of a folded card.
-    public var preview: String { owner.isEmpty ? body.split(whereSeparator: \.isNewline).prefix(4).joined(separator: "\n") : "" }
     public let role: String, note: String, touched: [String], tools: [String]
     /// The crew it works for; empty = none.
     public let crew: String
     /// Names of the Password Store entries it was given.
     public let secrets: [String]
-    public var keysText: String { secrets.isEmpty ? "" : "  ·  may use: \(secrets.joined(separator: ", "))" }
+    /// It was given single entries, also when those have ended since.
+    public let limited: Bool
+    /// "auto", "bypass" or "ask"; empty from an older `muyad`.
+    public let permission: String
+    public let createdMs: Int64
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String, let name = json["name"] as? String, let state = State(rawValue: json["state"] as? String ?? "") else { return nil }
@@ -85,7 +87,8 @@ public struct BackgroundAgent: Equatable, Sendable {
         hasHistory = json["hasHistory"] as? Bool ?? false; projectRules = json["projectRules"] as? Bool ?? false
         role = json["role"] as? String ?? ""; note = json["note"] as? String ?? ""; touched = json["touched"] as? [String] ?? []; tools = json["tools"] as? [String] ?? []
         crew = (json["seat"] as? [String: Any])?["crew"] as? String ?? ""
-        secrets = json["secrets"] as? [String] ?? []
+        secrets = json["secrets"] as? [String] ?? []; limited = json["limited"] as? Bool ?? !secrets.isEmpty
+        permission = json["permission"] as? String ?? ""; createdMs = (json["createdMs"] as? NSNumber)?.int64Value ?? changedMs
         let cwd = self.cwd
         asks = (json["asks"] as? [[String: Any]] ?? []).compactMap { BackgroundAsk(agentID: id, agentName: name, cwd: cwd, json: $0) }
     }
