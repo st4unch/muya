@@ -133,7 +133,7 @@ pub(crate) fn redact_gateway_value(v: &mut serde_json::Value, secrets: &[(String
 }
 
 /// Raw value first, then its encodings, longest first within each family.
-fn variants(value: &str) -> Vec<String> {
+pub(crate) fn variants(value: &str) -> Vec<String> {
     let mut v = vec![value.to_string()];
     if let Ok(j) = serde_json::to_string(value) {
         let inner = j[1..j.len() - 1].to_string();

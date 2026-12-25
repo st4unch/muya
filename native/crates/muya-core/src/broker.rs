@@ -146,6 +146,10 @@ pub trait BrokerHost: Send + Sync + 'static {
     /// counterpart: half the server records hold a name (agent-added) and half an id
     /// (picked in the UI), so an id-only lookup is always a latent bug.
     fn vault_secret_for_ref(&self, reference: &str) -> Result<Zeroizing<String>, String>;
+    /// Name and value of every entry, to mask them. An entry that cannot be read is an error, not a gap.
+    fn vault_values(&self) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+        self.vault_list_meta()?.into_iter().map(|m| self.vault_secret_for_ref(&m.label).map(|v| (m.label, v))).collect()
+    }
     fn vault_edit_credential(
         &self,
         reference: &str,
@@ -1595,6 +1599,113 @@ fn redact_resp<H: BrokerHost>(host: &H, resp: String) -> String {
     }
 }
 
+fn is_history(op: &str) -> bool {
+    matches!(op, "search_history" | "read_history")
+}
+
+/// What to mask for an agent that reads histories. An open store that cannot be read is an error: nothing may go out unmasked.
+fn history_mask<H: BrokerHost>(host: &H) -> Result<crate::history_search::Mask, String> {
+    use crate::history_search::Mask;
+    if !host.vault_is_unlocked() {
+        return Ok(Mask::patterns());
+    }
+    match host.vault_values() {
+        Ok(values) => Mask::of(&values),
+        // It was locked in between.
+        Err(_) if !host.vault_is_unlocked() => Ok(Mask::patterns()),
+        Err(_) => Err("The Password Store could not be read, so its values could not be masked. Nothing was read from the histories; try again.".into()),
+    }
+}
+
+/// The folder an agent works in, and its conversation where it is known: from its tab and Claude's registry, never from the request.
+async fn history_asker<H: BrokerHost>(host: &H, req: &BrokerReq, guest: Option<&crate::background::tools::Guest>) -> Result<crate::history_search::Asker, String> {
+    let caller = req.caller.clone();
+    let mask = blocking(|| history_mask(host))?;
+    if let Some(g) = guest {
+        return Ok(crate::history_search::Asker { folder: Some(g.cwd.clone()), own: vec![], mask });
+    }
+    if caller.is_empty() {
+        return Ok(crate::history_search::Asker { folder: None, own: vec![], mask });
+    }
+    let tabs = blocking(|| host.terminal_list()).unwrap_or_default();
+    let foreign = tabs.iter().find(|t| matches!(t.kind.as_str(), "codex" | "opencode") && caller == format!("{}-tab-{}", t.kind, t.id));
+    // For Codex two ids mean that either can be the one: neither is shown.
+    let shown = req.caller_pid.and_then(|p| blocking(|| host.caller_tab(p, &caller))).map(|t| t.conversation).unwrap_or_default();
+    let mut own: Vec<String> = shown.split(" or ").filter(|i| !i.is_empty()).map(str::to_owned).collect();
+    let folder = if let Some(t) = foreign {
+        Some(t.cwd.clone())
+    } else {
+        // The tab can have been opened somewhere else than where Claude was started in it.
+        let id = caller.clone();
+        let listed = tokio::task::spawn_blocking(move || H::list_agent_sessions_fresh(None).unwrap_or_default().into_iter().find(|s| s.id == id)).await.ok().flatten();
+        let tab = || tabs.iter().find(|t| t.claude_session_id.as_ref() == Some(&caller)).map(|t| t.cwd.clone());
+        let folder = listed.map(|s| s.worktree).filter(|f| f.starts_with('/')).or_else(tab);
+        own.push(caller);
+        folder
+    };
+    Ok(crate::history_search::Asker { folder: folder.filter(|f| !f.is_empty()), own, mask })
+}
+
+/// Says that nobody waits any more when the request is dropped.
+struct Gone(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Agents search one after the other; so many can wait, and so long.
+const HISTORY_WAITING: usize = 4;
+const HISTORY_WAIT: Duration = Duration::from_secs(30);
+
+async fn handle_history<H: BrokerHost>(host: &H, mut req: BrokerReq, guest: Option<crate::background::tools::Guest>) -> String {
+    static TURN: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(1)));
+    static PLACES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(HISTORY_WAITING);
+    let busy = || err_resp("Other agents are searching the histories just now. Try again in a minute.");
+    let args = req.resource_args.take().unwrap_or_else(|| json!({}));
+    let search = req.op == "search_history";
+    let turn = if search {
+        let turn = match TURN.clone().try_acquire_owned() {
+            Ok(t) => t,
+            Err(_) => {
+                let Ok(_place) = PLACES.try_acquire() else { return busy() };
+                match tokio::time::timeout(HISTORY_WAIT, TURN.clone().acquire_owned()).await {
+                    Ok(Ok(t)) => t,
+                    _ => return busy(),
+                }
+            }
+        };
+        Some(turn)
+    } else {
+        None
+    };
+    // After the wait: the store can have changed or been locked meanwhile.
+    let asker = match history_asker(host, &req, guest.as_ref()).await {
+        Ok(a) => a,
+        Err(e) => return err_resp(e),
+    };
+    let gone = Gone(Default::default());
+    let flag = gone.0.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        // Kept until the threads are done, also when the caller is gone.
+        let _turn = turn;
+        if search { crate::history_search::tool_search(args, &asker, &flag) } else { crate::history_search::tool_read(args, &asker) }
+    }).await;
+    match r {
+        Ok(Ok(data)) => redact_resp(host, json!({ "ok": true, "data": data }).to_string()),
+        Ok(Err(e)) => err_resp(e),
+        Err(_) => err_resp("The histories could not be searched."),
+    }
+}
+
+/// Ends when the other side closed the connection. What it sent meanwhile stays to be read.
+async fn hung_up<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) {
+    if r.fill_buf().await.is_ok_and(|b| !b.is_empty()) {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// An agent that runs in a tab this daemon has open.
 struct LiveTab {
     session: String,
@@ -1771,14 +1882,8 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
     }
     req.caller_pid = pid;
 
-    if matches!(req.op.as_str(), "search_history" | "read_history") {
-        let (args, own, search) = (req.resource_args.take().unwrap_or_else(|| json!({})), req.caller.clone(), req.op == "search_history");
-        let r = tokio::task::spawn_blocking(move || if search { crate::history_search::tool_search(args, &own) } else { crate::history_search::tool_read(args) }).await;
-        return match r {
-            Ok(Ok(data)) => redact_resp(host, json!({ "ok": true, "data": data }).to_string()),
-            Ok(Err(e)) => err_resp(e),
-            Err(_) => err_resp("The histories could not be searched."),
-        };
+    if is_history(&req.op) {
+        return handle_history(host, req, guest).await;
     }
 
     // The answer to a message from a background agent.
@@ -5018,7 +5123,17 @@ async fn serve_connection<H: BrokerHost>(stream: tokio::net::UnixStream, host: A
                     serve_subscription(session_id, peer_pid.unwrap_or(0), verified, reader, write_half).await;
                     return;
                 }
-                let mut resp = handle_request_from(&*host, &line, peer_pid).await;
+                let op = serde_json::from_str::<Value>(&line).ok().and_then(|v| v["op"].as_str().map(is_history));
+                let mut resp = if op == Some(true) {
+                    // A search is long, and worth nothing without the one who asked.
+                    tokio::select! {
+                        biased;
+                        r = handle_request_from(&*host, &line, peer_pid) => r,
+                        _ = hung_up(&mut reader) => break,
+                    }
+                } else {
+                    handle_request_from(&*host, &line, peer_pid).await
+                };
                 let after = crate::background::notice_reply::add(&*host, &line, peer_pid, &mut resp).await;
                 resp.push('\n');
                 let written = write_half.write_all(resp.as_bytes()).await.is_ok();

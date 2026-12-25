@@ -7,16 +7,24 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+mod mask;
+mod opencode;
+pub use mask::Mask;
+use opencode::Problem;
 
 const FILE_CAP: u64 = 512 * 1024 * 1024;
 const MAX_SESSIONS: usize = 200;
 const PASSAGES: usize = 3;
+/// So many of the unreadable are named.
+const UNREADABLE: usize = 10;
 const AROUND_HIT: usize = 70;
 const MAX_TERMS: usize = 24;
-const CACHED: usize = 50_000;
+/// Bytes kept of what files answered.
+const CACHED: usize = 32 * 1024 * 1024;
 
 // ── Letters that count as equal ──────────────────────────────────────────────
 
@@ -149,11 +157,25 @@ fn one_line(s: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    /// The person who sat there.
     User,
     Assistant,
     Tool,
+    /// Came in like something the person typed, but from another session, a paired Mac or a program.
+    Session,
 }
 
+impl Role {
+    /// Who wrote a text that stands in the place of the person's. One that only quotes such a message counts as one too: the other
+    /// mistake would lend it the person's word.
+    fn of_user(text: &str) -> Self {
+        const MARKS: [&str; 7] = ["<channel ", "[Muya] ", "<teammate-message", "<cross-session-message", "<task-notification>", "<bash-stdout>", "<local-command-stdout>"];
+        let typed = text.split("[message from ").skip(1).any(|t| t.lines().next().is_some_and(|l| l.contains(" via Muya]")));
+        if typed || MARKS.iter().any(|m| text.contains(m)) { Self::Session } else { Self::User }
+    }
+}
+
+#[derive(Clone)]
 struct Message {
     role: Role,
     at: Option<i64>,
@@ -198,10 +220,13 @@ fn claude_messages(v: &Value) -> Vec<Message> {
         },
         _ => {}
     }
+    // The task of a helper is written by the conversation that started it.
+    let role = if v["isSidechain"] == true && role == Role::User { Role::Session } else { role };
     both(role, said, tool, time_of(v))
 }
 
 fn both(role: Role, said: String, tool: String, at: Option<i64>) -> Vec<Message> {
+    let role = if role == Role::User { Role::of_user(&said) } else { role };
     [(role, said), (Role::Tool, tool)].into_iter().filter(|(_, t)| !t.trim().is_empty()).map(|(role, text)| Message { role, at, text }).collect()
 }
 
@@ -256,13 +281,6 @@ impl Agent {
     }
 }
 
-// ── OpenCode's database ──────────────────────────────────────────────────────
-
-struct Stored {
-    number: u64,
-    message: Message,
-}
-
 #[derive(Debug, Clone, Default)]
 struct Origin {
     cwd: String,
@@ -272,72 +290,39 @@ struct Origin {
     helper: bool,
 }
 
-#[derive(Default)]
-struct Database {
-    talks: HashMap<String, Vec<Stored>>,
-    origins: HashMap<String, Origin>,
-}
-
-/// Since 2.x in `session_message`. What was said before that is only in `message` and `part`.
-const OPENCODE_NEW: &str = "select session_id s, seq n, type r, time_created t, case type when 'user' then json_extract(data,'$.text') else \
- (select group_concat(json_extract(j.value,'$.text'), char(10)) from json_each(data,'$.content') j where json_extract(j.value,'$.type')='text') end x \
- from session_message where type in ('user','assistant') order by session_id, seq";
-const OPENCODE_OLD: &str = "select p.session_id s, row_number() over (partition by p.session_id order by p.time_created, p.id) n, json_extract(m.data,'$.role') r, \
- p.time_created t, json_extract(p.data,'$.text') x from part p join message m on m.id = p.message_id where json_extract(p.data,'$.type')='text' order by p.session_id, n";
-
-fn opencode_db() -> Option<PathBuf> {
-    let data = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| Some(dirs_next::home_dir()?.join(".local/share")))?;
-    Some(data.join("opencode/opencode.db")).filter(|p| p.is_file())
-}
-
-fn rows(db: &Path, sql: &str) -> Vec<Value> {
-    let mut c = std::process::Command::new("/usr/bin/sqlite3");
-    c.args(["-readonly", "-init", "/dev/null", "-cmd", ".timeout 1000", "-json"]).arg(db).arg(sql);
-    let out = crate::opencode::output_capped(&mut c, Duration::from_secs(10)).ok().filter(|o| o.status.success());
-    out.and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default()
-}
-
-fn load(db: &Path) -> Database {
-    let mut all = Database::default();
-    for (sql, table) in [(OPENCODE_NEW, "session_v2"), (OPENCODE_OLD, "session")] {
-        let mut found: HashMap<String, Vec<Stored>> = HashMap::new();
-        for r in rows(db, sql) {
-            let (Some(s), Some(number), Some(text)) = (r["s"].as_str(), r["n"].as_u64(), r["x"].as_str()) else { continue };
-            let role = if r["r"] == "user" { Role::User } else { Role::Assistant };
-            if !text.trim().is_empty() {
-                found.entry(s.into()).or_default().push(Stored { number, message: Message { role, at: r["t"].as_i64(), text: text.into() } });
-            }
-        }
-        for (s, m) in found {
-            all.talks.entry(s).or_insert(m);
-        }
-        for r in rows(db, &format!("select id, directory d, title t, parent_id p, time_updated u from {table}")) {
-            let Some(id) = r["id"].as_str() else { continue };
-            let text = |k: &str| r[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-            all.origins.entry(id.into()).or_insert(Origin { cwd: text("d").unwrap_or_default(), name: text("t"), changed: r["u"].as_i64(), helper: r["p"].is_string() });
-        }
-    }
-    all
-}
-
-type Stamp = Vec<Option<(u64, i64)>>;
-
 fn stamp(p: &Path) -> Option<(u64, i64)> {
     let m = std::fs::metadata(p).ok()?;
     Some((m.len(), m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64))
 }
 
-fn opencode(db: Option<PathBuf>) -> Arc<Database> {
-    static LAST: Mutex<Option<(PathBuf, Stamp, Arc<Database>)>> = Mutex::new(None);
-    let Some(db) = db else { return Arc::default() };
-    let now: Stamp = ["", "-wal"].iter().map(|s| stamp(Path::new(&format!("{}{s}", db.display())))).collect();
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, _, d)) = last.as_ref().filter(|(p, s, _)| *p == db && *s == now) {
-        return d.clone();
+// ── Who asks ─────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Tools {
+    All,
+    /// Only the message that was asked for.
+    Asked,
+    None,
+}
+
+/// What the one who asks gets to see.
+struct View<'a> {
+    /// `None`: the operator.
+    mask: Option<&'a Mask>,
+    tools: Tools,
+}
+
+const OPERATOR: View = View { mask: None, tools: Tools::All };
+
+impl View<'_> {
+    fn text(&self, s: String) -> String {
+        match self.mask { Some(m) => m.hide(s), None => s }
     }
-    let d = Arc::new(load(&db));
-    *last = Some((db, now, d.clone()));
-    d
+
+    /// Belongs in the key of what is kept: nobody gets an answer that was made for another view.
+    fn key(&self) -> (u64, Tools) {
+        (self.mask.map_or(0, |m| m.generation), self.tools)
+    }
 }
 
 // ── One conversation ─────────────────────────────────────────────────────────
@@ -367,8 +352,17 @@ struct Found {
 }
 
 impl Found {
-    fn look(&mut self, q: &Query, number: u64, m: &Message) {
-        let text = one_line(&m.text);
+    fn look(&mut self, q: &Query, number: u64, m: &Message, view: &View) {
+        if m.role == Role::Tool && view.tools == Tools::None {
+            return;
+        }
+        let text = match view.mask {
+            // Masking takes longer than looking, and most messages have none of the words.
+            Some(_) if q.in_text(&folded(&one_line(&m.text))) == 0 => return,
+            // First masked, then everything else: words, numbers of hits and places to cut say nothing about a value.
+            Some(mask) => one_line(&mask.hide(m.text.clone())),
+            None => one_line(&m.text),
+        };
         let (mut low, mut at) = (Vec::with_capacity(text.len()), Vec::with_capacity(text.len()));
         fold(text.as_bytes(), &mut low, Some(&mut at));
         let has = q.in_text(&low);
@@ -472,46 +466,83 @@ fn lines(path: &Path, mut f: impl FnMut(u64, u64, &[u8]) -> bool) -> std::io::Re
     }
 }
 
-/// `None`: stopped, so nothing is known about the file.
-fn look_in_file(path: &Path, agent: Agent, q: &Query, stop: &dyn Fn() -> bool) -> Option<Found> {
+enum Missed {
+    Stopped,
+    /// Why nothing, or not all, of it is known.
+    Unreadable(String),
+}
+
+fn look_in_file(path: &Path, agent: Agent, q: &Query, view: &View, stop: &dyn Fn() -> bool) -> Result<Found, Missed> {
     let mut found = Found::default();
-    if std::fs::metadata(path).map_or(true, |m| m.len() > FILE_CAP) {
-        return Some(found);
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > FILE_CAP) {
+        return Err(Missed::Unreadable(format!("larger than {} MB", FILE_CAP >> 20)));
     }
     let (mut low, mut stopped) = (Vec::new(), false);
-    let _ = lines(path, |number, _, line| {
+    let read = lines(path, |number, _, line| {
         stopped = stop();
         low.clear();
         fold(line, &mut low, None);
         // Most lines have none of the words and are never parsed.
         if !stopped && q.raw.iter().any(|f| f.find(&low).is_some()) {
             for m in agent.messages(line) {
-                found.look(q, number, &m);
+                found.look(q, number, &m, view);
             }
         }
         !stopped
     });
-    found.best();
-    (!stopped).then_some(found)
-}
-
-fn look_cached(path: &Path, agent: Agent, q: &Query, stop: &dyn Fn() -> bool) -> Option<Found> {
-    type Cache = HashMap<(PathBuf, String), ((u64, i64), Found)>;
-    static KNOWN: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
-    let now = stamp(path)?;
-    let key = (path.to_path_buf(), q.key.clone());
-    if let Some((at, f)) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        if *at == now {
-            return Some(f.clone());
+    match read {
+        _ if stopped => Err(Missed::Stopped),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Missed::Unreadable(e.to_string())),
+        _ => {
+            found.best();
+            Ok(found)
         }
     }
-    let f = look_in_file(path, agent, q, stop)?;
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if known.len() >= CACHED {
-        known.clear();
+}
+
+type Asked = (PathBuf, String, (u64, Tools));
+
+/// What files answered, until they change. Only whole answers are kept.
+#[derive(Default)]
+struct Known {
+    of: HashMap<Asked, ((u64, i64), Found)>,
+    bytes: usize,
+}
+
+impl Known {
+    fn keep(&mut self, key: Asked, at: (u64, i64), f: &Found, most: usize) {
+        let size = |k: &Asked, f: &Found| {
+            let passages: usize = f.passages.iter().map(|p| std::mem::size_of::<Passage>() + p.snippet.len() + p.marks.len() * 8).sum();
+            std::mem::size_of::<(Asked, Found)>() + k.0.as_os_str().len() + k.1.len() + f.hits.messages.len() * 8 + passages
+        };
+        let new = size(&key, f);
+        if self.bytes + new > most {
+            (self.of, self.bytes) = Default::default();
+        }
+        if new > most {
+            return;
+        }
+        if let Some((_, old)) = self.of.remove(&key) {
+            self.bytes -= size(&key, &old);
+        }
+        self.bytes += new;
+        self.of.insert(key, (at, f.clone()));
     }
-    known.insert(key, (now, f.clone()));
-    Some(f)
+}
+
+fn look_cached(path: &Path, agent: Agent, q: &Query, view: &View, stop: &dyn Fn() -> bool) -> Result<Found, Missed> {
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
+    // It is gone since it was listed.
+    let Some(now) = stamp(path) else { return Ok(Found::default()) };
+    let key = (path.to_path_buf(), q.key.clone(), view.key());
+    if let Some((at, f)) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).of.get(&key) {
+        if *at == now {
+            return Ok(f.clone());
+        }
+    }
+    let f = look_in_file(path, agent, q, view, stop)?;
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner()).keep(key, now, &f, CACHED);
+    Ok(f)
 }
 
 // ── The search ───────────────────────────────────────────────────────────────
@@ -543,6 +574,8 @@ pub struct Match {
 
 /// Where the histories are, and which files may be opened.
 struct Places {
+    /// Every conversation of Claude.
+    listed: Box<dyn Fn() -> Vec<SessionRef> + Sync>,
     claude: Box<dyn Fn(&SessionRef) -> Option<PathBuf> + Sync>,
     codex: Option<PathBuf>,
     opencode: Option<PathBuf>,
@@ -550,7 +583,7 @@ struct Places {
 
 impl Places {
     fn of_user() -> Self {
-        Self { claude: Box::new(crate::sessions::resolve_transcript), codex: crate::codex::sessions_root(), opencode: opencode_db() }
+        Self { listed: Box::new(crate::sessions::all_transcript_refs), claude: Box::new(crate::sessions::resolve_transcript), codex: crate::codex::sessions_root(), opencode: opencode::path() }
     }
 }
 
@@ -592,28 +625,238 @@ fn codex_origin(path: &Path) -> Origin {
     o
 }
 
-/// The conversations with all words of `query`, best first: those in `sessions`, and with `all` every other one on this Mac. The names
-/// and folders in `sessions` count as text. What was found so far when `stop` says so.
-fn search(query: &str, sessions: &[SessionRef], all: bool, stop: &(dyn Fn() -> bool + Sync)) -> Vec<Match> {
-    search_in(&Places::of_user(), query, sessions, if all { crate::sessions::all_transcript_refs() } else { vec![] }, all, stop)
+/// Which conversations count. All of this is decided before anything is read or cut.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Filter {
+    /// "claude", "codex" or "opencode"; all three when absent.
+    pub agent: Option<String>,
+    /// In the path of the folder.
+    pub folder: Option<String>,
+    /// In the name, where one is known.
+    pub name: Option<String>,
+    /// How the id begins.
+    pub id: Option<String>,
+    /// Changed since then, in ms.
+    pub since: Option<i64>,
+    /// Ids that `folder`, `name` and `since` do not leave out: the page knows more about those that run.
+    pub keep: Vec<String>,
+    /// Only in one of these folders or below it.
+    #[serde(skip)]
+    within: Option<Vec<String>>,
+    /// Never these ids.
+    #[serde(skip)]
+    without: Vec<String>,
+}
+
+impl Filter {
+    fn wants(&self, a: Agent) -> bool {
+        self.agent.as_deref().is_none_or(|x| x == a.name())
+    }
+}
+
+fn has(text: &str, part: &str) -> bool {
+    Finder::new(&folded(part)).find(&folded(text)).is_some()
+}
+
+/// `folders` names the same place in several ways. An unknown folder is below none.
+fn below(cwd: &str, folders: &[String]) -> bool {
+    folders.iter().any(|f| cwd.strip_prefix(f.as_str()).is_some_and(|rest| rest.is_empty() || (rest.starts_with('/') && !holds_home(f))))
+}
+
+/// The home folder and those above it hold everybody's work: being in one of them is no reason to see what is below.
+fn holds_home(f: &str) -> bool {
+    dirs_next::home_dir().is_some_and(|h| h.starts_with(f) || h.canonicalize().is_ok_and(|h| h.starts_with(f)))
+}
+
+struct Search<'a> {
+    query: &'a str,
+    /// Their names and folders count as text.
+    sessions: &'a [SessionRef],
+    /// And every other conversation on this Mac.
+    all: bool,
+    filter: &'a Filter,
+    view: &'a View<'a>,
+    threads: usize,
+    /// How long OpenCode's database is waited for.
+    patience: Duration,
+    stop: &'a (dyn Fn() -> bool + Sync),
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Outcome {
+    /// Best first, at most `MAX_SESSIONS`.
+    pub matches: Vec<Match>,
+    /// How many there are, also those that were cut.
+    pub total: usize,
+    /// Everything that counts was looked at.
+    pub complete: bool,
+    /// What could not be read, and why.
+    pub unreadable: Vec<String>,
+    /// OpenCode's conversations as they are now are not among the results: they were still being read.
+    pub late: bool,
 }
 
 /// The search of the Sessions page, which asks again with each key: a newer one ends this one.
-pub fn search_page(query: &str, sessions: &[SessionRef], all: bool, cancel: &std::sync::atomic::AtomicBool) -> Vec<Match> {
+pub fn search_page(query: &str, sessions: &[SessionRef], all: bool, filter: &Filter, cancel: &AtomicBool) -> Outcome {
     static NEWEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let me = NEWEST.fetch_add(1, Ordering::SeqCst) + 1;
-    search(query, sessions, all, &|| cancel.load(Ordering::Relaxed) || NEWEST.load(Ordering::SeqCst) != me)
+    let stop = || cancel.load(Ordering::Relaxed) || NEWEST.load(Ordering::SeqCst) != me;
+    search_in(&Places::of_user(), &Search { query, sessions, all, filter, view: &OPERATOR, threads: 8, patience: Duration::from_secs(20), stop: &stop })
+}
+
+/// Calls `f` for each item on several threads, first to last. The second is false when `stop` came before the end.
+fn spread<T: Sync, R: Send>(items: &[T], threads: usize, stop: &(dyn Fn() -> bool + Sync), f: impl Fn(&T) -> Option<R> + Sync) -> (Vec<R>, bool) {
+    let (next, out) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, threads).min(items.len().max(1));
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| while !stop() {
+                let Some(i) = items.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                if let Some(r) = f(i) {
+                    out.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+                }
+            });
+        }
+    });
+    let all = next.into_inner() >= items.len();
+    (out.into_inner().unwrap_or_else(|e| e.into_inner()), all)
+}
+
+/// A conversation that counts, and where it is.
+struct Place {
+    r: SessionRef,
+    listed: bool,
+    agent: Agent,
+    path: Option<PathBuf>,
+    changed: Option<i64>,
+}
+
+fn search_in(places: &Places, s: &Search) -> Outcome {
+    let Some(q) = Query::new(s.query) else { return Outcome { complete: true, ..Default::default() } };
+    let (filter, view) = (s.filter, s.view);
+    let codex = if filter.wants(Agent::Codex) { codex_files(places.codex.as_deref()) } else { HashMap::new() };
+    let from = Instant::now();
+    let (db, problem) = if filter.wants(Agent::Opencode) { opencode::get(places.opencode.as_deref(), &|| (s.stop)() || from.elapsed() > s.patience) } else { Default::default() };
+    let mut refs: Vec<(SessionRef, bool)> = s.sessions.iter().map(|r| (r.clone(), true)).collect();
+    if s.all {
+        let named: std::collections::HashSet<&str> = s.sessions.iter().map(|r| r.id.as_str()).collect();
+        let other = |id: &String, a: Agent| SessionRef { id: id.clone(), agent: Some(a.name().into()), ..Default::default() };
+        let claude = if filter.wants(Agent::Claude) { (places.listed)() } else { vec![] };
+        let more = claude.into_iter().chain(codex.keys().map(|i| other(i, Agent::Codex))).chain(db.ids().map(|i| other(i, Agent::Opencode)));
+        refs.extend(more.filter(|r| !named.contains(r.id.as_str())).map(|r| (r, false)));
+    }
+    // Cheapest first: most conversations are out before anything of them is opened.
+    let place = |(r, listed): &(SessionRef, bool)| -> Option<Place> {
+        let agent = Agent::of(r.agent.as_deref()).filter(|a| filter.wants(*a))?;
+        let starts = |i: &String| r.id.get(..i.len()).is_some_and(|x| x.eq_ignore_ascii_case(i));
+        if filter.without.contains(&r.id) || !filter.id.as_ref().is_none_or(starts) {
+            return None;
+        }
+        let path = match agent {
+            Agent::Codex => codex.get(&r.id).cloned(),
+            Agent::Claude => (places.claude)(r),
+            Agent::Opencode => None,
+        };
+        let changed = path.as_deref().and_then(stamp).map(|s| s.1).or_else(|| db.origins.get(&r.id)?.changed).or_else(|| db.talk(&r.id)?.last()?.message.at);
+        let kept = filter.keep.contains(&r.id);
+        if !kept && filter.since.is_some_and(|s| changed.is_some_and(|c| c < s)) {
+            return None;
+        }
+        let mut r = r.clone();
+        if !listed && agent != Agent::Claude {
+            let o = path.as_deref().map(codex_origin).or_else(|| db.origins.get(&r.id).cloned()).unwrap_or_default();
+            if o.helper {
+                return None;
+            }
+            (r.cwd, r.name) = (o.cwd, o.name);
+        } else if r.cwd.is_empty() && (filter.folder.is_some() || filter.within.is_some() || view.mask.is_some()) {
+            r.cwd = path.as_deref().and_then(crate::history::cached_cwd).unwrap_or_default();
+        }
+        if !filter.within.as_ref().is_none_or(|f| below(&r.cwd, f)) {
+            return None;
+        }
+        // From here on a folder and a name are texts like any other.
+        r.cwd = view.text(r.cwd);
+        r.name = r.name.map(|n| view.text(n));
+        let out = !filter.folder.as_ref().is_none_or(|f| has(&r.cwd, f)) || r.name.as_ref().zip(filter.name.as_ref()).is_some_and(|(n, f)| !n.is_empty() && !has(n, f));
+        (kept || !out).then_some(Place { r, listed: *listed, agent, path, changed })
+    };
+    let (mut found, placed) = spread(&refs, s.threads, s.stop, place);
+    // When there is no time for all, the newest were read.
+    found.sort_by_key(|p| std::cmp::Reverse(p.changed));
+    let unreadable = Mutex::new(Vec::new());
+    let one = |p: &Place| -> Option<Option<Match>> {
+        let found = match &p.path {
+            Some(path) => match look_cached(path, p.agent, &q, view, s.stop) {
+                Ok(f) => f,
+                Err(Missed::Stopped) => return None,
+                Err(Missed::Unreadable(why)) => {
+                    unreadable.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{} {}: {why}", p.agent.name(), p.r.id));
+                    Found::default()
+                }
+            },
+            None => {
+                let mut f = Found::default();
+                db.talk(&p.r.id).filter(|_| p.agent == Agent::Opencode).into_iter().flatten().for_each(|m| f.look(&q, m.number, &m.message, view));
+                f.best();
+                f
+            }
+        };
+        let mut r = p.r.clone();
+        if r.name.is_none() && p.agent == Agent::Claude {
+            r.name = p.path.as_deref().and_then(|p| stamp(p).and_then(|(len, at)| crate::history::session_name(p, len, at))).map(|n| view.text(n));
+        }
+        let mut m = score(&q, &r, p.agent, p.path.as_deref(), found, p.changed);
+        if let Some(m) = m.as_mut().filter(|_| !p.listed && p.agent != Agent::Claude) {
+            m.entry = Some(crate::history::unlisted_entry(p.agent.name(), &r, p.changed.unwrap_or(0)));
+        }
+        Some(m)
+    };
+    let (looked, ended) = spread(&found, s.threads, s.stop, one);
+    let complete = placed && ended && looked.len() == found.len() && problem != Some(Problem::Late);
+    let mut out: Vec<Match> = looked.into_iter().flatten().collect();
+    out.sort_by(|a: &Match, b: &Match| b.score.total_cmp(&a.score).then_with(|| a.session_id.cmp(&b.session_id)));
+    let total = out.len();
+    out.truncate(MAX_SESSIONS);
+    let mut unreadable = unreadable.into_inner().unwrap_or_else(|e| e.into_inner());
+    unreadable.sort();
+    if problem == Some(Problem::Failed) {
+        unreadable.insert(0, "opencode".into());
+    }
+    if unreadable.len() > UNREADABLE {
+        let more = unreadable.len() - UNREADABLE;
+        unreadable.truncate(UNREADABLE);
+        unreadable.push(format!("{more} more"));
+    }
+    Outcome { matches: out, total, complete, unreadable, late: problem == Some(Problem::Late) }
 }
 
 // ── The tools of agents ──────────────────────────────────────────────────────
 
+/// Longest search for an agent. What was found by then is the answer.
+const DEADLINE: Duration = Duration::from_secs(10);
+
+/// The agent that asks, as far as Muya knows it. Nothing of this is what the agent says itself.
+pub struct Asker {
+    /// Where it works.
+    pub folder: Option<String>,
+    /// Its own conversation, which has the words because it just asked for them. Empty: not known.
+    pub own: Vec<String>,
+    pub mask: Mask,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Asked {
+struct Searching {
     query: String,
     agent: Option<String>,
     folder: Option<String>,
+    #[serde(default)]
+    all_folders: bool,
     days: Option<u32>,
+    #[serde(default)]
+    tool_output: bool,
     limit: Option<usize>,
 }
 
@@ -622,106 +865,146 @@ struct Asked {
 struct Reading {
     session: String,
     message: Option<u64>,
+    folder: Option<String>,
+    #[serde(default)]
+    all_folders: bool,
+    #[serde(default)]
+    tool_output: bool,
     limit: Option<usize>,
+}
+
+/// Which folders an agent asked for: a part of the path, all, or without an argument its own.
+struct Scope {
+    part: Option<String>,
+    within: Option<Vec<String>>,
+}
+
+impl Scope {
+    fn of(folder: Option<String>, all: bool, asker: &Asker) -> Result<Self, String> {
+        let part = folder.map(|f| f.trim().trim_end_matches('/').to_owned());
+        if part.as_ref().is_some_and(String::is_empty) {
+            return Err("`folder` is a part of a path. `all_folders: true` is for every folder.".into());
+        }
+        if all || part.is_some() {
+            return Ok(Self { part, within: None });
+        }
+        let own = asker.folder.as_deref().map(|f| f.trim_end_matches('/')).filter(|f| !f.is_empty())
+            .ok_or("Muya does not know in which folder you work, so it cannot search only there. Say which conversations you mean: `folder` with a part of the path, or `all_folders: true`.")?;
+        let real = std::fs::canonicalize(own).ok().map(|p| p.to_string_lossy().into_owned()).filter(|r| r != own);
+        Ok(Self { part: None, within: Some(std::iter::once(own.to_owned()).chain(real).collect()) })
+    }
+
+    fn text(&self, mask: &Mask) -> String {
+        match (&self.part, &self.within) {
+            // Not repeated: whether an echo comes back masked would tell something.
+            (Some(_), _) => "the folders you named".into(),
+            (_, Some(w)) => mask.hide(w[0].clone()),
+            _ => "all folders".into(),
+        }
+    }
 }
 
 fn day_and_time(ms: Option<i64>) -> Value {
     ms.and_then(chrono::DateTime::from_timestamp_millis).map_or(Value::Null, |t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string().into())
 }
 
-/// `search_history`. `own`: the conversation of the caller, which has the words because it just asked for them.
-pub fn tool_search(args: Value, own: &str) -> Result<Value, String> {
-    let a: Asked = serde_json::from_value(args).map_err(|e| e.to_string())?;
+/// What every answer says about itself, so that an agent nobody watches knows what it did not get.
+fn finish(mut answer: Value, mut notes: Vec<String>, scope: &Scope, mask: &Mask) -> Value {
+    answer["scope"] = scope.text(mask).into();
+    if !mask.store {
+        answer["masking"] = "patterns".into();
+        notes.push("The Password Store is locked, so only texts that look like keys were masked.".into());
+    }
+    answer["notes"] = notes.into();
+    answer
+}
+
+/// `search_history`. `gone`: nobody waits for the answer any more.
+pub fn tool_search(args: Value, asker: &Asker, gone: &AtomicBool) -> Result<Value, String> {
+    let a: Searching = serde_json::from_value(args).map_err(|e| e.to_string())?;
     if terms(&a.query).is_empty() {
         return Err("`query` needs a word of at least two letters.".into());
     }
-    let agents = match a.agent.as_deref() {
-        None => vec!["claude".to_owned(), "codex".into(), "opencode".into()],
-        Some(x) => vec![Agent::of(Some(x)).ok_or("`agent` is claude, codex or opencode.")?.name().to_owned()],
+    let agent = a.agent.as_deref().map(|x| Agent::of(Some(x)).ok_or("`agent` is claude, codex or opencode.")).transpose()?;
+    let scope = Scope::of(a.folder, a.all_folders, asker)?;
+    let end = Instant::now() + DEADLINE;
+    let filter = Filter {
+        agent: agent.map(|x| x.name().to_owned()), folder: scope.part.clone(), within: scope.within.clone(), without: asker.own.clone(),
+        since: a.days.map(|d| chrono::Utc::now().timestamp_millis() - i64::from(d) * 86_400_000), ..Default::default()
     };
-    let known = crate::history::list_session_history_for(&agents)?;
-    let folder = a.folder.as_deref().map(|f| folded(f.trim_end_matches('/')));
-    let refs: Vec<SessionRef> = known.iter()
-        .map(|e| SessionRef { id: e.session_id.clone(), cwd: e.cwd.clone(), path: Some(e.path.clone()).filter(|p| !p.is_empty()), agent: Some(e.agent.clone()), name: e.name.clone() })
-        .collect();
-    let since = a.days.map(|d| chrono::Utc::now().timestamp_millis() - i64::from(d) * 86_400_000);
-    let mut found = search(&a.query, &refs, true, &|| false);
-    found.retain(|m| m.session_id != own && folder.as_ref().is_none_or(|f| Finder::new(f).find(&folded(&m.cwd)).is_some()) && agents.iter().any(|x| x == m.agent) && since.is_none_or(|s| m.changed.is_some_and(|c| c >= s)));
+    // Only Codex itself knows the names of its conversations.
+    let named = if filter.wants(Agent::Codex) { crate::history::list_session_history_for(&["codex".to_owned()])? } else { vec![] };
+    let sessions: Vec<SessionRef> = named.into_iter().map(|e| SessionRef { id: e.session_id, cwd: e.cwd, path: None, agent: Some(e.agent), name: e.name }).collect();
+    let view = View { mask: Some(&asker.mask), tools: if a.tool_output { Tools::All } else { Tools::None } };
+    let stop = || gone.load(Ordering::Relaxed) || Instant::now() >= end;
+    let found = search_in(&Places::of_user(), &Search { query: &a.query, sessions: &sessions, all: true, filter: &filter, view: &view, threads: 4, patience: DEADLINE / 2, stop: &stop });
     let limit = a.limit.unwrap_or(10).clamp(1, 50);
-    let sessions: Vec<Value> = found.iter().take(limit).map(|m| {
+    let sessions: Vec<Value> = found.matches.iter().take(limit).map(|m| {
         serde_json::json!({
             "session": m.session_id, "agent": m.agent, "name": m.name, "folder": m.cwd, "last": day_and_time(m.changed), "hits": m.match_count,
             "passages": m.passages.iter().map(|p| serde_json::json!({ "message": p.message, "who": p.role, "when": day_and_time(p.at), "text": p.snippet })).collect::<Vec<_>>(),
         })
     }).collect();
-    Ok(serde_json::json!({ "sessions": sessions, "more": found.len().saturating_sub(limit) }))
+    let mut notes = Vec::new();
+    if scope.within.is_some() {
+        notes.push("Only conversations from your own folder were searched. `all_folders: true` searches all, `folder` those with a part of a path.".to_owned());
+    }
+    if !a.tool_output {
+        notes.push("What tools were given and answered was not searched. `tool_output: true` includes it.".into());
+    }
+    if found.late {
+        notes.push("The conversations of OpenCode were still being read, so new ones can be missing. Ask again in a moment.".into());
+    }
+    if !found.complete {
+        notes.push("There was no time for all conversations; the newest were read first, and `more` is not known. Ask again: what was read is remembered. `folder`, `days` or `agent` make it faster.".into());
+    }
+    if !found.unreadable.is_empty() {
+        notes.push("What `unreadable` names was not searched, or only as it was before: a match there would be missing.".into());
+    }
+    if asker.own.is_empty() {
+        notes.push("Muya does not know which conversation is yours, so it can be among the results.".into());
+    }
+    let more = if found.complete { found.total.saturating_sub(limit).into() } else { Value::Null };
+    let mut answer = serde_json::json!({ "sessions": sessions, "more": more, "complete": found.complete });
+    if !found.unreadable.is_empty() {
+        answer["unreadable"] = found.unreadable.into();
+    }
+    Ok(finish(answer, notes, &scope, &asker.mask))
 }
 
 /// `read_history`
-pub fn tool_read(args: Value) -> Result<Value, String> {
+pub fn tool_read(args: Value, asker: &Asker) -> Result<Value, String> {
     let a: Reading = serde_json::from_value(args).map_err(|e| e.to_string())?;
     if !crate::history::safe_session_id(&a.session) {
         return Err("`session` is the id from search_history.".into());
     }
-    let of = |agent: Agent| around(&SessionRef { id: a.session.clone(), agent: Some(agent.name().into()), ..Default::default() }, a.message, a.limit.unwrap_or(20).min(100), None);
-    let (agent, r) = [Agent::Claude, Agent::Codex, Agent::Opencode].into_iter().find_map(|g| of(g).ok().map(|r| (g, r))).ok_or("There is no stored conversation with this id.")?;
-    let messages: Vec<Value> = r.messages.iter().map(|t| serde_json::json!({ "message": t.message, "who": t.role, "when": day_and_time(t.at), "text": t.text })).collect();
-    Ok(serde_json::json!({ "session": a.session, "agent": agent.name(), "messages": messages, "earlier": r.earlier, "later": r.later }))
-}
-
-fn search_in(places: &Places, query: &str, sessions: &[SessionRef], claude: Vec<SessionRef>, all: bool, stop: &(dyn Fn() -> bool + Sync)) -> Vec<Match> {
-    let Some(q) = Query::new(query) else { return vec![] };
-    let codex = codex_files(places.codex.as_deref());
-    let opencode = opencode(places.opencode.clone());
-    let mut refs: Vec<SessionRef> = sessions.to_vec();
-    let listed = refs.len();
-    if all {
-        let named: std::collections::HashSet<String> = refs.iter().map(|r| r.id.clone()).collect();
-        let other = |id: &String, a: Agent, o: Origin| (!o.helper).then(|| SessionRef { id: id.clone(), cwd: o.cwd, agent: Some(a.name().into()), name: o.name, path: None });
-        let more = claude.into_iter()
-            .chain(codex.iter().filter(|(i, _)| !named.contains(*i)).filter_map(|(i, p)| other(i, Agent::Codex, codex_origin(p))))
-            .chain(opencode.talks.keys().filter_map(|i| other(i, Agent::Opencode, opencode.origins.get(i).cloned().unwrap_or_default())));
-        refs.extend(more.filter(|r| !named.contains(&r.id)));
-    }
-    let one = |r: &SessionRef, listed: bool| -> Option<Match> {
-        let agent = Agent::of(r.agent.as_deref())?;
-        let (path, found) = match agent {
-            Agent::Opencode => {
-                let mut f = Found::default();
-                opencode.talks.get(&r.id).into_iter().flatten().for_each(|m| f.look(&q, m.number, &m.message));
-                f.best();
-                (None, f)
-            }
-            Agent::Codex => (codex.get(&r.id).cloned(), Found::default()),
-            Agent::Claude => ((places.claude)(r), Found::default()),
-        };
-        let found = match &path { Some(p) => look_cached(p, agent, &q, stop)?, None => found };
-        let changed = path.as_deref().and_then(stamp).map(|s| s.1).or_else(|| opencode.origins.get(&r.id)?.changed).or_else(|| opencode.talks.get(&r.id)?.last()?.message.at);
-        let mut m = score(&q, r, agent, path, found, changed)?;
-        m.entry = (!listed && agent != Agent::Claude).then(|| crate::history::unlisted_entry(agent.name(), r, changed.unwrap_or(0)));
-        Some(m)
+    let scope = Scope::of(a.folder, a.all_folders, asker)?;
+    let may = |cwd: &str| {
+        let ok = scope.within.as_ref().is_none_or(|w| below(cwd, w)) && scope.part.as_ref().is_none_or(|p| has(&asker.mask.hide(cwd.to_owned()), p));
+        ok.then_some(()).ok_or_else(|| format!("This conversation is not from {}. `all_folders: true` reads it all the same.", scope.text(&asker.mask)))
     };
-    let next = AtomicUsize::new(0);
-    let out = Mutex::new(Vec::new());
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8).min(refs.len().max(1));
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| while !stop() {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(r) = refs.get(i) else { break };
-                if let Some(m) = one(r, i < listed) {
-                    out.lock().unwrap_or_else(|e| e.into_inner()).push(m);
-                }
-            });
+    let (places, view) = (Places::of_user(), View { mask: Some(&asker.mask), tools: if a.tool_output { Tools::All } else { Tools::None } });
+    let limit = a.limit.unwrap_or(20).clamp(1, 100);
+    let mut found = Err(NOT_THERE.to_owned());
+    for agent in [Agent::Claude, Agent::Codex, Agent::Opencode] {
+        match around_in(&places, &SessionRef { id: a.session.clone(), agent: Some(agent.name().into()), ..Default::default() }, a.message, limit, &view, &may) {
+            Err(None) => continue,
+            Err(Some(e)) => found = Err(e),
+            Ok(r) => found = Ok((agent, r)),
         }
-    });
-    let mut out = out.into_inner().unwrap_or_else(|e| e.into_inner());
-    out.sort_by(|a: &Match, b: &Match| b.score.total_cmp(&a.score).then_with(|| a.session_id.cmp(&b.session_id)));
-    out.truncate(MAX_SESSIONS);
-    out
+        break;
+    }
+    let (agent, r) = found?;
+    let messages: Vec<Value> = r.messages.iter().map(|t| serde_json::json!({ "message": t.message, "who": t.role, "when": day_and_time(t.at), "text": t.text })).collect();
+    let mut notes = Vec::new();
+    if r.left_out > 0 {
+        notes.push(format!("{} messages with what tools were given or answered were left out here. `tool_output: true` includes them.", r.left_out));
+    }
+    let answer = serde_json::json!({ "session": a.session, "agent": agent.name(), "messages": messages, "earlier": r.earlier, "later": r.later });
+    Ok(finish(answer, notes, &scope, &asker.mask))
 }
 
-fn score(q: &Query, r: &SessionRef, agent: Agent, path: Option<PathBuf>, f: Found, changed: Option<i64>) -> Option<Match> {
+fn score(q: &Query, r: &SessionRef, agent: Agent, path: Option<&Path>, f: Found, changed: Option<i64>) -> Option<Match> {
     let name = q.in_text(&folded(&one_line(r.name.as_deref().unwrap_or_default())));
     let place = q.in_text(&folded(&r.cwd));
     if f.has | name | place != q.all() {
@@ -773,6 +1056,9 @@ pub struct Around {
     /// There is more of the conversation before and after.
     pub earlier: bool,
     pub later: bool,
+    /// Messages of tools in between that are not shown.
+    #[serde(skip)]
+    left_out: usize,
     /// With a query: every message that has as many of its words as any other, first to last.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hits: Vec<u64>,
@@ -818,7 +1104,8 @@ impl Hits {
 /// With a query its words are marked and the messages with a hit are listed.
 pub fn around(r: &SessionRef, message: Option<u64>, limit: usize, query: Option<&str>) -> Result<Around, String> {
     let places = Places::of_user();
-    let mut out = around_in(&places, r, message, limit.clamp(1, 400))?;
+    let view = View { mask: None, tools: Tools::Asked };
+    let mut out = around_in(&places, r, message, limit.clamp(1, 400), &view, &|_| Ok(())).map_err(|e| e.unwrap_or_else(|| NOT_THERE.into()))?;
     if let Some(q) = query.and_then(Query::new) {
         for t in &mut out.messages {
             t.marks = marks(&t.text, &q);
@@ -831,7 +1118,7 @@ pub fn around(r: &SessionRef, message: Option<u64>, limit: usize, query: Option<
 fn hits_in(places: &Places, r: &SessionRef, q: &Query) -> Vec<u64> {
     let mut hits = Hits::default();
     match Agent::of(r.agent.as_deref()) {
-        Some(Agent::Opencode) => opencode(places.opencode.clone()).talks.get(&r.id).into_iter().flatten().for_each(|m| hits.look(q, m.number, &m.message)),
+        Some(Agent::Opencode) => talks(places).0.talk(&r.id).into_iter().flatten().for_each(|m| hits.look(q, m.number, &m.message)),
         Some(agent) => if let Some(path) = file_of(places, agent, r) {
             let mut low = Vec::new();
             let _ = lines(&path, |number, _, line| {
@@ -852,22 +1139,40 @@ fn file_of(places: &Places, agent: Agent, r: &SessionRef) -> Option<PathBuf> {
     if agent == Agent::Codex { codex_files(places.codex.as_deref()).remove(&r.id) } else { (places.claude)(r) }
 }
 
-fn around_in(places: &Places, r: &SessionRef, message: Option<u64>, limit: usize) -> Result<Around, String> {
-    const NONE: &str = "There is no stored conversation with this id.";
-    let agent = Agent::of(r.agent.as_deref()).ok_or("Unknown agent.")?;
+const NOT_THERE: &str = "There is no stored conversation with this id.";
+
+fn talks(places: &Places) -> (std::sync::Arc<opencode::Database>, Option<Problem>) {
+    let from = Instant::now();
+    opencode::get(places.opencode.as_deref(), &|| from.elapsed() > Duration::from_secs(20))
+}
+
+/// `may`: whether a conversation from this folder may be read at all. An error of `None`: there is no such conversation.
+fn around_in(places: &Places, r: &SessionRef, message: Option<u64>, limit: usize, view: &View, may: &dyn Fn(&str) -> Result<(), String>) -> Result<Around, Option<String>> {
+    let agent = Agent::of(r.agent.as_deref()).ok_or_else(|| Some("Unknown agent.".to_owned()))?;
     let before = message.map_or(limit, |_| limit / 2);
-    let wanted = |n: u64, m: &Message| m.role != Role::Tool || Some(n) == message;
+    let after = limit - before.min(limit);
+    let left_out = std::cell::Cell::new(0);
+    let wanted = |n: u64, m: &Message| {
+        let w = m.role != Role::Tool || view.tools == Tools::All || (view.tools == Tools::Asked && Some(n) == message);
+        left_out.set(left_out.get() + usize::from(!w));
+        w
+    };
+    let turn = |n: u64, m: Message| turn(n, Message { text: view.text(m.text), ..m }, Some(n) == message);
     let mut out = Around::default();
     if agent == Agent::Opencode {
-        let db = opencode(places.opencode.clone());
-        let all = db.talks.get(&r.id).ok_or(NONE)?;
+        let (db, problem) = talks(places);
+        let Some(all) = db.talk(&r.id) else {
+            return Err(problem.map(|p| if p == Problem::Late { "The conversations of OpenCode are still being read. Try again." } else { "The database of OpenCode could not be read." }.into()));
+        };
+        may(db.origins.get(&r.id).map_or("", |o| o.cwd.as_str())).map_err(Some)?;
         let at = message.map_or(all.len(), |n| all.partition_point(|m| m.number < n));
-        let (from, to) = (at.saturating_sub(before), (at + limit - before.min(limit)).min(all.len()));
-        out.messages = all[from..to].iter().map(|m| turn(m.number, Message { role: m.message.role, at: m.message.at, text: m.message.text.clone() }, Some(m.number) == message)).collect();
+        let (from, to) = (at.saturating_sub(before), (at + after).min(all.len()));
+        out.messages = all[from..to].iter().map(|m| turn(m.number, m.message.clone())).collect();
         (out.earlier, out.later) = (from > 0, to < all.len());
         return Ok(out);
     }
-    let path = file_of(places, agent, r).ok_or(NONE)?;
+    let path = file_of(places, agent, r).ok_or(None)?;
+    may(&if agent == Agent::Codex { codex_origin(&path).cwd } else { crate::history::cached_cwd(&path).unwrap_or_default() }).map_err(Some)?;
     // Only the places of the earlier lines are kept: one line can be many megabytes.
     let mut earlier: Vec<(u64, u64, usize)> = Vec::new();
     let mut later = Vec::new();
@@ -877,11 +1182,11 @@ fn around_in(places: &Places, r: &SessionRef, message: Option<u64>, limit: usize
             return true;
         }
         for m in agent.messages(line).into_iter().filter(|m| wanted(number, m)) {
-            if later.len() == limit - before.min(limit) {
+            if later.len() == after {
                 out.later = true;
                 return false;
             }
-            later.push(turn(number, m, Some(number) == message));
+            later.push(turn(number, m));
         }
         true
     }).map_err(|e| format!("The conversation could not be read: {e}"))?;
@@ -897,7 +1202,7 @@ fn around_in(places: &Places, r: &SessionRef, message: Option<u64>, limit: usize
                 out.earlier = true;
                 break;
             }
-            first.push(turn(number, m, false));
+            first.push(turn(number, m));
         }
         if out.earlier {
             break;
@@ -905,7 +1210,7 @@ fn around_in(places: &Places, r: &SessionRef, message: Option<u64>, limit: usize
     }
     first.reverse();
     first.append(&mut later);
-    out.messages = first;
+    (out.messages, out.left_out) = (first, left_out.get());
     Ok(out)
 }
 

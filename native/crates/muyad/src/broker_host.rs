@@ -239,6 +239,11 @@ impl BrokerHost for MuyadBrokerHost {
         credstore::secret_for_ref(&self.0.vault, reference).map_err(locked_or)
     }
 
+    fn vault_values(&self) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+        // By id: two entries can have the same name.
+        credstore::list_meta(&self.0.vault)?.into_iter().map(|m| credstore::secret_for_ref(&self.0.vault, &m.id).map(|v| (m.label, v))).collect()
+    }
+
     fn vault_edit_credential(&self, reference: &str, e: muya_core::broker::SecretEdit) -> Result<SecretMeta, String> {
         let edit = credstore::CredEdit { value: e.value, new_name: e.new_name, description: e.description, kind: e.kind, group: e.group };
         credstore::edit_credential(&self.0.vault, reference, edit).map(secret_meta).map_err(locked_or)

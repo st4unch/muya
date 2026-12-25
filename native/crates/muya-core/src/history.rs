@@ -105,7 +105,7 @@ fn scan_names(
 
 /// The session's name, cached per transcript. A transcript only ever grows, so when
 /// it got longer only the new tail is read; anything else (shrunk, rewritten) rescans.
-fn session_name(path: &Path, len: u64, mtime: i64) -> Option<String> {
+pub(crate) fn session_name(path: &Path, len: u64, mtime: i64) -> Option<String> {
     session_name_ranked(path, len, mtime).map(|(_, n)| n)
 }
 
@@ -212,7 +212,7 @@ fn cwd_from_transcript(path: &Path) -> Option<String> {
 
 /// A transcript's cwd never changes, so once found it is read once per file. Not found
 /// yet (a brand-new session whose first lines carry no cwd) is not remembered.
-fn cached_cwd(path: &Path) -> Option<String> {
+pub(crate) fn cached_cwd(path: &Path) -> Option<String> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(hit) = cache.lock().ok().and_then(|c| c.get(path).cloned()) {
