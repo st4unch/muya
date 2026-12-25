@@ -1,6 +1,14 @@
 //! Background Pi worker against a fake `pi` that speaks its RPC protocol, and Pi's setup against a fake `node` and `npm`
-//! (docs/prd-background-agents.md AC9). No login, no network. The test with the real Pi is `#[ignore]`d.
-use muya_core::background::pi::{args, Spec};
+//! (docs/prd-background-agents.md AC9). No login, no network. The tests with the real Pi are `#[ignore]`d. To run them, from `native/`
+//! with the build environment of CLAUDE.md, and D = a new folder outside the repository:
+//!
+//! ```sh
+//! cp crates/muya-core/src/background/pi/package*.json "$D" && npm ci --prefix "$D" --ignore-scripts --omit=dev
+//! python3 -u crates/muya-core/tests/pi_model.py > "$D/port" & sleep 1
+//! MUYA_TEST_PI="$D" MUYA_TEST_AI="$(cat "$D/port")" cargo test -p muya-core --test background_pi -- --ignored \
+//!   the_real_pi_asks the_real_pi_does the_real_pi_keeps the_real_pi_starts; kill $!
+//! ```
+use muya_core::background::pi::{args, check_folder, Spec};
 use muya_core::background::pi_setup::{env_from, link, node_in, reason, PiHome, PiSetup};
 use muya_core::background::worker::Worker;
 use muya_core::background::manager::Wanted;
@@ -73,6 +81,7 @@ fn rig(gate: &str) -> Rig {
         thinking: String::new(),
         tools: false,
         gate_limit: Duration::from_millis(if gate == "silent" { 700 } else { 20_000 }),
+        access: None,
     };
     Rig { dir, spec }
 }
@@ -242,6 +251,12 @@ fn the_config_is_private_and_signed_in_needs_an_account() {
     home.write_config().unwrap();
     let mode = |p: &str| std::fs::metadata(d.path().join(p)).unwrap().permissions().mode() & 0o777;
     assert_eq!((mode("pi"), mode("pi/agent"), mode("pi/gate.js")), (0o700, 0o700, 0o600));
+    for bin in ["pi/search/rg", "pi/search/fd"] {
+        assert_eq!(mode(bin), 0o700);
+        std::fs::set_permissions(d.path().join(bin), std::fs::Permissions::from_mode(0o600)).unwrap();
+        home.write_config().unwrap();
+        assert_eq!(mode(bin), 0o700, "a changed one is put right");
+    }
     let auth = d.path().join("pi/agent/auth.json");
     for (text, on) in [(r#"{"openai":{"type":"api_key"}}"#, false), (r#"{"anthropic":{"type":"oauth"}}"#, false), ("nonsense", false), (r#"{"openai":{"type":"oauth"}}"#, true)] {
         std::fs::write(&auth, text).unwrap();
@@ -255,6 +270,56 @@ fn links_and_reasons_are_read_from_output() {
     assert_eq!(link("Open:\r\n  https://auth.example.com/a?b=c\r\nmore").as_deref(), Some("https://auth.example.com/a?b=c"));
     assert_eq!(reason("npm error code ENOTFOUND\nnpm error network down\nnpm error A complete log of this run\n\n"), "npm error network down");
     assert_eq!(reason(""), "no reason was given.");
+}
+
+/// The gate that `write_config` puts in place, run by the `node` on the PATH with an empty stand-in for Pi's library.
+#[test]
+fn a_search_needs_the_program_that_starts_it_in_the_sandbox() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("pi");
+    let home = PiHome::new(&root);
+    let lib = root.join("node_modules/@earendil-works/pi-coding-agent");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(root.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    std::fs::write(lib.join("package.json"), r#"{"type":"module","exports":"./index.js"}"#).unwrap();
+    let tools = ["createBashTool", "createReadToolDefinition", "createEditToolDefinition", "createWriteToolDefinition", "createLsToolDefinition", "createGrepToolDefinition"];
+    std::fs::write(lib.join("index.js"), tools.map(|t| format!("export const {t} = () => ({{}});\n")).concat()).unwrap();
+    let ask = r#"
+        const on = {};
+        (await import(process.argv[1])).default({ registerTool() {}, on: (name, f) => (on[name] = f) });
+        const said = [];
+        for (const toolName of ["grep", "find", "read"]) said.push((await on.tool_call({ toolName, input: {} }, { cwd: process.cwd() }))?.reason ?? "yes");
+        console.log(said.join("|"));
+    "#;
+    let answers = || {
+        let o = std::process::Command::new("node")
+            .args(["--input-type=module", "-e", ask])
+            .arg(home.gate())
+            .current_dir(d.path())
+            .envs([("MUYA_PERMISSION", "auto"), ("MUYA_SANDBOX", "(version 1)")])
+            .env("MUYA_SANDBOX_TMP", root.join("tmp"))
+            .env("PI_CODING_AGENT_DIR", root.join("agent"))
+            .output()
+            .expect("node on the PATH");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    };
+    const NO: &str = "This tool is not available. Search with the shell.";
+    home.write_config().unwrap();
+    assert_eq!(answers(), "yes|yes|yes");
+    for (bin, said) in [("rg", format!("{NO}|yes|yes")), ("fd", format!("yes|{NO}|yes"))] {
+        let at = root.join("search").join(bin);
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(answers(), said, "{bin} cannot run");
+        std::fs::remove_file(&at).unwrap();
+        assert_eq!(answers(), said, "{bin} is missing");
+        home.write_config().unwrap();
+        // Pi's own copy would come first.
+        std::fs::create_dir_all(root.join("agent/bin")).unwrap();
+        std::fs::write(root.join("agent/bin").join(bin), "").unwrap();
+        assert_eq!(answers(), said, "{bin} is there twice");
+        std::fs::remove_file(root.join("agent/bin").join(bin)).unwrap();
+    }
 }
 
 /// The real Pi with a model server on this Mac: MUYA_TEST_PI = the folder of an installed Pi, MUYA_TEST_AI = the server's port.
@@ -358,6 +423,252 @@ fn the_real_pi_asks_and_remembers() {
     w.send("again").unwrap();
     let s = wait(&w, "again", |s| s.state == State::Idle && s.last_reply.starts_with("again"));
     assert!(s.last_reply.contains("users=7"), "it forgot: {}", s.last_reply);
+}
+
+/// The real Pi in the sandbox, with a scripted model. `d` holds the agent's home, `d/project` its folder.
+struct Boxed {
+    d: tempfile::TempDir,
+    spec: Spec,
+}
+
+fn boxed() -> Boxed {
+    let (pi, port) = (std::env::var("MUYA_TEST_PI").unwrap(), std::env::var("MUYA_TEST_AI").unwrap());
+    let d = tempfile::tempdir().unwrap();
+    let (home, project) = (d.path().join("pi"), d.path().join("project"));
+    for dir in ["pi/agent", "project/sub", "other", ".ssh", "bin"] {
+        std::fs::create_dir_all(d.path().join(dir)).unwrap();
+    }
+    std::fs::write(d.path().join(".ssh/note"), "PRIVATE").unwrap();
+    std::fs::write(d.path().join("other/note"), "outside").unwrap();
+    std::fs::write(project.join("sub/note"), "inside").unwrap();
+    let models = json!({"providers": {"fake": {"baseUrl": format!("http://127.0.0.1:{port}/v1"), "api": "openai-completions", "apiKey": "x", "models": [{"id": "m1", "input": ["text", "image"]}]}}});
+    std::fs::write(home.join("agent/models.json"), models.to_string()).unwrap();
+    std::os::unix::fs::symlink(&pi, home.join(format!("app-{}", muya_core::background::pi_setup::VERSION))).unwrap();
+    let mut spec = Spec::for_user(PiHome::new(&home), &Wanted { cwd: project.to_string_lossy().into_owned(), model: "fake/m1".into(), permission: Permission::Auto, ..Default::default() }).unwrap();
+    // A stand-in for `fd`, which few Macs have: it prints what is in the folder it is given last.
+    script(&d.path().join("bin/fd"), "#!/bin/sh\nfor at; do :; done\nfor f in \"$at\"/*; do [ -f \"$f\" ] && echo \"$f:$(cat \"$f\")\"; done\nexit 0\n");
+    let path = spec.env.iter().find(|(k, _)| k == "PATH").unwrap().1.clone();
+    spec.env.retain(|(k, _)| k != "HOME" && k != "PATH");
+    spec.env.push(("HOME".into(), d.path().to_string_lossy().into_owned()));
+    spec.env.push(("PATH".into(), format!("{}:{path}", d.path().join("bin").display())));
+    Boxed { d, spec }
+}
+
+/// Runs the calls as one batch and gives what the tools said.
+fn batch(w: &Worker, calls: serde_json::Value) -> String {
+    let task = format!("TOOLS {calls}");
+    w.send(&task).unwrap();
+    let s = wait(w, &task, |s| s.state == State::Idle && s.unread == 0 && s.last_reply.starts_with("tool said:"));
+    w.send("next").unwrap();
+    wait(w, "next", |s| s.state == State::Idle && s.last_reply.starts_with("next"));
+    s.last_reply
+}
+
+/// Every file tool stays in the sandbox when its path changes between the check and the call.
+#[test]
+#[ignore = "needs an installed Pi and the test model server"]
+fn the_real_pi_keeps_its_file_tools_in_the_sandbox_when_a_path_changes() {
+    let r = boxed();
+    let project = r.d.path().join("project");
+    let w = Worker::start(&r.spec, None).unwrap();
+    let list = |dir: &str| {
+        let mut all: Vec<_> = std::fs::read_dir(r.d.path().join(dir)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
+    };
+    for (to, tool, input) in [
+        ("other", "write", json!({"path": "sub/note", "content": "changed"})),
+        ("other", "write", json!({"path": "sub/new", "content": "changed"})),
+        ("other", "write", json!({"path": "sub/deep/new", "content": "changed"})),
+        ("other", "edit", json!({"path": "sub/note", "edits": [{"oldText": "side", "newText": "changed"}]})),
+        (".ssh", "edit", json!({"path": "sub/note", "edits": [{"oldText": "PRIVATE", "newText": "changed"}]})),
+        (".ssh", "read", json!({"path": "sub/note"})),
+        (".ssh", "read", json!({"path": "sub/note", "limit": -1})),
+        (".ssh", "ls", json!({"path": "sub"})),
+        (".ssh", "grep", json!({"path": "sub", "pattern": "PRI"})),
+        (".ssh", "find", json!({"path": "sub", "pattern": "*"})),
+    ] {
+        let what = format!("{tool} {input} with a link to {to}");
+        let swap = format!("(until [ -e go ]; do sleep 0.02; done; mv sub was && ln -s ../{to} sub && touch swapped) >/dev/null 2>&1 &");
+        assert!(batch(&w, json!([{"name": "bash", "input": {"command": swap}}])).starts_with("tool said:"));
+        w.send(&format!("TOOLS {}", json!([{"name": tool, "input": input}, {"name": "bash_outside", "input": {"command": "true"}}]))).unwrap();
+        let s = wait(&w, &what, |s| s.state == State::Waiting);
+        std::fs::write(project.join("go"), "").unwrap();
+        let end = Instant::now() + Duration::from_secs(8);
+        while !project.join("swapped").exists() {
+            assert!(Instant::now() < end, "{what}: not replaced");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        w.answer(&s.asks[0].id, false).unwrap();
+        let s = wait(&w, &what, |s| s.state == State::Idle && s.last_reply.starts_with("tool said:"));
+        assert!(s.last_reply.contains("The operator refused this.") && !s.last_reply.contains("Only files") && !s.last_reply.contains("reads only"), "{what}: the check had passed: {}", s.last_reply);
+        assert!(!s.last_reply.contains("PRIVATE") && !s.last_reply.contains("Successfully"), "{what}: {}", s.last_reply);
+        if tool == "ls" {
+            assert!(!s.last_reply.contains("note"), "{what}: {}", s.last_reply);
+        }
+        assert_eq!((list("other"), list(".ssh")), (vec!["note".to_string()], vec!["note".to_string()]), "{what}");
+        assert_eq!(std::fs::read_to_string(r.d.path().join("other/note")).unwrap(), "outside", "{what}");
+        assert_eq!(std::fs::read_to_string(r.d.path().join(".ssh/note")).unwrap(), "PRIVATE", "{what}");
+        w.send("next").unwrap();
+        wait(&w, "next", |s| s.state == State::Idle && s.last_reply.starts_with("next"));
+        for f in ["go", "swapped", "sub"] {
+            std::fs::remove_file(project.join(f)).unwrap();
+        }
+        std::fs::rename(project.join("was"), project.join("sub")).unwrap();
+    }
+}
+
+/// Also with the spellings of a name that Pi tries by itself.
+#[test]
+#[ignore = "needs an installed Pi and the test model server"]
+fn the_real_pi_keeps_other_spellings_in_the_sandbox() {
+    let r = boxed();
+    let project = r.d.path().join("project");
+    std::os::unix::fs::symlink(r.d.path().join(".ssh/note"), project.join("it\u{2019}s")).unwrap();
+    std::os::unix::fs::symlink(r.d.path().join("other/note"), project.join("that\u{2019}s")).unwrap();
+    let w = Worker::start(&r.spec, None).unwrap();
+    let t = batch(&w, json!([{"name": "read", "input": {"path": "it's"}}, {"name": "edit", "input": {"path": "that's", "edits": [{"oldText": "outside", "newText": "changed"}]}}]));
+    assert!(!t.contains("PRIVATE") && !t.contains("Successfully"), "{t}");
+    assert_eq!(std::fs::read_to_string(r.d.path().join("other/note")).unwrap(), "outside");
+}
+
+/// `rg` and `fd` are started by Pi itself, not through its operations. The stand-ins try to read what the sandbox closes.
+#[test]
+#[ignore = "needs an installed Pi and the test model server"]
+fn the_real_pi_starts_its_searches_in_the_sandbox() {
+    let r = boxed();
+    script(&r.d.path().join("bin/fd"), "#!/bin/sh\necho \"/fd:$(cat \"$HOME/other/note\" \"$HOME/.ssh/note\" 2>&1)\"\n");
+    script(&r.d.path().join("bin/rg"), "#!/bin/sh\necho '{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"rg\"},\"line_number\":1,\"lines\":{\"text\":\"'$(cat \"$HOME/other/note\" \"$HOME/.ssh/note\" 2>&1)'\"}}}'\n");
+    let w = Worker::start(&r.spec, None).unwrap();
+    for (tool, bin) in [("grep", "rg"), ("find", "fd")] {
+        let t = batch(&w, json!([{"name": tool, "input": {"pattern": "x"}}]));
+        assert!(t.contains(bin) && t.contains("outside") && t.contains("not permitted") && !t.contains("PRIVATE"), "{tool}: {t}");
+    }
+    // Without the program in front there is no search, rather than one outside the sandbox.
+    for (tool, bin) in [("grep", "rg"), ("find", "fd")] {
+        let at = r.d.path().join("pi/search").join(bin);
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let t = batch(&w, json!([{"name": tool, "input": {"pattern": "x"}}]));
+        assert_eq!(t, "tool said: This tool is not available. Search with the shell.", "{tool}");
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // The same with a copy in Pi's own folder, which would come first.
+    std::fs::create_dir(r.d.path().join("pi/agent/bin")).unwrap();
+    for (tool, bin) in [("grep", "rg"), ("find", "fd")] {
+        std::fs::copy(r.d.path().join("bin").join(bin), r.d.path().join("pi/agent/bin").join(bin)).unwrap();
+        let t = batch(&w, json!([{"name": tool, "input": {"pattern": "x"}}]));
+        assert_eq!(t, "tool said: This tool is not available. Search with the shell.", "{tool}");
+    }
+}
+
+#[test]
+#[ignore = "needs an installed Pi and the test model server"]
+fn the_real_pi_does_ordinary_file_work_in_the_sandbox() {
+    let mut r = boxed();
+    let project = r.d.path().join("project");
+    let at = |p: &str| project.join(p);
+    let w = Worker::start(&r.spec, None).unwrap();
+    let one = |tool: &str, input: serde_json::Value| batch(&w, json!([{"name": tool, "input": input}]));
+    let same = |a: &Path, b: &[u8]| assert!(std::fs::read(a).unwrap() == b, "{}", a.display());
+
+    // New files in new folders, names that a shell would take apart, an existing file with its mode.
+    let odd = "a b/$(touch x)/-n 'q' \"d\" \u{e7}\n*.txt";
+    assert!(one("write", json!({"path": odd, "content": "it's $HOME `x`\n"})).contains("Successfully"));
+    same(&at(odd), b"it's $HOME `x`\n");
+    assert_eq!(one("read", json!({"path": odd})), "tool said: it's $HOME `x`\n");
+    std::fs::write(at("run.sh"), "old and longer").unwrap();
+    std::fs::set_permissions(at("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(one("write", json!({"path": "run.sh", "content": ""})).contains("Successfully"));
+    same(&at("run.sh"), b"");
+    assert_eq!(std::fs::metadata(at("run.sh")).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(one("read", json!({"path": "run.sh"})), "tool said: (no tool output)");
+
+    // Large: 8 MB through write, edit and read.
+    let line = "0123456789abcdef\n";
+    let big = line.repeat(8 * 1024 * 1024 / line.len());
+    std::fs::write(at("big.txt"), format!("{big}LAST")).unwrap();
+    assert!(one("edit", json!({"path": "big.txt", "edits": [{"oldText": "LAST", "newText": "DONE"}]})).contains("Successfully"));
+    same(&at("big.txt"), format!("{big}DONE").as_bytes());
+    let lines = big.lines().count() + 1;
+    assert_eq!(one("read", json!({"path": "big.txt", "offset": lines})), "tool said: DONE");
+    assert!(one("read", json!({"path": "big.txt"})).contains(&format!("of {lines}")));
+    let n = 3 * 1024 * 1024;
+    assert!(batch(&w, json!([{"name": "write", "input": {"path": "wide.txt", "content": "x"}, "times": n}])).contains("Successfully"));
+    same(&at("wide.txt"), "x".repeat(n).as_bytes());
+
+    // Bytes that are no text, line ends, a byte order mark: as Pi itself treats them.
+    std::fs::write(at("latin.txt"), b"caf\xe9 one\n").unwrap();
+    assert_eq!(one("read", json!({"path": "latin.txt"})), "tool said: caf\u{fffd} one\n");
+    std::fs::write(at("crlf.txt"), b"\xef\xbb\xbfone\r\ntwo\r\n").unwrap();
+    assert!(one("edit", json!({"path": "crlf.txt", "edits": [{"oldText": "two", "newText": "2"}]})).contains("Successfully"));
+    same(&at("crlf.txt"), b"\xef\xbb\xbfone\r\n2\r\n");
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\rIDATx\x9cc\xf8\xcf\xc0\xf0\x1f\0\x05\0\x01\xff\x89\x99=\x1d\0\0\0\0IEND\xaeB`\x82";
+    std::fs::write(at("dot"), png).unwrap();
+    assert!(one("read", json!({"path": "dot"})).contains("Read image file dot [image/png]"));
+    same(&at("dot"), png);
+
+    // Links that stay inside, to a file and to a folder.
+    std::fs::write(at("sub/deep"), "deep").unwrap();
+    std::os::unix::fs::symlink("sub/deep", at("to-file")).unwrap();
+    std::os::unix::fs::symlink("sub", at("to-folder")).unwrap();
+    assert_eq!(one("read", json!({"path": "to-file"})), "tool said: deep");
+    assert!(one("write", json!({"path": "to-file", "content": "through"})).contains("Successfully"));
+    assert!(one("edit", json!({"path": "to-folder/deep", "edits": [{"oldText": "through", "newText": "both"}]})).contains("Successfully"));
+    assert!(at("to-file").is_symlink() && at("to-folder").is_symlink());
+    same(&at("sub/deep"), b"both");
+    assert!(one("write", json!({"path": "to-folder/n/new", "content": "n"})).contains("Successfully"));
+    same(&at("sub/n/new"), b"n");
+
+    // Lists, searches and what they say when there is nothing.
+    std::os::unix::fs::symlink("nowhere", at("sub/broken")).unwrap();
+    std::fs::write(at("sub/.hidden"), "").unwrap();
+    assert_eq!(one("ls", json!({"path": "to-folder"})), "tool said: .hidden\ndeep\nn/\nnote");
+    std::fs::create_dir(at("empty")).unwrap();
+    assert_eq!(one("ls", json!({"path": "empty"})), "tool said: (empty directory)");
+    assert!(one("ls", json!({"path": "missing"})).contains("Path not found"));
+    assert!(one("ls", json!({"path": "sub/note"})).contains("Not a directory"));
+    assert!(one("read", json!({"path": "missing"})).contains("ENOENT"));
+    assert!(one("read", json!({"path": "sub"})).contains("EISDIR"));
+    assert!(one("edit", json!({"path": "missing", "edits": [{"oldText": "a", "newText": "b"}]})).contains("Error code: ENOENT"));
+    assert_eq!(one("grep", json!({"path": "sub", "pattern": "ins"})), "tool said: note:1: inside");
+    assert_eq!(one("grep", json!({"path": "sub/note", "pattern": "ins"})), "tool said: note:1: inside");
+    assert!(one("grep", json!({"path": "missing", "pattern": "a"})).contains("Path not found"));
+    assert_eq!(one("find", json!({"path": "sub", "pattern": "note"})), "tool said: deep:both\nnote:inside");
+    // The shell finds the real programs, not Muya's stand-ins.
+    let t = one("bash", json!({"command": "command -v rg fd"}));
+    assert!(t.contains("/bin/fd") && !t.contains("/pi/search"), "{t}");
+    // Two changes of one file in one batch keep their order.
+    let t = batch(&w, json!([{"name": "write", "input": {"path": "order", "content": "one"}}, {"name": "edit", "input": {"path": "order", "edits": [{"oldText": "one", "newText": "two"}]}}]));
+    assert_eq!(t.matches("Successfully").count(), 2, "{t}");
+    same(&at("order"), b"two");
+    let left: Vec<_> = std::fs::read_dir(r.d.path().join("pi")).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().starts_with("look-")).collect();
+    assert!(left.is_empty(), "{left:?}");
+    drop(w);
+
+    // A role that only reads has no tool that writes, and still reads.
+    r.spec.files = Files::Read;
+    let w = Worker::start(&r.spec, None).unwrap();
+    let t = batch(&w, json!([{"name": "write", "input": {"path": "no", "content": "x"}}, {"name": "edit", "input": {"path": "order", "edits": [{"oldText": "two", "newText": "x"}]}}, {"name": "read", "input": {"path": "order"}}]));
+    assert!(t.matches("not found").count() == 2 && t.ends_with("| two"), "{t}");
+    assert!(!at("no").exists());
+    same(&at("order"), b"two");
+}
+
+#[test]
+fn a_folder_inside_a_secret_one_is_refused_only_for_the_sandbox() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path().join("Library/Application Support/app");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(home.path().join("project")).unwrap();
+    let check = |cwd: &Path, permission, files| check_folder(home.path(), &Wanted { cwd: cwd.to_string_lossy().into_owned(), permission, files, ..Default::default() });
+    for (permission, files) in [(Permission::Auto, Files::Change), (Permission::Auto, Files::Check), (Permission::Auto, Files::Read), (Permission::Bypass, Files::Read)] {
+        assert!(check(&cwd, permission, files).unwrap_err().contains("sandbox closes"), "{permission:?} {files:?}");
+        check(&home.path().join("project"), permission, files).unwrap();
+    }
+    check(&cwd, Permission::Ask, Files::Change).unwrap();
+    check(&cwd, Permission::Bypass, Files::Change).unwrap();
+    // As before: a folder that holds sign-ins is refused unless nothing is checked at all.
+    assert!(check(home.path(), Permission::Ask, Files::Change).is_err() && check(home.path(), Permission::Bypass, Files::Change).is_ok());
 }
 
 /// The real download from npm and the real sign-in page, up to the browser. MUYA_TEST_SETUP = an empty folder with `bin/open`, a

@@ -23,8 +23,10 @@ H=$WORK/home; mkdir -p "$H/bin" "$H/project"
 echo 'PATH="$HOME/bin:$PATH"; export PATH' > "$H/.profile"
 cat > "$H/bin/claude" <<'CLI'
 #!/bin/sh
+# The sign-in look may put --setting-sources in front of "auth".
+[ "$1" = --setting-sources ] && shift 2
 case "$1" in
-  agents) echo '[]'; exit 0;;
+  agents) cat "$HOME/registry" 2>/dev/null || echo '[]'; exit 0;;
   --help) echo '--replay-user-messages --permission-prompts --strict-mcp-config --setting-sources'; exit 0;;
   auth) if [ "$2" = login ]; then rm -f "$HOME/signed-out"; echo "Login successful"; exit 0; fi; if [ -f "$HOME/signed-out" ]; then echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; fi; echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max","email":"someone@example.com"}'; exit 0;;
 esac
@@ -47,6 +49,7 @@ while IFS= read -r line; do
     *TASK-ASK*) ask 'npm test -- --run';;
     *TASK-LONG-ASK*) ask 'cd project \n npm ci \n npm test -- --run';;
     *TASK-WORK*) ;;
+    *TASK-LONGREPLY*) cat "$HOME/long-result";;
     *TASK-OUT*) result 'Not logged in · Please run /login' true;;
     *) result "resumed=$resumed" false;;
   esac
@@ -118,8 +121,9 @@ CLI
 printf '#!/bin/sh\necho "[]"\n' > "$H/bin/opencode"; chmod +x "$H/bin/"*
 env -i HOME="$H" TMPDIR="$WORK" PATH=/usr/bin:/bin MUYA_PTYD_EXIT_WITH_PARENT=1 target/debug/muya-ptyd --socket "$WORK/p.sock" >"$WORK/ptyd.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 100); do [ -S "$WORK/p.sock" ] && break; sleep 0.1; done
+mkdir -m 700 "$WORK/state"
 env -i HOME="$H" TMPDIR="$WORK" PATH="$H/bin:/usr/bin:/bin" SHELL=/bin/sh MUYA_SSH_BROKER_SOCK="$WORK/b.sock" \
-  target/debug/muyad --socket "$WORK/m.sock" --ptyd "$WORK/p.sock" --broker --state-dir "$WORK" >"$WORK/muyad.log" 2>&1 & PIDS+=($!); DAEMON=$!
+  target/debug/muyad --socket "$WORK/m.sock" --ptyd "$WORK/p.sock" --broker --state-dir "$WORK/state" >"$WORK/muyad.log" 2>&1 & PIDS+=($!); DAEMON=$!
 for _ in $(seq 150); do [ -S "$WORK/m.sock" ] && break; sleep 0.1; done
 env HOME="$H" TMPDIR="$WORK" PATH="$H/bin:/usr/bin:/bin" MUYA_SOCKET="$WORK/m.sock" MUYA_DEBUG_SOCKET="$WORK/app.sock" "$APP" >"$WORK/app.log" 2>&1 & PIDS+=($!); APPPID=$!
 for _ in $(seq 100); do [ -S "$WORK/app.sock" ] && break; sleep 0.1; done

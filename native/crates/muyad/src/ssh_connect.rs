@@ -166,6 +166,7 @@ impl Muyad {
                         if let (Some(sec), Some(m)) = (g.1.take(), me.upgrade()) {
                             let mut bytes = Zeroizing::new(sec.as_bytes().to_vec());
                             bytes.push(b'\n');
+                            m.notices.key(id, true);
                             m.send_input(id, bytes.to_vec());
                         }
                     }

@@ -47,13 +47,80 @@ public struct HistoryEntry: Equatable, Sendable {
     }
 }
 
+/// Something that was said, with the words of the search marked by the daemon.
+public struct MarkedText: Equatable, Sendable {
+    /// Its number in the conversation.
+    public var message: Int64
+    /// "user" | "assistant" | "tool"
+    public var role: String
+    public var at: Int64?
+    public var text: String
+    public var marks: [NSRange]
+
+    public init?(json d: [String: Any], text key: String = "text") {
+        guard let n = (d["message"] as? NSNumber)?.int64Value, let role = d["role"] as? String, let text = d[key] as? String else { return nil }
+        message = n; self.role = role; self.text = text
+        at = (d["at"] as? NSNumber)?.int64Value
+        let length = (text as NSString).length
+        marks = (d["marks"] as? [[NSNumber]] ?? []).compactMap { $0.count == 2 ? NSRange(location: $0[0].intValue, length: $0[1].intValue) : nil }
+            .filter { $0.location >= 0 && $0.length > 0 && $0.location + $0.length <= length }
+    }
+
+    public func who(_ agent: String) -> String {
+        switch role {
+        case "user": return "You"
+        case "tool": return "Tool"
+        default: return agent == "codex" ? "Codex" : agent == "opencode" ? "opencode" : "Claude"
+        }
+    }
+}
+
+/// Part of a conversation, as `sessions.around` sends it.
+public struct ConversationPart: Equatable, Sendable {
+    public var messages: [MarkedText]
+    public var earlier: Bool
+    public var later: Bool
+    /// The messages with a hit in the whole conversation, first to last.
+    public var hits: [Int64]
+
+    public init?(json d: [String: Any]) {
+        guard let m = d["messages"] as? [[String: Any]] else { return nil }
+        messages = m.compactMap { MarkedText(json: $0) }
+        earlier = (d["earlier"] as? Bool) ?? false
+        later = (d["later"] as? Bool) ?? false
+        hits = (d["hits"] as? [NSNumber] ?? []).map(\.int64Value)
+    }
+
+    /// The text to show, where to mark it, and where each message starts.
+    public func render(agent: String, when: (Int64) -> String) -> (text: String, marks: [NSRange], starts: [Int64: Int]) {
+        var text = "", length = 0, marks: [NSRange] = [], starts: [Int64: Int] = [:]
+        func add(_ s: String) { text += s; length += (s as NSString).length }
+        for m in messages {
+            if length > 0 { add("\n\n") }
+            if starts[m.message] == nil { starts[m.message] = length }
+            add(m.who(agent) + (m.at.map { " · " + when($0) } ?? "") + "\n")
+            marks += m.marks.map { NSRange(location: $0.location + length, length: $0.length) }
+            add(m.text)
+        }
+        return (text, marks, starts)
+    }
+}
+
 public struct ContentMatch: Equatable, Sendable {
     public var sessionId: String
     public var snippet: String
     public var matchCount: Int
+    public var score: Double
+    /// The best places in the conversation, at most three.
+    public var passages: [MarkedText]
+    /// The row of a conversation that its program did not list: Codex and opencode name only their latest.
+    public var entry: HistoryEntry?
     public init?(json d: [String: Any]) {
         guard let id = d["sessionId"] as? String else { return nil }
         sessionId = id
+        score = (d["score"] as? NSNumber)?.doubleValue ?? 0
+        passages = (d["passages"] as? [[String: Any]] ?? []).compactMap { MarkedText(json: $0, text: "snippet") }
+        entry = (d["entry"] as? [String: Any]).flatMap(HistoryEntry.init(json:))
         snippet = (d["snippet"] as? String) ?? ""
         matchCount = (d["matchCount"] as? NSNumber)?.intValue ?? 0
     }
@@ -125,6 +192,13 @@ public enum SessionsLogic {
     public static func liveCodex(_ rows: [AgentRow], running: [(kind: String?, sessionId: String?)]) -> [AgentRow] {
         let ids = Set(running.compactMap { $0.kind == "codex" ? $0.sessionId : nil })
         return rows.filter { $0.isCodex && ids.contains($0.sessionId) }
+    }
+
+    /// The listed sessions and those that only the search knows.
+    public static func withFound(_ entries: [HistoryEntry], _ matches: [String: ContentMatch]?) -> [HistoryEntry] {
+        guard let found = matches?.values.compactMap(\.entry), !found.isEmpty else { return entries }
+        let listed = Set(entries.map(\.sessionId))
+        return entries + found.filter { !listed.contains($0.sessionId) }.sorted { $0.sessionId < $1.sessionId }
     }
 
     /// Entries passing the query. `matches` are the content hits for `query.contentTerm` (nil while the search runs).
@@ -222,8 +296,21 @@ public enum SessionsLogic {
 
     /// What the list shows. Flat: one block, pinned on top. Grouped: a "Pinned" block (when anything is pinned), then one block per
     /// project, newest project first; sessions without a known folder share one "Unknown folder" block.
-    public static func sections(_ entries: [HistoryEntry], pinned: Set<String>, grouped: Bool, home: String = "") -> [Section] {
+    /// With `matches` the best result comes first, in each group and among the groups, whatever is pinned.
+    public static func sections(_ entries: [HistoryEntry], pinned: Set<String>, grouped: Bool, home: String = "", matches: [String: ContentMatch]? = nil) -> [Section] {
         guard !entries.isEmpty else { return [] }
+        if let matches {
+            func score(_ e: HistoryEntry) -> Double { matches[e.sessionId]?.score ?? 0 }
+            let best = entries.sorted { (score($0), $0.lastActivity, $1.sessionId) > (score($1), $1.lastActivity, $0.sessionId) }
+            guard grouped else { return [Section(key: flatKey, cwd: "", title: "Results", entries: best)] }
+            var order: [String] = [], byFolder: [String: [HistoryEntry]] = [:]
+            for e in best {
+                let folder = e.cwdKnown ? e.cwd : ""
+                if byFolder[folder] == nil { order.append(folder) }
+                byFolder[folder, default: []].append(e)
+            }
+            return order.map { Section(key: $0.isEmpty ? unknownKey : "cwd:" + $0, cwd: $0, title: $0.isEmpty ? "Unknown folder" : abbreviate($0, home: home), entries: byFolder[$0] ?? []) }
+        }
         if !grouped { return [Section(key: flatKey, cwd: "", title: "Past sessions", entries: pinnedFirst(entries, pinned: pinned))] }
         var out: [Section] = []
         let pins = entries.filter { pinned.contains($0.sessionId) }

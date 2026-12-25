@@ -186,8 +186,13 @@ pub fn call(
 pub fn vault_lock(
     muyad: Option<std::sync::Arc<Muyad>>,
     vault: &muya_core::credstore::CredStore,
+    providers: Option<&muya_core::background::providers::Providers>,
 ) -> Result<Value, String> {
     muya_core::credstore::lock_store(vault)?;
+    // The operator's Lock ends model access that uses a secret; a lock after idle time does not (vault_idle).
+    if let Some(providers) = providers {
+        providers.operator_locked();
+    }
     if let Some(m) = muyad {
         if let Some(gateway) = m.gateway() { gateway.vault_locked(); }
         m.emit_event("muya://vault-locked", &Value::Null)?;

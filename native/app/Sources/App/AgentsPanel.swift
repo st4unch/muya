@@ -43,20 +43,16 @@ final class AgentCard: NSView, NSDraggingSource {
     private let home: String
     var pinned = false
     var onMark: (() -> Void)?
-    private(set) var mark: ThemedPill?
+    private(set) var mark: RefreshMark?
     func show(_ r: RefreshRow?) {
         mark?.removeFromSuperview(); mark = nil
         guard let r else { return }
-        let failed = r.state == .failed
-        let p = ThemedPill(RefreshLogic.mark(r, short: oneLine), fg: Theme.dynamic(failed ? .dangerText : .warningText), bg: Theme.dynamic(failed ? .dangerPillBg : .warningBg))
-        p.toolTip = RefreshLogic.tooltip(r)
-        p.setAccessibilityElement(true); p.setAccessibilityRole(.button); p.setAccessibilityLabel(RefreshLogic.mark(r))
-        let w = p.intrinsicContentSize.width
-        p.frame = NSRect(x: bounds.width - (oneLine ? 32 : 10) - w, y: oneLine ? 9 : 29, width: w, height: 20)
-        addSubview(p); mark = p
+        let m = RefreshMark(r)
+        m.frame = NSRect(x: bounds.width - (oneLine ? 32 : 9) - 18, y: oneLine ? 10 : 30, width: 18, height: 18)
+        addSubview(m); mark = m
     }
     /// What the mark takes from the text on its line.
-    private var markRoom: CGFloat { mark.map { $0.frame.width + 6 } ?? 0 }
+    private var markRoom: CGFloat { mark == nil ? 0 : 22 }
 
     init(session: SessionModel, group: Group, selected: Bool, home: String, oneLine: Bool = false) {
         self.session = session; self.group = group; self.selected = selected; self.home = home
@@ -120,12 +116,11 @@ final class AgentCard: NSView, NSDraggingSource {
             // and only then truncates; the folder takes what is left, right-aligned, and is
             // the first thing to be cut (a long path used to eat the name — AgentList.tsx).
             let nf = ThemeFont.sans(13)
-            let nameW = min((session.name as NSString).size(withAttributes: [.font: nf]).width + 1, mark == nil ? w * 0.7 : max(0, bounds.width - 32 - markRoom - 48))
+            let nameW = min((session.name as NSString).size(withAttributes: [.font: nf]).width + 1, (w - markRoom) * 0.7)
             text(session.name, 48, 11, nf, Theme.dynamic(.text), maxW: nameW)
-            if mark != nil { return }   // no room for the folder beside the mark
             let px = 48 + nameW + 8
             let ps = NSMutableParagraphStyle(); ps.lineBreakMode = .byTruncatingHead; ps.alignment = .right
-            (folder as NSString).draw(in: NSRect(x: px, y: 12, width: max(0, bounds.width - 32 - px), height: 15),
+            (folder as NSString).draw(in: NSRect(x: px, y: 12, width: max(0, bounds.width - 32 - markRoom - px), height: 15),
                                       withAttributes: [.font: ThemeFont.mono(11), .foregroundColor: Theme.dynamic(.textMuted), .paragraphStyle: ps])
             return
         }
@@ -189,6 +184,8 @@ final class AgentsPanel: FillView {
     var isPinned: (SessionModel) -> Bool = { _ in false }
     var refreshOf: (SessionModel) -> RefreshRow? = { _ in nil }
     var onRefreshMark: ((SessionModel) -> Void)?
+    var refreshBar: () -> RefreshBar? = { nil }
+    let bar = RefreshBarView()
     var menuFor: ((SessionModel) -> NSMenu)?
     /// Split Control: the groups, the collapsed ones, and the actions on them.
     var splitGroups: () -> [SplitGroup] = { [] }
@@ -230,7 +227,8 @@ final class AgentsPanel: FillView {
     private var lastSelectedY: CGFloat?
     /// The height of the rows as built; with the header and filter rows above them it is what the panel would like to have.
     private(set) var contentHeight: CGFloat = 0
-    var wantedHeight: CGFloat { 100 + contentHeight + 8 }
+    var wantedHeight: CGFloat { listTop + contentHeight + 8 }
+    private var listTop: CGFloat { bar.isHidden ? 100 : 139 }
     var onWantedChange: (() -> Void)?
     var onSynced: (() -> Void)?
 
@@ -244,7 +242,7 @@ final class AgentsPanel: FillView {
         doc.onUngroup = { [weak self] id in self?.onUngroup?(id) }
         scroll.documentView = doc; scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
-        [segmented, newButton, scroll].forEach(addSubview)
+        [segmented, newButton, bar, scroll].forEach(addSubview)
         segmented.onChange = { [weak self] i in self?.filter = Filter(rawValue: i) ?? .all; self?.reloadNow(force: true) }
         newButton.onClick = { [weak self] in self?.onNew?() }
         setAccessibilityRole(.list); setAccessibilityLabel("Agents")
@@ -255,7 +253,8 @@ final class AgentsPanel: FillView {
         super.layout()
         newButton.frame = NSRect(x: bounds.width - 17 - 89, y: 17, width: 89, height: 30)
         segmented.frame = NSRect(x: 16, y: 57, width: bounds.width - 33, height: 34)
-        scroll.frame = NSRect(x: 0, y: 100, width: bounds.width - 1, height: max(0, bounds.height - 100))
+        bar.show(refreshBar())
+        placeList()
         reloadNow(force: true)
     }
     override func draw(_ dirtyRect: NSRect) {
@@ -280,9 +279,15 @@ final class AgentsPanel: FillView {
         DispatchQueue.main.async { [weak self] in self?.reloadScheduled = false; self?.reloadNow() }
     }
 
+    private func placeList() {
+        bar.frame = NSRect(x: 10, y: 98, width: bounds.width - 21, height: 34)
+        scroll.frame = NSRect(x: 0, y: listTop, width: bounds.width - 1, height: max(0, bounds.height - listTop))
+    }
+
     /// Rebuilds the cards when what they show changed (or `force`).
     func reloadNow(force: Bool = false) {
         defer { onSynced?() }   // the sessions rail follows the list (SessionsRail.swift)
+        if bar.show(refreshBar()) { placeList(); DispatchQueue.main.async { [weak self] in self?.onWantedChange?() } }
         let all = sessions(), sel = selected()
         let groups = all.map { group(of: $0) }
         let now = Date()

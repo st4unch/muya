@@ -16,10 +16,12 @@ const STARTS_WITHIN: Duration = Duration::from_secs(20);
 /// "When idle": how often to look, and how long it must have been at rest.
 const LOOK_EVERY: Duration = Duration::from_secs(4);
 const AT_REST: Duration = Duration::from_secs(8);
+/// So many waiting tabs restart at the same time.
+const AT_ONCE: usize = 3;
 
 enum Job {
-    /// Since when it is at rest, and why it does not start yet.
-    Waiting(Option<Instant>, String),
+    /// Since when it is at rest, why it does not start yet, and whether it starts only at rest.
+    Waiting(Option<Instant>, String, bool),
     /// The terminal that takes no input meanwhile.
     Working(u64),
     Failed(String),
@@ -62,6 +64,11 @@ fn until(limit: Duration, mut ok: impl FnMut() -> bool) -> bool {
 impl Refresh {
     fn jobs(&self) -> std::sync::MutexGuard<'_, HashMap<String, Job>> {
         self.jobs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub fn hold(&self, id: u64) {
+        self.jobs().insert("test".into(), Job::Working(id));
     }
 
     /// Typed text would reach the shell instead of the agent.
@@ -135,7 +142,7 @@ impl Muyad {
             let (uuid, kind) = (e.uuid.clone(), e.kind);
             let (state, note) = match self.refresh.jobs().get(&uuid) {
                 None => ("ready", String::new()),
-                Some(Job::Waiting(_, n)) => ("waiting", n.clone()),
+                Some(Job::Waiting(_, n, _)) => ("waiting", n.clone()),
                 Some(Job::Working(_)) => ("working", String::new()),
                 Some(Job::Failed(n)) => ("failed", n.clone()),
             };
@@ -172,7 +179,7 @@ impl Muyad {
             if matches!(jobs.get(uuid), Some(Job::Working(_))) {
                 return Err("This tab is being restarted already.".into());
             }
-            jobs.insert(uuid.into(), if when_idle { Job::Waiting(None, String::new()) } else { Job::Working(tab.id) });
+            jobs.insert(uuid.into(), if when_idle { Job::Waiting(None, String::new(), true) } else { Job::Working(tab.id) });
         }
         let _ = self.emit_event("refresh-changed", &Value::Null);
         if when_idle {
@@ -181,6 +188,32 @@ impl Muyad {
             let (me, uuid) = (self.clone(), uuid.to_owned());
             std::thread::spawn(move || me.refresh_run(&uuid, tab));
         }
+        Ok(json!({"ok": true}))
+    }
+
+    /// `refresh.all`: every tab that has something to do, a few at a time. Without `now` only Claude tabs, each when it is idle.
+    pub fn refresh_all(self: &Arc<Self>, now: bool) -> Result<Value, String> {
+        let rows = self.refresh_status()["tabs"].as_array().cloned().unwrap_or_default();
+        let mut n = 0;
+        {
+            let mut jobs = self.refresh.jobs();
+            for r in rows.iter().filter(|r| now || r["canWait"] == true) {
+                let Some(u) = r["uuid"].as_str() else { continue };
+                if matches!(jobs.get(u), None | Some(Job::Waiting(..))) {
+                    jobs.insert(u.into(), Job::Waiting(None, String::new(), !now));
+                    n += 1;
+                }
+            }
+        }
+        let _ = self.emit_event("refresh-changed", &Value::Null);
+        self.refresh_watch();
+        Ok(json!({"ok": true, "count": n}))
+    }
+
+    /// `refresh.cancel` without a tab: none waits any more.
+    pub fn refresh_cancel_all(&self) -> Result<Value, String> {
+        self.refresh.jobs().retain(|_, j| !matches!(j, Job::Waiting(..)));
+        let _ = self.emit_event("refresh-changed", &Value::Null);
         Ok(json!({"ok": true}))
     }
 
@@ -207,7 +240,7 @@ impl Muyad {
         if self.upgrade_status()["handoff_in_progress"] != Value::Null {
             return Err("Muya is updating its terminal service. Try again in a moment.".into());
         }
-        if cli_version::proc(tab.agent.pid).as_ref() != Some(&tab.agent) {
+        if cli_version::proc(tab.agent.pid).is_none_or(|p| p.started != tab.agent.started) {
             return Err("The agent in this tab changed meanwhile. Try again.".into());
         }
         unsafe { libc::kill(tab.agent.pid, libc::SIGTERM) };
@@ -280,14 +313,19 @@ impl Muyad {
             Ok(t) => t,
             Err(e) => return self.refresh_set(uuid, Some(Job::Failed(e))),
         };
-        let why = busy_with(&self.screen_lines(tab.id).unwrap_or_default(), status.get(&tab.agent.pid).map(String::as_str));
+        let busy = || busy_with(&self.screen_lines(tab.id).unwrap_or_default(), status.get(&tab.agent.pid).map(String::as_str));
         let start = {
             let mut jobs = self.refresh.jobs();
-            let Some(Job::Waiting(since, note)) = jobs.get_mut(uuid) else { return };
+            let full = jobs.values().filter(|j| matches!(j, Job::Working(_))).count() >= AT_ONCE;
+            let Some(Job::Waiting(since, note, at_rest)) = jobs.get_mut(uuid) else { return };
+            let why = if *at_rest { busy() } else { None };
+            let rested = why.is_none().then(|| since.unwrap_or_else(Instant::now));
+            let ready = rested.is_some_and(|s| !*at_rest || s.elapsed() >= AT_REST);
+            let why = why.or((ready && full).then_some("Waiting for its turn."));
             let news = note != why.unwrap_or_default();
             *note = why.unwrap_or_default().into();
-            *since = why.is_none().then(|| since.unwrap_or_else(Instant::now));
-            let start = since.is_some_and(|s| s.elapsed() >= AT_REST);
+            *since = rested;
+            let start = ready && !full;
             if start {
                 jobs.insert(uuid.into(), Job::Working(tab.id));
             }

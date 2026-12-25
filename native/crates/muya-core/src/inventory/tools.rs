@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 pub const CLI_STDOUT_CAP: usize = 4 * 1024 * 1024;
 pub const SHELL_STDOUT_CAP: usize = 64 * 1024;
 
-fn exited_nowait(pid: i32) -> bool {
+pub(crate) fn exited_nowait(pid: i32) -> bool {
     // SAFETY: waitid with WNOWAIT only observes our own child; the zeroed siginfo is plain data.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();

@@ -59,6 +59,10 @@ extension Store {
         case .cancelWaiting, .dismiss: (method, params) = ("refresh.cancel", ["uuid": uuid])
         case .whenIdle, .restartNow, .tryAgain: (method, params) = ("refresh.now", ["uuid": uuid, "whenIdle": action == .whenIdle])
         }
+        refreshSend(method, params, done: done)
+    }
+
+    fileprivate func refreshSend(_ method: String, _ params: [String: Any], done: (@MainActor (Result<Any, ClientError>) -> Void)? = nil) {
         call(method, params) { [weak self] r in
             if case let .failure(e) = r { Toasts.center?.show(title: "Could not restart", message: describe(e), seconds: 8) }
             self?.refreshAsk()
@@ -67,7 +71,33 @@ extension Store {
     }
 }
 
+extension Store {
+    private static let hiddenKey = "muya.refreshHidden"
+    var refreshBar: RefreshBar? { RefreshLogic.bar(refresh.rows, hidden: (prefs.get(Self.hiddenKey) as? String) ?? "") }
+    func refreshHide() { prefs.set(Self.hiddenKey, RefreshLogic.target(refresh.rows)); sessions.forEach { delegate?.store(self, didUpdate: $0) } }
+
+    func refreshAll(_ action: RefreshAction) {
+        switch action {
+        case .whenIdle, .restartNow: refreshSend("refresh.all", ["now": action == .restartNow])
+        case .cancelWaiting: refreshSend("refresh.cancel", [:])
+        default: break
+        }
+    }
+}
+
 extension MainController {
+    func refreshBarPressed() {
+        guard let a = store.refreshBar?.button else { return }
+        switch a {
+        case .restartNow:
+            if let d = RefreshLogic.allDialog(store.refresh.rows) {
+                Dialogs.shared.choose(over: window, title: d.title, message: d.text, buttons: d.buttons.map { a in (a.title, { [weak self] in self?.store.refreshAll(a) }) })
+            } else if let s = store.sessions.first(where: { store.refreshRow($0)?.state == .ready }) { refreshDialog(s) }
+        case .tryAgain: if let s = store.sessions.first(where: { store.refreshRow($0)?.state == .failed }) { store.select(s); refreshDialog(s) }
+        default: store.refreshAll(a)
+        }
+    }
+
     func refreshDialog(_ s: SessionModel) {
         guard let row = store.refreshRow(s), let d = RefreshLogic.dialog(row) else { return }
         Dialogs.shared.choose(over: window, title: d.title, message: d.text, buttons: d.buttons.map { a in (a.title, { [weak self] in self?.store.refreshAct(row.uuid, a) }) })

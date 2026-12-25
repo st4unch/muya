@@ -49,6 +49,8 @@ fn on_sigterm_record_teardown(muyad: &std::sync::Arc<muyad::Muyad>) {
             m.record_teardown();
         }
         eprintln!("muyad: SIGTERM: teardown recorded");
+        // launchd ends a process that waits here for too long.
+        muya_core::credstore::finish_changes_before_exit();
         unsafe {
             libc::signal(libc::SIGTERM, libc::SIG_DFL);
             libc::raise(libc::SIGTERM);
@@ -82,6 +84,8 @@ fn main() {
             }
         }
     }
+    // The operator's "debug logging" switch (off by default) is the app's to set; a restarted daemon takes it up again.
+    muya_core::debuglog::load_and_apply();
     // The MCP helper that `~/.claude.json` and the plugin point at lives at a fixed per-user path, outside the app. An update
     // replaced the app but never that copy, so agents kept a sidecar from the day Muya was first run. launchd restarts muyad
     // after every update, so refreshing here is "on launch and after an update". No-op outside a bundle (dev, tests).
@@ -201,11 +205,42 @@ fn main() {
         Ok(sync) => rpc = rpc.with_sync(sync),
         Err(e) => eprintln!("muyad: notes vault sync not started: {e}"),
     }
+    // Custom model providers. The proxy's requests run on their own threads for the life of the daemon.
+    let models = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap_or_else(|e| fail(format!("runtime: {e}")));
+    let providers = muyad.state_dir().and_then(|dir| {
+        use muya_core::background::{claude, model_proxy, providers};
+        let proxy = model_proxy::ModelProxy::new(&dir, models.handle().clone()).map_err(|e| eprintln!("muyad: model providers not started: {e}")).ok()?;
+        let weak = std::sync::Arc::downgrade(&muyad);
+        Some(providers::Providers::open(providers::Config {
+            state_dir: dir,
+            audit_dir: muya_core::gateway::audit::audit_dir(),
+            vault: vault.clone(),
+            proxy,
+            shell: Box::new(|| model_proxy::ShellProxy::from_env(muya_core::schedules::login_env())),
+            login: Box::new(|| muya_core::schedules::login_env().iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+            claude: Box::new(claude::connection),
+            changed: Box::new(move || {
+                if let Some(m) = weak.upgrade() {
+                    let _ = m.emit_event("background-config-changed", &serde_json::Value::Null);
+                }
+            }),
+        }))
+    });
+    if let (Some(providers), Some(dir)) = (&providers, muyad.state_dir()) {
+        let weak = std::sync::Arc::downgrade(&muyad);
+        let tester = muya_core::background::provider_test::Tester::new(providers.clone(), &dir.join("pi"), move |event| {
+            if let Some(m) = weak.upgrade() {
+                let _ = m.emit_event("background-config-test", &event);
+            }
+        });
+        rpc = rpc.with_providers(providers.clone()).with_tester(tester);
+    }
     // Agents without a terminal, for the app and for the MCP tools.
     // Off without a private state folder: their records could not be kept.
     let background = muyad.state_dir().map(|dir| {
         let weak = std::sync::Arc::downgrade(&muyad);
-        muya_core::background::manager::Manager::open(muya_core::background::manager::Config::standard(&dir), move || {
+        let config = muya_core::background::manager::Config::standard(&dir).with_providers(providers.clone());
+        muya_core::background::manager::Manager::open(config, move || {
             if let Some(m) = weak.upgrade() {
                 let _ = m.emit_event("background-changed", &serde_json::Value::Null);
             }
@@ -219,6 +254,7 @@ fn main() {
             }
         })
     });
+    muyad.start_notices(background.clone(), crews.clone(), muyad::notice_host::Times::standard());
     if let (Some(b), Some(c), Some(dir)) = (&background, &crews, muyad.state_dir()) {
         let weak = std::sync::Arc::downgrade(&muyad);
         let pi = muya_core::background::pi_setup::PiHome::new(&dir.join("pi"));

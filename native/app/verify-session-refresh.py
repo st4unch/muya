@@ -55,10 +55,14 @@ def shot(name):
         dbg(f"snap {SHOTS}/refresh-{name}-{theme}.png")
 
 
-def start(args):
+def start(args, conv="1"):
     before = len(argv())
-    dbg("type " + json.dumps(f"{OLD} --session-id verify-refresh-1 {args}\n"))
+    dbg("type " + json.dumps(f"{OLD} --session-id verify-refresh-{conv} {args}\n"))
     until(lambda: len(argv()) > before)
+
+
+def bar():
+    return dbg("refresh-bar").split("\t")
 
 
 check(until(lambda: dbg("list") is not None), "the app answers")
@@ -105,4 +109,42 @@ check("did not end" in rows()[0][3] and len(argv()) == n, "it says so and nothin
 shot("failed")
 dbg(f"refresh-cancel {uuid}")
 check(until(lambda: rows() and rows()[0][1] == "ready"), "the failure can be put away", rows())
+check(bar() == ["1 update ready", "Update"], "one tab: the line offers one update", bar())
+
+# Ten tabs at once.
+dbg(f"close {tabs()[0][0]}")
+names = ["notes", "web shop checkout", "lodestar", "api", "docs site", "billing", "mobile app release", "search", "infra", "qa"]
+for i, name in enumerate(names):
+    os.makedirs(f"{HOME}/{name}", exist_ok=True)
+    said = dbg(f"new {HOME}/{name}")
+    time.sleep(1)
+    dbg(f"ac-rename {said.split()[-1]} {name}")
+    start("", f"m{i}")
+check(until(lambda: bar() == ["10 updates ready", "Update all"], 90), "ten tabs: one line for all", bar())
+shot("all")
+dbg("refresh-bar-hide")
+check(until(lambda: bar() == ["none"], 5), "the line can be put away", bar())
+check(len([r for r in rows() if r[1] == "ready"]) == 10, "the signs on the rows stay", rows())
+dbg("refresh-bar-again")
+until(lambda: bar() != ["none"], 5)
+said = dbg("refresh-bar-press")
+check("title=Update 10 agents?" in said and "buttons=Cancel|Restart now|When idle" in said, "it asks once for all", said)
+for theme in ("dark", "light"):
+    dbg(f"appearance {theme}")
+    time.sleep(0.5)
+    dbg(f"refresh-shot {SHOTS}/refresh-all-dialog-{theme}.png keep")
+before, n = tabs(), len(argv())
+dbg("refresh-press When idle")
+check(until(lambda: bar()[0].endswith("waiting"), 5), "the line shows what is under way", bar())
+shot("busy")
+seen = 0
+end = time.time() + 70
+while rows() and time.time() < end:
+    seen = max(seen, len([r for r in rows() if r[1] == "working"]))
+    time.sleep(0.1)
+check(not rows() and bar() == ["none"], "all are new and the line is gone", (rows(), bar()))
+check(1 <= seen <= 3, "a few at a time", seen)
+new = argv()[n:]
+check(sorted(a.split()[2] for a in new) == sorted(f"verify-refresh-m{i}" for i in range(10)) and all(a.startswith("999.0.2 --resume") for a in new), "each conversation once", new)
+check(tabs() == before, "the same tabs", (before, tabs()))
 sys.exit(1 if fails else 0)

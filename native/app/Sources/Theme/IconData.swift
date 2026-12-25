@@ -59,11 +59,15 @@ public enum ThemeIcon: String, CaseIterable {
     case terminalKind
     case agentOpened
     case stop
+    case update
+    case clock
 
     public var def: ThemeIconDef {
         switch self {
         case .chevronDown: return ThemeIconDef(size: 14, stroke: 2, shapes: [.path("m6 9 6 6 6-6")]) // src/redesign/icons.tsx:34
         case .search: return ThemeIconDef(size: 15, stroke: 2, shapes: [.circle(cx: 11, cy: 11, r: 7), .path("m20 20-3.5-3.5")]) // src/redesign/icons.tsx:42
+        case .update: return ThemeIconDef(size: 14, stroke: 2, shapes: [.circle(cx: 12, cy: 12, r: 10), .path("m16 12-4-4-4 4M12 16V8")]) // native only: lucide circle-arrow-up
+        case .clock: return ThemeIconDef(size: 14, stroke: 2, shapes: [.circle(cx: 12, cy: 12, r: 10), .path("M12 6v6l4 2")]) // native only: lucide clock
         case .bell: return ThemeIconDef(size: 16, stroke: 1.8, shapes: [.path("M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"), .path("M10.3 21a1.94 1.94 0 0 0 3.4 0")]) // src/redesign/icons.tsx:51
         case .controlRail: return ThemeIconDef(size: 18, stroke: 1.8, shapes: [.rect(x: 3, y: 4, w: 18, h: 16, rx: 2), .path("m7 9 3 3-3 3"), .path("M13 15h4")]) // src/redesign/icons.tsx:60
         case .filesRail: return ThemeIconDef(size: 18, stroke: 1.8, shapes: [.path("M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"), .path("M14 2v4a2 2 0 0 0 2 2h4"), .path("M8 13h8M8 17h5")]) // src/redesign/icons.tsx:72

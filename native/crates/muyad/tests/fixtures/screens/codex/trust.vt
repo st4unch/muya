@@ -1,0 +1,9 @@
+[1;1H  Welcome to [0;1mCodex[0m, OpenAI's command-line coding agent
+[3;1H> [0;1mYou are in [0m/private/tmp/mr/codex/work
+[5;1H  Do you trust the contents of this directory? Working with untrusted contents comes with higher
+[6;1H  risk of prompt injection. Trusting the directory allows project-local config, hooks, and exec
+[7;1H  policies to load.
+[9;1H[0;38;5;6m› 1. Yes, continue[0m
+[10;1H  2. No, quit
+[12;1H  [0;2mPress enter to continue[0m
+[?25l

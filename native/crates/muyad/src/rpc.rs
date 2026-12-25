@@ -36,12 +36,18 @@ pub struct Rpc {
     crews: Option<std::sync::Arc<muya_core::background::crew_run::Crews>>,
     /// Installing Pi and signing it in (`background.pi.*`).
     pi: Option<std::sync::Arc<muya_core::background::pi_setup::PiSetup>>,
+    /// Custom model providers (`background.config.*`).
+    providers: Option<std::sync::Arc<muya_core::background::providers::Providers>>,
+    /// Their test and model list.
+    tester: Option<std::sync::Arc<muya_core::background::provider_test::Tester>>,
     muyad: Weak<Muyad>,
     /// The password store, shared with the MCP broker (`MuyadBrokerHost`). Same file and format as classic Muya
     /// (`~/.claude/muya-ssh-vault.enc`, `muya_core::credstore`): a classic user's vault opens here unchanged.
     vault: std::sync::Arc<credstore::CredStore>,
     /// When a person last used the store (unlock, or the app's interaction pings): see `vault_idle`.
     idle: std::sync::Arc<crate::vault_idle::IdleClock>,
+    /// Whether a change of the master password runs now.
+    changing: crate::rpc_vault::Changing,
     cyberark: std::sync::Arc<cyberark::CyberarkState>,
     metrics: rpc_agents::MetricsState,
     /// P10: the bridge (local socket + remote pairing); None = this Rpc serves no bridge.
@@ -145,9 +151,18 @@ struct SearchParams {
     query: String,
     #[serde(default)]
     sessions: Vec<sessions::SessionRef>,
-    /// Also search every transcript under ~/.claude/projects, live sessions included (matches carry their `path`).
+    /// Also search every other conversation of the three agents, live ones included.
     #[serde(default)]
     all: bool,
+}
+
+#[derive(Deserialize)]
+struct AroundParams {
+    #[serde(flatten)]
+    session: sessions::SessionRef,
+    message: Option<u64>,
+    query: Option<String>,
+    limit: usize,
 }
 
 /// `sessions.history`: which agents' past sessions to list (default `["claude"]`, the original shape).
@@ -291,6 +306,7 @@ pub fn vault_operator_only(method: &str) -> bool {
     matches!(
         method,
         "vault.reveal" | "vault.save" | "vault.remove" | "vault.add" | "vault.update" | "vault.export_backup" | "vault.export_master" | "vault.export_cred" | "vault.import_key" | "vault.import_secret"
+            | "vault.change_password" | "vault.init" | "vault.unlock" | "vault.lock" | "vault.activity" | "vault.touchid.enable" | "vault.touchid.disable"
     )
 }
 
@@ -370,9 +386,74 @@ impl Rpc {
         self
     }
 
+    pub fn with_providers(mut self, providers: std::sync::Arc<muya_core::background::providers::Providers>) -> Self {
+        self.providers = Some(providers);
+        self
+    }
+
+    pub fn with_tester(mut self, tester: std::sync::Arc<muya_core::background::provider_test::Tester>) -> Self {
+        self.tester = Some(tester);
+        self
+    }
+
+    /// `background.config.*` (docs/prd-agent-model-providers.md §7.1); the caller was checked to be the app.
+    fn config_call(&self, method: &str, params: &str) -> Result<Value, String> {
+        use muya_core::background::provider_test::{CancelReq, TestReq};
+        use muya_core::background::providers::{ClaudeSignInReq, DefaultReq, IdReq, SaveReq};
+        // Parsed straight into the typed request, so that a key is never held in a value tree. serde's own text is not
+        // shown: it quotes what it could not read.
+        fn read<T: serde::de::DeserializeOwned + Default>(params: &str) -> Result<T, String> {
+            if params.trim().is_empty() {
+                return Ok(T::default());
+            }
+            serde_json::from_str(params).map_err(|_| "BAD_FIELD: \"params\" holds a field that is unknown or has the wrong type.".to_string())
+        }
+        let p = self.providers.as_ref().ok_or("model providers are not available here")?;
+        let tester = || self.tester.as_ref().ok_or("the provider test is not available here");
+        let empty = |()| json!({});
+        match method {
+            "background.config.claudeSignIn" => p.claude_sign_in(read::<ClaudeSignInReq>(params)?.on).map(empty),
+            "background.config.test" => tester()?.test(read::<TestReq>(params)?),
+            "background.config.models" => tester()?.models(read::<TestReq>(params)?),
+            "background.config.testCancel" => {
+                tester()?.cancel(&read::<CancelReq>(params)?.test_id);
+                Ok(json!({}))
+            }
+            "background.config.get" => Ok(p.get(self.background.as_ref().map(|m| m.roles().builtin_pi_models()).unwrap_or_default())),
+            "background.config.import" => Ok(p.import()),
+            "background.config.save" => p.save(read::<SaveReq>(params)?),
+            "background.config.approve" => p.approve(read::<SaveReq>(params)?),
+            "background.config.remove" => {
+                let q: IdReq = read(params)?;
+                p.remove(&q.id, q.close_agents).map(empty)
+            }
+            "background.config.enable" => {
+                let q: IdReq = read(params)?;
+                p.enable(&q.id, q.on).map(empty)
+            }
+            "background.config.setDefault" => p.set_default(&read::<DefaultReq>(params)?.model).map(empty),
+            "background.config.place" => p.place(&read::<IdReq>(params)?.id),
+            "background.config.reject" => p.reject(&read::<IdReq>(params)?.id).map(empty),
+            "background.config.endAccess" => {
+                // Locked first, so that nothing takes a new copy of a key in between.
+                if credstore::is_unlocked(&self.vault) {
+                    rpc_agents::vault_lock(self.muyad.upgrade(), &self.vault, self.providers.as_deref())?;
+                }
+                p.end_access();
+                Ok(json!({}))
+            }
+            #[cfg(feature = "test-hooks")]
+            "background.config.testStatus" => Ok(json!({ "grants": p.proxy().status().grants, "heldKeys": p.held_keys() })),
+            other => Err(format!("unknown method {other}")),
+        }
+    }
+
     /// `background.*`: the app is the operator, so it reaches every agent and answers permission questions.
     fn background_call(&self, method: &str, params: &str) -> Result<Value, String> {
         use muya_core::background::manager::{StartReq, Who::Operator};
+        if method.starts_with("background.config.") {
+            return self.config_call(method, params);
+        }
         let m = self.background.as_ref().ok_or("background agents are not available here")?;
         let pi = self.pi.as_ref().ok_or("Pi is not available here")?;
         let v: Value = serde_json::from_str(params).unwrap_or(Value::Null);
@@ -396,8 +477,12 @@ impl Rpc {
                 Ok(Value::Null)
             }
             "background.pi.signOut" => pi.sign_out().map(done),
-            "background.list" => Ok(json!({ "agents": m.list(Operator) })),
-            "background.connections" => Ok(json!({ "claude": muya_core::background::claude::connection() })),
+            "background.list" => Ok(json!({ "agents": m.list(Operator).into_iter().map(brief_agent).collect::<Vec<_>>() })),
+            "background.get" => m.view(Operator, text("id")?),
+            "background.connections" => {
+                let switch = self.providers.as_ref().is_some_and(|p| p.claude_user_sign_in());
+                Ok(json!({ "claude": muya_core::background::claude::connection_with(switch) }))
+            }
             "background.usage" => Ok(muya_core::background::usage::usage(pi.status()["signedIn"] == true)),
             "background.roles" => Ok(json!({
                 "roles": m.roles().list(),
@@ -419,7 +504,7 @@ impl Rpc {
     }
 
     pub fn new(schedules: schedules::ScheduleState) -> Self {
-        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None, background: None, crews: None, pi: None }
+        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), changing: Default::default(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None, background: None, crews: None, pi: None, providers: None, tester: None }
     }
 
     /// Lets the git/plan methods see the folders of the sessions this daemon spawned.
@@ -468,13 +553,13 @@ impl Rpc {
     }
 
     fn vault_unlock(&self, params: &str) -> Result<Value, String> {
-        let p: VaultUnlockParams = parse_or_default(params)?;
+        let p: VaultUnlockParams = crate::rpc_vault::parse(if params.trim().is_empty() { "{}" } else { params })?;
         let status = credstore::credstore_status(&self.vault)?;
         if !status.initialized {
             return Err("There is no password store on this Mac yet (~/.claude/muya-ssh-vault.enc).".into());
         }
         if status.unlocked {
-            return Ok(json!({ "unlocked": true, "touchId": null }));
+            return Ok(json!({ "unlocked": true, "touchId": null, "earlierPassword": credstore::credstore_file_facts().earlier_password }));
         }
         self.idle.touch();
         let mut touch: Value = Value::Null;
@@ -503,7 +588,10 @@ impl Rpc {
                 gateway.vault_unlocked();
             }
         }
-        Ok(json!({ "unlocked": true, "touchId": touch }))
+        if let Some(providers) = &self.providers {
+            providers.unlocked();
+        }
+        Ok(json!({ "unlocked": true, "touchId": touch, "earlierPassword": credstore::credstore_file_facts().earlier_password }))
     }
 
     fn on_muyad(&self, f: impl FnOnce(&Muyad) -> Result<Value, String>) -> Result<Value, String> {
@@ -639,10 +727,10 @@ impl Rpc {
 
     fn call_routed(&self, caller: crate::rpc_bridge::Caller, method: &str, params: &str, cancel: &AtomicBool) -> Result<Value, String> {
         if vault_operator_only(method) && caller != crate::rpc_bridge::Caller::Operator {
-            return Err("the Password Store's reveal / edit / export / import are operator-only: use the Password Store tab".into());
+            return Err("the Password Store's unlock / reveal / edit / export / import and its settings are operator-only: use the Password Store tab".into());
         }
         // Resume facts decide what runs at the next login (D22): an agent must not set its own resume flags.
-        if matches!(method, "refresh.status" | "refresh.now" | "refresh.cancel" | "sessions.annotate" | "sessions.close" | "sessions.registry" | "restore.begin" | "restore.now" | "restore.status")
+        if matches!(method, "refresh.status" | "refresh.now" | "refresh.all" | "refresh.cancel" | "sessions.annotate" | "sessions.close" | "sessions.registry" | "restore.begin" | "restore.now" | "restore.status")
             && caller != crate::rpc_bridge::Caller::Operator
         {
             return Err(format!("BadRequest: {method} is app-only"));
@@ -707,14 +795,12 @@ impl Rpc {
             }
             "sessions.search" => {
                 let p: SearchParams = parse(params)?;
-                let mut refs = p.sessions;
-                if p.all {
-                    // The named refs first (they keep the caller's order), then every other transcript.
-                    let named: std::collections::HashSet<String> = refs.iter().map(|r| r.id.clone()).collect();
-                    refs.extend(sessions::all_transcript_refs().into_iter().filter(|r| !named.contains(&r.id)));
-                }
-                let found = sessions::search_sessions_blocking(&p.query, &refs, cancel);
+                let found = muya_core::history_search::search_page(&p.query, &p.sessions, p.all, cancel);
                 to_value(&found)
+            }
+            "sessions.around" => {
+                let p: AroundParams = parse(params)?;
+                to_value(&muya_core::history_search::around(&p.session, p.message, p.limit, p.query.as_deref())?)
             }
             "sessions.export" => {
                 let p: ExportParams = parse(params)?;
@@ -857,11 +943,16 @@ impl Rpc {
             }
             "sessions.registry" => self.on_muyad(|m| Ok(m.registry_wire())),
             "refresh.status" => self.on_muyad(|m| Ok(m.refresh_status())),
-            "refresh.now" | "refresh.cancel" => {
+            "refresh.now" | "refresh.all" | "refresh.cancel" => {
                 let p: Value = parse_or_default(params)?;
-                let uuid = p["uuid"].as_str().ok_or("BadRequest: uuid is required")?;
                 let m = self.muyad.upgrade().ok_or("this muyad serves no sessions")?;
-                if method == "refresh.now" { m.refresh_now(uuid, p["whenIdle"] == true) } else { m.refresh_cancel(uuid) }
+                match (method, p["uuid"].as_str()) {
+                    ("refresh.all", _) => m.refresh_all(p["now"] == true),
+                    ("refresh.cancel", None) => m.refresh_cancel_all(),
+                    (_, None) => Err("BadRequest: uuid is required".into()),
+                    ("refresh.now", Some(u)) => m.refresh_now(u, p["whenIdle"] == true),
+                    (_, Some(u)) => m.refresh_cancel(u),
+                }
             }
             "restore.status" => self.on_muyad(|m| Ok(m.restore_status())),
             "restore.begin" => self.muyad.upgrade().ok_or_else(|| "this muyad serves no sessions".to_string())?.restore_begin(false),
@@ -1012,34 +1103,46 @@ impl Rpc {
                     Err(e) => Err(e),
                 }
             }
-            "vault.lock" => rpc_agents::vault_lock(self.muyad.upgrade(), &self.vault),
-            // The status line of a session this daemon spawned (`statusline.get` takes the capture token).
+            "vault.lock" => rpc_agents::vault_lock(self.muyad.upgrade(), &self.vault, self.providers.as_deref()),
+            // The status line of an open terminal.
             "statusline.session" => {
                 let p: SidParams = parse(params)?;
-                self.on_muyad(|m| Ok(m.status_token(p.sid).map(|t| muya_core::statusline::statusline_get(t).unwrap_or(Value::Null)).unwrap_or(Value::Null)))
+                self.on_muyad(|m| Ok(m.status_of(p.sid).unwrap_or(Value::Null)))
             }
             "metrics.get" => self.on_muyad(|m| Ok(self.metrics.get(&m.session_sids()))),
             "vault.status" => {
                 let s = credstore::credstore_status(&self.vault)?;
-                Ok(json!({
+                // First, so that an ended change is already in `lastChange`.
+                let changing = self.changing.now();
+                let file = credstore::credstore_file_facts();
+                let mut status = json!({
                     "initialized": s.initialized,
                     "unlocked": s.unlocked,
                     // Touch ID is offered only when it was turned on AND this app can see its own Keychain item
                     // (classic's item lives in classic's access group: unlock once with the master password).
                     "biometricAvailable": credstore::credstore_biometric_available() && credstore::keychain_item_visible().unwrap_or(false),
                     "touchidReenableNeeded": credstore::touchid_reenable_needed(),
-                }))
+                    "saltDigest": file.salt_digest,
+                    "earlierPassword": file.earlier_password,
+                    "changing": changing,
+                });
+                // Its notes are for the one who changed the password.
+                if caller == crate::rpc_bridge::Caller::Operator {
+                    status["lastChange"] = self.changing.last();
+                }
+                Ok(status)
             }
             // The master password (or the Touch ID request) arrives over the owner-only, peer-checked daemon
             // socket and never leaves this process; the derived key is wiped on `vault.lock`.
             "vault.unlock" => self.vault_unlock(params),
+            "vault.change_password" => crate::rpc_vault::change_password(&self.vault, &self.changing, params),
             // The app saw a mouse / key / scroll event (classic: "any interaction anywhere in Muya"): restart the idle clock.
             "vault.activity" => {
                 self.idle.touch();
                 Ok(Value::Null)
             }
             "vault.init" => {
-                let p: VaultMasterParams = parse(params)?;
+                let p: VaultMasterParams = crate::rpc_vault::parse(params)?;
                 let master = zeroize::Zeroizing::new(p.master);
                 if master.trim().is_empty() {
                     return Err("Choose a master password.".into());
@@ -1048,6 +1151,9 @@ impl Rpc {
                     return Err("A password store already exists — unlock it with its master password.".into());
                 }
                 run_async(credstore::credstore_init(master.to_string(), &self.vault))?;
+                if let Some(providers) = &self.providers {
+                    providers.unlocked();
+                }
                 self.idle.touch();
                 Ok(Value::Null)
             }
@@ -1064,7 +1170,7 @@ impl Rpc {
                 Err(_) => Err(LOCKED.into()),
             },
             "vault.add" => {
-                let p: VaultAddParams = parse(params)?;
+                let p: VaultAddParams = crate::rpc_vault::parse(params)?;
                 let secret = zeroize::Zeroizing::new(p.secret);
                 if !credstore::valid_secret_kind(&p.secret_kind) {
                     return Err("unknown secret kind".into());
@@ -1096,11 +1202,11 @@ impl Rpc {
             // The operator's own Password Store tab (eye / edit / delete), as in classic. The reveal goes to the
             // app over this socket only; agents never get a value (their broker returns placeholders).
             "vault.reveal" => {
-                let p: VaultIdParams = parse(params)?;
+                let p: VaultIdParams = crate::rpc_vault::parse(params)?;
                 credstore::reveal_cred(&self.vault, &p.id).map(Value::String).map_err(locked_or)
             }
             "vault.save" => {
-                let p: VaultSaveParams = parse(params)?;
+                let p: VaultSaveParams = crate::rpc_vault::parse(params)?;
                 if p.label.trim().is_empty() {
                     return Err("a name is required".into());
                 }
@@ -1122,35 +1228,35 @@ impl Rpc {
             }
             // Classic's "Export encrypted store backup": a copy of the sealed file (still needs the master password).
             "vault.export_backup" => {
-                let p: VaultDestParams = parse(params)?;
+                let p: VaultDestParams = crate::rpc_vault::parse(params)?;
                 credstore::credstore_export(p.dest).map(|_| Value::Null)
             }
             // Classic's "Export master password" on the create screen: the typed master as plain text in the picked file
             // (0600), by explicit operator request. The value is never logged and never leaves this process otherwise.
             "vault.export_master" => {
-                let p: VaultExportMasterParams = parse(params)?;
+                let p: VaultExportMasterParams = crate::rpc_vault::parse(params)?;
                 let master = zeroize::Zeroizing::new(p.master);
                 credstore::credstore_export_master(p.dest, master.to_string()).map(|_| Value::Null)
             }
             // Classic's per-card Export: the secret written as plain text to the file the operator picked (0600).
             "vault.export_cred" => {
-                let p: VaultExportCredParams = parse(params)?;
+                let p: VaultExportCredParams = crate::rpc_vault::parse(params)?;
                 credstore::credstore_export_cred(p.id, p.dest, &self.vault).map(|_| Value::Null).map_err(locked_or)
             }
             "vault.import_key" => {
-                let p: VaultImportParams = parse(params)?;
+                let p: VaultImportParams = crate::rpc_vault::parse(params)?;
                 credstore::credstore_import_key(p.label, p.username, p.src_path, &self.vault).map(Value::String).map_err(locked_or)
             }
             "vault.import_secret" => {
-                let p: VaultImportParams = parse(params)?;
+                let p: VaultImportParams = crate::rpc_vault::parse(params)?;
                 credstore::credstore_import_secret(p.label, p.username, p.secret_kind, p.description, p.group, p.src_path, &self.vault).map(Value::String).map_err(locked_or)
             }
             "vault.remove" => {
-                let p: VaultIdParams = parse(params)?;
+                let p: VaultIdParams = crate::rpc_vault::parse(params)?;
                 credstore::credstore_cred_remove(p.id, &self.vault).map(|_| Value::Null).map_err(locked_or)
             }
             "vault.update" => {
-                let p: VaultUpdateParams = parse(params)?;
+                let p: VaultUpdateParams = crate::rpc_vault::parse(params)?;
                 let secret = zeroize::Zeroizing::new(p.secret);
                 credstore::update_credential(&self.vault, &p.reference, secret.to_string()).map_err(locked_or).and_then(|m| to_value(&m))
             }
@@ -1205,8 +1311,26 @@ impl Rpc {
     }
 }
 
+/// The app's list carries the start of each reply; the whole one is asked for with `background.get` when a card is opened.
+fn brief_agent(mut agent: Value) -> Value {
+    if let Some(reply) = agent["lastReply"].as_str() {
+        let (length, start) = (reply.chars().count(), reply.chars().take(300).collect::<String>());
+        agent["lastReply"] = json!(start);
+        agent["replyLength"] = json!(length);
+    }
+    agent
+}
+
 #[cfg(test)]
 mod operator_only_tests {
+    #[test]
+    fn the_agent_list_carries_the_start_of_a_reply_and_its_length() {
+        let long = super::brief_agent(serde_json::json!({"id": "a", "lastReply": "é".repeat(5000)}));
+        assert_eq!((long["lastReply"].as_str().unwrap().chars().count(), long["replyLength"].as_u64()), (300, Some(5000)));
+        let short = super::brief_agent(serde_json::json!({"lastReply": "done"}));
+        assert_eq!((short["lastReply"].as_str(), short["replyLength"].as_u64()), (Some("done"), Some(4)));
+    }
+
     use super::*;
 
     #[test]
@@ -1220,7 +1344,33 @@ mod operator_only_tests {
             let e = rpc.call_as(crate::rpc_bridge::Caller::Operator, m, "{}", &cancel).unwrap_err();
             assert!(!e.contains("operator-only"), "{m}: {e}");
         }
+        // Without the operator's half: some of these work without parameters, and a unit test has no home of its own.
+        for m in ["vault.change_password", "vault.init", "vault.unlock", "vault.lock", "vault.activity", "vault.touchid.enable", "vault.touchid.disable"] {
+            let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, "{}", &cancel).unwrap_err();
+            assert!(e.contains("operator-only"), "{m}: {e}");
+        }
         assert!(!vault_operator_only("vault.list") && !vault_operator_only("vault.status"));
+    }
+
+    // Only with test-hooks: a build with them refuses the account's home and has no Keychain.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn only_the_operator_sees_the_last_change_in_the_vault_status() {
+        // `HOME` counts for the whole process, so the check runs in one of its own.
+        const INSIDE: &str = "MUYA_TEST_LAST_CHANGE";
+        if std::env::var_os(INSIDE).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let me = "rpc::operator_only_tests::only_the_operator_sees_the_last_change_in_the_vault_status";
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", me]).env("HOME", home.path()).env(INSIDE, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let rpc = Rpc::new(schedules::ScheduleState::client());
+        let status = |caller| rpc.call_as(caller, "vault.status", "{}", &AtomicBool::new(false)).unwrap();
+        assert!(status(crate::rpc_bridge::Caller::Operator).get("lastChange").is_some());
+        let other = status(crate::rpc_bridge::Caller::Agent);
+        assert!(other.get("lastChange").is_none() && other["changing"] == false, "{other}");
     }
 
     #[test]
@@ -1228,6 +1378,29 @@ mod operator_only_tests {
         let rpc = Rpc::new(schedules::ScheduleState::client());
         let cancel = AtomicBool::new(false);
         for m in ["gateway.tool_policies", "gateway.tool_policy_save", "gateway.tool_policy_reset", "gateway.tool_test", "gateway.calls_pending", "gateway.call_decide", "background.answer", "background.start", "background.list", "background.crews", "background.crew.run"] {
+            let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, "{}", &cancel).unwrap_err();
+            assert_eq!(e, format!("BadRequest: {m} is app-only"));
+            let e = rpc.call_as(crate::rpc_bridge::Caller::Operator, m, "{}", &cancel).unwrap_err();
+            assert!(!e.contains("app-only"), "{m}: {e}");
+        }
+    }
+
+    #[test]
+    fn an_agent_caller_is_refused_the_model_providers_and_a_single_agent() {
+        let rpc = Rpc::new(schedules::ScheduleState::client());
+        let cancel = AtomicBool::new(false);
+        let calls = [
+            "background.get", "background.config.get", "background.config.import", "background.config.save", "background.config.approve",
+            "background.config.remove", "background.config.enable", "background.config.setDefault", "background.config.place",
+            "background.config.reject", "background.config.endAccess", "background.config.claudeSignIn", "background.config.test",
+            "background.config.models", "background.config.testCancel", "background.config.testStatus",
+        ];
+        // A call that is added must be added above.
+        let routed = include_str!("rpc.rs").lines().filter_map(|l| l.trim().strip_prefix('"')?.split_once("\" =>").map(|(m, _)| m));
+        for m in routed.filter(|m| m.starts_with("background.config.")) {
+            assert!(calls.contains(&m), "{m} is not in this test");
+        }
+        for m in calls {
             let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, "{}", &cancel).unwrap_err();
             assert_eq!(e, format!("BadRequest: {m} is app-only"));
             let e = rpc.call_as(crate::rpc_bridge::Caller::Operator, m, "{}", &cancel).unwrap_err();

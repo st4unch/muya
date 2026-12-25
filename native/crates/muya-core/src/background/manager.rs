@@ -3,6 +3,10 @@
 //!
 //! Lock order: the manager's lock, then a worker's. A worker's `Notify` runs with neither held.
 
+use super::notice::{Change, Due, Kind, Notice, OwnerTab, Reason};
+use super::notice::drop_answered;
+use super::pi::{ModelAccess, RunGrant};
+use super::providers::{DefaultModel, Providers, Runs};
 use super::roles::{self, Files, Ready, Roles};
 use super::worker::{Engine, Worker};
 use super::{Permission, Snapshot, State, Tokens};
@@ -24,6 +28,11 @@ pub(super) const NO_ROOM: &str = "background agents are already running. Close o
 const MAX_RECORDS: usize = 100;
 const MAX_WAIT: u64 = 50;
 const MAX_TASK: usize = 4000;
+const RULES_WITH_SIGN_IN: &str = "The project's rules cannot be combined with the sign-in from your Claude Code settings. Start without them, or sign in to Claude.";
+/// In the state folder: one settings file per running Claude agent with that sign-in.
+const SIGN_IN_FILES: &str = "claude-settings";
+pub(super) const ONLY_PI: &str = "This model works only with Pi.";
+const OWN_FOLDER: &str = "Pi cannot work in this folder, because Muya's own files are in it. Choose a project folder.";
 const INTERRUPTED: &str = "Interrupted by a Muya restart. Send a message to continue.";
 
 /// The place of an agent in a crew (`crew_run`).
@@ -88,6 +97,13 @@ pub struct Record {
     pub error: Option<String>,
     /// The running process, so a restarted daemon can end one it lost.
     pub pid: Option<i32>,
+    /// Its owner is told when it stops. Off in records of older versions.
+    #[serde(default)]
+    pub notify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_due: Option<Due>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_tab: Option<OwnerTab>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -107,6 +123,11 @@ pub struct StartReq {
     pub seat: Option<Seat>,
     /// Muya's tools to attach (`tools::check`).
     pub tools: Vec<String>,
+    /// Tell the owner when it stops; not given = yes.
+    pub notify: Option<bool>,
+    /// Only Muya itself knows it.
+    #[serde(skip)]
+    pub owner_tab: Option<OwnerTab>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -130,6 +151,12 @@ pub struct Wanted {
     pub thinking: String,
     /// Some of Muya's tools are attached.
     pub tools: bool,
+    /// Pi only: keeps its `models.json` and its environment.
+    pub providers: Option<Arc<Providers>>,
+    /// Pi only, for a custom model.
+    pub access: Option<ModelAccess>,
+    /// Claude only: the settings file of this run, when the sign-in of the user's settings is passed on (§7.9).
+    pub sign_in: Option<PathBuf>,
 }
 
 pub type MakeSpec = Box<dyn Fn(&Wanted) -> Result<Box<dyn Engine>, String> + Send + Sync>;
@@ -140,40 +167,87 @@ pub struct Config {
     pub sweep_every: Duration,
     pub max_running: usize,
     pub make_spec: MakeSpec,
+    /// The note for a Claude model that is not listed; it asks the installed CLI, so a fake engine replaces it.
+    pub unlisted: Box<dyn Fn(bool, &str) -> Option<String> + Send + Sync>,
     /// Whether an engine can take work, for the automatic choice of a role.
     pub ready: Box<dyn Fn(&str) -> Ready + Send + Sync>,
+    /// Muya's state folder, which Pi never works in (§9 of docs/prd-agent-model-providers.md).
+    pub state_dir: PathBuf,
+    /// Custom model providers; None = there are none.
+    pub providers: Option<Arc<Providers>>,
 }
 
 impl Config {
     pub fn standard(state_dir: &Path) -> Self {
         let pi = super::pi_setup::PiHome::new(&state_dir.join("pi"));
         let for_ready = pi.clone();
+        #[allow(unused_mut)]
+        let (mut idle_after, mut sweep_every) = (Duration::from_secs(10 * 60), Duration::from_secs(30));
+        #[cfg(feature = "test-hooks")]
+        for (name, value) in std::env::var("MUYA_TEST_MODEL_LIMITS").unwrap_or_default().split(',').filter_map(|p| p.split_once('=')) {
+            match (name.trim(), value.parse().map(Duration::from_millis)) {
+                ("agent_idle_ms", Ok(ms)) => (idle_after, sweep_every) = (ms, Duration::from_millis(50)),
+                _ => {}
+            }
+        }
         Self {
-            ready: Box::new(move |e| ready(e, &for_ready)),
+            ready: Box::new(move |e| ready(e, &for_ready, false)),
             file: state_dir.join("background-agents.json"),
-            idle_after: Duration::from_secs(10 * 60),
-            sweep_every: Duration::from_secs(30),
+            state_dir: state_dir.into(),
+            providers: None,
+            unlisted: Box::new(super::models::unlisted_note),
+            idle_after,
+            sweep_every,
             max_running: 6,
             make_spec: Box::new(move |w| {
                 Ok(match w.engine.as_str() {
                     "pi" => Box::new(super::pi::Spec::for_user(pi.clone(), w)?),
-                    _ => Box::new(super::claude::Spec::for_user(w)?),
+                    _ => match (super::claude::Spec::for_user(w)?, &w.sign_in) {
+                        (spec, Some(file)) => Box::new(super::claude::SignedIn::new(spec, file.clone())),
+                        (spec, None) => Box::new(spec),
+                    },
                 })
             }),
         }
+    }
+
+    /// With custom providers: Claude is also ready by the sign-in of the user's settings, when that switch is on.
+    pub fn with_providers(mut self, providers: Option<Arc<Providers>>) -> Self {
+        let (pi, asked) = (super::pi_setup::PiHome::new(&self.state_dir.join("pi")), providers.clone());
+        self.ready = Box::new(move |e| ready(e, &pi, asked.as_ref().is_some_and(|p| p.claude_user_sign_in())));
+        self.providers = providers;
+        self
     }
 }
 
 /// A commit, and the files that differed from it.
 type Look = (String, std::collections::BTreeMap<String, u64>);
 
+/// The grant of a running agent, revoked with it.
+struct Access(Arc<RunGrant>);
+
+impl Drop for Access {
+    fn drop(&mut self) {
+        self.0.revoke();
+    }
+}
+
+/// An engine that was made ready outside the lock, and the access that goes with it.
+struct Prepared {
+    spec: Box<dyn Engine>,
+    grant: Option<Arc<RunGrant>>,
+}
+
 struct Running {
+    access: Option<Access>,
     /// The tracked files before this turn, for an agent that should only check.
     before: Option<Look>,
     /// Used before this process started.
     spent: Tokens,
     worker: Worker,
     idle_since: Option<Instant>,
+    /// This turn's question was announced already.
+    asked: bool,
 }
 
 #[derive(Default)]
@@ -191,9 +265,11 @@ pub struct Manager {
     changed: Box<dyn Fn() + Send + Sync>,
     inner: Mutex<Inner>,
     awaited: super::Awaited,
+    answers: super::notice::Answers,
+    bell: super::notice::Bell,
 }
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
@@ -201,6 +277,11 @@ impl Manager {
     /// Reads the records, ends processes an earlier daemon left behind, and starts the idle sweep.
     /// `changed` is called after every change, with no lock held.
     pub fn open(cfg: Config, changed: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        // Settings files that a killed daemon left behind.
+        if cfg.state_dir.is_absolute() {
+            let _ = std::fs::remove_dir_all(cfg.state_dir.join(SIGN_IN_FILES));
+            super::claude::set_settings_dir(cfg.state_dir.join(SIGN_IN_FILES));
+        }
         let mut records: Vec<Record> = match std::fs::read(&cfg.file) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
                 // Never overwrite what could not be read.
@@ -216,6 +297,9 @@ impl Manager {
             }
             if matches!(r.state, State::Starting | State::Working | State::Waiting) {
                 r.error = Some(INTERRUPTED.into());
+                if r.notify && !r.halted {
+                    r.notice_due = Some(Due::new(Reason::Interrupted, r.notice_due.as_ref()));
+                }
             }
             if r.state != State::Failed {
                 r.state = State::Closed;
@@ -229,8 +313,13 @@ impl Manager {
             changed: Box::new(changed),
             inner: Mutex::new(Inner { records, running: HashMap::new(), first: None }),
             awaited: Default::default(),
+            answers: Default::default(),
+            bell: Default::default(),
         });
         let _ = m.save(&m.lock());
+        if let Some(providers) = &m.cfg.providers {
+            providers.set_runs(Arc::new(Users(Arc::downgrade(&m))));
+        }
         let weak = Arc::downgrade(&m);
         let _ = std::thread::Builder::new().name("background-idle".into()).spawn(move || loop {
             std::thread::sleep(every);
@@ -260,11 +349,16 @@ impl Manager {
             g.running.get_mut(id).filter(|r| matches!(r.worker.snapshot().state, State::Idle | State::Closed | State::Failed)).and_then(|r| r.before.take()).zip(cwd)
         };
         let touched = look.and_then(|((base, before), cwd)| Some(roles::touched(&before, &roles::tracked(&cwd, &base)?)));
-        let (mut counted, mut over_for) = (None, None);
+        // Asked without the lock: it can start Claude Code.
+        let refused = self.lock().running.get(id).map(|r| r.worker.snapshot()).is_some_and(|s| s.state == State::Failed && s.refused_model);
+        let hint = refused.then(|| super::models::refused_hint(self.claude_switch()));
+        let (mut counted, mut due, mut unsaid) = (None, false, false);
         let ended = {
             let mut g = self.lock();
             let Some(run) = g.running.get_mut(id) else { return };
             let snap = run.worker.snapshot();
+            let asked = run.asked;
+            run.asked = snap.state == State::Waiting || (asked && snap.state == State::Working);
             run.idle_since = (snap.state == State::Idle).then(|| run.idle_since.unwrap_or_else(Instant::now));
             let over = matches!(snap.state, State::Closed | State::Failed);
             let spent = run.spent;
@@ -272,6 +366,9 @@ impl Manager {
             if let Some(r) = g.records.iter_mut().find(|r| r.id == id) {
                 let (had, was) = (r.tokens, r.state);
                 apply(r, &snap, spent);
+                if let Some(hint) = &hint {
+                    r.error = r.error.take().map(|e| format!("{e} {hint}"));
+                }
                 if let Some(t) = touched {
                     r.touched = t;
                 }
@@ -283,10 +380,21 @@ impl Manager {
                     r.pid = None;
                 }
                 let worked = matches!(was, State::Starting | State::Working | State::Waiting);
-                // Asked under the lock: a caller that waits stops waiting as soon as it sees the new state.
-                if worked && !self.awaited.has(id) && matches!(r.state, State::Idle | State::Failed) && !r.halted && r.seat.is_none() && !r.owner.is_empty() {
-                    over_for = Some((r.owner.clone(), r.name.clone(), if r.state == State::Failed { "stopped with an error" } else { "has finished its turn" }));
+                let reason = match r.state {
+                    State::Idle => Some(Reason::Finished),
+                    State::Failed => Some(Reason::Failed),
+                    State::Waiting if !asked => Some(Reason::Waiting),
+                    _ => None,
+                };
+                if let Some(reason) = reason.filter(|_| worked && r.notify && !r.halted && r.seat.is_none()) {
+                    // Saved with the state: whoever delivers it finds it after a restart too.
+                    r.notice_due = Some(Due::new(reason, r.notice_due.as_ref()));
+                    due = true;
                 }
+                unsaid = r.state == State::Working && drop_answered(&mut r.notice_due);
+            }
+            if let Some(run) = g.running.get_mut(id).filter(|_| unsaid) {
+                run.asked = false;
             }
             let _ = self.save(&g);
             ended
@@ -295,28 +403,95 @@ impl Manager {
         if let Some((role, more, failed)) = counted {
             self.roles.used(&role, more, failed);
         }
-        if let Some((owner, name, how)) = over_for {
-            super::tell(&owner, "agent", &name, &format!("Your background agent \"{name}\" {how}. Read it with read_background_agents(target: \"{name}\")."));
+        if due {
+            self.bell.ring();
         }
         (self.changed)();
     }
 
     fn close_idle(&self) {
-        let g = self.lock();
-        for r in g.running.values().filter(|r| r.idle_since.is_some_and(|t| t.elapsed() >= self.cfg.idle_after)) {
-            r.worker.close();
+        let mut g = self.lock();
+        let idle = self.cfg.idle_after;
+        for r in g.running.values_mut().filter(|r| r.idle_since.is_some_and(|t| t.elapsed() >= idle)) {
+            r.close();
         }
     }
 
+    /// What an agent's process is started from, with its access to a custom model. Never under the manager's lock:
+    /// the providers call back into it.
+    fn prepare(&self, run: &str, mut w: Wanted) -> Result<Prepared, String> {
+        let custom = w.model.starts_with("muya-");
+        if w.engine != "pi" {
+            if custom {
+                return Err(ONLY_PI.into());
+            }
+            if w.engine == "claude" && self.cfg.providers.as_ref().is_some_and(|p| p.claude_user_sign_in()) {
+                if w.project_rules {
+                    return Err(RULES_WITH_SIGN_IN.into());
+                }
+                w.sign_in = Some(self.cfg.state_dir.join(SIGN_IN_FILES).join(format!("{run}.json")));
+            }
+            return Ok(Prepared { spec: (self.cfg.make_spec)(&w)?, grant: None });
+        }
+        let free = w.permission == Permission::Bypass && w.files != Files::Read;
+        if !free && super::sandbox::overlaps(&self.cfg.state_dir, w.cwd.as_ref()) {
+            return Err(OWN_FOLDER.into());
+        }
+        w.providers = self.cfg.providers.clone();
+        if custom {
+            let providers = w.providers.as_ref().ok_or("Muya could not open its model connection.")?;
+            let (provider, model) = w.model.split_once('/').ok_or("That is not a model name.")?;
+            let grant = providers.grant(provider, model, run).map_err(|r| r.text)?;
+            let api = providers.pi_models().get(provider).and_then(|e| e["api"].as_str().map(str::to_string)).unwrap_or_default();
+            w.access = Some(ModelAccess::new(grant, providers.proxy().socket(), provider, model, &api));
+        }
+        let grant = w.access.as_ref().map(|a| a.grant.clone());
+        Ok(Prepared { spec: (self.cfg.make_spec)(&w)?, grant })
+    }
+
+    /// Counts the changes of the providers; 0 without any.
+    fn providers_changed(&self) -> u64 {
+        self.cfg.providers.as_ref().map_or(0, |p| p.changes())
+    }
+
+    fn pi_home(&self) -> super::pi_setup::PiHome {
+        super::pi_setup::PiHome::new(&self.cfg.state_dir.join("pi"))
+    }
+
+    fn claude_switch(&self) -> bool {
+        self.cfg.providers.as_ref().is_some_and(|p| p.claude_user_sign_in())
+    }
+
+    /// `background_agent_models`: what `model` of a start takes, read live. `engine` empty = all of it.
+    pub fn agent_models(&self, engine: &str) -> Value {
+        let providers = self.cfg.providers.as_ref();
+        let hidden = providers.map(|p| p.hidden_env()).unwrap_or_default();
+        let pi_default = match self.default_model() {
+            DefaultModel::Custom(name) => format!("{name}, the operator's choice"),
+            DefaultModel::ChatGpt => "Pi's own ChatGPT model: leave `model` out".into(),
+            DefaultModel::Lost => "none: the operator has to choose a default model".into(),
+        };
+        let mut all = super::models::answer(engine, self.claude_switch(), &self.pi_home(), &hidden, self.providers_changed(), &pi_default);
+        // The operator's providers run with Pi.
+        if let Some(providers) = providers.filter(|_| engine != "claude") {
+            all["providers"] = providers.agent_list()["providers"].take();
+        }
+        all
+    }
+
+    fn default_model(&self) -> DefaultModel {
+        self.cfg.providers.as_ref().map_or(DefaultModel::ChatGpt, |p| p.default_model())
+    }
+
     /// Starts the process of an existing record. The caller holds the lock.
-    fn launch(&self, g: &mut Inner, id: &str, spec: &dyn Engine) -> Result<(), String> {
+    fn launch(&self, g: &mut Inner, id: &str, ready: &Prepared) -> Result<(), String> {
         if g.running.len() >= self.cfg.max_running {
             return Err(format!("{} {NO_ROOM}", self.cfg.max_running));
         }
         let (me, key) = (self.me.clone(), id.to_string());
         let r = g.records.iter_mut().find(|r| r.id == id).ok_or("That agent no longer exists.")?;
         let worker = Worker::start_with(
-            spec,
+            ready.spec.as_ref(),
             r.has_history.then_some(r.session_id.as_str()),
             Arc::new(move || {
                 if let Some(m) = me.upgrade() {
@@ -328,7 +503,8 @@ impl Manager {
         r.pid = Some(worker.pid());
         g.first = g.first.or(Some(super::lineage::number(worker.pid()).unwrap_or(0)));
         apply(r, &worker.snapshot(), spent);
-        g.running.insert(id.into(), Running { before: None, spent, worker, idle_since: None });
+        let access = ready.grant.clone().map(Access);
+        g.running.insert(id.into(), Running { access, before: None, spent, worker, idle_since: None, asked: false });
         Ok(())
     }
 
@@ -357,7 +533,7 @@ impl Manager {
         }
         // A member without a role gets an engine and a model like a worker, and keeps its own instructions.
         let like = role.or_else(|| q.seat.as_ref().and_then(|_| roles::find("worker").ok()));
-        let chosen = like.map(|r| self.roles.start(r, q.engine.trim(), model, &self.cfg.ready)).unwrap_or_else(|| roles::Start { engine: q.engine.trim().into(), model: model.into(), note: String::new() });
+        let chosen = self.roles.choose(like, q.engine.trim(), model, &self.default_model(), &self.cfg.ready)?;
         let (model, note) = (chosen.model.as_str(), chosen.note);
         let files = role.map(|r| r.files).or(q.seat.as_ref().map(|s| s.files)).unwrap_or_default();
         let permission = if files == Files::Read { Permission::Auto } else { permission };
@@ -367,13 +543,25 @@ impl Manager {
             "pi" => "pi",
             _ => return Err("The engine is claude or pi.".into()),
         };
+        // Only a model the caller named: a role's saved one is the operator's.
+        let named = !model.is_empty() && !model.starts_with("muya-") && !q.model.trim().is_empty();
+        if named && engine == "pi" {
+            let pi = self.pi_home();
+            let hidden = self.cfg.providers.as_ref().map(|p| p.hidden_env()).unwrap_or_default();
+            if let Some(why) = pi.installed().then(|| super::models::pi_refusal(&pi, &hidden, self.providers_changed(), model)).flatten() {
+                return Err(why);
+            }
+        }
         if !Path::new(q.cwd.trim()).is_absolute() {
             return Err("Give the folder as a full path.".into());
         }
         let cwd = std::fs::canonicalize(q.cwd.trim()).ok().filter(|p| p.is_dir()).ok_or("That folder does not exist.")?;
         let cwd = cwd.to_string_lossy().into_owned();
-        let spec = (self.cfg.make_spec)(&self.with_role(role, q.seat.as_ref(), Wanted { engine: engine.into(), cwd: cwd.clone(), model: model.into(), project_rules: q.project_rules, permission, files, tools: !tools.is_empty(), ..Default::default() }))?;
         let id = new_id();
+        let wanted = Wanted { engine: engine.into(), cwd: cwd.clone(), model: model.into(), project_rules: q.project_rules, permission, files, tools: !tools.is_empty(), ..Default::default() };
+        let ready = self.prepare(&id, self.with_role(role, q.seat.as_ref(), wanted))?;
+        let unlisted = (named && engine == "claude" && q.seat.is_none()).then(|| (self.cfg.unlisted)(self.claude_switch(), model)).flatten();
+        let note = [note, unlisted.unwrap_or_default()].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" ");
         {
             let mut g = self.lock();
             let owner = match who {
@@ -411,8 +599,11 @@ impl Manager {
                 last_reply: String::new(),
                 error: None,
                 pid: None,
+                notify: matches!(who, Who::Agent(_)) && q.notify != Some(false) && q.owner_tab.is_some() && q.seat.is_none(),
+                notice_due: None,
+                owner_tab: q.owner_tab.clone(),
             });
-            if let Err(e) = self.launch(&mut g, &id, spec.as_ref()) {
+            if let Err(e) = self.launch(&mut g, &id, &ready) {
                 g.records.retain(|r| r.id != id);
                 return Err(e);
             }
@@ -466,11 +657,11 @@ impl Manager {
             if all == r.tools {
                 return Ok(());
             }
-            if let Some(run) = g.running.get(&id).filter(|r| !r.worker.is_ending()) {
+            if let Some(run) = g.running.get_mut(&id).filter(|r| !r.worker.is_ending()) {
                 if run.worker.snapshot().state != State::Idle {
                     return Err("It is still working. Wait until it is idle, or stop it, and attach the tools then.".into());
                 }
-                run.worker.close();
+                run.close();
             }
             g.records.iter_mut().filter(|r| r.id == id).for_each(|r| r.tools = all.clone());
             self.save(&g)?;
@@ -501,12 +692,21 @@ impl Manager {
         Some(super::tools::Guest { id: id.clone(), pid: run.worker.pid(), cwd: r.cwd.clone(), files: r.files, given: r.tools.clone() })
     }
 
+    pub fn providers(&self) -> Option<&Arc<Providers>> {
+        self.cfg.providers.as_ref()
+    }
+
     pub fn engine(&self, engine: &str) -> Ready {
         (self.cfg.ready)(engine)
     }
 
     /// No engine that could take this has anything left of its plan, though one is there.
-    pub fn is_full(&self, role: &str, engine: &str) -> bool {
+    pub fn is_full(&self, role: &str, engine: &str, model: &str) -> bool {
+        // A model of the operator's providers uses neither plan.
+        let like = roles::find(role).or_else(|_| roles::find("worker")).ok();
+        if self.roles.choose(like, engine, model, &self.default_model(), &self.cfg.ready).is_ok_and(|s| s.model.starts_with("muya-")) {
+            return false;
+        }
         let own = roles::find(role).map(|r| self.roles.start(r, engine, "", &self.cfg.ready).engine).unwrap_or_else(|_| engine.into());
         let all: &[&str] = match own.as_str() {
             "pi" => &["pi"],
@@ -556,19 +756,25 @@ impl Manager {
             let files = roles::tracked(&cwd, &base)?;
             Some((base, files))
         });
-        let (mut spec, mut opened): (Option<Box<dyn Engine>>, bool) = (None, false);
+        let (mut ready, mut opened): (Option<Prepared>, bool) = (None, false);
         loop {
             let wanted = {
                 let mut guard = self.lock();
                 let g = &mut *guard;
                 let id = self.find(g, who, target)?;
                 if !g.running.contains_key(&id) {
-                    if let Some(s) = &spec {
+                    if let Some(s) = &ready {
                         if std::mem::replace(&mut opened, true) {
                             let why = g.records.iter().find(|r| r.id == id).and_then(|r| r.error.clone());
                             return Err(why.unwrap_or_else(|| "The agent closed again right away.".into()));
                         }
-                        self.launch(g, &id, s.as_ref())?;
+                        self.launch(g, &id, s)?;
+                    }
+                }
+                if let Some(r) = g.running.get_mut(&id) {
+                    // Without access every answer would be a refusal: a new process gets a new grant, or the reason why not.
+                    if r.access.as_ref().is_some_and(|a| a.0.ended()) && r.worker.snapshot().state == State::Idle {
+                        r.close();
                     }
                 }
                 match g.running.get_mut(&id) {
@@ -582,6 +788,11 @@ impl Manager {
                             r.worker.forget_reply();
                         }
                         r.worker.send(text)?;
+                        if let Some(rec) = g.records.iter_mut().find(|r| r.id == id) {
+                            // Before the lock goes: an answer that comes at once must still count as the end of a turn.
+                            rec.state = State::Working;
+                            rec.halted = false;
+                        }
                         drop(guard);
                         self.sync(&id);
                         return Ok(());
@@ -591,12 +802,12 @@ impl Manager {
                     None => {
                         let r = g.records.iter().find(|r| r.id == id).ok_or("That agent no longer exists.")?;
                         let w = Wanted { engine: r.engine.clone(), cwd: r.cwd.clone(), model: r.model.clone(), project_rules: r.project_rules, permission: r.permission, files: r.files, tools: !r.tools.is_empty(), ..Default::default() };
-                        Some(self.with_role(roles::find(&r.role).ok(), r.seat.as_ref(), w))
+                        Some((id.clone(), self.with_role(roles::find(&r.role).ok(), r.seat.as_ref(), w)))
                     }
                 }
             };
-            if let Some(w) = wanted {
-                spec = Some((self.cfg.make_spec)(&w)?);
+            if let Some((id, w)) = wanted {
+                ready = Some(self.prepare(&id, w)?);
                 continue;
             }
             if Instant::now() > end {
@@ -611,8 +822,11 @@ impl Manager {
         let id = {
             let mut g = self.lock();
             let id = self.find(&g, who, target)?;
+            if close {
+                g.running.get_mut(&id).into_iter().for_each(Running::close);
+            }
             match g.running.get(&id) {
-                Some(r) if close => r.worker.close(),
+                Some(_) if close => {}
                 None if close => {}
                 Some(r) if r.worker.snapshot().state != State::Idle => r.worker.stop()?,
                 _ => return Err("The agent is not working right now.".into()),
@@ -661,7 +875,9 @@ impl Manager {
     fn view_of(g: &Inner, r: &Record) -> Value {
         let mut v = serde_json::to_value(r).unwrap_or_default();
         if let Some(o) = v.as_object_mut() {
-            o.remove("pid");
+            for k in ["pid", "notify", "noticeDue", "ownerTab"] {
+                o.remove(k);
+            }
             o.insert("task".into(), json!(r.task));
             if let Some(run) = g.running.get(&r.id) {
                 let s = run.worker.snapshot();
@@ -685,8 +901,64 @@ impl Manager {
         g.records.iter().rev().filter(|r| matches!(who, Who::Operator) || matches!(who, Who::Agent(s) if s == r.owner)).map(|r| Self::view_of(&g, r)).collect()
     }
 
+    /// `ring` is called when a notice became due or can be delivered again, possibly with a lock held: it must not call back.
+    pub fn on_notice(&self, ring: impl Fn() + Send + Sync + 'static) {
+        self.bell.set(ring);
+    }
+
+    /// The notices that have not reached their owners.
+    pub fn notices(&self) -> Vec<Notice> {
+        let g = self.lock();
+        g.records.iter().filter_map(|r| Some((r, r.notice_due.clone()?, r.owner_tab.clone()?))).map(|(r, due, tab)| Notice {
+            kind: Kind::Agent,
+            id: r.id.clone(),
+            name: r.name.clone(),
+            owner: r.owner.clone(),
+            owner_name: r.owner_name.clone(),
+            tab,
+            due,
+            reading: self.awaited.has(&r.id) || self.answers.has(&r.id),
+        }).collect()
+    }
+
+    /// `false`: that notice is no longer due, or it could not be written down.
+    pub fn change_notice(&self, id: &str, since_ms: u64, change: Change) -> bool {
+        let mut g = self.lock();
+        g.records.iter_mut().find(|r| r.id == id).is_some_and(|r| change.on(&mut r.notice_due, since_ms)) && self.save(&g).is_ok()
+    }
+
+    /// The answer about `id` was written to its owner, or could not be.
+    pub fn answered(&self, id: &str, written: bool) {
+        if let Some(since) = self.answers.end(id) {
+            if written {
+                self.change_notice(id, since, Change::Ended);
+            }
+            self.bell.ring();
+        }
+    }
+
+    /// What is due about `id` right now, if `tab` is its owner's. A caller's name is not enough: tab numbers come again.
+    pub(crate) fn due_for(&self, id: &str, tab: Option<&OwnerTab>) -> Option<u64> {
+        let g = self.lock();
+        let r = g.records.iter().find(|r| r.id == id)?;
+        r.owner_tab.as_ref().zip(tab).filter(|(o, t)| o.is(t))?;
+        r.notice_due.as_ref().map(|d| d.since_ms)
+    }
+
+    /// The owner acted on `id`, so what was due before needs no message. A notice that came meanwhile stays.
+    pub(crate) fn drop_due(&self, id: &str, since_ms: Option<u64>) {
+        if let Some(since) = since_ms {
+            self.change_notice(id, since, Change::Ended);
+        }
+    }
+
     /// One broker request of `OPS`. `caller` is the verified session, `pid` the peer process.
     pub fn agent_op(&self, line: &str, caller: &str, pid: Option<i32>) -> Value {
+        self.agent_op_in(line, caller, pid, None)
+    }
+
+    /// [`agent_op`](Self::agent_op) of a caller in the Muya tab `tab`.
+    pub fn agent_op_in(&self, line: &str, caller: &str, pid: Option<i32>, tab: Option<OwnerTab>) -> Value {
         let r = (|| -> Result<Value, String> {
             let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
             if pid.is_some_and(|p| self.guest(p).is_some()) {
@@ -696,21 +968,40 @@ impl Manager {
                 return Err("UNVERIFIED_CALLER: only an agent in a Muya tab can use background agents.".into());
             }
             let (who, target) = (Who::Agent(caller), v["target"].as_str().unwrap_or_default());
-            match v["op"].as_str().unwrap_or_default() {
+            let op = v["op"].as_str().unwrap_or_default();
+            // Without this an agent is looked for that is called "", which points the caller the wrong way.
+            if matches!(op, "send_to_background_agent" | "stop_background_agent") && target.trim().is_empty() {
+                return Err("`target` is missing: give the name or id of the background agent.".into());
+            }
+            match op {
                 "start_background_agent" => {
-                    let q: StartReq = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
-                    Ok(json!({"agent": self.start(who, q)?}))
+                    let mut q: StartReq = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+                    q.owner_tab = tab.clone();
+                    let notify = q.notify != Some(false) && tab.is_some();
+                    let mut out = json!({"agent": self.start(who, q)?, "notify": notify});
+                    if notify && tab.as_ref().is_some_and(OwnerTab::outside) {
+                        out["way"] = json!("channel");
+                    }
+                    if tab.is_none() {
+                        out["notifyReason"] = json!("No Muya tab runs this session, so nothing can be sent to it. Read the result with read_background_agents.");
+                    }
+                    Ok(out)
                 }
                 "read_background_agents" if target.trim().is_empty() => Ok(json!({"agents": self.list(who)})),
                 "read_background_agents" => {
                     let wait = v["waitSeconds"].as_u64().unwrap_or(0).min(MAX_WAIT);
                     let end = Instant::now() + Duration::from_secs(wait);
                     let id = self.find(&self.lock(), who, target)?;
-                    let _waiter = (wait > 0).then(|| self.awaited.wait(&id));
+                    let mine = |r: &Record| r.owner_tab.as_ref().zip(tab.as_ref()).is_some_and(|(o, t)| o.is(t));
+                    let _waiter = (wait > 0 && self.lock().records.iter().any(|r| r.id == id && mine(r))).then(|| self.awaited.wait(&id));
                     loop {
                         let a = self.view(who, target)?;
                         // A permission question ends the wait too: only the operator can move it on.
-                        if !matches!(a["state"].as_str(), Some("starting" | "working")) || Instant::now() >= end {
+                        let stopped = !matches!(a["state"].as_str(), Some("starting" | "working"));
+                        if stopped || Instant::now() >= end {
+                            if let Some(since) = self.due_for(&id, tab.as_ref()).filter(|_| stopped) {
+                                self.answers.begin(&id, since);
+                            }
                             return Ok(json!({"agent": a}));
                         }
                         std::thread::sleep(Duration::from_millis(100));
@@ -726,12 +1017,17 @@ impl Manager {
                     if !tools.is_empty() && !text.trim().is_empty() {
                         self.attach(who, target, &tools)?;
                     }
+                    let before = self.due_for(target, tab.as_ref());
                     self.send(who, target, text)?;
+                    self.drop_due(target, before);
                     Ok(json!({"agent": self.view(who, target)?}))
                 }
                 "stop_background_agent" => {
-                    self.stop(who, target, v["close"] == true)?;
-                    Ok(json!({"agent": self.view(who, target)?}))
+                    let id = self.find(&self.lock(), who, target)?;
+                    let before = self.due_for(&id, tab.as_ref());
+                    self.stop(who, &id, v["close"] == true)?;
+                    self.drop_due(&id, before);
+                    Ok(json!({"agent": self.view(who, &id)?}))
                 }
                 o => Err(format!("unknown op '{o}'")),
             }
@@ -756,6 +1052,45 @@ impl Manager {
     }
 }
 
+impl Running {
+    /// Its access ends now, not when the process has gone.
+    fn close(&mut self) {
+        self.access = None;
+        self.worker.close();
+    }
+}
+
+/// The agents that use a provider, for its removal and its edits.
+struct Users(Weak<Manager>);
+
+impl Users {
+    fn of(g: &Inner, provider: &str) -> Vec<(String, String)> {
+        let prefix = format!("{provider}/");
+        g.records.iter().filter(|r| g.running.contains_key(&r.id) && r.model.starts_with(&prefix)).map(|r| (r.id.clone(), r.name.clone())).collect()
+    }
+}
+
+impl Runs for Users {
+    fn using(&self, provider: &str) -> Vec<String> {
+        let Some(m) = self.0.upgrade() else { return vec![] };
+        let g = m.lock();
+        Self::of(&g, provider).into_iter().map(|(_, name)| name).collect()
+    }
+
+    fn close(&self, provider: &str) {
+        let Some(m) = self.0.upgrade() else { return };
+        let ids: Vec<String> = {
+            let mut g = m.lock();
+            let ids: Vec<String> = Self::of(&g, provider).into_iter().map(|(id, _)| id).collect();
+            for id in &ids {
+                g.running.get_mut(id).into_iter().for_each(Running::close);
+            }
+            ids
+        };
+        ids.iter().for_each(|id| m.sync(id));
+    }
+}
+
 fn apply(r: &mut Record, s: &Snapshot, spent: Tokens) {
     r.tokens = spent + s.tokens;
     r.session_id = s.session_id.clone();
@@ -772,8 +1107,8 @@ pub(super) fn is_model(m: &str) -> bool {
     !m.starts_with('-') && m.len() <= 100 && m.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/[]@".contains(c))
 }
 
-fn ready(engine: &str, pi: &super::pi_setup::PiHome) -> Ready {
-    let there = if engine == "pi" { pi.signed_in() && pi.command().is_ok() } else { super::claude::connection()["signedIn"] == true };
+fn ready(engine: &str, pi: &super::pi_setup::PiHome, claude_user_sign_in: bool) -> Ready {
+    let there = if engine == "pi" { pi.signed_in() && pi.command().is_ok() } else { super::claude::connection_with(claude_user_sign_in)["signedIn"] == true };
     if !there {
         return Ready::No;
     }

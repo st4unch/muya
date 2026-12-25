@@ -163,9 +163,12 @@ public final class MuyadConnection: @unchecked Sendable {
         stateLock.unlock()
         guard let h else { return }
         if !ok { h(.failure(.server(code: "rpc", message: result))); return }
-        guard let v = try? JSONSerialization.jsonObject(with: Data(result.utf8), options: [.fragmentsAllowed]) else { h(.failure(.server(code: "rpc", message: "unreadable answer"))); return }
+        guard let v = try? JSONSerialization.jsonObject(with: Data(result.utf8), options: [.fragmentsAllowed]) else { h(.failure(.server(code: "answer", message: "unreadable answer"))); return }
         h(.success(v))
     }
+
+    /// True once nothing more can be sent: a call made now fails without having gone out.
+    public var isClosed: Bool { stateLock.lock(); defer { stateLock.unlock() }; return closedFlag }
 
     /// A call into the daemon's core logic (protocol minor 2). The completion runs on the reader thread; the
     /// result is the decoded JSON value (`NSNull` for "no result"). Returns the request id for [`cancelCall`].

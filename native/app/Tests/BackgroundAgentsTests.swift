@@ -32,6 +32,9 @@ func runBackgroundAgentsTests() {
     }
     test("background agents: summary and send hint") {
         check(BackgroundAgentsLogic.summary([agent(), agent(["state": "working"]), agent(["state": "waiting"]), agent(["state": "closed"])]) == "1 working · 1 needs permission · 1 ready · 1 closed", "summary")
+        // The header counts by the word each card shows: an idle agent that needs a sign-in, or that failed, is not ready.
+        let mixed = [agent(), agent(["error": "Not logged in · Please run /login"]), agent(["error": "boom"]), agent(["state": "failed", "error": "boom"]), agent(["state": "starting"])]
+        check(BackgroundAgentsLogic.summary(mixed) == "1 working · 1 ready · 1 not signed in · 2 failed", BackgroundAgentsLogic.summary(mixed))
         check(agent(["state": "closed"]).sendHint.contains("remembers") && !agent(["state": "failed", "hasHistory": false]).sendHint.contains("remembers"), "hint")
         check(!agent().canStop && !agent(["state": "closed"]).isOpen, "buttons")
     }
@@ -98,5 +101,16 @@ func runBackgroundAgentsTests() {
     test("background agents: the form names the first missing part") {
         check(BackgroundAgentsLogic.formProblem(name: " ", folder: "/w", task: "t")!.contains("name") && BackgroundAgentsLogic.formProblem(name: "n", folder: "", task: "t")!.contains("folder")
               && BackgroundAgentsLogic.formProblem(name: "n", folder: "/w", task: "\n")!.contains("task") && BackgroundAgentsLogic.formProblem(name: "n", folder: "/w", task: "t") == nil, "form")
+    }
+    test("background agents: a cut reply, an older daemon, and who the result is for") {
+        func agent(_ more: [String: Any]) -> BackgroundAgent { BackgroundAgent(json: ["id": "a", "name": "A", "state": "idle"].merging(more) { $1 })! }
+        let cut = agent(["lastReply": "abc", "replyLength": 9000]), old = agent(["lastReply": String(repeating: "x", count: 9000)])
+        check(cut.replyIsCut && !old.replyIsCut && old.replyLength == 9000, "an older daemon sends the whole reply and no length")
+        check(cut.preview == "abc" && cut.resultLine == nil, "the operator is the reader of their own agent")
+        let handed = agent(["lastReply": "one\ntwo", "owner": "s-1", "ownerName": "docs tab"])
+        check(handed.resultLine == "The result is for docs tab." && handed.preview.isEmpty, handed.resultLine ?? "-")
+        check(agent(["owner": "s-1"]).resultLine == nil, "no result, no line")
+        let failed = agent(["state": "failed", "lastReply": "boom", "replyLength": 500, "error": "boom and much more"])
+        check(failed.body.isEmpty, "an error that is the reply is said once, also when the list cut it")
     }
 }

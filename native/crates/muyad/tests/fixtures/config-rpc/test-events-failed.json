@@ -1,0 +1,7 @@
+[
+  {"testId": "t-1", "check": 1, "outcome": "running", "text": ""},
+  {"testId": "t-1", "check": 1, "outcome": "passed", "text": ""},
+  {"testId": "t-1", "check": 2, "outcome": "running", "text": ""},
+  {"testId": "t-1", "check": 2, "outcome": "failed", "text": "The server answered with error 400. {\"error\":{\"message\":\"Unsupported parameter: 'max_tokens'.\"}}", "suggestedCompat": {"field": "maxTokensField", "value": "max_completion_tokens"}},
+  {"testId": "t-1", "done": true}
+]

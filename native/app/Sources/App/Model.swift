@@ -444,6 +444,7 @@ final class Store: @unchecked Sendable {
 
     private func connectionLost2() {
         connected = false
+        MainActor.assumeIsolated { background.dropTest() }
         delegate?.store(self, connectionChanged: false, message: "muyad went away")
         scheduleReconnect()
     }
@@ -452,6 +453,7 @@ final class Store: @unchecked Sendable {
         guard connected else { return }
         connected = false
         connection = nil
+        MainActor.assumeIsolated { background.dropTest() }
         delegate?.store(self, connectionChanged: false, message: "muyad went away")
         scheduleReconnect()
     }
@@ -596,6 +598,7 @@ final class Store: @unchecked Sendable {
                 self.daemonEvent(name, payload)
                 if name == "refresh-changed" { self.refreshAsk() }
                 if name.hasPrefix("muya://gateway-") { self.notifier.gateway(name, payload: payload) }
+                if name == "muya://model-provider-proposed" { self.notifier.modelProvider(payload) }
                 NotificationCenter.default.post(name: Store.eventNotification, object: self, userInfo: ["name": name, "payload": payload])
             }
         default: break

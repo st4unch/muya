@@ -69,6 +69,8 @@ fn start(tag: &str, sessions: &str) -> Env {
     let _ = std::fs::remove_dir_all(&dir);
     let home = dir.join("home");
     std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    std::fs::set_permissions(dir.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
     let ptyd = Command::new(Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name("muya-ptyd"))
         .env("MUYA_PTYD_EXIT_WITH_PARENT", "1")
         .arg("--socket")
@@ -102,6 +104,9 @@ fn run_muyad(env: &mut Env) {
         .arg(env.dir.join("m.sock"))
         .arg("--ptyd")
         .arg(&p)
+        // Apart from the folders the agents work in: Pi refuses Muya's state folder and what holds it.
+        .arg("--state-dir")
+        .arg(env.dir.join("state"))
         .arg("--broker")
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -250,6 +255,39 @@ fn a_caller_outside_every_session_is_refused() {
     assert!(agents(&env).is_empty());
 }
 
+/// docs/prd-agent-model-providers.md §9: neither a tab agent, a background agent nor an unverified caller has a way to
+/// the provider settings; they are an RPC of the app, and no broker operation or MCP tool.
+#[test]
+fn no_agent_reaches_the_provider_settings() {
+    const METHODS: [&str; 10] = ["get", "save", "remove", "enable", "setDefault", "endAccess", "place", "approve", "reject", "testStatus"];
+    let refused = |v: &Value| v["ok"] == false || v["error"].is_string() || v["result"]["isError"] == true || v["error"].is_object();
+    for (tag, sessions) in [("cfg-tab", true), ("cfg-out", false)] {
+        let env = if sessions { verified(tag) } else { start(tag, "[]") };
+        for method in METHODS {
+            let name = format!("background.config.{method}");
+            let reply = raw(&env, json!({"op": name, "setDefault": {"model": ""}}));
+            assert!(refused(&reply) && reply.to_string().contains("unknown op"), "{tag} {name}: {reply}");
+            let (text, err) = tool(&env, &name, json!({"model": ""}));
+            assert!(err || text.is_empty(), "{tag} {name}: {text}");
+        }
+    }
+    // From inside a background agent, with and without its own tool list.
+    let env = verified("cfg-bg");
+    let calls: Vec<String> = METHODS
+        .iter()
+        .enumerate()
+        .map(|(i, m)| json!({"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": {"name": format!("background.config.{m}"), "arguments": {}}}).to_string())
+        .collect();
+    let list = json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"});
+    std::fs::write(env.home.join("calls"), format!("{list}\n{}\n", calls.join("\n"))).unwrap();
+    let (t, err) = tool(&env, "start_background_agent", json!({"name": "one", "task": "MCP", "cwd": env.dir}));
+    assert!(!err, "{t}");
+    tool(&env, "read_background_agents", json!({"target": "one", "waitSeconds": 20}));
+    let (names, own, plain) = from_inside(&env);
+    assert!(!names.iter().any(|n| n.contains("config")) && own.len() == METHODS.len() && plain.len() == METHODS.len());
+    assert!(own.iter().chain(&plain).all(refused), "{own:?} {plain:?}");
+}
+
 #[test]
 fn a_killed_daemon_leaves_a_record_that_can_be_continued() {
     let mut env = verified("kill");
@@ -331,7 +369,7 @@ fn an_agent_uses_only_the_muya_tools_attached_to_it() {
     let (t, err) = begin("three", json!({"tools": ["sessions", "secrets"], "role": "planner"}));
     assert!(!err, "{t}");
     done("three");
-    assert_eq!(from_inside(&env).0, ["list_sessions", "read_session", "list_secrets", "list_terminals"]);
+    assert_eq!(from_inside(&env).0, ["list_sessions", "read_session", "list_secrets", "list_terminals", "search_history", "read_history"]);
     for (tools, why) in [(json!(["open_terminal"]), "must not change"), (json!(["start_background_agent"]), "cannot be attached"), (json!(["run_crew"]), "cannot be attached"), (json!(["everything"]), "ssh, secrets, mcp, skills")] {
         let (t, err) = begin("four", json!({"tools": tools, "role": "planner"}));
         assert!(err && t.contains(why), "{t}");
@@ -341,6 +379,32 @@ fn an_agent_uses_only_the_muya_tools_attached_to_it() {
     assert!(!err, "{t}");
     let (t, err) = tool(&env, "send_to_background_agent", json!({"target": "busy", "text": "x", "tools": ["ssh"]}));
     assert!(err && t.contains("still working"), "{t}");
+}
+
+/// An agent works with a stored secret by its name. Its value is in nothing the agent gets.
+#[test]
+fn an_agent_uses_a_secret_that_it_never_sees() {
+    const VALUE: &str = "test-value-QWE456";
+    let env = verified("secret");
+    rpc(&env, "vault.init", json!({"master": "test-master"})).unwrap();
+    rpc(&env, "vault.add", json!({"label": "deploy", "description": "", "secretKind": "api_key", "secret": VALUE})).unwrap();
+    let asks = [
+        ("run_with_secrets", json!({"command": ["/bin/sh", "-c", "echo \"${#V} it has $V\""], "cwd": "/tmp", "env": {"V": "{{muya-secret:deploy}}"}})),
+        ("get_secret", json!({"name": "deploy"})),
+        ("http_request", json!({"method": "GET", "url": "http://127.0.0.1:9/x", "headers": {"Authorization": "Bearer {{muya-secret:deploy}}"}})),
+    ];
+    let list = json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"}).to_string();
+    let lines = asks.iter().enumerate().map(|(i, (n, a))| json!({"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": {"name": n, "arguments": a}}).to_string());
+    std::fs::write(env.home.join("calls"), std::iter::once(list).chain(lines).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+    let (t, err) = tool(&env, "start_background_agent", json!({"name": "one", "task": "MCP", "cwd": env.dir, "tools": ["secrets"]}));
+    assert!(!err, "{t}");
+    tool(&env, "read_background_agents", json!({"target": "one", "waitSeconds": 20}));
+    let (_, own, _) = from_inside(&env);
+    let ran = own[0].to_string();
+    assert!(ran.contains(&format!("{} it has ", VALUE.len())) && own[0]["result"]["isError"] != true, "the command had the real value: {ran}");
+    assert!(own[1].to_string().contains("{{muya-secret:deploy}}"), "{}", own[1]);
+    assert!(!own[2].to_string().contains("is not attached"), "{}", own[2]);
+    assert!(!own.iter().any(|v| v.to_string().contains(VALUE)), "{own:?}");
 }
 
 fn small_crew(name: &str) -> Value {
@@ -459,39 +523,23 @@ fn claude_on_path() -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("claude")).find(|p| p.is_file()).expect("claude on PATH")
 }
 
-/// The session that handed work over goes on with its own and is told when it is over, unless it waits for the answer anyway.
+/// This test process is in no tab of Muya and is no Claude that names its conversation, so it is told nothing, also not through a channel,
+/// and its agent starts all the same. Sessions in a tab, and a Claude outside of one: `notice.rs`.
 #[test]
-fn the_session_is_told_when_its_agent_or_crew_is_finished() {
+fn a_session_outside_every_tab_is_told_nothing_and_knows_it() {
     let env = verified("told");
     let mut sub = connect(&env.dir.join("b.sock"));
     writeln!(sub, "{}", json!({"op": "subscribe", "sessionId": "sess-S"})).unwrap();
-    let mut lines = BufReader::new(sub);
-    let mut line = || {
-        let mut l = String::new();
-        lines.read_line(&mut l).unwrap();
-        serde_json::from_str::<Value>(&l).unwrap_or_else(|_| panic!("nothing was told: {l:?}"))
-    };
-    assert_eq!(line()["ok"], true);
-
-    // One whose answer is awaited is not announced: the next event is about the second one.
-    raw(&env, json!({"op": "start_background_agent", "name": "awaited", "task": "SLOW hello", "cwd": env.dir}));
-    let r = raw(&env, json!({"op": "read_background_agents", "target": "awaited", "waitSeconds": 20}));
-    assert_eq!(r["agent"]["state"], "idle", "{r}");
+    let mut lines = BufReader::new(sub.try_clone().unwrap());
+    let mut l = String::new();
+    lines.read_line(&mut l).unwrap();
+    assert!(l.contains("\"ok\":true"), "{l}");
     let r = raw(&env, json!({"op": "start_background_agent", "name": "alone", "task": "hello", "cwd": env.dir}));
-    assert_eq!(r["ok"], true, "{r}");
-    let e = line();
-    assert_eq!((&e["meta"]["kind"], &e["meta"]["from"]), (&json!("agent"), &json!("alone")), "{e}");
-    assert!(e["content"].as_str().unwrap().contains("read_background_agents"), "{e}");
-
-    let work = env.dir.join("work");
-    std::fs::create_dir(&work).unwrap();
-    let r = raw(&env, json!({"op": "save_crew", "crew": serde_json::from_str::<Value>(&small_crew("Counters").to_string()).unwrap()}));
-    assert_eq!(r["ok"], true, "{r}");
-    let r = raw(&env, json!({"op": "run_crew", "name": "Counters", "goal": "All is counted", "cwd": work}));
-    assert_eq!(r["ok"], true, "{r}");
-    let e = line();
-    assert_eq!((&e["meta"]["kind"], &e["meta"]["from"]), (&json!("crew"), &json!("Counters")), "{e}");
-    assert!(e["content"].as_str().unwrap().contains(r["run"]["id"].as_str().unwrap()), "{e}");
+    assert!(r["ok"] == true && r["notify"] == false && r["notifyReason"].as_str().unwrap().contains("No Muya tab"), "{r}");
+    let r = raw(&env, json!({"op": "read_background_agents", "target": "alone", "waitSeconds": 20}));
+    assert_eq!(r["agent"]["state"], "idle", "{r}");
+    sub.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert!(lines.read_line(&mut l).is_err(), "{l}");
 }
 
 /// Whether the program finds Muya's agents by itself: neither question names Muya. The agents themselves are stand-ins.
@@ -764,7 +812,10 @@ fn an_agent_cannot_slip_out_of_its_limits_and_can_be_answered() {
 fn the_real_pi_uses_an_attached_tool() {
     let (pi, port) = (std::env::var("MUYA_TEST_PI").unwrap(), std::env::var("MUYA_TEST_AI").unwrap());
     let env = verified("pitools");
-    let home = env.dir.join("pi");
+    // The daemon's PATH has no node of a version manager; it looks for one at each Pi start.
+    let node = muya_core::background::pi_setup::node_in(std::env::split_paths(&std::env::var_os("PATH").unwrap())).expect("Node.js 22.19 or newer on the PATH");
+    std::os::unix::fs::symlink(node, env.home.join("bin/node")).unwrap();
+    let home = env.dir.join("state/pi");
     std::fs::create_dir_all(home.join("agent")).unwrap();
     std::fs::create_dir_all(env.dir.join("work")).unwrap();
     let models = json!({"providers": {"fake": {"baseUrl": format!("http://127.0.0.1:{port}/v1"), "api": "openai-completions", "apiKey": "x", "models": [{"id": "m1"}]}}});
@@ -880,7 +931,7 @@ fn live_a_real_claude_uses_a_skill_attached_later() {
 #[ignore]
 fn live_an_agent_hands_work_to_a_real_pi() {
     let env = verified("livepi");
-    std::os::unix::fs::symlink(PathBuf::from(std::env::var("MUYA_TEST_SETUP").unwrap()).join("pi"), env.dir.join("pi")).unwrap();
+    std::os::unix::fs::symlink(PathBuf::from(std::env::var("MUYA_TEST_SETUP").unwrap()).join("pi"), env.dir.join("state/pi")).unwrap();
     let work = env.dir.join("work");
     std::fs::create_dir(&work).unwrap();
     std::fs::write(work.join("numbers.txt"), "4\n8\n30\n").unwrap();
@@ -915,4 +966,14 @@ fn live_an_agent_hands_work_to_a_real_pi() {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     assert!(!work.join("asked.txt").exists());
+}
+
+#[test]
+fn send_and_stop_say_that_the_target_is_missing() {
+    let env = verified("notarget");
+    for (name, args) in [("send_to_background_agent", json!({"text": "x"})), ("send_to_background_agent", json!({"target": " ", "text": "x"})),
+        ("stop_background_agent", json!({})), ("stop_background_agent", json!({"target": "", "close": true}))] {
+        let (t, err) = tool(&env, name, args);
+        assert!(err && t.starts_with("`target` is missing"), "{name}: {t}");
+    }
 }

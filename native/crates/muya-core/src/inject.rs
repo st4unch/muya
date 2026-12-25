@@ -56,6 +56,44 @@ pub fn looks_like_challenge_prompt(tail: &str) -> bool {
         || t.ends_with("otp:")
 }
 
+/// Why ssh_run/ssh_scp gave up at a prompt instead of answering it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptStop {
+    /// ssh does not know the server's key; its fingerprint line when ssh showed one.
+    HostKey(Option<String>),
+    /// A jump host asked for a login of its own.
+    JumpHost,
+    /// The server took the password and asked for one again.
+    AskedAgain,
+    /// The server asked something the password does not answer.
+    Question(String),
+}
+
+impl PromptStop {
+    pub fn message(&self, alias: &str) -> String {
+        match self {
+            PromptStop::HostKey(key) => format!(
+                "The host key of '{alias}' (or of a server on the way to it) is not known on this Mac, so Muya did not connect.{} \
+                 The operator must connect to '{alias}' once in a Muya terminal tab, check the fingerprint with whoever runs the \
+                 server, and accept it. Then retry.",
+                key.as_ref().map(|k| format!(" The server showed: {k}")).unwrap_or_default()
+            ),
+            PromptStop::JumpHost => format!(
+                "A jump host on the way to '{alias}' asked for a password. The stored password belongs to '{alias}', so Muya \
+                 did not send it there and stopped. The operator must set up a key for the jump host. Then retry."
+            ),
+            PromptStop::AskedAgain => format!(
+                "'{alias}' asked for a password again after Muya sent the stored one, so it was most likely not accepted. Muya \
+                 stopped after one attempt so the account is not locked. Check the stored password before retrying."
+            ),
+            PromptStop::Question(q) => format!(
+                "'{alias}' asked something Muya does not answer with the stored password, so Muya stopped: {q:?}. \
+                 Use ssh_open for an interactive session instead."
+            ),
+        }
+    }
+}
+
 /// Captured result of a single non-interactive command run in a PTY. Carries NO
 /// secret: the injected password answers ssh's prompt *inside* the PTY and the
 /// prompt line is stripped from `stdout` before it is returned (AC9).
@@ -78,6 +116,9 @@ pub struct CommandOutput {
     /// contains the password — ssh/scp never echo it (askpass keeps it off the tty).
     #[serde(default)]
     pub stderr: String,
+    /// Askpass path only: a prompt Muya did not answer, which ended the login.
+    #[serde(skip)]
+    pub stopped: Option<PromptStop>,
 }
 
 /// Hard cap on captured output (AC8): stop appending past this so a runaway remote
@@ -296,6 +337,7 @@ pub fn run_with_injection(
         challenge_detected,
         injected,
         stderr: String::new(), // PTY merges stderr into stdout; kept for API parity.
+        stopped: None,
     })
 }
 

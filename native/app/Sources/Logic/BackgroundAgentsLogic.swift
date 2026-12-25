@@ -58,6 +58,13 @@ public struct BackgroundAgent: Equatable, Sendable {
     public let id: String, name: String, engine: String, model: String, cwd: String, owner: String
     public let state: State, lastReply: String, error: String?, unread: Int, changedMs: Int64, ownerName: String, task: String, read: Int, cached: Int, written: Int, hasHistory: Bool, projectRules: Bool
     public let asks: [BackgroundAsk]
+    /// The list carries only the start of a long reply; an older `muyad` sends it whole and no length.
+    public let replyLength: Int
+    public var replyIsCut: Bool { replyLength > lastReply.unicodeScalars.count }
+    /// Whom a session's agent answers: the operator is not its reader.
+    public var resultLine: String? { owner.isEmpty || lastReply.isEmpty || body.isEmpty ? nil : "The result is for \(ownerName.isEmpty ? "the session that started it" : ownerName)." }
+    /// The operator's own agent: the start of the reply, for the two lines of a folded card.
+    public var preview: String { owner.isEmpty ? body.split(whereSeparator: \.isNewline).prefix(4).joined(separator: "\n") : "" }
     public let role: String, note: String, touched: [String], tools: [String]
     /// The crew it works for; empty = none.
     public let crew: String
@@ -67,6 +74,7 @@ public struct BackgroundAgent: Equatable, Sendable {
         self.id = id; self.name = name; self.state = state
         engine = json["engine"] as? String ?? ""; model = json["model"] as? String ?? ""; cwd = json["cwd"] as? String ?? ""; owner = json["owner"] as? String ?? ""
         lastReply = json["lastReply"] as? String ?? ""; error = json["error"] as? String
+        replyLength = (json["replyLength"] as? NSNumber)?.intValue ?? lastReply.unicodeScalars.count
         unread = json["unread"] as? Int ?? 0; changedMs = (json["changedMs"] as? NSNumber)?.int64Value ?? 0
         ownerName = json["ownerName"] as? String ?? ""; task = json["task"] as? String ?? ""
         let t = json["tokens"] as? [String: Any] ?? [:]
@@ -108,12 +116,13 @@ public struct BackgroundAgent: Equatable, Sendable {
     }
     /// The problem to show, or nil.
     public var problem: String? {
-        if signedOut && engine == "pi" { return "Pi is not signed in. Sign in with ChatGPT under Connections, then send a message here." }
-        if signedOut { return "Claude is not signed in. Sign in under Connections, then send a message here." }
+        if signedOut && engine == "pi" { return "Pi is not signed in. Sign in with ChatGPT under Agents › Configuration, then send a message here." }
+        if signedOut { return "Claude is not signed in. Sign in under Agents › Configuration, then send a message here." }
         return (error?.isEmpty ?? true) ? nil : error
     }
     public var body: String {
-        if problem != nil && (lastReply == error || signedOut) { return "" }
+        let isTheError = replyIsCut ? (error ?? "").hasPrefix(lastReply) : lastReply == error
+        if problem != nil && (isTheError || signedOut) { return "" }
         if !lastReply.isEmpty { return lastReply }
         return isOpen && state != .idle ? "No answer yet." : problem == nil ? "No answer." : ""
     }
@@ -155,13 +164,15 @@ public struct BackgroundRole: Equatable, Sendable {
     }
     public static func parse(_ reply: Any) -> [BackgroundRole] { ((reply as? [String: Any])?["roles"] as? [[String: Any]] ?? []).compactMap(BackgroundRole.init(json:)) }
 
-    private func label(_ e: String) -> String { e == "pi" ? "Pi" + (piModel.isEmpty ? "" : " · \(piModel)") : "Claude · " + (claudeModel.isEmpty ? claudeDefault : claudeModel) }
+    private func label(_ e: String, _ pi: (String) -> String) -> String { e == "pi" ? "Pi" + (piModel.isEmpty ? "" : " · \(pi(piModel))") : "Claude · " + (claudeModel.isEmpty ? claudeDefault : claudeModel) }
     public var automatic: String {
         let n = engines.map { $0 == "pi" ? "Pi" : "Claude" }
         return n.count < 2 ? "" : "\(n[0]), or \(n[1]) when \(n[0]) is not ready or its plan is almost used up."
     }
-    public var line: String {
-        let runs = engine.isEmpty ? engines.map(label).joined(separator: ", else ") : label(engine)
+    public var line: String { line { $0 } }
+    /// `pi` names a saved Pi model for the reader: a custom one is stored by an id.
+    public func line(_ pi: (String) -> String) -> String {
+        let runs = engine.isEmpty ? engines.map { label($0, pi) }.joined(separator: ", else ") : label(engine, pi)
         let used = started == 0 ? "Not used yet" : "Used \(started) time\(started == 1 ? "" : "s")" + (failed > 0 ? ", \(failed) failed" : "")
         return "\(runs)  ·  \(used)" + (changed ? "  ·  changed by you" : "")
     }
@@ -191,11 +202,11 @@ public enum BackgroundAgentsLogic {
     /// Agents that wait for an answer come first; otherwise the daemon's order (newest first).
     public static func ordered(_ agents: [BackgroundAgent]) -> [BackgroundAgent] { agents.filter { !$0.asks.isEmpty } + agents.filter { $0.asks.isEmpty } }
 
-    /// "2 working · 1 needs permission · 3 closed"
+    /// "2 working · 1 needs permission · 3 closed". Counts by the label on each card, so the header and the cards cannot disagree.
     public static func summary(_ agents: [BackgroundAgent]) -> String {
-        func n(_ f: (BackgroundAgent) -> Bool) -> Int { agents.filter(f).count }
-        let waiting = n { $0.state == .waiting }
-        return [(n { $0.state == .working || $0.state == .starting }, "working"), (waiting, waiting == 1 ? "needs permission" : "need permission"), (n { $0.state == .idle }, "ready"), (n { !$0.isOpen }, "closed")]
+        func n(_ labels: String...) -> Int { agents.filter { labels.contains($0.stateLabel) }.count }
+        let waiting = n("Needs permission")
+        return [(n("Working", "Starting"), "working"), (waiting, waiting == 1 ? "needs permission" : "need permission"), (n("Ready"), "ready"), (n("Not signed in"), "not signed in"), (n("Failed"), "failed"), (n("Closed"), "closed")]
             .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
     }
 

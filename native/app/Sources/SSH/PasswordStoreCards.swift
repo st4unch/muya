@@ -389,7 +389,9 @@ final class UnlockCard: NSView {
     enum Busy { case none, password, touchID }
     var onSubmit: ((String) -> Void)?
     var onTouchID: (() -> Void)?
+    var onChangePassword: (() -> Void)?
     private let field = NSSecureTextField()
+    private let changeButton = ModalButton(ChangeMasterPassword.menuTitle, height: 28)
     private let touchButton = ModalButton("Unlock with Touch ID", icon: .fingerprint, height: 32, label: "Unlock the Password Store with Touch ID")
     private let unlockButton = ModalButton("Unlock", style: .primary, icon: .unlock, height: 32, label: "Unlock the Password Store with the master password")
     private let divider = NSStackView()
@@ -424,8 +426,9 @@ final class UnlockCard: NSView {
         error.setAccessibilityLabel("Unlock error")
         touchButton.onClick = { [weak self] in self?.onTouchID?() }
         unlockButton.onClick = { [weak self] in self?.submit() }
+        changeButton.onClick = { [weak self] in self?.onChangePassword?() }
         touchButton.isHidden = true; divider.isHidden = true
-        let stack = NSStackView(views: [head, touchButton, divider, fieldBox, error, unlockButton])
+        let stack = NSStackView(views: [head, touchButton, divider, fieldBox, error, unlockButton, changeButton])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(stack)
@@ -436,7 +439,7 @@ final class UnlockCard: NSView {
             stack.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 16), stack.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -16),
             widthAnchor.constraint(equalToConstant: 380),
         ]
-        for v in [touchButton, divider, fieldBox, error, unlockButton] as [NSView] { cs.append(v.widthAnchor.constraint(equalTo: stack.widthAnchor)) }
+        for v in [touchButton, divider, fieldBox, error, unlockButton, changeButton] as [NSView] { cs.append(v.widthAnchor.constraint(equalTo: stack.widthAnchor)) }
         NSLayoutConstraint.activate(cs)
         setAccessibilityElement(false)
     }
@@ -456,7 +459,7 @@ final class UnlockCard: NSView {
 
     func setBusy(_ b: Busy) {
         busy = b
-        field.isEnabled = b == .none; touchButton.isEnabled = b == .none; unlockButton.isEnabled = b == .none
+        field.isEnabled = b == .none; touchButton.isEnabled = b == .none; unlockButton.isEnabled = b == .none; changeButton.isEnabled = b == .none
         unlockButton.title = b == .password ? "Unlocking…" : "Unlock"
         touchButton.title = b == .touchID ? "Waiting for Touch ID…" : "Unlock with Touch ID"
     }

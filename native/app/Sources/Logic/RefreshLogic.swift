@@ -32,6 +32,15 @@ public struct RefreshDialog: Equatable, Sendable {
     public var buttons: [RefreshAction]
 }
 
+public struct RefreshBar: Equatable, Sendable {
+    public enum Tone: Sendable { case ready, busy, failed }
+    public var text: String
+    /// `.restartNow` asks first, `.tryAgain` shows the tab that failed.
+    public var button: RefreshAction?
+    public var buttonTitle: String
+    public var tone: Tone
+}
+
 /// `action` nil = the entry opens the confirmation.
 public struct RefreshMenuEntry: Equatable, Sendable {
     public var title: String
@@ -69,19 +78,19 @@ public enum RefreshLogic {
         }
     }
 
-    /// `short` is for a one-line row, where the mark shares the line with the tab's name.
-    public static func mark(_ r: RefreshRow, short: Bool = false) -> String {
+    public static func mark(_ r: RefreshRow) -> String {
         switch r.state {
         case .ready: return "Update"
-        case .waiting: return short ? "When idle" : "Restarts when idle"
+        case .waiting: return "Waiting to restart"
         case .working: return "Restarting…"
-        case .failed: return short ? "Failed" : "Update failed"
+        case .failed: return "Update failed"
         }
     }
 
     public static func tooltip(_ r: RefreshRow) -> String {
         switch r.state {
-        case .waiting where !r.note.isEmpty: return r.note
+        case .waiting: return r.note.isEmpty ? mark(r) : "\(mark(r)): \(r.note)"
+        case .working: return mark(r)
         case .failed: return r.note.isEmpty ? "The restart did not work" : r.note
         default: break
         }
@@ -97,7 +106,7 @@ public enum RefreshLogic {
         switch r.state {
         case .ready: buttons = r.canWait ? [.cancel, .whenIdle, .restartNow] : [.cancel, .restartNow]
         case .waiting:
-            parts.insert(r.note.isEmpty ? mark(r) : "\(mark(r)): \(r.note)", at: 0)
+            parts.insert(tooltip(r), at: 0)
             buttons = [.cancelWaiting, .restartNow]
         case .failed:
             parts.insert(tooltip(r), at: 0)
@@ -105,6 +114,44 @@ public enum RefreshLogic {
         case .working: return nil
         }
         return RefreshDialog(title: "Restart \(names[r.kind] ?? r.kind) in this tab?", text: parts.joined(separator: "\n\n"), buttons: buttons)
+    }
+
+    /// The one line above the list. `hidden`: what the person put away (see `target`).
+    public static func bar(_ rows: [RefreshRow], hidden: String) -> RefreshBar? {
+        func n(_ s: RefreshRow.State) -> Int { rows.filter { $0.state == s }.count }
+        let ready = n(.ready), waiting = n(.waiting), working = n(.working), failed = n(.failed)
+        if waiting + working > 0 {
+            let text = [working > 0 ? "\(working) restarting" : "", waiting > 0 ? "\(waiting) waiting" : ""].filter { !$0.isEmpty }.joined(separator: ", ")
+            return RefreshBar(text: text, button: waiting > 0 ? .cancelWaiting : nil, buttonTitle: "Cancel", tone: .busy)
+        }
+        if ready > 0, target(rows) != hidden {
+            return RefreshBar(text: ready == 1 ? "1 update ready" : "\(ready) updates ready", button: .restartNow, buttonTitle: ready == 1 ? "Update" : "Update all", tone: .ready)
+        }
+        if failed > 0 { return RefreshBar(text: failed == 1 ? "1 update failed" : "\(failed) updates failed", button: .tryAgain, buttonTitle: "Show", tone: .failed) }
+        return nil
+    }
+
+    /// What there is to update to: the line that was put away comes back when this changes.
+    public static func target(_ rows: [RefreshRow]) -> String {
+        Set(rows.filter { $0.state == .ready }.map { "\($0.kind) \($0.to) \($0.reason)" }).sorted().joined(separator: ", ")
+    }
+
+    /// The question before all tabs restart; nil when fewer than two can.
+    public static func allDialog(_ rows: [RefreshRow]) -> RefreshDialog? {
+        let ready = rows.filter { $0.state == .ready }
+        guard ready.count > 1 else { return nil }
+        func tabs(_ n: Int, _ name: String) -> String { n == 1 ? "1 \(name) tab" : "\(n) \(name) tabs" }
+        let claude = ready.filter(\.canWait).count, others = ready.filter { !$0.canWait }
+        var parts = ["Every conversation continues in its own tab."]
+        if claude > 0 { parts.append("When idle: \(tabs(claude, "Claude")) \(claude == 1 ? "restarts" : "restart, each") as soon as it has nothing to do. No work is lost.") }
+        parts.append("Restart now: all \(ready.count) tabs restart. Work in progress is stopped and unsent text is lost.")
+        if claude > 0, !others.isEmpty {
+            let kinds = Set(others.map(\.kind)).sorted().map { names[$0] ?? $0 }.joined(separator: " and ")
+            parts.append("\(tabs(others.count, kinds)) cannot wait: \(others.count == 1 ? "it does" : "they do") not tell Muya when \(others.count == 1 ? "it is" : "they are") idle.")
+        }
+        let lost = Set(ready.flatMap(\.lost)).sorted()
+        if !lost.isEmpty { parts.append("These options will not be kept: \(lost.joined(separator: ", "))") }
+        return RefreshDialog(title: "Update \(ready.count) agents?", text: parts.joined(separator: "\n\n"), buttons: claude > 0 ? [.cancel, .restartNow, .whenIdle] : [.cancel, .restartNow])
     }
 
     public static func menu(_ r: RefreshRow) -> [RefreshMenuEntry] {

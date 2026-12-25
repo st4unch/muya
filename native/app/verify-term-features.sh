@@ -51,7 +51,7 @@ expect "every scheme is accepted" "$(for s in nord one-dark tokyo-night gruvbox-
 
 # status fields: the status JSON the Claude tap writes into MUYA_STATUS_FILE
 dbg "new" >/dev/null; sleep 2
-dbg 'type "printf %s '"'"'{\"model\":{\"display_name\":\"Opus\"},\"context_window\":{\"used_percentage\":42.4,\"total_input_tokens\":16900},\"cost\":{\"total_cost_usd\":1.239}}'"'"' > $MUYA_STATUS_FILE\n"' >/dev/null; sleep 1.5
+dbg 'type "printf %s '"'"'{\"model\":{\"display_name\":\"Opus\"},\"context_window\":{\"used_percentage\":42.4,\"total_input_tokens\":16900},\"cost\":{\"total_cost_usd\":1.239}}'"'"' > \"$MUYA_STATUS_FILE\"\n"' >/dev/null; sleep 1.5
 dbg "status-fields model.display_name,context_window.used_percentage,context_window.total_input_tokens,cost.total_cost_usd,session_id" >/dev/null; sleep 2.5
 f=$(dbg status-footer)
 expect "footer shows the real model" "$f" "Model=Opus"

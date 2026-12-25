@@ -176,8 +176,60 @@ fn agents_cannot_restart_tabs() {
     }
     let b = bench("rf-agent", "", None, "");
     let mut agent = App::connect_as(&b.muyad, muya_proto::PROTO_MINOR, muyad::rpc_bridge::Caller::Agent);
-    for m in ["refresh.status", "refresh.now", "refresh.cancel"] {
+    for m in ["refresh.status", "refresh.now", "refresh.all", "refresh.cancel"] {
         assert!(agent.rpc(m, &json!({"uuid": b.uuid}).to_string()).unwrap_err().contains("app-only"), "{m}");
+    }
+}
+
+impl Bench {
+    /// One more tab with an old agent.
+    fn add(&mut self, conv: &str) -> u64 {
+        let old = home().join("claude/versions/999.0.1/claude");
+        let (id, _) = self.app.spawn(&["/bin/zsh", "-l", "-i"], &self._bundle.work());
+        self.app.input(id, format!("{} --session-id {conv}\r", old.display()).as_bytes());
+        wait_until("one more runs", Duration::from_secs(10), || starts(conv).len() == 1);
+        let uuid = self.muyad.sessions().into_iter().find(|s| s.id == id).and_then(|s| s.uuid).unwrap();
+        self.app.rpc("sessions.annotate", &json!({"uuid": uuid, "kind": "claude", "agent_session_id": conv, "permission_mode": null, "resume_argv": ["claude", "--resume", conv]}).to_string()).unwrap();
+        id
+    }
+
+    fn states(&mut self) -> Vec<String> {
+        let v = self.app.rpc("refresh.status", "{}").unwrap();
+        v["tabs"].as_array().unwrap().iter().map(|t| t["state"].as_str().unwrap().to_string()).collect()
+    }
+}
+
+#[test]
+fn all_tabs_restart_a_few_at_a_time_and_waiting_can_be_called_off() {
+    if !zsh_is_here() {
+        return eprintln!("skipped: no zsh");
+    }
+    let mut b = bench("rf-all-0", "", None, "");
+    let more = ["rf-all-1", "rf-all-2", "rf-all-3", "rf-all-4"];
+    more.iter().for_each(|c| {
+        b.add(c);
+    });
+    // At rest is never seen here: the stand-in does not say that it is idle.
+    assert_eq!(b.app.rpc("refresh.all", "{}").unwrap()["count"], 5);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(b.states(), ["waiting"; 5]);
+    b.app.rpc("refresh.cancel", "{}").unwrap();
+    assert_eq!(b.states(), ["ready"; 5]);
+    b.app.rpc("refresh.all", r#"{"now":true}"#).unwrap();
+    let (mut most, end) = (0, std::time::Instant::now() + Duration::from_secs(60));
+    loop {
+        let s = b.states();
+        most = most.max(s.iter().filter(|s| *s == "working").count());
+        if s.is_empty() {
+            break;
+        }
+        assert!(!s.iter().any(|s| s == "failed") && std::time::Instant::now() < end, "{s:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!((1..=3).contains(&most), "{most}");
+    for c in more.iter().chain(&["rf-all-0"]) {
+        let s = starts(c);
+        assert_eq!((s.len(), s[1].1.as_str()), (2, "999.0.2"), "{s:?}");
     }
 }
 
@@ -225,4 +277,121 @@ fn live_the_real_claude_goes_on_in_the_new_version() {
     app.input(id, b"\r");
     wait_until("it remembers", Duration::from_secs(40), || text(&m, id).contains("ELPPAENIP"));
     unsafe { libc::kill(after.pid, libc::SIGTERM) };
+}
+
+/// A copy of the installed program in a throwaway folder is put there again while it runs, as npm and Homebrew do.
+fn goes_on_after_being_replaced(kind: &str, args: &str, setup: &str, conversation: impl Fn() -> Option<String>) {
+    let which = std::process::Command::new("/bin/zsh").args(["-lic", &format!("command -v {kind}")]).output().unwrap();
+    let real_bin = PathBuf::from(String::from_utf8_lossy(&which.stdout).lines().last().unwrap().trim());
+    let real = real_bin.canonicalize().unwrap();
+    let path = format!("{}:/usr/bin:/bin", real_bin.parent().unwrap().display());
+    fake_home();
+    let h = PathBuf::from(std::env::var("HOME").unwrap()).canonicalize().unwrap();
+    let place = h.join(format!("inst-{kind}/bin"));
+    std::fs::create_dir_all(&place).unwrap();
+    // npm: a folder with a Node launcher in bin; Homebrew: one program.
+    let package = real.extension().is_some_and(|e| e == "js").then(|| real.parent().unwrap().parent().unwrap().to_owned());
+    if let Some(p) = &package {
+        assert!(std::process::Command::new("cp").arg("-Rc").arg(p).arg(h.join(format!("inst-{kind}/package"))).status().unwrap().success());
+        symlink(format!("../package/bin/{}", real.file_name().unwrap().to_string_lossy()), place.join(kind)).unwrap();
+    }
+    let put = || {
+        let to = if package.is_some() { place.join(kind).canonicalize().unwrap() } else { place.join(kind) };
+        std::fs::copy(&real, to.with_extension("new")).unwrap();
+        std::fs::rename(to.with_extension("new"), to).unwrap();
+    };
+    put();
+    std::fs::write(h.join(".zshrc"), format!("export PATH=\"{}:{path}\"\n", place.display())).unwrap();
+    // SAFETY: these tests run alone, and no thread of ours is started yet.
+    unsafe { std::env::set_var("PATH", format!("{}:{path}", place.display())) };
+    let b = Bundle::new(kind);
+    let _ptyd = Ptyd::start(&b.old, &b.sock, &[]);
+    let m = muyad::Muyad::offline(&b.sock, "0.1.0+5.0.99");
+    m.set_state_dir(&b.state);
+    m.set_claude_ids(|_| Default::default());
+    m.set_on_link_lost(|_| {});
+    m.set_rpc(muyad::rpc::Rpc::new(muya_core::schedules::ScheduleState::client()).with_muyad(Arc::downgrade(&m)));
+    m.start_persistence();
+    wait_until("muyad links", Duration::from_secs(10), || m.ensure_link().is_ok());
+    let mut app = App::connect(&m, muya_proto::PROTO_MINOR);
+    let (id, shell) = app.spawn(&["/bin/zsh", "-f", "-i"], &b.work());
+    app.input(id, format!("{setup} PATH={path}\r").as_bytes());
+    std::thread::sleep(Duration::from_millis(500));
+    app.input(id, format!("{}/{kind} {args}\r", place.display()).as_bytes());
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !text(&m, id).contains("PINEAPPLE") {
+        assert!(std::time::Instant::now() < end, "no answer:\n{}", text(&m, id));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_secs(4));
+    let conv = conversation().expect("the conversation");
+    let uuid = m.sessions().into_iter().find(|s| s.id == id).and_then(|s| s.uuid).unwrap();
+    let argv = if kind == "codex" { json!(["codex", "resume", conv]) } else { json!(["opencode", "--session", conv]) };
+    app.rpc("sessions.annotate", &json!({"uuid": uuid, "kind": kind, "agent_session_id": conv, "permission_mode": null, "resume_argv": argv}).to_string()).unwrap();
+    assert_eq!(app.rpc("refresh.status", "{}").unwrap()["tabs"], json!([]), "nothing to do yet");
+    std::thread::sleep(Duration::from_secs(1));
+    put();
+    println!("{}", app.rpc("refresh.status", "{}").unwrap());
+    let before = muya_core::cli_version::agent_in(shell, kind).unwrap();
+    assert_eq!(app.rpc("refresh.all", r#"{"now":true}"#).unwrap()["count"], 1);
+    let end = std::time::Instant::now() + Duration::from_secs(40);
+    loop {
+        let v = app.rpc("refresh.status", "{}").unwrap();
+        if v["tabs"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(v["tabs"][0]["state"] != "failed" && std::time::Instant::now() < end, "{v}\n{}", text(&m, id));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let after = muya_core::cli_version::agent_in(shell, kind).unwrap();
+    println!("{:?}\n{:?}", before.argv, after.argv);
+    assert!(before.pid != after.pid);
+    std::thread::sleep(Duration::from_secs(8));
+    app.input(id, b"Spell that word backwards, only the word");
+    std::thread::sleep(Duration::from_secs(1));
+    app.input(id, b"\r");
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !text(&m, id).contains("ELPPAENIP") {
+        assert!(std::time::Instant::now() < end, "it does not remember:\n{}", text(&m, id));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    unsafe { libc::kill(after.pid, libc::SIGTERM) };
+}
+
+const ASK: &str = "Reply only with the word PINE followed directly by APPLE";
+
+/// Uses the Codex sign-in of this Mac in a folder of its own, so that no setting of the person changes.
+#[test]
+#[ignore]
+fn live_the_real_codex_goes_on_after_an_update() {
+    let real = std::env::var("HOME").unwrap();
+    let own = tempfile::tempdir().unwrap();
+    symlink(format!("{real}/.codex/auth.json"), own.path().join("auth.json")).unwrap();
+    std::fs::write(own.path().join("config.toml"), "check_for_update_on_startup = false\nmodel_reasoning_effort = \"low\"\n").unwrap();
+    let dir = own.path().to_owned();
+    let find = move || {
+        let out = std::process::Command::new("find").arg(dir.join("sessions")).args(["-name", "rollout-*.jsonl"]).output().ok()?;
+        let name = String::from_utf8(out.stdout).ok()?.lines().next()?.trim_end_matches(".jsonl").to_owned();
+        Some(name[name.len() - 36..].to_owned())
+    };
+    goes_on_after_being_replaced("codex", &format!("--no-daemon --sandbox read-only -c 'projects.\"'$(pwd -P)'\".trust_level=\"trusted\"' -- '{ASK}'"), &format!("export CODEX_HOME={}", own.path().display()), find);
+}
+
+#[test]
+#[ignore]
+fn live_the_real_opencode_goes_on_after_an_update() {
+    let model = std::env::var("MUYA_TEST_OPENCODE_MODEL").expect("a model that needs no sign-in, such as opencode/...");
+    let own = tempfile::tempdir().unwrap();
+    let d = own.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("c/opencode")).unwrap();
+    std::fs::write(d.join("c/opencode/opencode.json"), json!({"model": model, "autoupdate": false}).to_string()).unwrap();
+    let find = {
+        let d = d.clone();
+        move || {
+            let out = std::process::Command::new("sh").arg("-c").arg(format!("grep -raohE 'ses_[A-Za-z0-9]{{20,}}' {}/d | sort | uniq -c | sort -rn | head -1", d.display())).output().ok()?;
+            String::from_utf8(out.stdout).ok()?.split_whitespace().nth(1).map(str::to_owned)
+        }
+    };
+    let d = d.display();
+    goes_on_after_being_replaced("opencode", &format!("--standalone --prompt '{ASK}'"), &format!("export XDG_CONFIG_HOME={d}/c XDG_DATA_HOME={d}/d XDG_STATE_HOME={d}/s XDG_CACHE_HOME={d}/k"), find);
 }

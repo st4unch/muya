@@ -422,6 +422,7 @@ fn run_job(job: Job, muyad: Weak<Muyad>) {
                 let _ = m.planned_exit();
                 std::thread::sleep(Duration::from_secs(5));
             }
+            muya_core::credstore::finish_changes_before_exit();
             std::process::exit(0);
         }
         Post::HandOver => {
@@ -436,6 +437,7 @@ fn run_job(job: Job, muyad: Weak<Muyad>) {
                     let _ = launchd::spawn_detached(&script);
                     std::thread::sleep(Duration::from_secs(u64::from(HANDOVER_DELAY_SECS) + 2));
                     eprintln!("muyad: handed over to the new app; exiting");
+                    muya_core::credstore::finish_changes_before_exit();
                     std::process::exit(0);
                 }
                 Err(e) => eprintln!("muyad: no hand-over: {e}"),

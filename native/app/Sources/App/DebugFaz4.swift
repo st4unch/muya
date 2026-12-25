@@ -112,7 +112,8 @@ extension DebugServer {
         case "sessions-archive": guard sp.select(id: arg) else { return "error: not listed" }; sp.archiveRowTapped(); return "ok"
         case "sessions-undo": sp.undoArchive(); return "ok"
         case "sessions-focus": if arg == "search" { sp.focusSearch() } else { _ = c.window.makeFirstResponder(sp.outlineForTests) }; return "ok"
-        case "sessions-preview": return sp.transcriptPanel.isHidden ? "closed" : "id=\(sp.transcriptPanel.shownId ?? "") highlights=\(sp.transcriptPanel.highlightCount) term=\(sp.transcriptPanel.highlightTerm ?? "")"
+        case "sessions-preview": return sp.transcriptPanel.isHidden ? "closed" : "id=\(sp.transcriptPanel.shownId ?? "") highlights=\(sp.transcriptPanel.highlightCount) term=\(sp.transcriptPanel.highlightTerm ?? "") hit=\(sp.transcriptPanel.hit + 1)/\(sp.transcriptPanel.hits.count)"
+        case "sessions-hit": sp.transcriptPanel.go(arg == "previous" ? -1 : 1); return "ok"
         case "sessions-menu":   // sessions-menu <id>: the right-click menu of a past session
             guard sp.select(id: arg), let e = sp.selectedEntry else { return "error: not listed" }
             return sp.pastMenuItems(e).map { $0.isSeparatorItem ? "-" : ($0.title + ($0.isEnabled ? "" : " (off)")) }.joined(separator: "|")
@@ -405,7 +406,7 @@ extension DebugServer {
 
     /// Walks the views the way the Accessibility API sees them: every control that takes input or shows a
     /// list needs a label (or a title / value the system reads out).
-    private func audit(_ v: NSView?, _ total: inout Int, _ bad: inout [String]) {
+    func audit(_ v: NSView?, _ total: inout Int, _ bad: inout [String]) {
         guard let v, !v.isHidden, !(v is NSScroller) else { return }
         let isControl = v is NSControl && !(v is NSTextField && (v as! NSTextField).isEditable == false)
             || v is NSTableView || v is NSOutlineView || v is NSTextView && (v as! NSTextView).isEditable && !(v as! NSTextView).isFieldEditor

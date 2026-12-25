@@ -44,6 +44,30 @@ func runPageTests() {
         check(ids("include=zebra", nil).count == 3, "include does not hide anything while the search runs")
     }
 
+    test("search results: best first, unlisted ones too, marks and hits") {
+        func match(_ id: String, _ score: Double, _ more: [String: Any] = [:]) -> ContentMatch { ContentMatch(json: ["sessionId": id, "score": score, "matchCount": 1].merging(more) { $1 })! }
+        let es = [entry("a", cwd: "/w/one", at: 900), entry("b", cwd: "/w/two", at: 100), entry("c", cwd: "/w/one", at: 500)]
+        let old = match("old", 70, ["entry": ["sessionId": "old", "path": "", "cwd": "/w/two", "agent": "codex", "resumeCommand": "codex resume old"]])
+        let found = ["a": match("a", 10), "b": match("b", 90), "c": match("c", 50), "old": old, "gone": match("gone", 99)]
+        let all = SessionsLogic.withFound(es, found)
+        check(all.map(\.sessionId) == ["a", "b", "c", "old"], "one the program did not list is added once: \(all.map(\.sessionId))")
+        check(SessionsLogic.withFound(all, found).count == 4 && SessionsLogic.withFound(es, nil) == es, "nothing twice, nothing without a search")
+        let flat = SessionsLogic.sections(all, pinned: ["a"], grouped: false, matches: found)
+        check(flat.count == 1 && flat[0].entries.map(\.sessionId) == ["b", "old", "c", "a"], "best first, whatever is pinned")
+        let groups = SessionsLogic.sections(all, pinned: ["a"], grouped: true, matches: found)
+        check(groups.map(\.cwd) == ["/w/two", "/w/one"] && groups[1].entries.map(\.sessionId) == ["c", "a"], "the folder with the best result first")
+
+        let p = ["message": 7, "role": "tool", "at": 5, "snippet": "😀 vault", "marks": [[3, 5], [6, 9], [-1, 2], [1]]] as [String: Any]
+        let m = match("x", 1, ["passages": [p, ["role": "user"]]]).passages
+        check(m.count == 1 && m[0].marks == [NSRange(location: 3, length: 5)], "a mark outside the text is dropped: \(m)")
+        check(m[0].who("codex") == "Tool" && MarkedText(json: ["message": 1, "role": "assistant", "text": ""])!.who("codex") == "Codex", "who said it")
+        let part = ConversationPart(json: ["messages": [["message": 3, "role": "user", "text": "çok 😀"], ["message": 9, "role": "assistant", "at": 1, "text": "a vault", "marks": [[2, 5]]]], "earlier": true, "later": false, "hits": [9, 40]])!
+        let r = part.render(agent: "opencode") { _ in "noon" }
+        check(r.text == "You\nçok 😀\n\nopencode · noon\na vault", r.text)
+        check(r.marks.map { (r.text as NSString).substring(with: $0) } == ["vault"] && r.starts == [3: 0, 9: 12], "marks and starts are in the whole text: \(r.marks) \(r.starts)")
+        check(part.earlier && !part.later && part.hits == [9, 40], "hits of the whole conversation")
+    }
+
     test("sessions group per project, newest first") {
         let es = [entry("a", cwd: "/w/old", at: 100), entry("b", cwd: "/w/new", at: 900), entry("c", cwd: "/w/old", at: 500), entry("d", cwd: "", at: 50)]
         let g = SessionsLogic.group(es)

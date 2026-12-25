@@ -23,13 +23,15 @@ A tool that is not in your tool list runs with `run_tool(id: "muya.<tool>", argu
 
 ## Do not wait for it
 
-Start it and go on with your own work, or end your turn. A Claude session that Muya started gets a message
-(`kind="agent"` or `kind="crew"`) when the work is over or needs an answer; then read the result. Codex and OpenCode get no message:
-look now and then, or use `waitSeconds` when nothing else is left to do.
+Start it and go on with your own work, or end your turn. Do not poll. When the work stops or needs someone, one line comes into this
+session, whether Claude, Codex or OpenCode runs in the tab: `[Muya] Background agent "<name>" (<id>) finished. Read it with read_background_agents.`
+It comes as a message of its own, or before the answer of the next Muya tool you call. It holds no result: read that.
+`notify: false` on `start_background_agent` turns it off. When the answer says `notify: false` with a reason, this session is in no
+Muya tab and gets no line: look now and then, or use `waitSeconds` when nothing else is left to do.
 
 ## One agent
 
-- `start_background_agent(name, task, cwd, role?, engine?, model?, projectRules?, tools?)` starts an agent without a tab. It sees only
+- `start_background_agent(name, task, cwd, role?, engine?, model?, projectRules?, tools?, notify?)` starts an agent without a tab. It sees only
   `task` and the folder: none of this conversation, your MCP servers, skills or settings. Write the context, the paths
   and the result you expect into `task`.
 - `role` picks a ready-made agent with its own instructions, engine and model; leave `engine` and `model` out unless the
@@ -44,8 +46,17 @@ look now and then, or use `waitSeconds` when nothing else is left to do.
   the agent tokens in every request. They run outside its sandbox. `planner` and `recheck` get only the ones that read.
   When its answer names a tool it lacks, attach it with `send_to_background_agent(target, text, tools)` while it is idle or
   closed: it goes on with its conversation.
-- `engine`: `claude` (default) or `pi` (OpenAI models on the operator's ChatGPT plan). If `pi` is refused because it is
-  not installed or not signed in, tell the operator to set it up on Muya's Agents page; you cannot do it for them.
+- `engine`: `claude` (default) or `pi` (the operator's ChatGPT plan, other sign-ins set up in Pi, or their model
+  providers). If `pi` is refused because it is not installed or not signed in, tell the operator to set it up on Muya's
+  Agents page; you cannot do it for them.
+- `model`: leave it out unless the user asked for a certain model or the task clearly needs one. Then call
+  `background_agent_models` and take a name from it, exactly as listed; prefer an alias, which follows new versions.
+  Never take a model name from memory or from an example: names go out of date. This holds for crew members too.
+  - `background_agent_models(engine?)` gives per engine the names as `model` takes them (Claude Code's aliases with the
+    full id behind each; Pi's `provider/model`), the default, and the operator's providers. An engine that cannot answer
+    says why. Claude Code's list is not complete: a full id it does not list is started too, with a `note`.
+  - A Claude model that is refused leaves the agent `failed`; its `error` names valid ones. A Pi model whose provider has
+    no sign-in or key is refused at the start.
 - It works without asking: `claude` with permission checks bypassed, `pi` with a shell that writes only in `cwd` and has
   no network; a command that needs more becomes a question to the operator (`waiting`). Hand over only what you would do yourself, and name what it must not touch.
 - `read_background_agents(target, waitSeconds)` waits up to 50 seconds. `idle` = the turn is over, read `lastReply`.

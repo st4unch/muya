@@ -418,6 +418,34 @@ fn vault_compat_a_classic_vault_opens_and_native_additions_read_back() {
     std::fs::copy(&ours, &theirs).unwrap(); // classic reads the file Native wrote
 }
 
+/// docs/prd-vault-change-password.md AC21, run in two halves by `test-classic-vault.sh`, which has classic's code save in between.
+#[test]
+fn vault_compat_a_classic_vault_opens_after_a_change() {
+    let Ok(half) = std::env::var("MUYA_CLASSIC_CHANGE") else { return };
+    let of = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
+    let (master, new) = (of("MUYA_TEST_MASTER"), of("MUYA_TEST_NEW_MASTER"));
+    let env = start("compat2");
+    let mut app = App::connect(&env.dir.join("m.sock"));
+    let theirs = PathBuf::from(of("MUYA_CLASSIC_COMPAT_HOME")).join(".claude/muya-ssh-vault.enc");
+    let ours = env.home.join(".claude/muya-ssh-vault.enc");
+    std::fs::copy(&theirs, &ours).unwrap();
+    if half == "change" {
+        let done = app.rpc("vault.change_password", json!({ "current": master, "new": new })).unwrap();
+        assert_eq!(done, json!({ "changed": true, "unlocked": false, "touchId": null, "notes": [] }));
+        assert_eq!(app.rpc("vault.unlock", json!({ "master": master })).unwrap_err(), "Wrong master password.");
+    }
+    app.rpc("vault.unlock", json!({ "master": new })).unwrap();
+    let list = app.rpc("vault.list", json!({})).unwrap();
+    let labels: Vec<_> = list.as_array().unwrap().iter().map(|e| e["label"].as_str().unwrap()).collect();
+    if half == "change" {
+        assert_eq!(labels, ["classic-prod", "native-added"]);
+    } else {
+        assert_eq!(labels, ["classic-prod", "native-added", "classic-later"]);
+        app.rpc("vault.add", json!({ "label": "native-last", "secretKind": "password", "secret": "v" })).unwrap();
+    }
+    std::fs::copy(&ours, &theirs).unwrap();
+}
+
 #[test]
 fn git_and_plan_methods_stay_inside_the_roots() {
     let env = start("git");

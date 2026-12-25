@@ -12,7 +12,7 @@ fn l(s: &str) -> Vec<String> {
 fn operator_screen() -> Vec<String> {
     let dash = "╌".repeat(70);
     l(&format!(
-        "    limit: 50\n  }}\n{dash}\n About the murat-personal-access — Osiris Run Tool Tool:\n  Dispatch to any tool available to this agent, including built-in platform tools…\n (ctrl+o to expand description)\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for murat-personal-access — Osiris Run Tool commands in /tmp/x\n   3. No\n ↑ 8 more lines\n Esc to cancel · Tab to amend · ctrl+x ctrl+k twice to stop background agents"
+        "    limit: 50\n  }}\n{dash}\n About the example-tools — Example Run Tool Tool:\n  Dispatch to any tool available to this agent, including built-in platform tools…\n (ctrl+o to expand description)\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for example-tools — Example Run Tool commands in /tmp/x\n   3. No\n ↑ 8 more lines\n Esc to cancel · Tab to amend · ctrl+x ctrl+k twice to stop background agents"
     ))
 }
 

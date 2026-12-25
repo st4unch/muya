@@ -94,6 +94,10 @@ pub enum Cmd {
     Lines {
         reply: Sender<Vec<String>>,
     },
+    /// The visible screen with its attributes, and the agent state parsed from it last (`ready`).
+    Cells {
+        reply: Sender<(crate::ready::Screen, String)>,
+    },
     /// Everything the terminal still holds (scrollback + screen) as plain text, trailing blanks trimmed (`read_session` on a shell).
     Text {
         reply: Sender<String>,
@@ -407,6 +411,9 @@ pub fn run(
             }
             Cmd::Lines { reply } => {
                 let _ = reply.send(visible_lines(&term));
+            }
+            Cmd::Cells { reply } => {
+                let _ = reply.send((cells(&term), screen_state.clone()));
             }
             Cmd::Text { reply } => {
                 let _ = reply.send(plain_text(&term));
@@ -853,6 +860,33 @@ fn visible_lines(term: &Terminal) -> Vec<String> {
             }
         }
         out.push(line.trim_end().to_owned());
+    }
+    out
+}
+
+/// The visible screen as `ready` reads it.
+pub fn cells(term: &Terminal) -> crate::ready::Screen {
+    use crate::ready::{Cell, Color, Screen};
+    use libghostty_vt::render::{CellIterator, RenderState, RowIterator};
+    let mut out = Screen::default();
+    let (Ok(mut st), Ok(mut rows), Ok(mut cells)) = (RenderState::new(), RowIterator::new(), CellIterator::new()) else { return out };
+    let Ok(snap) = st.update(term) else { return out };
+    out.cursor = snap.cursor_viewport().ok().flatten().filter(|_| snap.cursor_visible().unwrap_or(false)).map(|c| (c.x, c.y));
+    let Ok(mut it) = rows.update(&snap) else { return out };
+    let color = |c: style::StyleColor| match c {
+        style::StyleColor::None => Color::None,
+        style::StyleColor::Palette(i) => Color::Palette(i.0),
+        style::StyleColor::Rgb(c) => Color::Rgb(c.r, c.g, c.b),
+    };
+    while let Some(row) = it.next() {
+        let mut line = Vec::new();
+        if let Ok(mut ci) = cells.update(row) {
+            while let Some(c) = ci.next() {
+                let st = c.style().unwrap_or_default();
+                line.push(Cell { text: c.graphemes().unwrap_or_default().into_iter().collect(), wide: c.raw_cell().and_then(|r| r.wide()).is_ok_and(|w| w == CellWide::Wide), bold: st.bold, faint: st.faint, inverse: st.inverse, fg: color(st.fg_color), bg: color(st.bg_color) });
+            }
+        }
+        out.rows.push(line);
     }
     out
 }

@@ -89,6 +89,8 @@ final class SessionCard: NSView {
     var sizeText = "" { didSet { needsDisplay = true } }
     var model = "" { didSet { needsDisplay = true } }   // e.g. claude-sonnet-4.5, after the pills
     var snippet = "" { didSet { needsDisplay = true; needsLayout = true } }
+    /// What was found in the conversation: who said it and the text with its marks, one line each.
+    var passages: [(who: String, text: String, marks: [NSRange])] = [] { didSet { needsDisplay = true } }
     var selected = false { didSet { needsDisplay = true } }
     var attention = false { didSet { needsDisplay = true } }   // "needs you": amber card
     var actions: [(String, ThemedButton.Style, () -> Void)] = [] { didSet { rebuild() } }
@@ -193,6 +195,14 @@ final class SessionCard: NSView {
         }
         if !snippet.isEmpty {
             (snippet as NSString).draw(in: NSRect(x: 13, y: my + 17, width: bounds.width - 26, height: 15), withAttributes: [.font: ThemeFont.sans(11), .foregroundColor: Theme.dynamic(.accent), .paragraphStyle: ps])
+        }
+        for (i, p) in passages.enumerated() {
+            let line = NSMutableAttributedString(string: p.who + "  ", attributes: [.font: ThemeFont.sans(11, .semibold), .foregroundColor: Theme.dynamic(.textMuted)])
+            let said = NSMutableAttributedString(string: p.text, attributes: [.font: ThemeFont.sans(11), .foregroundColor: Theme.dynamic(.textMuted)])
+            for m in p.marks { said.addAttributes([.font: ThemeFont.sans(11, .semibold), .foregroundColor: Theme.dynamic(.text), .backgroundColor: TranscriptPanel.mark], range: m) }
+            line.append(said)
+            line.addAttribute(.paragraphStyle, value: ps, range: NSRange(location: 0, length: line.length))
+            line.draw(in: NSRect(x: 13, y: my + 18 + CGFloat(i) * SessionCard.snippetExtra, width: bounds.width - 26, height: 15))
         }
     }
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }

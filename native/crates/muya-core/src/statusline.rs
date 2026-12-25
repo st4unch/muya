@@ -6,10 +6,11 @@
 //!
 //! - Muya launches its `claude` sessions with `--settings <dir>/settings.json`, whose
 //!   `statusLine` runs `<dir>/tap.sh`.
-//! - Every PTY gets `MUYA_STATUS_FILE=<dir>/<pty-id>.json`; `tap.sh` copies stdin there,
+//! - Every terminal gets `MUYA_STATUS_FILE=<stable dir>/live/<session uuid>.json`; `tap.sh` copies stdin there,
 //!   then runs the user's own status line (copied verbatim to `user-statusline.sh`) with
 //!   the same JSON, so what the user sees in the terminal doesn't change.
-//! - The frontend reads a tab's file with `statusline_get`.
+//! - The file belongs to the terminal, not to the muyad that opened it: terminals outlive muyad, which every
+//!   update replaces. Up to 5.0.27 it was in a folder of that muyad, so an update emptied the footer of every open tab.
 //!
 //! PC-agnostic: the dir is `<system temp>/muya-status-<pid>` (per instance, 0700), the
 //! scripts are plain POSIX `sh` (no jq), and every path is quoted for `sh`.
@@ -40,6 +41,8 @@ const TAP_SH: &str = r#"#!/bin/sh
 # user's own status line (if they have one) exactly as Claude would.
 d=$(dirname "$0")
 f="${MUYA_STATUS_FILE:-}"
+# The folder of an older Muya goes away with it (and with the system's clean-up); the terminal stays.
+[ -n "$f" ] && [ ! -d "${f%/*}" ] && (umask 077; mkdir -p "${f%/*}") 2>/dev/null
 if [ -n "$f" ] && cat > "$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f" 2>/dev/null; then
   [ -f "$d/user-statusline.sh" ] && exec sh "$d/user-statusline.sh" < "$f"
   exit 0
@@ -57,6 +60,28 @@ pub fn dir() -> Option<&'static Path> {
 /// `MUYA_STATUS_FILE` for a PTY, when capture is set up.
 pub fn status_file_for(pty_id: &str) -> Option<PathBuf> {
     dir().map(|d| d.join(format!("{pty_id}.json")))
+}
+
+/// Where the terminals' status files are.
+fn live_dir_under(home: &Path) -> PathBuf {
+    stable_dir_under(home).join("live")
+}
+
+fn live_name(uuid: &str) -> bool {
+    uuid.len() == 36 && uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+/// `MUYA_STATUS_FILE` of the terminal `uuid`.
+pub fn live_file(uuid: &str) -> Option<PathBuf> {
+    live_name(uuid).then(|| Some(live_dir_under(&dirs_next::home_dir()?).join(format!("{uuid}.json"))))?
+}
+
+/// Whether Muya named this status file: it comes from the environment of a program.
+pub fn is_status_file(p: &Path) -> bool {
+    let Some((dir, stem)) = p.parent().zip(p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json"))) else { return false };
+    let older = dir.parent() == Some(&std::env::temp_dir().components().collect::<PathBuf>())
+        && dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(DIR_PREFIX)).is_some_and(|n| n.parse::<u32>().is_ok());
+    (older && valid_pty_id(stem)) || (live_name(stem) && dirs_next::home_dir().is_some_and(|h| dir == live_dir_under(&h)))
 }
 
 /// Quote `s` for POSIX sh: '…' with each ' as '\''.
@@ -152,10 +177,34 @@ fn sweep_stale(base: &Path, alive: impl Fn(u32) -> bool) {
         else {
             continue;
         };
-        if pid != std::process::id() && !alive(pid) {
+        if pid != std::process::id() && !alive(pid) && !written_within(&e.path(), OLDER_TABS) {
             let _ = fs::remove_dir_all(e.path());
         }
     }
+}
+
+/// A tab of an older Muya still writes into the folder of the instance that opened it.
+const OLDER_TABS: std::time::Duration = std::time::Duration::from_secs(3 * 86_400);
+/// A status file nobody wrote for so long belongs to no open terminal.
+const LIVE_KEPT: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
+
+fn younger(p: &Path, than: std::time::Duration) -> bool {
+    fs::symlink_metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().map_or(true, |e| e < than))
+}
+
+/// A terminal's status file in `dir` was written in that time.
+fn written_within(dir: &Path, time: std::time::Duration) -> bool {
+    fs::read_dir(dir).is_ok_and(|r| r.flatten().any(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).is_some_and(valid_pty_id) && younger(&e.path(), time)))
+}
+
+fn prepare_live(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    for e in fs::read_dir(dir)?.flatten().filter(|e| !younger(&e.path(), LIVE_KEPT)) {
+        let _ = fs::remove_file(e.path());
+    }
+    Ok(())
 }
 
 /// Startup: sweep dead instances' dirs, create this one's (status files + fallback
@@ -168,6 +217,9 @@ pub fn init() {
     let home = dirs_next::home_dir();
     let _ = write_files(&dir, home.as_deref());
     let _ = DIR.set(dir);
+    if let Some(h) = &home {
+        let _ = prepare_live(&live_dir_under(h));
+    }
     let _ = apply(crate::app_prefs::claude_status_in_footer());
 }
 
@@ -335,8 +387,12 @@ fn read_status(dir: &Path, pty_id: &str) -> Option<Value> {
     if !valid_pty_id(pty_id) {
         return None;
     }
-    let path = dir.join(format!("{pty_id}.json"));
-    let meta = fs::symlink_metadata(&path).ok()?;
+    read_file(&dir.join(format!("{pty_id}.json")))
+}
+
+/// The status JSON in a file of [`live_file`] or [`is_status_file`].
+pub fn read_file(path: &Path) -> Option<Value> {
+    let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_JSON_BYTES {
         return None;
     }
@@ -357,35 +413,35 @@ pub fn statusline_settings_path() -> Option<String> {
         .then(|| d.join("settings.json").to_string_lossy().into_owned())
 }
 
+/// The files of tabs an older Muya opened, as they are found ([`remember`]).
+static OLDER: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Counts `file`, which is not among the live ones, in [`all_status`] too.
+pub fn remember(file: &Path) {
+    let mut o = OLDER.lock().unwrap_or_else(|e| e.into_inner());
+    if !o.iter().any(|p| p == file) {
+        o.push(file.to_owned());
+    }
+}
+
 /// Every captured status JSON with its file mtime (unix secs) — for the `usage`
 /// MCP tool (PRD `mcp-compact-session` §usage). Skips anything that is not a plain
-/// small `pty-N.json` file.
+/// small status file.
 pub(crate) fn all_status() -> Vec<(Value, u64)> {
-    let Some(d) = dir() else { return vec![] };
-    let Ok(rd) = fs::read_dir(d) else { return vec![] };
-    rd.flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let id = name.strip_suffix(".json")?;
-            if !valid_pty_id(id) {
-                return None;
-            }
-            let meta = fs::symlink_metadata(e.path()).ok()?;
-            if !meta.is_file() || meta.len() > MAX_JSON_BYTES {
-                return None;
-            }
-            let mtime = meta
-                .modified()
-                .ok()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_secs();
-            let v: Value = serde_json::from_slice(&fs::read(e.path()).ok()?).ok()?;
-            Some((v, mtime))
+    let live = dirs_next::home_dir().map(|h| live_dir_under(&h));
+    let mut files: Vec<PathBuf> = live.as_deref().into_iter().chain(dir()).filter_map(|d| fs::read_dir(d).ok()).flat_map(|r| r.flatten().map(|e| e.path())).collect();
+    files.extend(OLDER.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+    files.sort();
+    files.dedup();
+    files
+        .into_iter()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")).is_some_and(|n| valid_pty_id(n) || live_name(n)))
+        .filter_map(|p| {
+            let at = fs::symlink_metadata(&p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+            Some((read_file(&p)?, at))
         })
         .collect()
 }
-
 
 /// The latest status JSON Claude produced in this PTY, or None.
 pub fn statusline_get(pty_id: String) -> Option<Value> {
@@ -553,6 +609,12 @@ mod tests {
         assert!(!base.path().join("muya-status-111").exists());
         assert!(base.path().join("muya-status-222").exists());
         assert!(base.path().join("other-333").exists());
+        // A tab outlives the instance that opened it, and still writes there.
+        fs::create_dir(base.path().join("muya-status-111")).unwrap();
+        fs::write(base.path().join("muya-status-111/pty-5.json"), "{}").unwrap();
+        sweep_stale(base.path(), |_| false);
+        assert!(base.path().join("muya-status-111/pty-5.json").exists());
+        assert!(!base.path().join("muya-status-222").exists());
     }
 
     /// Run the installed `statusLine.command` the way Claude does: `sh -c`, JSON on stdin.

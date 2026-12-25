@@ -70,7 +70,7 @@ fn each_role_brings_its_text_model_and_tools() {
         let v = m.start(Who::Agent("s"), req(d.path(), r.id, "x")).unwrap();
         let v = wait(&m, &v, "idle");
         let a = args(d.path());
-        assert!(a.contains(r.text) && a.contains("coding agent working in the background"), "{}", r.id);
+        assert!(a.contains(r.text) && a.contains("an agent working in the background"), "{}", r.id);
         assert!(a.contains(&format!("--model\n{}\n", if r.strong { "opus" } else { "sonnet" })), "{a}");
         assert_eq!(a.contains("Edit,Write"), r.files == Files::Change, "{}", r.id);
         assert_eq!(a.contains("denyWrite") && a.contains("failIfUnavailable"), r.files == Files::Read, "{}", r.id);
@@ -183,4 +183,13 @@ fn a_task_that_is_too_long_leaves_nothing_behind() {
     let (m, seen) = manager(d.path(), Ready::Yes, Ready::No);
     let e = m.start(Who::Agent("s"), req(d.path(), "worker", &"x".repeat(300 * 1024))).unwrap_err();
     assert!(e.contains("too long") && m.list(Who::Operator).is_empty() && seen.lock().unwrap().is_empty(), "{e}");
+}
+
+/// A crew waits for a full plan; a member on a model of the operator's providers uses none.
+#[test]
+fn a_full_plan_does_not_hold_back_a_custom_model() {
+    let d = tempfile::tempdir().unwrap();
+    let (m, _) = manager(d.path(), Ready::Full, Ready::Full);
+    assert!(m.is_full("worker", "claude", "") && m.is_full("", "pi", "openai/example"));
+    assert!(!m.is_full("worker", "", "muya-example/m1") && !m.is_full("", "pi", "muya-example/m1"));
 }

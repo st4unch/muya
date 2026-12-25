@@ -13,9 +13,19 @@ final class TranscriptPanel: NSView {
     private(set) var shownId: String?
     private var serial = 0
     var onClose: (() -> Void)?
-    /// The search term to mark in the text (the Sessions search box); the first hit is scrolled into view instead of the end.
-    var highlightTerm: String? { didSet { if oldValue != highlightTerm { applyHighlight() } } }
+    /// The same amber on both themes: the warning fills are too faint on dark.
+    static let mark = NSColor(srgbRed: 0.98, green: 0.75, blue: 0.14, alpha: 0.38)
+
+    struct Failure: Error { var text: String; init(_ t: String) { text = t } }
+    typealias Load = ([String: Any], @escaping (Result<ConversationPart, Failure>) -> Void) -> Void
+    /// A conversation read in parts around the hits of a search.
+    private var entry: HistoryEntry?
+    private var load: Load?
+    private(set) var highlightTerm: String?
     private(set) var highlightCount = 0
+    private(set) var hits: [Int64] = []
+    private(set) var hit = 0
+    private let previousHit = ThemedButton("Previous"), nextHit = ThemedButton("Next")
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -27,8 +37,15 @@ final class TranscriptPanel: NSView {
         text.isVerticallyResizable = true; text.autoresizingMask = [.width]
         text.setAccessibilityLabel("Transcript text")
         let scroll = Kit.scroll(text, label: "Transcript")
-        let close = Kit.button("Close", self, #selector(closeTapped), label: "Close the transcript")
-        let head = Kit.hstack([titleLabel, NSView(), close], spacing: 8)
+        let close = ThemedButton("Close")
+        close.onClick = { [weak self] in self?.closeTapped() }
+        close.setAccessibilityLabel("Close the transcript")
+        previousHit.onClick = { [weak self] in self?.go(-1) }
+        nextHit.onClick = { [weak self] in self?.go(1) }
+        previousHit.setAccessibilityLabel("Previous hit"); nextHit.setAccessibilityLabel("Next hit")
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let head = Kit.hstack([titleLabel, NSView(), previousHit, nextHit, close], spacing: 8)
         let sep = Kit.divider()
         for v in [head, note, sep, scroll] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
         NSLayoutConstraint.activate([
@@ -43,6 +60,7 @@ final class TranscriptPanel: NSView {
         ])
         setAccessibilityElement(true); setAccessibilityRole(.group); setAccessibilityLabel("Transcript")
         isHidden = true
+        updateHits()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -62,46 +80,79 @@ final class TranscriptPanel: NSView {
     var contentText: String { text.string }
     var noteText: String { note.stringValue }
 
-    /// Marks every hit of `highlightTerm` (at most 500) and scrolls to the first; no term: the end of the conversation.
-    private func applyHighlight() {
-        guard let storage = text.textStorage else { return }
-        let full = NSRange(location: 0, length: storage.length)
-        storage.removeAttribute(.backgroundColor, range: full)
-        highlightCount = 0
-        guard let term = highlightTerm, term.count >= 2, storage.length > 0 else { text.scrollToEndOfDocument(nil); return }
-        let ns = storage.string as NSString
-        var from = 0, first: NSRange?
-        let mark = NSColor(srgbRed: 0.98, green: 0.75, blue: 0.14, alpha: 0.38)   // the same amber on both themes: the warning fills are too faint on dark
-        while from < ns.length, highlightCount < 500 {
-            let r = ns.range(of: term, options: [.caseInsensitive, .diacriticInsensitive], range: NSRange(location: from, length: ns.length - from))
-            if r.location == NSNotFound { break }
-            storage.addAttribute(.backgroundColor, value: mark, range: r)
-            if first == nil { first = r }
-            highlightCount += 1
-            from = r.location + max(1, r.length)
+    private func start(_ id: String, _ title: String, _ words: String) {
+        serial += 1
+        shownId = id; entry = nil; load = nil
+        highlightTerm = nil; highlightCount = 0; hits = []; hit = 0
+        titleLabel.stringValue = title
+        note.stringValue = words
+        isHidden = false
+        updateHits()
+    }
+
+    private func updateHits() { previousHit.isHidden = hits.count < 2; nextHit.isHidden = hits.count < 2 }
+
+    /// Shows a conversation around `message`, or its end, with the words of `query` marked.
+    func show(_ e: HistoryEntry, query: String?, message: Int64?, load: @escaping Load) {
+        start(e.sessionId, e.displayName, "Loading…")
+        text.string = ""
+        entry = e; self.load = load; highlightTerm = query
+        read(message)
+    }
+
+    /// To the next or the previous hit, round and round.
+    func go(_ step: Int) {
+        guard hits.count > 1 else { return }
+        hit = (hit + step + hits.count) % hits.count
+        read(hits[hit])
+    }
+
+    private func read(_ message: Int64?) {
+        guard let e = entry, let load else { return }
+        serial += 1
+        let mine = serial
+        var p: [String: Any] = ["id": e.sessionId, "cwd": e.cwd, "path": e.path, "agent": e.agent, "limit": 120]
+        if let message { p["message"] = message }
+        if let highlightTerm { p["query"] = highlightTerm }
+        load(p) { [weak self] r in
+            guard let self, mine == self.serial else { return }
+            switch r {
+            case let .success(part): self.render(part, e, message)
+            case let .failure(f): self.note.stringValue = "Could not read the conversation: \(f.text)"
+            }
         }
-        if let first { text.scrollRangeToVisible(first) } else { text.scrollToEndOfDocument(nil) }
+    }
+
+    private func render(_ part: ConversationPart, _ e: HistoryEntry, _ message: Int64?) {
+        hits = part.hits
+        hit = message.flatMap { m in hits.firstIndex { $0 >= m } } ?? 0
+        updateHits()
+        let r = part.render(agent: e.agent) { SessionsLogic.fullDate(ms: $0) }
+        text.string = r.text
+        highlightCount = r.marks.count
+        for m in r.marks { text.textStorage?.addAttribute(.backgroundColor, value: Self.mark, range: m) }
+        let more = part.earlier && part.later ? "earlier and later messages are not shown" : part.earlier ? "earlier messages are not shown" : part.later ? "later messages are not shown" : ""
+        let place = hits.count > 1 ? "Hit \(hit + 1) of \(hits.count)" : hits.count == 1 ? "1 hit" : part.messages.isEmpty ? "No messages in this session yet." : ""
+        note.stringValue = [place, more].filter { !$0.isEmpty }.joined(separator: " · ")
+        guard let message, let from = r.starts[message] else { text.scrollToEndOfDocument(nil); return }
+        let mark = r.marks.first { $0.location >= from } ?? NSRange(location: from, length: 0)
+        // Below the end first: then the hit comes to the top, where it is looked for.
+        text.scrollToEndOfDocument(nil)
+        text.scrollRangeToVisible(NSRange(location: mark.location - from > 400 ? mark.location : from, length: 0))
+        text.scrollRangeToVisible(mark)
     }
 
     func show(id: String, title: String, markdown: String) {
-        serial += 1
-        shownId = id
-        titleLabel.stringValue = title
-        note.stringValue = "Codex"
+        start(id, title, "Codex")
         text.string = markdown
-        isHidden = false
-        applyHighlight()
+        text.scrollToEndOfDocument(nil)
     }
 
     /// Reads the end of the transcript off the main thread and shows it.
     func show(_ e: HistoryEntry, projectsRoot: String) {
-        serial += 1
+        start(e.sessionId, e.displayName, "Loading…")
         let mine = serial
-        shownId = e.sessionId
-        titleLabel.stringValue = e.displayName
-        note.stringValue = "Loading…"
         text.string = ""
-        isHidden = false
         guard let path = CleanupLogic.checkedTranscript(e.path, root: projectsRoot) else {
             note.stringValue = "This transcript is outside Claude's projects folder and is not shown."
             return
@@ -114,7 +165,7 @@ final class TranscriptPanel: NSView {
                 case let .success(turns):
                     self.note.stringValue = turns.isEmpty ? "No messages in this session yet." : "\(turns.count) most recent message\(turns.count == 1 ? "" : "s")"
                     self.text.string = TranscriptLogic.render(turns)
-                    self.applyHighlight()
+                    self.text.scrollToEndOfDocument(nil)
                 case let .failure(err):
                     self.note.stringValue = "Could not read the transcript: \(err.localizedDescription)"
                 }

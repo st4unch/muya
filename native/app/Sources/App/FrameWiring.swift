@@ -32,6 +32,7 @@ extension MainController {
         }
         MainActor.assumeIsolated { backgroundBar.onOpen = { [weak self] in self?.showPage(self?.backgroundPage) } }
         store.notifier.onOpenBackground = { [weak self] in guard let self else { return }; self.window.makeKeyAndOrderFront(nil); self.showPage(self.backgroundPage) }
+        store.notifier.onOpenProposal = { [weak self] id in guard let self else { return }; self.window.makeKeyAndOrderFront(nil); self.showPage(self.backgroundPage); self.backgroundPage.showProposal(id) }
         MainActor.assumeIsolated { store.background.load() }
         composer.onModeMenu = { [weak self] anchor in self?.modeMenu(anchor) }
         sessionBar.collapsed = store.prefs.bool("muya.sessionHeaderCollapsed")
@@ -76,6 +77,9 @@ extension MainController {
         agentsPanel.isPinned = { [unowned self] s in store.isPinned(s) }
         agentsPanel.refreshOf = { [unowned self] s in store.refreshRow(s) }
         agentsPanel.onRefreshMark = { [weak self] s in self?.refreshDialog(s) }
+        agentsPanel.refreshBar = { [unowned self] in store.refreshBar }
+        agentsPanel.bar.onPress = { [weak self] in self?.refreshBarPressed() }
+        agentsPanel.bar.onHide = { [weak self] in self?.store.refreshHide() }
         Tile.sessionMenuProvider = { [weak self] s in self?.sessionMenu(for: s) ?? NSMenu() }
         f.footer.onAppearance = { [weak self] rect in self?.appearancePopover(rect) }
         f.footer.onComposer = { [weak self] in guard let self else { return }; self.store.prefs.set("muya.composerOpen", !(((self.store.prefs.get("muya.composerOpen") as? Bool) ?? true))); self.refreshFrame(); self.refreshTiles() }

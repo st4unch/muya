@@ -29,12 +29,18 @@ const SNIPPET_RADIUS: usize = 60;
 /// rows do) — always preferred over re-deriving from `cwd`, because Claude Code's
 /// project-dir encoding is not a simple `/`→`-` for every path (dots, etc.), so
 /// derivation silently misses. Live sessions omit `path` and fall back to derivation.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct SessionRef {
     pub id: String,
     pub cwd: String,
     #[serde(default)]
     pub path: Option<String>,
+    /// "claude" when absent.
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// What the list calls it.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -235,7 +241,7 @@ fn search_one_c(path: &Path, id: &str, needle_lower: &str, stop: &dyn Fn() -> bo
 /// otherwise derive `~/.claude/projects/<cwd '/'→'-'>/<id>.jsonl` from the cwd. Both
 /// come from the webview, so either must pass the transcript trust boundary — without
 /// it the content search grepped ANY readable file (a substring oracle on e.g. ~/.ssh).
-fn resolve_transcript(s: &SessionRef) -> Option<PathBuf> {
+pub(crate) fn resolve_transcript(s: &SessionRef) -> Option<PathBuf> {
     if let Some(p) = &s.path {
         // A live transcript or one in Muya's archive; nothing else the caller names is ever opened.
         if let Ok(pb) = crate::history::checked_transcript_path(Path::new(p))
@@ -394,7 +400,7 @@ fn all_transcript_refs_in(projects: &Path) -> Vec<SessionRef> {
                 continue;
             }
             let Some(id) = p.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
-            out.push(SessionRef { id, cwd: String::new(), path: Some(p.to_string_lossy().into_owned()) });
+            out.push(SessionRef { id, cwd: String::new(), path: Some(p.to_string_lossy().into_owned()), ..Default::default() });
         }
     }
     out
@@ -501,7 +507,7 @@ pub async fn export_session_markdown(
 /// [`export_session_markdown`] for a thread that may block. `path` is the exact transcript path when
 /// the caller has it (history rows do); it must lie inside `~/.claude/projects` like for search.
 pub fn export_session_markdown_blocking(session_id: &str, cwd: &str, path: Option<&str>, dest: &str, overwrite: bool) -> Result<(), String> {
-    let r = SessionRef { id: session_id.to_string(), cwd: cwd.to_string(), path: path.map(str::to_string) };
+    let r = SessionRef { id: session_id.to_string(), cwd: cwd.to_string(), path: path.map(str::to_string), ..Default::default() };
     let path = resolve_transcript(&r).ok_or_else(|| "could not resolve the session transcript path".to_string())?;
     if !path.exists() {
         return Err(format!("no transcript found for session {session_id}"));
@@ -737,6 +743,7 @@ mod tests {
             id: "x".into(),
             cwd: "/nonexistent".into(),
             path: Some(secret.to_string_lossy().into_owned()),
+            ..Default::default()
         };
         assert!(resolve_transcript(&s).is_none());
     }
@@ -768,7 +775,7 @@ mod tests {
                 body.push_str(&format!("{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n"));
             }
             std::fs::write(&p, body).unwrap();
-            refs.push(SessionRef { id: format!("s{i}"), cwd: String::new(), path: Some(p.to_string_lossy().into_owned()) });
+            refs.push(SessionRef { id: format!("s{i}"), cwd: String::new(), path: Some(p.to_string_lossy().into_owned()), ..Default::default() });
         }
         (dir, refs)
     }

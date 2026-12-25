@@ -63,6 +63,9 @@ final class BackgroundAskCard: NSView {
         super.init(frame: .zero)
         let title = BackgroundAskParts.text("Wants to use \(ask.tool)" + (ask.description.isEmpty ? "" : " — \(BackgroundAsk.visible(ask.description))"), ThemeFont.sans(12, .semibold), .warningText)
         error.isHidden = true
+        // An agent's words: they never push Allow and Deny away.
+        for l in [title, error] { l.maximumNumberOfLines = 3; l.cell?.truncatesLastVisibleLine = true }
+        title.toolTip = title.stringValue
         var views: [NSView] = [title]
         if !ask.detail.isEmpty { views.append(BackgroundAskParts.box(ask.detail, limit: 200, label: "What \(ask.tool) would do")) }
         views += [error, Kit.hstack([BackgroundAskParts.text("Allows this one use only."), BackgroundAskParts.spacer(), deny, allow])]

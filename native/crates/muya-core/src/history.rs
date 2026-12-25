@@ -10,7 +10,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionHistoryEntry {
     pub session_id: String,
@@ -388,6 +388,12 @@ fn foreign_entry(agent: &str, id: String, title: String, cwd: String, ms: i64, b
         git_branch: branch,
         resume_command: Some(resume),
     }
+}
+
+/// A conversation of Codex or OpenCode that its program no longer lists.
+pub(crate) fn unlisted_entry(agent: &str, r: &crate::sessions::SessionRef, changed: i64) -> SessionHistoryEntry {
+    let resume = if agent == "codex" { format!("codex resume {}", r.id) } else { crate::opencode::resume_command(&r.id) };
+    foreign_entry(agent, r.id.clone(), r.name.clone().unwrap_or_default(), r.cwd.clone(), changed, None, resume)
 }
 
 fn codex_entries(rows: Vec<crate::broker::AgentSession>) -> Vec<SessionHistoryEntry> {

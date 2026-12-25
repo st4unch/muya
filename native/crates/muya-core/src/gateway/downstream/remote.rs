@@ -84,13 +84,13 @@ fn scope(ip: IpAddr) -> Scope {
 
 /// Not a public internet address. Only the OAuth discovery uses this, so a public MCP server cannot name an issuer
 /// or client document on an internal address literal; connections use `denied`.
-pub(super) fn private_address(ip: IpAddr) -> bool {
+pub(crate) fn private_address(ip: IpAddr) -> bool {
     scope(ip) != Scope::Public
 }
 
 /// Never reachable for any gateway server: cloud metadata, link-local, multicast, unspecified and reserved ranges.
 /// Loopback, private, unique-local and CGNAT (`Scope::Local`) are allowed, like public addresses.
-pub(super) fn denied(ip: IpAddr) -> bool {
+pub(crate) fn denied(ip: IpAddr) -> bool {
     scope(ip) == Scope::Deny
 }
 
@@ -148,7 +148,7 @@ pub(super) fn network_of(addresses: &[IpAddr], own: &[IpAddr]) -> &'static str {
 }
 
 /// `network_of` against this Mac's real interfaces.
-pub(super) fn network_here(addresses: &[IpAddr]) -> &'static str {
+pub(crate) fn network_here(addresses: &[IpAddr]) -> &'static str {
     network_of(addresses, &own_addresses())
 }
 
@@ -191,7 +191,7 @@ pub(super) const QUERY_CREDENTIALS: [&str; 7] = [
     "accessKey",
 ];
 
-pub(super) fn credential_param(name: &str) -> bool {
+pub(crate) fn credential_param(name: &str) -> bool {
     QUERY_CREDENTIALS
         .iter()
         .any(|known| known.eq_ignore_ascii_case(name))
@@ -292,7 +292,7 @@ pub(super) fn metadata_hint(challenge: &str) -> Option<&str> {
     })
 }
 
-pub(super) fn custom_header(name: &str) -> Result<HeaderName> {
+pub(crate) fn custom_header(name: &str) -> Result<HeaderName> {
     let parsed = HeaderName::from_bytes(name.as_bytes())
         .map_err(|_| Failure::bad("Enter a valid HTTP header name."))?;
     let name = parsed.as_str();
@@ -327,7 +327,7 @@ pub(super) fn custom_header(name: &str) -> Result<HeaderName> {
 /// be loopback). Run at every connect, never cached; the connection is then pinned to exactly these addresses.
 /// Metadata, link-local, multicast, unspecified and reserved ranges, v4-mapped v6 included, fail; internal
 /// (loopback, private, unique-local, CGNAT) and public answers pass.
-pub(super) fn vet_addresses(host: &str, addresses: &[SocketAddr]) -> Result<()> {
+pub(crate) fn vet_addresses(host: &str, addresses: &[SocketAddr]) -> Result<()> {
     let localhost = host.eq_ignore_ascii_case("localhost");
     if addresses.is_empty()
         || addresses.iter().any(|address| {

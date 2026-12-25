@@ -2,6 +2,7 @@
 //! what to do, how strong the model must be and what may happen to files. The operator can change parts of it; both that and the
 //! counts live in one file of Muya's state folder.
 
+use super::providers::DefaultModel;
 use super::Tokens;
 use crate::fsutil::atomic_write;
 use serde::{Deserialize, Serialize};
@@ -187,8 +188,21 @@ impl Roles {
         Ok(())
     }
 
-    fn change(&self, id: &str) -> Change {
+    /// What the operator saved for a role: its engine and models.
+    pub fn change(&self, id: &str) -> Change {
         self.lock().changes.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Roles whose saved built-in Pi model a custom default overrides (docs/prd-agent-model-providers.md §7.7, row 6).
+    pub fn builtin_pi_models(&self) -> Vec<Value> {
+        ROLES
+            .iter()
+            .filter_map(|r| {
+                let c = self.change(r.id);
+                let builtin = c.engine.is_empty() && !c.pi_model.is_empty() && !c.pi_model.starts_with("muya-");
+                builtin.then(|| json!({"id": r.id, "name": r.name, "piModel": c.pi_model}))
+            })
+            .collect()
     }
 
     pub fn text(&self, role: &Role) -> String {
@@ -219,6 +233,41 @@ impl Roles {
         Start { model: model.into(), engine, note }
     }
 
+    /// Engine and model of a start: the table of docs/prd-agent-model-providers.md §7.7, the first row that fits.
+    /// `engine` and `model` are what the start names; `ready` is asked only in row 10 with a role.
+    pub fn choose(&self, role: Option<&Role>, engine: &str, model: &str, default: &DefaultModel, ready: &dyn Fn(&str) -> Ready) -> Result<Start, String> {
+        let c = role.map(|r| self.change(r.id)).unwrap_or_default();
+        let custom = |m: &str| m.starts_with("muya-");
+        let start = |engine: &str, model: &str| Ok(Start { engine: engine.into(), model: model.into(), note: String::new() });
+        if !model.is_empty() {
+            let pi = custom(model) || (role.is_some() && model.contains('/'));
+            let named = if !engine.is_empty() { engine } else if pi { "pi" } else { "claude" };
+            return start(named, model);
+        }
+        if engine == "claude" || (engine.is_empty() && c.engine == "claude") {
+            let own = match role {
+                _ if !c.claude_model.is_empty() => &c.claude_model,
+                Some(r) if r.strong => "opus",
+                Some(_) => "sonnet",
+                None => "",
+            };
+            return start("claude", own);
+        }
+        // A custom model of the role, or a model saved together with the engine Pi.
+        if custom(&c.pi_model) || (c.engine == "pi" && !c.pi_model.is_empty()) {
+            return start("pi", &c.pi_model);
+        }
+        match default {
+            DefaultModel::Custom(d) => start("pi", d),
+            DefaultModel::Lost => Err("Choose a default model under Agents › Configuration.".into()),
+            DefaultModel::ChatGpt if engine == "pi" || c.engine == "pi" => start("pi", &c.pi_model),
+            DefaultModel::ChatGpt => match role {
+                Some(r) => Ok(self.start(r, "", "", ready)),
+                None => start("claude", ""),
+            },
+        }
+    }
+
     pub fn set(&self, id: &str, mut c: Change) -> Result<(), String> {
         let role = find(id)?;
         for f in [&mut c.engine, &mut c.claude_model, &mut c.pi_model, &mut c.text] {
@@ -229,6 +278,9 @@ impl Roles {
         }
         if !super::manager::is_model(&c.claude_model) || !super::manager::is_model(&c.pi_model) {
             return Err("That is not a model name.".into());
+        }
+        if c.claude_model.starts_with("muya-") {
+            return Err(super::manager::ONLY_PI.into());
         }
         if c.text.len() > 8000 {
             return Err("The instructions are too long (8000 characters at most).".into());

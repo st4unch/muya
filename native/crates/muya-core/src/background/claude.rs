@@ -11,7 +11,11 @@ use super::{Ask, Permission, State, Tokens};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub use super::worker::Worker;
@@ -40,41 +44,249 @@ impl Spec {
     /// The signed-in user's own `claude` and login environment.
     pub fn for_user(w: &Wanted) -> Result<Self, String> {
         let bin = find_bin().ok_or(NO_CLAUDE)?;
-        // A worker is its own session, never a child of the one that asked for it.
-        let env = crate::schedules::login_env()
-            .iter()
-            .filter(|(k, _)| *k != "CLAUDECODE" && !k.starts_with("CLAUDE_CODE_SESSION") && *k != "CLAUDE_CODE_ENTRYPOINT")
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .chain([("MUYA_BACKGROUND".to_string(), "1".to_string())])
-            .collect();
+        let env = own_session_env();
         let muya = if w.tools { Some(super::worker::muya_server()?) } else { None };
         let w = w.clone();
         Ok(Self { muya, bin, cwd: w.cwd, env, model: w.model, project_rules: w.project_rules, permission: w.permission, role_text: w.role_text, files: w.files })
     }
 }
 
+/// A worker is its own session, never a child of the one that asked for it.
+pub(super) fn own_session_env() -> Vec<(String, String)> {
+    crate::schedules::login_env()
+        .iter()
+        .filter(|(k, _)| *k != "CLAUDECODE" && !k.starts_with("CLAUDE_CODE_SESSION") && *k != "CLAUDE_CODE_ENTRYPOINT")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .chain([("MUYA_BACKGROUND".to_string(), "1".to_string())])
+        .collect()
+}
+
 const NO_CLAUDE: &str = "Claude Code is missing or too old for background work. Install or update it.";
 
-fn find_bin() -> Option<String> {
+pub(super) fn find_bin() -> Option<String> {
     crate::agents::claude_bin_with_flags(&["--replay-user-messages", "--permission-prompts", "--strict-mcp-config", "--setting-sources"])
 }
 
 /// What the Agents page says about Claude: `{found, bin, signedIn, method, plan, error}`. Not found but with a `bin`: too old. Asks `claude auth status`, and passes on
-/// nothing that identifies the account.
+/// nothing that identifies the account. `userSettings` and `host`: it is signed in only with the fields of §7.9.
 pub fn connection() -> Value {
+    status().0
+}
+
+/// The status and a number that differs between accounts, 0 when the status names none. The number is salted anew in
+/// every daemon and is for memory only.
+pub(super) fn connection_and_account(user_sign_in: bool) -> (Value, u64) {
+    let (mut v, account) = status();
+    if user_sign_in && v["userSettings"] == true {
+        v["signedIn"] = true.into();
+    }
+    (v, account)
+}
+
+fn status() -> (Value, u64) {
     match find_bin() {
         Some(bin) => {
-            let mut v = connection_of(&bin, crate::schedules::login_env().iter().map(|(k, v)| (k.clone(), v.clone())).collect(), Duration::from_secs(15));
+            let env: Vec<(String, String)> = crate::schedules::login_env().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let (mut v, account) = status_of(&bin, env.clone(), Duration::from_secs(15));
+            if v["signedIn"] == false {
+                second_look(&bin, env, &mut v, Duration::from_secs(15));
+            }
             v["bin"] = bin.into();
-            v
+            (v, account)
         }
-        None => json!({"found": false, "bin": crate::agents::any_claude_bin(), "signedIn": false, "error": NO_CLAUDE}),
+        None => (json!({"found": false, "bin": crate::agents::any_claude_bin(), "signedIn": false, "error": NO_CLAUDE}), 0),
+    }
+}
+
+/// The same as a run finds it: with the switch on, a sign-in in the user's settings counts.
+pub fn connection_with(user_sign_in: bool) -> Value {
+    connection_and_account(user_sign_in).0
+}
+
+/// Where the settings files go; emptied at every start of `muyad`, so that a killed one leaves nothing behind for good.
+static SETTINGS_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub(super) fn set_settings_dir(dir: PathBuf) {
+    let _ = SETTINGS_DIR.set(dir);
+}
+
+fn second_look(bin: &str, env: Vec<(String, String)>, first: &mut Value, limit: Duration) {
+    let Some(sign) = user_sign_in(&env) else { return };
+    let file = sign.helper_file("status-");
+    let mut lead = vec!["--setting-sources".to_string(), String::new()];
+    if let Some(file) = &file {
+        lead.extend(["--settings".into(), file.path().to_string_lossy().into_owned()]);
+    }
+    if look(bin, sign.over(env), lead, limit).0["signedIn"] != true {
+        return;
+    }
+    first["userSettings"] = true.into();
+    if let Some(host) = sign.host() {
+        first["host"] = host.into();
     }
 }
 
 pub fn connection_of(bin: &str, env: Vec<(String, String)>, limit: Duration) -> Value {
-    let failed = |why: &str| json!({"found": true, "signedIn": Value::Null, "error": why});
+    status_of(bin, env, limit).0
+}
+
+fn status_of(bin: &str, env: Vec<(String, String)>, limit: Duration) -> (Value, u64) {
+    // A run loads no user settings, so the status must not either. Without such a file there is nothing to leave out.
+    let lead = match settings_path(&env) {
+        Some(file) if file.exists() => vec!["--setting-sources".to_string(), String::new()],
+        _ => Vec::new(),
+    };
+    look(bin, env, lead, limit)
+}
+
+/// The fields of §7.9 that are passed on from `env` of the user's settings.
+const SIGN_IN: [&str; 21] = [
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+    "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_VERTEX_PROJECT_ID",
+    "CLOUD_ML_REGION", "AWS_PROFILE", "AWS_REGION", "NODE_EXTRA_CA_CERTS",
+];
+
+/// What a run takes from the user's settings. No `Debug`: it can hold a token.
+#[derive(Default)]
+pub struct SignIn {
+    helper: Option<String>,
+    env: Vec<(String, String)>,
+}
+
+impl SignIn {
+    /// The helper alone, in a file that is private (0600) and gone when dropped.
+    pub(super) fn helper_file(&self, prefix: &str) -> Option<tempfile::NamedTempFile> {
+        let helper = self.helper.as_ref()?;
+        let dir = SETTINGS_DIR.get()?;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).ok()?;
+        let mut file = tempfile::Builder::new().prefix(prefix).suffix(".json").tempfile_in(dir).ok()?;
+        file.write_all(json!({ "apiKeyHelper": helper }).to_string().as_bytes()).ok()?;
+        Some(file)
+    }
+
+    /// Only to tell one sign-in from another.
+    pub(super) fn parts(&self) -> (&Option<String>, &[(String, String)]) {
+        (&self.helper, &self.env)
+    }
+
+    pub(super) fn over(&self, mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+        env.retain(|(k, _)| !self.env.iter().any(|(name, _)| name == k));
+        env.extend(self.env.iter().cloned());
+        env
+    }
+
+    fn host(&self) -> Option<String> {
+        let (_, address) = self.env.iter().find(|(k, _)| k == "ANTHROPIC_BASE_URL")?;
+        gateway_http::Url::parse(address).ok()?.host_str().map(str::to_string)
+    }
+}
+
+/// Where the user's Claude Code keeps its settings, as its environment says it.
+fn settings_path(env: &[(String, String)]) -> Option<PathBuf> {
+    let of = |name: &str| env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty());
+    let dir = of("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| Some(Path::new(of("HOME")?).join(".claude")))?;
+    Some(dir.join("settings.json"))
+}
+
+/// The sign-in fields of the user's own settings, never a project's. None = there are none.
+pub fn user_sign_in(env: &[(String, String)]) -> Option<SignIn> {
+    let file = std::fs::File::open(settings_path(env)?).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(1 << 20).read_to_string(&mut text).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    // The token of a Claude plan is never handed on (§1.5).
+    let usable = |value: &str| !value.is_empty() && !value.contains('\0') && !value.contains("sk-ant-oat");
+    let text_of = |value: &Value| match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    };
+    let sign = SignIn {
+        helper: v["apiKeyHelper"].as_str().filter(|h| usable(h)).map(str::to_string),
+        env: SIGN_IN.iter().filter_map(|name| Some((name.to_string(), text_of(&v["env"][*name]).filter(|s| usable(s))?))).collect(),
+    };
+    (sign.helper.is_some() || !sign.env.is_empty()).then_some(sign)
+}
+
+/// The settings file of one run; removed when its process is gone.
+struct SettingsFile(PathBuf);
+
+impl SettingsFile {
+    fn write(&self, settings: &Value) -> std::io::Result<()> {
+        if let Some(dir) = self.0.parent() {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        // Written beside it and renamed, so that the name never holds a part of a file.
+        let part = self.0.with_extension("part");
+        let _ = std::fs::remove_file(&part);
+        let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part)
+            .and_then(|mut file| file.write_all(settings.to_string().as_bytes()))
+            .and_then(|()| std::fs::rename(&part, &self.0));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        written
+    }
+}
+
+impl Drop for SettingsFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A run with the switch "sign-in from my Claude Code settings" on.
+pub struct SignedIn {
+    spec: Spec,
+    file: PathBuf,
+    helper: Option<String>,
+}
+
+impl SignedIn {
+    pub fn new(mut spec: Spec, file: PathBuf) -> Self {
+        // The two are never combined: a project's settings could override the fields.
+        spec.project_rules = false;
+        let sign = user_sign_in(&spec.env).unwrap_or_default();
+        spec.env = sign.over(std::mem::take(&mut spec.env));
+        Self { spec, file, helper: sign.helper }
+    }
+}
+
+impl Engine for SignedIn {
+    fn launch(&self, session_id: &str, resume: bool) -> Launch {
+        let mut launch = self.spec.launch(session_id, resume);
+        let mut settings = json!({});
+        // Exactly one `--settings`: the file takes the place of the argument, so no helper stands in the process list.
+        if let Some(at) = launch.argv.iter().position(|a| a == "--settings") {
+            let old: Vec<String> = launch.argv.drain(at..=at + 1).collect();
+            settings = serde_json::from_str(&old[1]).unwrap_or_default();
+        }
+        if let Some(helper) = &self.helper {
+            settings["apiKeyHelper"] = helper.clone().into();
+        }
+        let file = SettingsFile(self.file.clone());
+        // A run never starts without its settings: the sandbox of a role that only reads is in them.
+        if let Err(e) = file.write(&settings) {
+            launch.refused = Some(format!("The settings file of this run could not be written ({e}), so it was not started."));
+        }
+        launch.argv.extend(["--settings".into(), self.file.to_string_lossy().into_owned()]);
+        launch.keep = Some(Arc::new(file));
+        launch
+    }
+}
+
+fn look(bin: &str, env: Vec<(String, String)>, lead: Vec<String>, limit: Duration) -> (Value, u64) {
+    let failed = |why: &str| (json!({"found": true, "signedIn": Value::Null, "error": why}), 0);
     let child = std::process::Command::new(bin)
+        // No project's settings count for the sign-in.
+        .current_dir("/")
+        .args(lead)
         .args(["auth", "status"])
         .env_clear()
         .envs(env)
@@ -98,7 +310,10 @@ pub fn connection_of(bin: &str, env: Vec<(String, String)>, limit: Duration) -> 
     // Signed out also exits with 1, so only the answer counts.
     let Ok(v) = serde_json::from_str::<Value>(&text) else { return failed("Claude Code gave no readable sign-in status.") };
     let Some(signed_in) = v["loggedIn"].as_bool() else { return failed("Claude Code gave no readable sign-in status.") };
-    json!({"found": true, "signedIn": signed_in, "method": v["authMethod"], "plan": v["subscriptionType"], "error": Value::Null})
+    static SALT: OnceLock<std::hash::RandomState> = OnceLock::new();
+    let who = ["email", "orgId"].map(|k| v[k].as_str().unwrap_or_default());
+    let account = if who == ["", ""] { 0 } else { std::hash::BuildHasher::hash_one(SALT.get_or_init(Default::default), who) };
+    (json!({"found": true, "signedIn": signed_in, "method": v["authMethod"], "plan": v["subscriptionType"], "error": Value::Null}), account)
 }
 
 /// The argv after the binary. The task is never here: it goes over stdin.
@@ -140,6 +355,9 @@ impl Engine for Spec {
             env: self.env.clone(),
             protocol: Box::new(StreamJson::default()),
             must_be_ready: None,
+            on_spawn: None,
+            keep: None,
+            refused: None,
         }
     }
 }
@@ -152,6 +370,8 @@ struct StreamJson {
     /// Used by the turns that are over, and by the messages of the running one: a turn's own numbers come only at its end.
     past: Tokens,
     turn: HashMap<String, Tokens>,
+    /// The running turn's model was refused.
+    refused: bool,
 }
 
 fn tokens(u: &Value) -> Tokens {
@@ -174,6 +394,8 @@ impl Protocol for StreamJson {
             }
             "assistant" => {
                 core.snap.state = State::Working;
+                // Claude Code's own mark of a model it cannot use; its sentence is not matched.
+                self.refused |= v["error"] == "model_not_found" && v["parent_tool_use_id"].is_null();
                 // One message comes in several parts, each with the numbers of the whole message.
                 if let Some(id) = v["message"]["id"].as_str() {
                     self.turn.insert(id.into(), tokens(&v["message"]["usage"]));
@@ -205,6 +427,14 @@ impl Protocol for StreamJson {
                     core.snap.last_reply = cut_middle(text, MAX_REPLY);
                 }
                 let stopped = std::mem::take(&mut self.stopped);
+                if std::mem::take(&mut self.refused) && v["is_error"] == true {
+                    // It can do no work: the run ends as failed, never showing as finished first.
+                    core.snap.refused_model = true;
+                    let why = super::shown(&core.snap.last_reply, 300);
+                    core.fail(&why);
+                    core.snap.unread = self.unread.len();
+                    return;
+                }
                 core.snap.error = match v["subtype"].as_str().unwrap_or_default() {
                     "success" => (v["is_error"] == true).then(|| core.snap.last_reply.clone()),
                     // The operator's Stop ends a turn the same way.

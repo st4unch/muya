@@ -88,6 +88,8 @@ impl Muyad {
             Some(Some(_)) => return Err(format!("terminal {id} has exited")),
             None => return Err(format!("no terminal {id}")),
         }
+        let _typing = self.notices.typing(id);
+        self.notices.key(id, enter);
         let paste = self.ask(id, |reply| Cmd::Paste { text: text.to_string(), reply }).ok_or_else(|| format!("terminal {id} did not answer"))?;
         self.send_input(id, paste);
         if enter {
@@ -105,6 +107,11 @@ impl Muyad {
     /// The visible screen lines of session `id`.
     pub fn screen_lines(&self, id: u64) -> Option<Vec<String>> {
         self.ask(id, |reply| Cmd::Lines { reply })
+    }
+
+    /// The visible screen of session `id` with its attributes, and the agent state parsed from it last.
+    pub fn screen_cells(&self, id: u64) -> Option<(crate::ready::Screen, String)> {
+        self.ask(id, |reply| Cmd::Cells { reply })
     }
 
     /// Ends session `id`: the same as the app's close. An unknown id is not an error.
@@ -133,6 +140,8 @@ impl Muyad {
             Some(Some(_)) => return Err(format!("terminal {id} has exited")),
             None => return Err(format!("no terminal {id}")),
         }
+        let _typing = self.notices.typing(id);
+        self.notices.key(id, text.contains('\r'));
         self.send_input(id, text.as_bytes().to_vec());
         Ok(())
     }

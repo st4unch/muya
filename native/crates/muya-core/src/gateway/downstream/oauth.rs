@@ -36,6 +36,8 @@ pub(super) struct Status {
     warning: Option<&'static str>,
     login_notice: bool,
     renewing: bool,
+    /// The vault refused the newest tokens. The ones it still has are no longer trusted: the operator signs in again.
+    unsaved: bool,
     login: Option<Task>,
     timer: Option<Task>,
 }
@@ -46,7 +48,7 @@ impl Status {
     }
 
     pub(super) fn needs_login(&self) -> bool {
-        !self.connected || self.expired
+        !self.connected || self.expired || self.unsaved
     }
 }
 
@@ -131,20 +133,26 @@ fn config_matches(active: &Record, saved: &Saved) -> bool {
 }
 
 fn read(vault: &dyn OAuthVault, record: &Record) -> Result<Option<Saved>> {
+    Ok(read_raw(vault, record)?.map(|(_, saved)| saved))
+}
+
+/// The entry with its text, which tells later whether it is still the same one.
+fn read_raw(vault: &dyn OAuthVault, record: &Record) -> Result<Option<(Zeroizing<String>, Saved)>> {
     let contents = vault
         .oauth_get(&record.definition.name)
         .map_err(|_| Failure::new("vault_locked", "Unlock the vault in Muya."))?;
-    let saved = contents.and_then(|raw| serde_json::from_str::<Saved>(&raw).ok());
-    Ok(saved.filter(|saved| config_matches(record, saved)))
+    let saved = contents.and_then(|raw| serde_json::from_str::<Saved>(&raw).ok().map(|saved| (raw, saved)));
+    Ok(saved.filter(|(_, saved)| config_matches(record, saved)))
+}
+
+fn body(saved: &Saved) -> Result<Zeroizing<String>> {
+    let text = serde_json::to_string(saved);
+    Ok(Zeroizing::new(text.map_err(|_| Failure::unavailable("Could not prepare the OAuth vault entry."))?))
 }
 
 fn write(vault: &dyn OAuthVault, record: &Record, saved: &Saved) -> Result<()> {
-    let body = Zeroizing::new(
-        serde_json::to_string(saved)
-            .map_err(|_| Failure::unavailable("Could not prepare the OAuth vault entry."))?,
-    );
     vault
-        .oauth_set(&record.definition.name, Some(body))
+        .oauth_set(&record.definition.name, Some(body(saved)?))
         .map_err(|_| Failure::unavailable("Could not seal the OAuth vault entry."))
 }
 
@@ -213,15 +221,13 @@ impl Gateway {
             return Ok(vec![]);
         }
         let vault = self.oauth_vault()?;
-        if self
-            .state
-            .lock()
-            .unwrap()
-            .oauth
-            .get(&record.definition.name)
-            .is_some_and(|v| v.expired)
-        {
-            return Err(expired());
+        if let Some(status) = self.state.lock().unwrap().oauth.get(&record.definition.name) {
+            if status.unsaved {
+                return Err(unable());
+            }
+            if status.expired {
+                return Err(expired());
+            }
         }
         let Some(saved) = read(vault.as_ref(), record)? else {
             let name = &record.definition.name;
@@ -272,7 +278,7 @@ impl Gateway {
                             .as_ref()
                             .is_some_and(|saved| config_matches(record, saved))
                 }) {
-                    let _ = vault.oauth_set(&name, None);
+                    let _ = vault.oauth_replace(&name, Some(&value), None);
                 }
             }
             state
@@ -442,7 +448,10 @@ impl Gateway {
                     "The OAuth server changed during login.",
                 ));
             }
-            write(self.oauth_vault()?.as_ref(), record, &saved)?;
+            if let Err(error) = write(self.oauth_vault()?.as_ref(), record, &saved) {
+                state.oauth.entry(name.clone()).or_default().unsaved = true;
+                return Err(error);
+            }
             Self::drain(&mut state, name);
             let status = state.oauth.entry(name.clone()).or_default();
             if let Some(timer) = status.timer.take() {
@@ -451,6 +460,7 @@ impl Gateway {
             status.expiry = saved.expires_at;
             status.connected = true;
             status.expired = false;
+            status.unsaved = false;
             status.warning = None;
             status.login_notice = false;
             status.renewing = false;
@@ -480,7 +490,8 @@ impl Gateway {
         let (task, expiry, refresh) = {
             let mut state = self.state.lock().unwrap();
             if !consented(&state, &record)
-                || state.oauth.get(name).is_some_and(|slot| slot.renewing)
+                // A renewal without new tokens in the vault would only spend the refresh token again.
+                || state.oauth.get(name).is_some_and(|slot| slot.renewing || (force && slot.unsaved))
             {
                 return;
             }
@@ -496,6 +507,7 @@ impl Gateway {
             }
             slot.expiry = expiry;
             slot.expired = saved.expired;
+            slot.unsaved = false;
             slot.connected = true;
             if saved.expired || (expiry.is_none() && !force) {
                 return;
@@ -564,7 +576,9 @@ impl Gateway {
         let Ok(vault) = self.oauth_vault() else {
             return;
         };
-        let Ok(Some(mut saved)) = read(vault.as_ref(), record) else {
+        // Another copy of Muya may have renewed: some servers end the whole sign-in when a spent refresh token comes again.
+        vault.oauth_refresh();
+        let Ok(Some((seen, mut saved))) = read_raw(vault.as_ref(), record) else {
             return;
         };
         {
@@ -596,7 +610,7 @@ impl Gateway {
             .and_then(std::result::Result::ok),
             _ => None,
         };
-        let has_tokens = response.is_some();
+        let mut has_tokens = response.is_some();
         if let Some(tokens) = response {
             saved.apply(tokens, now());
         } else {
@@ -615,11 +629,26 @@ impl Gateway {
             {
                 return;
             }
-            let success = write(vault.as_ref(), record, &saved).is_ok() && has_tokens;
+            let written = if has_tokens {
+                // Not over an entry that was removed during the exchange: the sign-in would come back.
+                let stored = body(&saved).ok().and_then(|body| vault.oauth_replace(name, None, Some(body)).ok());
+                has_tokens = stored != Some(false);
+                stored.is_some()
+            } else {
+                // Another copy of Muya may have renewed first and spent the refresh token: then its tokens stay.
+                let expired = body(&saved).ok().and_then(|body| vault.oauth_replace(name, Some(&seen), Some(body)).ok());
+                if let (Some(false), Ok(Some(theirs))) = (expired, read(vault.as_ref(), record)) {
+                    has_tokens = !theirs.expired;
+                    saved = theirs;
+                }
+                expired.is_some()
+            };
+            let success = written && has_tokens;
             Self::drain(&mut state, name);
             let status = state.oauth.entry(name.clone()).or_default();
             status.expiry = saved.expires_at;
-            status.expired = !success;
+            status.expired = !has_tokens;
+            status.unsaved = has_tokens && !written;
             status.connected = true;
             status.renewing = false;
             success
@@ -634,7 +663,7 @@ impl Gateway {
 
 #[cfg(test)]
 mod tests {
-    use super::{expiry_stage, next_warning, DAY, WEEK};
+    use super::{expiry_stage, next_warning, Arc, DAY, WEEK};
 
     #[test]
     fn expiry_boundaries_use_the_injected_clock() {
@@ -646,5 +675,203 @@ mod tests {
         assert_eq!(next_warning(expiry, expiry - 2 * WEEK), expiry - WEEK);
         assert_eq!(next_warning(expiry, expiry - WEEK), expiry - DAY);
         assert_eq!(next_warning(expiry, expiry - DAY), expiry);
+    }
+
+    // docs/prd-vault-change-password.md AC11
+    #[test]
+    fn a_refused_oauth_save_asks_for_sign_in_again() {
+        use super::*;
+        use crate::credstore;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(credstore::test_store(dir.path()));
+        let gateway = Gateway::open(dir.path(), dir.path()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let server = wiremock::MockServer::start().await;
+            let fresh = json!({"access_token": "fresh", "token_type": "Bearer", "expires_in": 3600, "refresh_token": "next"});
+            let answer = wiremock::ResponseTemplate::new(200).set_body_json(fresh);
+            wiremock::Mock::given(wiremock::matchers::method("POST")).respond_with(answer).expect(2).mount(&server).await;
+            let definition: crate::gateway::downstream::Definition = serde_json::from_value(
+                json!({"name": "mail", "kind": "remote", "url": format!("{}/mcp", server.uri()), "auth": {"method": "oauth"}}),
+            )
+            .unwrap();
+            let consent = definition.fingerprint().unwrap();
+            gateway.put(definition, Some(&consent)).unwrap();
+            gateway.attach_oauth(Handle::current(), vault.clone());
+            let record = gateway.record("mail").unwrap();
+            let saved: Saved = serde_json::from_value(json!({
+                "definition": record.consent.definition_hash, "consent_at": record.consent.at, "resource": format!("{}/mcp", server.uri()),
+                "issuer": server.uri(), "token_url": format!("{}/token", server.uri()),
+                "registration": {"client_id": "id", "issuer": server.uri()},
+                "access": "first", "refresh": "first-refresh", "expires_at": now() + 3600, "refresh_at": now() + 3000,
+            }))
+            .unwrap();
+            write(vault.as_ref(), &record, &saved).unwrap();
+            let renew = || async {
+                let task = {
+                    let mut state = gateway.state.lock().unwrap();
+                    let task = new_task(&mut state);
+                    state.oauth.entry("mail".into()).or_default().timer = Some(task.clone());
+                    task
+                };
+                gateway.oauth_renew(&record, &task).await;
+            };
+            let access = || gateway.oauth_secrets(&record).map(|s| s[0].1.to_string());
+
+            // The vault has another password generation now, as after a change by another copy of Muya.
+            let file = std::fs::read(dir.path().join("vault.enc")).unwrap();
+            let mut other: Value = serde_json::from_slice(&file).unwrap();
+            other["kdf"]["salt"][0] = json!(other["kdf"]["salt"][0].as_u64().unwrap() ^ 1);
+            std::fs::write(dir.path().join("vault.enc"), other.to_string()).unwrap();
+            renew().await;
+            let refused = access().unwrap_err();
+            assert_eq!((refused.kind, refused.message.as_str()), ("auth_required", "Connect this OAuth server from Muya."));
+            assert_eq!(gateway.list()["servers"][0]["status"], "needs_login");
+            // A call that is refused asks for a renewal; that must not spend the refresh token again.
+            gateway.oauth_schedule(record.clone(), true);
+            tokio::task::yield_now().await;
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+            // Once the save works again, so does the server.
+            std::fs::write(dir.path().join("vault.enc"), &file).unwrap();
+            renew().await;
+            assert_eq!(access().unwrap(), "fresh");
+        });
+    }
+
+    /// A signed-in server "mail" whose token endpoint runs `meanwhile` with the vault folder and then gives `answer`.
+    struct Renewal {
+        dir: tempfile::TempDir,
+        vault: Arc<crate::credstore::CredStore>,
+        gateway: Arc<super::Gateway>,
+        record: super::Record,
+        server: wiremock::MockServer,
+    }
+
+    impl Renewal {
+        async fn new(status: u16, answer: super::Value, meanwhile: impl Fn(&Renewed) + Send + Sync + 'static) -> Self {
+            use super::*;
+            let dir = tempfile::tempdir().unwrap();
+            let vault = Arc::new(crate::credstore::test_store(dir.path()));
+            let gateway = Gateway::open(dir.path(), dir.path()).unwrap();
+            let server = wiremock::MockServer::start().await;
+            let definition: crate::gateway::downstream::Definition = serde_json::from_value(
+                json!({"name": "mail", "kind": "remote", "url": format!("{}/mcp", server.uri()), "auth": {"method": "oauth"}}),
+            )
+            .unwrap();
+            let consent = definition.fingerprint().unwrap();
+            gateway.put(definition, Some(&consent)).unwrap();
+            gateway.attach_oauth(Handle::current(), vault.clone());
+            let record = gateway.record("mail").unwrap();
+            let seen = Renewed { folder: dir.path().to_owned(), gateway: gateway.clone(), record: record.clone(), uri: server.uri() };
+            let respond = move |_: &wiremock::Request| {
+                crate::credstore::test_use_folder(&seen.folder);
+                meanwhile(&seen);
+                wiremock::ResponseTemplate::new(status).set_body_json(answer.clone())
+            };
+            wiremock::Mock::given(wiremock::matchers::method("POST")).respond_with(respond).mount(&server).await;
+            Self { dir, vault, gateway, record, server }
+        }
+
+        fn saved(&self, tokens: &str) -> super::Saved {
+            saved(&self.record, &self.server.uri(), tokens)
+        }
+
+        async fn run(&self) {
+            let task = {
+                let mut state = self.gateway.state.lock().unwrap();
+                let task = super::new_task(&mut state);
+                state.oauth.entry("mail".into()).or_default().timer = Some(task.clone());
+                task
+            };
+            self.gateway.oauth_renew(&self.record, &task).await;
+        }
+
+        /// The entry in the file.
+        fn on_disk(&self) -> Option<super::Saved> {
+            super::read(&crate::credstore::test_second_holder(self.dir.path()), &self.record).unwrap()
+        }
+    }
+
+    /// What the token endpoint may touch while the renewal waits for it.
+    struct Renewed {
+        folder: std::path::PathBuf,
+        gateway: Arc<super::Gateway>,
+        record: super::Record,
+        uri: String,
+    }
+
+    fn saved(record: &super::Record, uri: &str, tokens: &str) -> super::Saved {
+        serde_json::from_value(serde_json::json!({
+            "definition": record.consent.definition_hash, "consent_at": record.consent.at, "resource": format!("{uri}/mcp"),
+            "issuer": uri, "token_url": format!("{uri}/token"), "registration": {"client_id": "id", "issuer": uri},
+            "access": tokens, "refresh": format!("{tokens}-refresh"), "expires_at": super::now() + 3600, "refresh_at": super::now() + 3000,
+        }))
+        .unwrap()
+    }
+
+    fn block(f: impl std::future::Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+    }
+
+    #[test]
+    fn a_failed_renewal_keeps_the_tokens_that_another_copy_has_saved() {
+        use super::*;
+        use crate::credstore::test_second_holder;
+        block(async {
+            // The refresh token is spent by the other copy at that moment, so the server refuses it.
+            let once = std::sync::Once::new();
+            let r = Renewal::new(400, json!({"error": "invalid_grant"}), move |during| {
+                once.call_once(|| write(&test_second_holder(&during.folder), &during.record, &saved(&during.record, &during.uri, "theirs")).unwrap());
+            })
+            .await;
+            write(r.vault.as_ref(), &r.record, &r.saved("first")).unwrap();
+            r.run().await;
+            for kept in [r.on_disk().unwrap(), read(r.vault.as_ref(), &r.record).unwrap().unwrap()] {
+                assert_eq!((kept.access.as_str(), kept.expired), ("theirs", false));
+            }
+            assert_eq!(r.gateway.oauth_secrets(&r.record).unwrap()[0].1.as_str(), "theirs");
+            // Nobody has saved since: now the server needs a sign-in.
+            r.run().await;
+            assert!(r.on_disk().unwrap().expired);
+        });
+    }
+
+    fn fresh() -> super::Value {
+        serde_json::json!({"access_token": "fresh", "token_type": "Bearer", "expires_in": 3600, "refresh_token": "next"})
+    }
+
+    #[test]
+    fn a_renewal_sends_the_refresh_token_that_another_copy_has_saved() {
+        use super::*;
+        block(async {
+            let r = Renewal::new(200, fresh(), |_| {}).await;
+            write(r.vault.as_ref(), &r.record, &r.saved("first")).unwrap();
+            write(&crate::credstore::test_second_holder(r.dir.path()), &r.record, &r.saved("rotated")).unwrap();
+            r.run().await;
+            let sent = r.server.received_requests().await.unwrap();
+            let body = String::from_utf8(sent[0].body.clone()).unwrap();
+            assert!(sent.len() == 1 && body.contains("refresh_token=rotated-refresh"), "{body}");
+            assert_eq!(r.on_disk().unwrap().access.as_str(), "fresh");
+        });
+    }
+
+    #[test]
+    fn a_sign_in_removed_during_its_renewal_does_not_come_back() {
+        use super::*;
+        block(async {
+            let removers: [fn(&Renewed); 2] = [
+                |during| crate::credstore::test_second_holder(&during.folder).oauth_set("mail", None).unwrap(),
+                |during| during.gateway.delete_oauth("mail"),
+            ];
+            for (n, remove) in removers.into_iter().enumerate() {
+                let r = Renewal::new(200, fresh(), remove).await;
+                write(r.vault.as_ref(), &r.record, &r.saved("first")).unwrap();
+                r.run().await;
+                assert!(r.on_disk().is_none(), "remover {n}");
+                assert_eq!(r.gateway.oauth_secrets(&r.record).unwrap_err().kind, "auth_expired", "remover {n}");
+                assert_eq!(r.gateway.list()["servers"][0]["status"], "needs_login", "remover {n}");
+            }
+        });
     }
 }

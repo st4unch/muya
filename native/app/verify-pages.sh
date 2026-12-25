@@ -71,7 +71,7 @@ expect "the page has the keyboard on arrival (search is not auto-focused, like t
 dbg "appearance dark" >/dev/null
 dbg "sessions-search zebra" >/dev/null
 wait_for "content search finds the word in the conversation" "dbg sessions-view" "matches=1"
-expect "snippet shown" "$(dbg sessions-view)" "refactor the zebra parser so it streams"
+expect "snippet shown" "$(dbg sessions-view)" "zebra parser now streams line by line"
 both mainwin pages-sessions-search
 dbg "sessions-search include=migration" >/dev/null
 wait_for "include= needs a content hit" "dbg sessions-view" "00000003-aaaa"

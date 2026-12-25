@@ -19,6 +19,8 @@ const SEARCH_TABLE: &[(&str, &str)] = &[
     ("run a scheduled prompt right now", "muya.schedule_run_now"),
     ("change a server's port", "muya.ssh_update_server"),
     ("read what another session said", "muya.read_session"),
+    ("find an earlier conversation about a topic", "muya.search_history"),
+    ("where did we decide this in the past", "muya.search_history"),
     ("close a session i opened", "muya.close_session"),
     ("update the value of a secret", "muya.update_secret"),
     ("list the operations i may run", "muya.list_operations"),

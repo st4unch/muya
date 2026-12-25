@@ -39,6 +39,7 @@ use tokio::net::UnixListener;
 use tokio::sync::{Mutex, Semaphore};
 use zeroize::Zeroizing;
 
+use crate::inject::{CommandOutput, PromptStop};
 use crate::ssh::Server;
 
 // ---------------------------------------------------------------------------
@@ -104,6 +105,13 @@ pub trait BrokerHost: Send + Sync + 'static {
     fn background(&self) -> Option<&Arc<crate::background::manager::Manager>> { None }
     /// The crews that work with them.
     fn crews(&self) -> Option<&Arc<crate::background::crew_run::Crews>> { None }
+    /// The Muya tab that `pid` runs in, with the agent program of that tab, for a caller verified as `caller`.
+    fn caller_tab(&self, _pid: i32, _caller: &str) -> Option<crate::background::notice::OwnerTab> { None }
+    /// Whether anything waits to be told to a session; cheap.
+    fn has_notices(&self) -> bool { false }
+    /// Takes what is due for the session in `tab`, to be attached to an answer; [`notice_written`](Self::notice_written) must follow.
+    fn take_notice(&self, _tab: &crate::background::notice::OwnerTab) -> Option<crate::background::notice::Attached> { None }
+    fn notice_written(&self, _notice: crate::background::notice::Attached, _written: bool) {}
 
     /// Deliver an event to the UI (`ssh-broker-open`, `muya://deliver-message`, ...).
     fn emit(&self, event: &str, payload: serde_json::Value) -> Result<(), String>;
@@ -325,6 +333,11 @@ static SSH_SESSIONS: LazyLock<StdMutex<HashSet<String>>> =
 static CHANNELS: LazyLock<StdMutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
+/// The process that listens on `session_id`'s live channel.
+pub fn channel_pid(session_id: &str) -> Option<i32> {
+    channel_live(session_id).then(|| CHANNEL_OWNERS.lock().unwrap().get(session_id).copied()).flatten()
+}
+
 /// Push one channel event (`{"content": …, "meta": {…}}`) to `session_id`'s sidecar.
 /// False when that session has no live subscriber — the caller falls back to the
 /// terminal, so a message is never silently dropped.
@@ -439,7 +452,7 @@ fn try_register_channel(
     true
 }
 
-fn verified_caller(pid: Option<i32>) -> String {
+pub(crate) fn verified_caller(pid: Option<i32>) -> String {
     pid.and_then(|p| PEER_SESSIONS.lock().ok().and_then(|m| m.get(&p).cloned()))
         .unwrap_or_default()
 }
@@ -496,7 +509,7 @@ async fn resolve_by_ancestry<H: BrokerHost>(host: &H, pid: i32) -> Option<(Strin
 /// not its sidecar holds a channel subscription (that needs the optional `--dangerously-load-development-channels`
 /// flag, which most sessions are not started with). Nothing the caller sends is trusted: the broker reads the
 /// peer's parents from the kernel and the Claude pids from the registry. Empty when no Claude session is above it.
-async fn bind_by_ancestry<H: BrokerHost>(host: &H, pid: i32) -> String {
+pub(crate) async fn bind_by_ancestry<H: BrokerHost>(host: &H, pid: i32) -> String {
     if pid <= 1 {
         return String::new();
     }
@@ -1582,6 +1595,27 @@ fn redact_resp<H: BrokerHost>(host: &H, resp: String) -> String {
     }
 }
 
+/// An agent that runs in a tab this daemon has open.
+struct LiveTab {
+    session: String,
+    owner: i32,
+    tab: TerminalInfo,
+    chain: Vec<i32>,
+}
+
+/// The tab the peer runs in. Claude's registry also lists sessions outside Muya, so a live tab is required for all providers.
+async fn live_tab<H: BrokerHost>(host: &H, peer: i32) -> Option<LiveTab> {
+    let (session, owner) = resolve_by_ancestry(host, peer).await?;
+    let chain = ancestors_via(peer, parent_of);
+    let tabs = blocking(|| host.terminal_list()).unwrap_or_default();
+    let tab = tabs.into_iter().find(|t| {
+        t.pid.is_some_and(|p| p > 1 && chain.contains(&p))
+            && (t.claude_session_id.as_ref() == Some(&session)
+                || tab_by_ancestry(std::slice::from_ref(t), &chain) == Some((session.clone(), owner)))
+    })?;
+    Some(LiveTab { session, owner, tab, chain })
+}
+
 async fn handle_resource_load<H: BrokerHost>(host: &H, req: BrokerReq, pid: Option<i32>, guest: Option<crate::background::tools::Guest>) -> String {
     use crate::inventory::load::{error, Caller, Loads};
     static LOADS: LazyLock<Loads> = LazyLock::new(Loads::default);
@@ -1599,18 +1633,7 @@ async fn handle_resource_load<H: BrokerHost>(host: &H, req: BrokerReq, pid: Opti
         let Some(peer) = pid.filter(|p| *p > 1) else {
             return unverified();
         };
-        let Some((session, owner)) = resolve_by_ancestry(host, peer).await else {
-            return unverified();
-        };
-        // Claude's registry also lists sessions outside Muya. Require a live tab for all providers.
-        let chain = ancestors_via(peer, parent_of);
-        let tabs = blocking(|| host.terminal_list()).unwrap_or_default();
-        let Some(tab) = tabs.iter().find(|t| {
-            t.pid.is_some_and(|p| p > 1 && chain.contains(&p))
-                && (t.claude_session_id.as_ref() == Some(&session)
-                    || tab_by_ancestry(std::slice::from_ref(t), &chain)
-                        == Some((session.clone(), owner)))
-        }) else {
+        let Some(LiveTab { session, owner, tab, chain }) = live_tab(host, peer).await else {
             return unverified();
         };
         let cwd = std::path::PathBuf::from(&tab.cwd);
@@ -1649,6 +1672,9 @@ async fn handle_resource_load<H: BrokerHost>(host: &H, req: BrokerReq, pid: Opti
     }
 }
 
+#[path = "broker_providers.rs"]
+mod providers_ops;
+
 /// What is installed, with Muya's own guides.
 fn resources<H: BrokerHost>(host: &H, guest: bool) -> Result<Arc<crate::inventory::model::Snapshot>, String> {
     use crate::inventory::own;
@@ -1681,6 +1707,9 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
         if let Err(e) = g.allows(&req.op, reads) {
             return err_resp(e);
         }
+    }
+    if matches!(req.op.as_str(), "model_provider_propose" | "background_agent_models") {
+        return providers_ops::handle(host, &req.op, line, pid).await;
     }
     let scoped_read = req.op == "read_resource" && req.resource_args.as_ref()
         .is_some_and(|a| a.get("load_id").is_some() || a.get("relative_path").is_some());
@@ -1742,6 +1771,16 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
     }
     req.caller_pid = pid;
 
+    if matches!(req.op.as_str(), "search_history" | "read_history") {
+        let (args, own, search) = (req.resource_args.take().unwrap_or_else(|| json!({})), req.caller.clone(), req.op == "search_history");
+        let r = tokio::task::spawn_blocking(move || if search { crate::history_search::tool_search(args, &own) } else { crate::history_search::tool_read(args) }).await;
+        return match r {
+            Ok(Ok(data)) => redact_resp(host, json!({ "ok": true, "data": data }).to_string()),
+            Ok(Err(e)) => err_resp(e),
+            Err(_) => err_resp("The histories could not be searched."),
+        };
+    }
+
     // The answer to a message from a background agent.
     if let Some(id) = req.target.as_deref().filter(|_| req.op == "send_to_session").and_then(|t| t.trim().strip_prefix("background:")) {
         let Some(m) = host.background().filter(|_| guest.is_none() && !req.caller.is_empty()) else {
@@ -1752,8 +1791,12 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
             return err_resp("`send_to_session` requires non-empty `text`");
         }
         let text = format!("[message from {} via Muya]\n{text}", req.caller);
+        let before = pid.and_then(|p| blocking(|| m.due_for(id, host.caller_tab(p, &req.caller).as_ref())));
         return match blocking(|| m.send(crate::background::manager::Who::Operator, id, &text)) {
-            Ok(()) => json!({"ok": true, "delivered": "muya", "target": {"id": format!("background:{id}")}}).to_string(),
+            Ok(()) => {
+                m.drop_due(id, before);
+                json!({"ok": true, "delivered": "muya", "target": {"id": format!("background:{id}")}}).to_string()
+            }
             Err(e) => err_resp(e),
         };
     }
@@ -1774,8 +1817,9 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
         let (line, caller) = (line.to_string(), req.caller.clone());
         // Starting probes the CLI and reading can wait: neither belongs on an async thread.
         let starts = req.op == "start_background_agent";
+        let tab = pid.and_then(|p| blocking(|| host.caller_tab(p, &caller)));
         let resp = tokio::task::spawn_blocking(move || {
-            let v = m.agent_op(&line, &caller, pid);
+            let v = m.agent_op_in(&line, &caller, pid, tab);
             if let Some(id) = v["agent"]["id"].as_str().filter(|_| starts).map(str::to_string) {
                 // Asking for the session list takes a moment, and the caller does not need the answer.
                 std::thread::spawn(move || {
@@ -1798,7 +1842,8 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
             return err_resp("crews are not available here");
         };
         let (line, caller) = (line.to_string(), req.caller.clone());
-        return match tokio::task::spawn_blocking(move || c.agent_op(&line, &caller, pid)).await {
+        let tab = pid.and_then(|p| blocking(|| host.caller_tab(p, &caller)));
+        return match tokio::task::spawn_blocking(move || c.agent_op_in(&line, &caller, pid, tab)).await {
             Ok(v) => redact_resp(host, v.to_string()),
             Err(e) => err_resp(e.to_string()),
         };
@@ -3868,7 +3913,7 @@ const MAX_TERMINAL_TEXT: usize = 16 * 1024;
 const MAX_BROADCAST_TARGETS: usize = 64;
 
 /// Runs blocking host work from an async handler without stalling the runtime's other tasks.
-fn blocking<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn blocking<R>(f: impl FnOnce() -> R) -> R {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(f)
@@ -4479,6 +4524,8 @@ async fn handle_run<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
              non-interactive ssh_run does not support this; use ssh_open for an interactive \
              session instead.",
         ),
+        // Only the operator may decide to trust a new host.
+        Ok(Ok(CommandOutput { stopped: Some(stop @ PromptStop::HostKey(_)), .. })) => err_resp(stop.message(alias)),
         Ok(Ok(out)) => {
             let mut resp = json!({
                 "ok": true,
@@ -4514,6 +4561,9 @@ async fn handle_run<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
                      push notification awaiting out-of-band approval. Try ssh_open for an \
                      interactive session instead of retrying ssh_run."
                 );
+            }
+            if let Some(stop) = &out.stopped {
+                resp["message"] = json!(stop.message(alias));
             }
             if let (true, Some(who)) = (is_psmp && out.exit_code != Some(0), crate::inject::psmp_target_refusal(&out.stderr)) {
                 resp["message"] = json!(crate::inject::psmp_target_refusal_message(&who));
@@ -4697,6 +4747,8 @@ async fn handle_scp<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
              non-interactive ssh_scp does not support this; use ssh_open for an interactive \
              session instead.",
         ),
+        // Only the operator may decide to trust a new host.
+        Ok(Ok(CommandOutput { stopped: Some(stop @ PromptStop::HostKey(_)), .. })) => err_resp(stop.message(alias)),
         Ok(Ok(out)) => {
             let transfer_ok = out.exit_code == Some(0) && !out.timed_out;
             let mut resp = json!({
@@ -4714,6 +4766,9 @@ async fn handle_scp<H: BrokerHost>(host: &H, servers: &[Server], req: &BrokerReq
                 } else {
                     "scp exited unsuccessfully; see exitCode and stderr"
                 });
+            }
+            if let Some(stop) = &out.stopped {
+                resp["error"] = json!(stop.message(alias));
             }
             if let (true, Some(who)) = (is_psmp && !transfer_ok, crate::inject::psmp_target_refusal(&out.stderr)) {
                 resp["error"] = json!(crate::inject::psmp_target_refusal_message(&who));
@@ -4964,8 +5019,11 @@ async fn serve_connection<H: BrokerHost>(stream: tokio::net::UnixStream, host: A
                     return;
                 }
                 let mut resp = handle_request_from(&*host, &line, peer_pid).await;
+                let after = crate::background::notice_reply::add(&*host, &line, peer_pid, &mut resp).await;
                 resp.push('\n');
-                if write_half.write_all(resp.as_bytes()).await.is_err() {
+                let written = write_half.write_all(resp.as_bytes()).await.is_ok();
+                after.written(&*host, written);
+                if !written {
                     break;
                 }
             }

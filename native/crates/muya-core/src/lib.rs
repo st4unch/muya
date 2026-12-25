@@ -27,6 +27,7 @@ pub mod fs;
 pub mod fsutil;
 pub mod gateway;
 pub mod history;
+pub mod history_search;
 pub mod inject;
 pub mod inventory;
 pub mod local_guard;

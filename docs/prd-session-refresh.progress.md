@@ -16,3 +16,11 @@ status: done
 - Not tried live: a restart of a real Codex or OpenCode tab through this feature (their end and resume were tried by hand in the spike). "When idle" exists for Claude only,
   because the others do not say whether they are working.
 - Left out: a mark on grid tiles and in the collapsed sidebar; the menu entry is there.
+
+## 5.0.28, after the operator used it with ten open tabs (2026-12-24)
+
+- The mark took the name's place on every row and each tab needed its own click. Now: one line above the list for all (`RefreshBarView`), a small icon on the row.
+- `refresh.all {now}`: three at a time; without `now` only Claude tabs, each at rest. `refresh.cancel` without a tab calls off all that wait.
+- The safe choice, "When idle", is the primary button. Codex and OpenCode do not say when they are idle, so only "Restart now" includes them, and the question says so.
+- Tried live now: a real Codex and a real OpenCode tab went on after their program was replaced, and remembered the conversation (`live_the_real_*_goes_on_after_an_update`).
+  That trial found that OpenCode's answer "opencode v2.5.1" was not understood: in 5.0.27 its tabs are never marked.

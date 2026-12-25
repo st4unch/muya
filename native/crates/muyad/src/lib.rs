@@ -12,7 +12,9 @@ pub mod folder_access;
 pub mod handoff;
 pub mod handoff_policy;
 pub mod inventory_host;
+pub mod notice_host;
 pub mod prompt_watch;
+pub mod ready;
 pub mod registry;
 pub mod refresh;
 pub mod restore;
@@ -23,6 +25,7 @@ pub mod rpc_git;
 pub mod rpc_resources;
 pub mod rpc_term_history;
 pub mod rpc_notes_sync;
+pub mod rpc_vault;
 pub mod rpc_vault_notes;
 pub mod vault_idle;
 pub mod scheduler_host;
@@ -196,7 +199,8 @@ pub struct Muyad {
     /// accept (a re-adopted session is unknown until the app pushes `workspace.set_roots`).
     spawn_cwds: Mutex<Vec<String>>,
     /// Capture-file token of each spawned session (`pty-<n>`, see `statusline`), by session id.
-    status_tokens: Mutex<std::collections::HashMap<u64, String>>,
+    /// The files of the Claude status line, by terminal; those of terminals an earlier muyad opened are found when asked for.
+    status_files: Mutex<std::collections::HashMap<u64, std::path::PathBuf>>,
     spawn_count: std::sync::atomic::AtomicU64,
     /// What ptyd announced in its welcome; `None` while unlinked.
     ptyd_version: Mutex<Option<Version>>,
@@ -222,6 +226,7 @@ pub struct Muyad {
     /// Permission prompts while no app is attached (AC12); unset = off.
     prompt_watch: std::sync::OnceLock<Arc<prompt_watch::PromptWatch>>,
     refresh: refresh::Refresh,
+    notices: notice_host::Tabs,
     /// Names of the terminals the MCP broker opened (`open_terminal`), by session id.
     term_names: Mutex<std::collections::HashMap<u64, String>>,
     ptyd_verifier: std::sync::OnceLock<PtydVerifier>,
@@ -302,7 +307,7 @@ impl Muyad {
             next_client: std::sync::atomic::AtomicU64::new(1),
             rpc: std::sync::OnceLock::new(),
             spawn_cwds: Mutex::new(Vec::new()),
-            status_tokens: Mutex::new(Default::default()),
+            status_files: Mutex::new(Default::default()),
             spawn_count: std::sync::atomic::AtomicU64::new(1),
             ptyd_version: Mutex::new(None),
             folder_access: Default::default(),
@@ -316,6 +321,7 @@ impl Muyad {
             instance: random_instance(),
             prompt_watch: std::sync::OnceLock::new(),
             refresh: Default::default(),
+            notices: Default::default(),
             term_names: Mutex::new(Default::default()),
             ptyd_verifier: std::sync::OnceLock::new(),
             ptyd_unverified: std::sync::atomic::AtomicBool::new(false),
@@ -637,6 +643,16 @@ impl Muyad {
         true
     }
 
+    pub(crate) fn input_is_held(&self) -> bool {
+        self.held.lock().unwrap().is_some()
+    }
+
+    /// As `send_input`, but `false` instead of holding it: it would arrive when nothing about the tab is known any more.
+    pub(crate) fn send_now(&self, session: u64, data: Vec<u8>) -> bool {
+        let held = self.held.lock().unwrap();
+        held.is_none() && self.write_ptyd(&Frame::Input { session, data }.encode()).is_ok()
+    }
+
     /// Ends holding; `deliver` writes what was held, in order, before any later input can pass.
     fn release_held(&self, deliver: bool) {
         let mut held = self.held.lock().unwrap();
@@ -736,6 +752,7 @@ impl Muyad {
             cfg,
             move |id, data| {
                 if let Some(me) = w1.upgrade() {
+                    me.notices.key(id, data.contains(&b'\r'));
                     me.send_input(id, data);
                 }
             },
@@ -773,20 +790,42 @@ impl Muyad {
             Some(true) => {}
             _ => return Err("not running".into()),
         }
+        let typing = self.notices.typing(id);
+        self.notices.key(id, true);
         self.send_input(id, text.as_bytes().to_vec());
         let me = self.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
             me.send_input(id, b"\r".to_vec());
+            drop(typing);
         });
         Ok(())
     }
 
-    /// Working directories of the sessions spawned through this daemon (bounded list).
-    /// The status-capture token (`pty-<n>`) of a session this daemon spawned.
-    pub fn status_token(&self, id: u64) -> Option<String> {
-        self.status_tokens.lock().unwrap().get(&id).cloned()
+    /// What Claude's status line last said in this terminal.
+    pub fn status_of(&self, id: u64) -> Option<serde_json::Value> {
+        use muya_core::statusline as sl;
+        crate::rpc_resources::ensure_statusline();
+        let known = self.status_files.lock().unwrap().get(&id).cloned();
+        if let Some(f) = known {
+            return sl::read_file(&f);
+        }
+        let info = self.sessions.lock().unwrap().get(&id).map(|e| e.info.clone())?;
+        let live = info.uuid.as_deref().and_then(sl::live_file).filter(|f| f.exists());
+        // An older Muya named the file after itself; only the programs in that terminal still know the name.
+        let file = live.or_else(|| {
+            let agent = muya_core::cli_version::agent_in(info.pid, "claude")?;
+            let f = std::path::PathBuf::from(muya_core::cli_version::env_of(agent.pid, "MUYA_STATUS_FILE")?);
+            sl::is_status_file(&f).then(|| {
+                sl::remember(&f);
+                f
+            })
+        })?;
+        self.status_files.lock().unwrap().insert(id, file.clone());
+        sl::read_file(&file)
     }
+
+    /// Working directories of the sessions spawned through this daemon (bounded list).
 
     pub fn spawn_cwds(&self) -> Vec<String> {
         self.spawn_cwds.lock().unwrap().clone()
@@ -818,21 +857,22 @@ impl Muyad {
         let name = std::path::Path::new(&cwd).file_name().map(|s| s.to_string_lossy().into_owned());
         env.extend(muya_core::term_history::spawn_env(&key, name.as_deref(), Some(&cwd), &shell));
         crate::rpc_resources::ensure_statusline();
-        let token = format!("pty-{n}");
-        let tapped = muya_core::statusline::status_file_for(&token);
+        // D4: minted here; ptyd stores it opaquely and returns it after a handoff or a muyad restart.
+        let uuid = uuid.unwrap_or_else(|| muya_proto::uuid_v4_from(rand::random::<[u8; 16]>()));
+        let tapped = muya_core::statusline::live_file(&uuid);
         if let Some(f) = &tapped {
+            // A restored terminal has its old uuid: what its last Claude said is over.
+            let _ = std::fs::remove_file(f);
             env.push(("MUYA_STATUS_FILE".into(), f.to_string_lossy().into_owned()));
         }
         self.enter_gate()?;
         let _in_flight = GateTicket(self);
-        // D4: minted here; ptyd stores it opaquely and returns it after a handoff or a muyad restart.
-        let uuid = uuid.unwrap_or_else(|| muya_proto::uuid_v4_from(rand::random::<[u8; 16]>()));
         match self.request(Control::Spawn { argv, cwd: cwd.clone(), env, cols, rows, uuid: Some(uuid.clone()) })? {
             Control::Spawned { id, pid } => {
                 // Read after `request` linked: a spawn may itself be the first link.
                 let tracked = self.ptyd_keeps_uuids();
-                if tapped.is_some() {
-                    self.status_tokens.lock().unwrap().insert(id, token);
+                if let Some(f) = tapped {
+                    self.status_files.lock().unwrap().insert(id, f);
                 }
                 // P3.5: a pre-1.4 ptyd drops the uuid, so only a durable record keeps it across a muyad restart.
                 let recorded = match self.registry() {
@@ -1041,6 +1081,7 @@ impl Muyad {
             (_, Frame::Input { session, .. }) if self.refresh.holds(session) => None,
             (_, Frame::Input { session, data }) => {
                 let bytes = data.len();
+                self.notices.key(session, data.contains(&b'\r'));
                 // Raw input has no reply; a refused frame is reported as an event to this client (P1.6 seam).
                 if !self.send_input(session, data) {
                     let ev = serde_json::json!({ "session": session, "bytes": bytes, "limit": handoff::HELD_INPUT_MAX });
@@ -1117,10 +1158,24 @@ impl Muyad {
                     None => no_session(),
                 }
             }
-            Control::Key { id, key, mods, text } => self.encode_and_send(id, |reply| Cmd::Key { key, mods, text, reply }),
-            Control::Paste { id, text } => self.encode_and_send(id, |reply| Cmd::Paste { text, reply }),
+            Control::Key { id, key, mods, text } => {
+                self.notices.key(id, key == "enter" && mods == 0);
+                self.encode_and_send(id, |reply| Cmd::Key { key, mods, text, reply })
+            }
+            Control::Paste { id, text } => {
+                self.notices.key(id, false);
+                self.encode_and_send(id, |reply| Cmd::Paste { text, reply })
+            }
             Control::Mouse { id, col, row, button, action, mods } => {
-                self.encode_and_send(id, |reply| Cmd::Mouse { col, row, button, action, mods, reply })
+                if self.refresh.holds(id) {
+                    return Control::Ok;
+                }
+                // Counted only when the program gets it: most movements over a tab go nowhere.
+                let Some(bytes) = self.ask(id, |reply| Cmd::Mouse { col, row, button, action, mods, reply }) else { return no_session() };
+                if !bytes.is_empty() {
+                    self.notices.key(id, false);
+                }
+                self.sent(self.send_input(id, bytes))
             }
             Control::Resize { id, cols, rows } => {
                 let Some(tx) = self.actor(id) else { return no_session() };
@@ -1149,14 +1204,17 @@ impl Muyad {
         if self.refresh.holds(id) {
             return Control::Ok;
         }
-        match self.ask(id, make).map(|bytes| self.send_input(id, bytes)) {
-            Some(true) => Control::Ok,
-            Some(false) => Control::Error {
-                code: ErrorCode::Busy,
-                message: format!("not delivered: input held during the ptyd handoff is limited to {} bytes per session", handoff::HELD_INPUT_MAX),
-                detail: None,
-            },
-            None => no_session(),
+        self.ask(id, make).map_or_else(no_session, |bytes| self.sent(self.send_input(id, bytes)))
+    }
+
+    fn sent(&self, taken: bool) -> Control {
+        if taken {
+            return Control::Ok;
+        }
+        Control::Error {
+            code: ErrorCode::Busy,
+            message: format!("not delivered: input held during the ptyd handoff is limited to {} bytes per session", handoff::HELD_INPUT_MAX),
+            detail: None,
         }
     }
 }
@@ -1286,7 +1344,10 @@ impl Muyad {
         }
         match self.on_link_lost.get() {
             Some(f) => f(code),
-            None => std::process::exit(code),
+            None => {
+                muya_core::credstore::finish_changes_before_exit();
+                std::process::exit(code)
+            }
         }
     }
 
@@ -1676,6 +1737,7 @@ impl Muyad {
         *self.begin_result.lock().unwrap() = Some(result.clone());
         let this = self.clone();
         std::thread::spawn(move || {
+            muya_core::credstore::finish_changes_before_exit();
             std::thread::sleep(Duration::from_millis(200) + this.hook_begin_exit_delay()); // the reply goes out first
             if let Some(f) = this.on_upgrade.get() {
                 f();
@@ -1873,7 +1935,11 @@ impl Muyad {
     /// The actor removes the file itself, so no write of its own queued earlier can recreate it.
     fn forget_closed(&self, id: u64) -> bool {
         let Some(e) = self.sessions.lock().unwrap().remove(&id) else { return false };
+        if let Some(f) = self.status_files.lock().unwrap().remove(&id) {
+            let _ = std::fs::remove_file(f);
+        }
         let sent = e.tx.send(Cmd::Discard).is_ok();
+        self.notices.forget(id);
         if let Some(uuid) = &e.info.uuid {
             if let Some(r) = self.registry() {
                 r.remove(uuid);
@@ -2038,6 +2104,7 @@ impl Muyad {
         }
         let this = self.clone();
         std::thread::spawn(move || {
+            muya_core::credstore::finish_changes_before_exit();
             std::thread::sleep(Duration::from_millis(200)); // the reply goes out first
             if let Some(f) = this.on_upgrade.get() {
                 f();
@@ -2185,6 +2252,7 @@ fn read_ptyd(mut stream: UnixStream, me: std::sync::Weak<Muyad>, replies: Sender
                     };
                     e.applied = end;
                     let _ = e.tx.send(Cmd::Output { seq, data });
+                    me.notices.screen(session);
                     e.info.end_seq = end;
                     if let Some((ring_end, _)) = &e.replay
                         && end >= *ring_end

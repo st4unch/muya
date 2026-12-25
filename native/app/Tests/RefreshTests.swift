@@ -28,19 +28,40 @@ func runRefreshTests() {
     }
     test("refresh: the mark per state") {
         check(RefreshLogic.mark(row()) == "Update", "ready")
-        check(RefreshLogic.mark(row(.waiting)) == "Restarts when idle", "waiting")
+        check(RefreshLogic.mark(row(.waiting)) == "Waiting to restart", "waiting")
         check(RefreshLogic.mark(row(.working)) == "Restarting…", "working")
         check(RefreshLogic.mark(row(.failed)) == "Update failed", "failed")
     }
-    test("refresh: a one-line row has a short mark, so the tab's name stays readable") {
-        check([RefreshRow.State.ready, .waiting, .working, .failed].map { RefreshLogic.mark(row($0), short: true) } == ["Update", "When idle", "Restarting…", "Failed"], "short")
+    test("refresh: one line speaks for all tabs") {
+        func bar(_ rows: [RefreshRow], _ hidden: String = "") -> [String?] { let b = RefreshLogic.bar(rows, hidden: hidden); return [b?.text, b?.button == nil ? nil : b?.buttonTitle] }
+        check(bar([]) == [nil, nil], "nothing to say")
+        check(bar([row()]) == ["1 update ready", "Update"], "one")
+        check(bar([row(), row(uuid: "u2"), row(.failed, uuid: "u3")]) == ["2 updates ready", "Update all"], "several")
+        check(bar([row(), row(.waiting), row(.waiting), row(.working)]) == ["1 restarting, 2 waiting", "Cancel"], "under way")
+        check(bar([row(), row(.working)]) == ["1 restarting", nil], "nothing left to cancel")
+        check(bar([row(.failed)]) == ["1 update failed", "Show"], "failed")
+    }
+    test("refresh: the line that was put away comes back for the next version, and for what runs or failed") {
+        let hidden = RefreshLogic.target([row(), row(uuid: "u2")])
+        check(RefreshLogic.bar([row()], hidden: hidden) == nil, "put away")
+        check(RefreshLogic.bar([row(to: "2.1.359")], hidden: hidden) != nil, "a newer one")
+        check(RefreshLogic.bar([row(), row(.working)], hidden: hidden) != nil && RefreshLogic.bar([row(), row(.failed)], hidden: hidden)?.tone == .failed, "the rest is shown")
+    }
+    test("refresh: the question before all tabs restart") {
+        check(RefreshLogic.allDialog([row(), row(.waiting)]) == nil, "one tab has its own question")
+        let d = RefreshLogic.allDialog([row(lost: ["--b"]), row(lost: ["--a", "--b"], uuid: "2"), row(kind: "codex", canWait: false, uuid: "3"), row(.failed, uuid: "4")])
+        check(d?.title == "Update 3 agents?", "title")
+        check(d?.buttons == [.cancel, .restartNow, .whenIdle], "the safe one is the primary")
+        for t in ["2 Claude tabs restart, each as soon as it has nothing to do", "all 3 tabs restart", "1 Codex tab cannot wait: it does not tell", "not be kept: --a, --b"] { check(d?.text.contains(t) == true, t) }
+        let o = RefreshLogic.allDialog([row(kind: "codex", canWait: false), row(kind: "opencode", canWait: false)])
+        check(o?.buttons == [.cancel, .restartNow] && o?.text.contains("idle") == false, "without Claude nothing can wait")
     }
     test("refresh: the tooltip names both versions, not when from is unknown, and says why for old tools") {
         check(RefreshLogic.tooltip(row()) == "Claude 2.1.353 is running, 2.1.358 is installed", "versions")
         check(RefreshLogic.tooltip(row(kind: "opencode", from: "")) == "A newer OpenCode is installed", "no from")
         check(RefreshLogic.tooltip(row(kind: "codex", from: "1", to: "")) == "A newer Codex is installed", "no to")
         check(RefreshLogic.tooltip(row(reason: "tools")) == "This session started with an older Muya. A restart gives it the current tools", "tools")
-        check(RefreshLogic.tooltip(row(.waiting, note: "Claude is working")) == "Claude is working", "waiting: the note")
+        check(RefreshLogic.tooltip(row(.waiting, note: "Claude is working")) == "Waiting to restart: Claude is working", "waiting: the note")
         check(RefreshLogic.tooltip(row(.failed, note: "The tab is at its shell")) == "The tab is at its shell", "failed: the note")
         check(RefreshLogic.tooltip(row(.failed)) == "The restart did not work", "failed without a note")
     }
@@ -58,7 +79,7 @@ func runRefreshTests() {
     }
     test("refresh: waiting, failed and working confirmations") {
         let w = RefreshLogic.dialog(row(.waiting, note: "Claude is working"))
-        check(w?.text.hasPrefix("Restarts when idle: Claude is working\n\nThe conversation continues") == true, "waiting text")
+        check(w?.text.hasPrefix("Waiting to restart: Claude is working\n\nThe conversation continues") == true, "waiting text")
         check(w?.buttons.map(\.title) == ["Cancel waiting", "Restart now"], "waiting buttons")
         let f = RefreshLogic.dialog(row(.failed, note: "The tab is at its shell"))
         check(f?.text.hasPrefix("The tab is at its shell\n\nThe conversation continues") == true, "failed text")

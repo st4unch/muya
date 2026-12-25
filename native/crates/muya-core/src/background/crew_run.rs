@@ -5,6 +5,7 @@
 
 use super::crew::{self, claims, overlap, read_answer, slug, Answer, Crew, Kind, Member, Step};
 use super::manager::{Manager, Seat, StartReq, Who};
+use super::notice::{Change, Due, Kind as Told, Notice, OwnerTab, Reason};
 use super::roles::{self, Files, Ready};
 use super::Tokens;
 use crate::fsutil::{atomic_write, new_id};
@@ -108,6 +109,11 @@ pub struct Run {
     again: u32,
     /// The crew this run may replace with the one it writes.
     replaces: String,
+    /// Where its owner is told. Runs of older versions have none and tell nobody.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_tab: Option<OwnerTab>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice_due: Option<Due>,
 }
 
 /// A crew that was added.
@@ -127,6 +133,9 @@ pub struct RunReq {
     /// Only these steps; empty = all.
     pub only: Vec<String>,
     pub project_rules: bool,
+    /// Only Muya itself knows it.
+    #[serde(skip)]
+    pub owner_tab: Option<OwnerTab>,
 }
 
 pub struct Config {
@@ -173,6 +182,8 @@ pub struct Crews {
     /// What the checks at work found when they began, by run and item.
     found: Mutex<HashMap<(String, String), BTreeMap<String, u64>>>,
     awaited: super::Awaited,
+    answers: super::notice::Answers,
+    bell: super::notice::Bell,
 }
 
 impl Drop for Crews {
@@ -466,7 +477,7 @@ impl Crews {
                 r.missed(&id, "Muya was restarted in the middle of it.");
             }
         }
-        let me = Arc::new(Self { cfg, agents, changed: Box::new(changed), inner: Mutex::new(Inner { crews, runs, looked: None, leaving: vec![] }), wake: Condvar::new(), awake: Mutex::new(None), found: Mutex::default(), awaited: Default::default() });
+        let me = Arc::new(Self { cfg, agents, changed: Box::new(changed), inner: Mutex::new(Inner { crews, runs, looked: None, leaving: vec![] }), wake: Condvar::new(), awake: Mutex::new(None), found: Mutex::default(), awaited: Default::default(), answers: Default::default(), bell: Default::default() });
         let weak = Arc::downgrade(&me);
         let _ = std::thread::Builder::new().name("crews".into()).spawn(move || {
             while let Some(m) = weak.upgrade() {
@@ -512,6 +523,7 @@ impl Crews {
         if moved || ended {
             let _ = self.save_runs(&self.lock());
             (self.changed)();
+            self.bell.ring();
         }
         for a in left {
             let _ = self.agents.stop(Who::Operator, &a, true);
@@ -545,13 +557,59 @@ impl Crews {
         }
     }
 
-    /// Tells the session that started a run how it ended.
-    fn tell(&self, r: &Run) {
-        if r.owner.is_empty() || self.awaited.has(&r.id) {
-            return;
+    /// The session that started a run is to be told how it ended. Whoever changed the run saves it.
+    fn tell(r: &mut Run) {
+        if r.owner_tab.is_some() {
+            let reason = if r.state == RunState::Done { Reason::Finished } else { Reason::Waiting };
+            r.notice_due = Some(Due::new(reason, r.notice_due.as_ref()));
         }
-        let how = if r.state == RunState::Done { "is done" } else { "needs an answer" };
-        super::tell(&r.owner, "crew", &r.crew.name, &format!("The run {} of the crew \"{}\" {how}. Read it with read_crew_run(run: \"{}\").", r.id, r.crew.name, r.id));
+    }
+
+    /// As in [`Manager::on_notice`].
+    pub fn on_notice(&self, ring: impl Fn() + Send + Sync + 'static) {
+        self.bell.set(ring);
+    }
+
+    pub fn notices(&self) -> Vec<Notice> {
+        let g = self.lock();
+        g.runs.iter().filter_map(|r| Some((r, r.notice_due.clone()?, r.owner_tab.clone()?))).map(|(r, due, tab)| Notice {
+            kind: Told::Crew,
+            id: r.id.clone(),
+            name: r.crew.name.clone(),
+            owner: r.owner.clone(),
+            owner_name: String::new(),
+            tab,
+            due,
+            reading: self.awaited.has(&r.id) || self.answers.has(&r.id),
+        }).collect()
+    }
+
+    pub fn change_notice(&self, id: &str, since_ms: u64, change: Change) -> bool {
+        let mut g = self.lock();
+        g.runs.iter_mut().find(|r| r.id == id).is_some_and(|r| change.on(&mut r.notice_due, since_ms)) && self.save_runs(&g).is_ok()
+    }
+
+    /// As in [`Manager::due_for`].
+    fn due_for(&self, id: &str, tab: Option<&OwnerTab>) -> Option<u64> {
+        let g = self.lock();
+        let r = g.runs.iter().find(|r| r.id == id.trim())?;
+        r.owner_tab.as_ref().zip(tab).filter(|(o, t)| o.is(t))?;
+        r.notice_due.as_ref().map(|d| d.since_ms)
+    }
+
+    fn drop_due(&self, id: &str, since_ms: Option<u64>) {
+        if let Some(since) = since_ms {
+            self.change_notice(id.trim(), since, Change::Ended);
+        }
+    }
+
+    pub fn answered(&self, id: &str, written: bool) {
+        if let Some(since) = self.answers.end(id) {
+            if written {
+                self.change_notice(id, since, Change::Ended);
+            }
+            self.bell.ring();
+        }
     }
 
     /// Whether a run ended, and the agents such runs had.
@@ -563,7 +621,7 @@ impl Crews {
             if !r.state.is_active() {
                 ended = true;
                 left.extend(r.items.iter().map(|i| i.agent.clone()).filter(|a| !a.is_empty()));
-                self.tell(r);
+                Self::tell(r);
             }
         }
         (ended, left)
@@ -681,7 +739,7 @@ impl Crews {
             r.state = RunState::NeedsYou;
             r.note = "The plan has been used up for too long. Go on when there is room again.".into();
             r.ended_ms = now;
-            self.tell(r);
+            Self::tell(r);
         }
     }
 
@@ -744,10 +802,10 @@ impl Crews {
             self.found().insert((job.run.clone(), job.item.clone()), now);
         }
         // An agent whose own plan is used up cannot go on; a new one may get the other engine.
-        if !job.agent.is_empty() && self.agents.view(Who::Operator, &job.agent).map_or(true, |v| self.agents.engine(v["engine"].as_str().unwrap_or_default()) == Ready::Full) {
+        if !job.agent.is_empty() && self.agents.view(Who::Operator, &job.agent).map_or(true, |v| !v["model"].as_str().unwrap_or_default().starts_with("muya-") && self.agents.engine(v["engine"].as_str().unwrap_or_default()) == Ready::Full) {
             job.agent.clear();
         }
-        let full = job.agent.is_empty() && self.agents.is_full(&job.start.role, &job.start.engine);
+        let full = job.agent.is_empty() && self.agents.is_full(&job.start.role, &job.start.engine, &job.start.model);
         let r = if full {
             Err("usage limit".to_string())
         } else if job.agent.is_empty() {
@@ -936,6 +994,7 @@ impl Crews {
             },
             created_ms: now_ms(),
             replaces: replaces.into(),
+            owner_tab: q.owner_tab.clone().filter(|_| matches!(who, Who::Agent(_))),
             ..Default::default()
         };
         let v = view(&r);
@@ -1050,6 +1109,7 @@ impl Crews {
                 r.turns = 0;
             }
             r.state = RunState::Running;
+            super::notice::drop_answered(&mut r.notice_due);
             r.note.clear();
             (r.ended_ms, r.waiting_ms, r.next_ms) = (0, 0, 0);
             self.save_runs(&g)?;
@@ -1074,6 +1134,11 @@ impl Crews {
 
     /// One broker request of `OPS`. `caller` is the verified session, `pid` the peer process.
     pub fn agent_op(&self, line: &str, caller: &str, pid: Option<i32>) -> Value {
+        self.agent_op_in(line, caller, pid, None)
+    }
+
+    /// [`agent_op`](Self::agent_op) of a caller in the Muya tab `tab`.
+    pub fn agent_op_in(&self, line: &str, caller: &str, pid: Option<i32>, tab: Option<OwnerTab>) -> Value {
         let r = (|| -> Result<Value, String> {
             let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
             if pid.is_some_and(|p| self.agents.guest(p).is_some()) {
@@ -1101,26 +1166,38 @@ impl Crews {
                     self.save_as(caller, c)?;
                     Ok(json!({"saved": name}))
                 }
-                "run_crew" => Ok(json!({"run": self.run(who, serde_json::from_value(v.clone()).map_err(|e| e.to_string())?)?})),
+                "run_crew" => {
+                    let q = RunReq { owner_tab: tab.clone(), ..serde_json::from_value(v.clone()).map_err(|e| e.to_string())? };
+                    Ok(json!({"run": self.run(who, q)?}))
+                }
                 "read_crew_run" if text("run").is_empty() => Ok(json!({"runs": self.runs(who)})),
                 "read_crew_run" => {
                     let wait = v["waitSeconds"].as_u64().unwrap_or(0).min(MAX_WAIT);
                     let end = Instant::now() + Duration::from_secs(wait);
-                    let _waiter = (wait > 0).then(|| self.awaited.wait(&text("run")));
+                    let id = text("run").trim().to_string();
+                    let mine = |r: &Run| r.id == id && r.owner_tab.as_ref().zip(tab.as_ref()).is_some_and(|(o, t)| o.is(t));
+                    let _waiter = (wait > 0 && self.lock().runs.iter().any(mine)).then(|| self.awaited.wait(&id));
                     loop {
-                        let r = self.view(who, &text("run"))?;
+                        let r = self.view(who, &id)?;
                         if r["state"] != "running" || Instant::now() >= end {
+                            if let Some(since) = self.due_for(&id, tab.as_ref()).filter(|_| !matches!(r["state"].as_str(), Some("running" | "waiting"))) {
+                                self.answers.begin(&id, since);
+                            }
                             return Ok(json!({"run": r}));
                         }
                         std::thread::sleep(Duration::from_millis(200));
                     }
                 }
                 "continue_crew_run" => {
+                    let before = self.due_for(&text("run"), tab.as_ref());
                     self.go_on(who, &text("run"), &text("item"), &text("text"))?;
+                    self.drop_due(&text("run"), before);
                     Ok(json!({"run": self.view(who, &text("run"))?}))
                 }
                 "stop_crew_run" => {
+                    let before = self.due_for(&text("run"), tab.as_ref());
                     self.stop(who, &text("run"))?;
+                    self.drop_due(&text("run"), before);
                     Ok(json!({"run": self.view(who, &text("run"))?}))
                 }
                 o => Err(format!("unknown op '{o}'")),
@@ -1157,6 +1234,9 @@ fn view(r: &Run) -> Value {
     let o = v.as_object_mut().expect("a run is an object");
     o.insert("crew".into(), json!(r.crew.name));
     o.insert("limits".into(), json!(r.crew.limits));
+    for k in ["ownerTab", "noticeDue"] {
+        o.remove(k);
+    }
     for i in o["items"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
         i.remove("seen");
         i.remove("touched");

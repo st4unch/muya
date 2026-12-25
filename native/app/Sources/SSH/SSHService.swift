@@ -5,7 +5,12 @@
 
 import Foundation
 
-struct RpcFailure: Error, Equatable { var message: String }
+struct RpcFailure: Error, Equatable {
+    enum Kind { case refused, neverSent, noAnswer }
+    var message: String
+    /// `noAnswer`: the call went out, so the daemon may have done it.
+    var kind = Kind.refused
+}
 
 @MainActor
 protocol SSHRpc: AnyObject {
@@ -18,6 +23,7 @@ enum SSHMethod {
     static let connect = "ssh.connect"
     static let cyberarkSearch = "cyberark.accounts.search"
     static let vaultList = "vault.list", vaultUnlock = "vault.unlock", vaultAdd = "vault.add", vaultUpdate = "vault.update", vaultReveal = "vault.reveal", vaultSave = "vault.save", vaultRemove = "vault.remove", vaultLock = "vault.lock", exportBackup = "vault.export_backup", exportCred = "vault.export_cred", exportMaster = "vault.export_master", importKey = "vault.import_key", importSecret = "vault.import_secret", touchIdEnable = "vault.touchid.enable", touchIdDisable = "vault.touchid.disable", vaultStatus = "vault.status", vaultInit = "vault.init"
+    static let vaultChangeMaster = "vault.change_password"
 }
 
 @MainActor
@@ -91,19 +97,40 @@ final class SSHService {
     /// What the Password Store needs to know before it asks: is there a store, is it open, can Touch ID be tried.
     struct VaultStatus: Equatable {
         var initialized = true, unlocked = false, biometricAvailable = false
+        /// Tells one password generation of the file from the next; whether the file has one from before the last change.
+        var saltDigest: String?, earlierPassword = false, changing = false
+        /// What the daemon's own last change ended with, if the file still is the one it wrote. `nil`: the daemon does not tell.
+        var lastChange: LastChange?
+        enum LastChange: Equatable { case none, ended(ChangeMasterPassword.Outcome) }
         init() {}
         init(json: Any) {
             let o = json as? [String: Any] ?? [:]
             initialized = o["initialized"] as? Bool ?? true
             unlocked = o["unlocked"] as? Bool ?? false
             biometricAvailable = o["biometricAvailable"] as? Bool ?? false
+            // Empty: the daemon could not read the file, which says nothing about its password.
+            saltDigest = (o["saltDigest"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            earlierPassword = o["earlierPassword"] as? Bool ?? false
+            changing = o["changing"] as? Bool ?? false
+            if let last = o["lastChange"] {
+                let mine = saltDigest != nil && (last as? [String: Any])?["saltDigest"] as? String == saltDigest
+                lastChange = mine ? .ended(ChangeMasterPassword.changed(last)) : LastChange.none
+            }
         }
     }
 
     func vaultStatus(_ done: @escaping @MainActor (VaultStatus) -> Void) {
-        rpc.call(SSHMethod.vaultStatus, [:]) { r in
-            if case let .success(v) = r { done(VaultStatus(json: v)) } else { done(VaultStatus()) }
-        }
+        readVaultStatus { r in done((try? r.get()) ?? VaultStatus()) }
+    }
+
+    func readVaultStatus(_ done: @escaping @MainActor (Result<VaultStatus, RpcFailure>) -> Void) {
+        rpc.call(SSHMethod.vaultStatus, [:]) { r in done(r.map { VaultStatus(json: $0) }) }
+    }
+
+    /// One call without a time limit of its own; `MasterPasswordChange` decides what a missing answer means.
+    func changePassword(current: SecretBuffer, new: SecretBuffer, _ done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) {
+        rpc.call(SSHMethod.vaultChangeMaster, ["current": current.reveal(), "new": new.reveal()], done: done)
+        current.wipe(); new.wipe()
     }
 
     /// Unlocks with the master password (the text is wiped by the caller's buffer right after the call) or, with
@@ -198,7 +225,7 @@ final class FakeSSHRpc: SSHRpc {
     var accounts: [[String: Any]]
     private(set) var calls: [String] = []
     private(set) var lastSecretParam: String?
-    var unlocks = 0
+    var unlocks = 0, changes = 0
     /// The server id of the last `ssh.connect` (the daemon opens the tab).
     private(set) var lastConnect: String?
     var touchId = false
@@ -228,7 +255,7 @@ final class FakeSSHRpc: SSHRpc {
         if method == SSHMethod.vaultAdd || method == SSHMethod.vaultUpdate || method == SSHMethod.vaultSave { lastSecretParam = params["secret"] as? String }
         if mode == .unwired { return done(.failure(RpcFailure(message: "unknown method '\(method)'"))) }
         let vaultCall = method.hasPrefix("vault.") || method == SSHMethod.cyberarkSearch
-        if mode == .locked, vaultCall, method != SSHMethod.vaultUnlock { return done(.failure(RpcFailure(message: "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes without anyone using this Mac"))) }
+        if mode == .locked, vaultCall, ![SSHMethod.vaultUnlock, SSHMethod.vaultStatus, SSHMethod.vaultChangeMaster].contains(method) { return done(.failure(RpcFailure(message: "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes without anyone using this Mac"))) }
         switch method {
         case SSHMethod.connect:
             lastConnect = params["id"] as? String
@@ -257,7 +284,12 @@ final class FakeSSHRpc: SSHRpc {
             let q = (params["query"] as? String ?? "").lowercased()
             done(.success(accounts.filter { a in ["name", "address", "username", "safe"].contains { (a[$0] as? String ?? "").lowercased().contains(q) } }))
         case SSHMethod.vaultList: done(.success(secrets.map { $0.filter { $0.key != "_value" } }))
-        case SSHMethod.vaultStatus: done(.success(["initialized": true, "unlocked": mode != .locked, "biometricAvailable": touchId]))
+        case SSHMethod.vaultStatus: done(.success(["initialized": true, "unlocked": mode != .locked, "biometricAvailable": touchId, "saltDigest": "\(changes)", "earlierPassword": false, "changing": false]))
+        case SSHMethod.vaultChangeMaster:
+            // The mock's current password is "current".
+            guard params["current"] as? String == "current" else { return done(.failure(RpcFailure(message: ChangeMasterPassword.wrongCurrent))) }
+            changes += 1
+            done(.success(["changed": true, "unlocked": mode != .locked, "touchId": NSNull(), "notes": [String]()]))
         case SSHMethod.vaultUnlock: unlocks += 1; mode = .working; done(.success(["unlocked": true]))
         case SSHMethod.vaultInit: mode = .working; done(.success([String: Any]()))
         case SSHMethod.vaultAdd:

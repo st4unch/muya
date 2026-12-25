@@ -89,6 +89,12 @@ fn start(tag: &str) -> Env {
     };
     let p = env.dir.join("p.sock");
     wait_for("ptyd", || p.exists());
+    spawn_muyad(&mut env);
+    env
+}
+
+fn spawn_muyad(env: &mut Env) {
+    let p = env.dir.join("p.sock");
     let muyad = Command::new(env!("CARGO_BIN_EXE_muyad"))
         .env_clear()
         .env("HOME", &env.home)
@@ -109,7 +115,6 @@ fn start(tag: &str) -> Env {
     wait_for("muyad + broker sockets", || {
         m.exists() && b.exists() && UnixStream::connect(&b).is_ok()
     });
-    env
 }
 
 struct App {
@@ -392,6 +397,62 @@ fn p7_marketplaces_answer_with_the_right_shape_or_a_network_error() {
     }
 }
 
+fn live_dir(env: &Env) -> PathBuf {
+    env.home.join("Library/Application Support/com.staunch.muya/statusline/live")
+}
+
+/// An update replaces muyad while the tabs stay open: their status must not be lost with it.
+#[test]
+fn p7_a_tabs_status_survives_a_new_muyad() {
+    let mut env = start("statusnew");
+    let mut app = App::connect(&env.dir.join("m.sock"));
+    let mut spawn = |cmd: String| {
+        app.send(Control::Spawn { argv: vec!["/bin/sh".into(), "-c".into(), cmd], cwd: "/tmp".into(), env: vec![], cols: 80, rows: 24, uuid: None });
+        match app.read_control() {
+            Control::Spawned { id, .. } => id,
+            other => panic!("{other:?}"),
+        }
+    };
+    let new = spawn("echo \"$MUYA_STATUS_FILE\" > $HOME/sf; sleep 60".into());
+    // A tab of an older Muya: its Claude writes into the temp folder of a muyad that is gone, and so is the folder.
+    // Any program that is not the system's will do for Claude: the system hides the environment of its own.
+    let claude = env.dir.join("claude");
+    std::fs::copy(Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name("muya-ptyd"), &claude).unwrap();
+    let gone = std::env::temp_dir().join(format!("muya-status-9{:08}", std::process::id()));
+    let old_file = gone.join("pty-5.json");
+    let old = spawn(format!("MUYA_PTYD_EXIT_WITH_PARENT=1 MUYA_STATUS_FILE='{}' '{}' --socket '{}'; true", old_file.display(), claude.display(), env.dir.join("c.sock").display()));
+    // The same, but it names a file that is none of Muya's.
+    let secret = env.home.join("pty-1.json");
+    std::fs::write(&secret, r#"{"secret":1}"#).unwrap();
+    let other = spawn(format!("MUYA_PTYD_EXIT_WITH_PARENT=1 MUYA_STATUS_FILE='{}' '{}' --socket '{}'; true", secret.display(), claude.display(), env.dir.join("d.sock").display()));
+    let sf = env.home.join("sf");
+    wait_for("the tabs", || std::fs::read_to_string(&sf).is_ok_and(|s| s.trim().ends_with(".json")) && env.dir.join("c.sock").exists() && env.dir.join("d.sock").exists());
+    let new_file = PathBuf::from(std::fs::read_to_string(&sf).unwrap().trim());
+    std::fs::write(&new_file, r#"{"model":{"display_name":"Sonnet"}}"#).unwrap();
+
+    drop(app);
+    let mut m = env.kids.pop().unwrap();
+    m.kill().unwrap();
+    m.wait().unwrap();
+    for s in ["m.sock", "b.sock"] {
+        let _ = std::fs::remove_file(env.dir.join(s));
+    }
+    spawn_muyad(&mut env);
+    let mut app = App::connect(&env.dir.join("m.sock"));
+    let mut shown = |sid: u64| app.rpc("statusline.session", json!({"sid": sid})).unwrap()["model"]["display_name"].clone();
+    assert_eq!(shown(new), "Sonnet");
+    assert_eq!(shown(old), Value::Null);
+    // Claude draws its status line again: the tap makes the folder anew.
+    let tap = live_dir(&env).with_file_name("tap.sh");
+    let mut c = Command::new("sh").arg(&tap).env("MUYA_STATUS_FILE", &old_file).env("HOME", &env.home).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(br#"{"model":{"display_name":"Opus"}}"#).unwrap();
+    c.wait().unwrap();
+    let got = shown(old);
+    let _ = std::fs::remove_dir_all(&gone);
+    assert_eq!(got, "Opus");
+    assert_eq!(app.rpc("statusline.session", json!({"sid": other})).unwrap(), Value::Null, "only Muya's own files are read");
+}
+
 #[test]
 fn p7_spawned_terminals_get_their_own_history_and_a_status_capture_file() {
     let env = start("spawnenv");
@@ -416,7 +477,7 @@ fn p7_spawned_terminals_get_their_own_history_and_a_status_capture_file() {
     let sf = env.home.join("sf");
     wait_for("the status file name", || std::fs::read_to_string(&sf).is_ok_and(|s| s.trim().ends_with(".json")));
     let file = std::fs::read_to_string(&sf).unwrap().trim().to_string();
-    assert!(file.contains("/muya-status-"), "{file}");
+    assert!(Path::new(&file).starts_with(live_dir(&env)), "{file}");
     assert_eq!(app.rpc("statusline.session", json!({"sid": sid})).unwrap(), Value::Null, "nothing written yet");
     std::fs::write(&file, r#"{"model":{"display_name":"Sonnet"}}"#).unwrap();
     assert_eq!(app.rpc("statusline.session", json!({"sid": sid})).unwrap()["model"]["display_name"], "Sonnet");

@@ -93,7 +93,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         for b in [resumeButton, exportButton, copyButton, viewButton, cleanupButton] { b.target = self }
         useOwnHeading()   // WP6: heading "Agent Sessions" + Clean up… / Refresh like today's Muya
 
-        search.placeholderString = "Search — or filter: session=muya include=v4.1 path=… branch=… id=…"
+        search.placeholderString = "Search all conversations: words, \"exact phrase\", or path=… session=… branch=… id=…"
         search.setSpokenLabel("Search sessions")
         search.font = ThemeFont.mono(11); search.focusRingType = .none   // today's input: mono 11, no focus ring, not focused on arrival
         search.delegate = self
@@ -282,13 +282,13 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     /// The entries the search request covers: every filter except the content term itself.
     private func searchScope() -> [HistoryEntry] {
         var q = query; q.text = ""; q.include = ""
-        return SessionsLogic.filter(claudeEntries, q, matches: nil)
+        return SessionsLogic.filter(entries, q, matches: nil)
     }
 
     /// Past rows after the search box, the filter bar and the live list (a codex / opencode session that is running is listed once).
     private func shownEntries() -> [HistoryEntry] {
         let live = Set((agentRows + liveCodexRows).map(\.sessionId))
-        let byQuery = SessionsLogic.filter(entries, query, matches: matches)
+        let byQuery = SessionsLogic.filter(SessionsLogic.withFound(entries, matches), query, matches: matches)
         return SessionsLogic.dedupe(SessionsLogic.filter(byQuery, filters, now: Date()), live: live)
     }
 
@@ -297,7 +297,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         let shown = shownEntries()
         // `include=` and free text also find a running session, through the same transcript search (all:true).
         let liveShown = SessionsLogic.filterLive(agentRows + liveCodexRows, query, matches: matches, filters: filters)
-        sections = SessionsLogic.sections(shown, pinned: Set(pinned), grouped: filters.groupByProject, home: store.home)
+        sections = SessionsLogic.sections(shown, pinned: Set(pinned), grouped: filters.groupByProject, home: store.home, matches: matches)
         updateBanner()
         nodes = (liveShown.isEmpty ? [] : [SessionNode(live: liveShown)]) + (bannerShown ? [SessionNode(banner: true)] : [])
             + sections.map { SessionNode(section: $0, collapsed: filters.groupByProject && collapsedKeys.contains($0.key)) }
@@ -354,10 +354,14 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
 
     func searchTextChanged() {
         cancelSearch()
+        let marked = matches != nil
         matches = nil
         applyFilter()
         debounce?.invalidate()
-        guard query.contentTerm != nil else { return }
+        guard query.contentTerm != nil else {
+            if marked, !transcript.isHidden, let e = shownEntry { showTranscript(e) }   // without the marks
+            return
+        }
         debounce = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in self?.startSearchIfNeeded() }
     }
 
@@ -376,8 +380,8 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         let serial = searchSerial
         searching = true
         applyFilter()
-        let refs = searchScope().map { ["id": $0.sessionId, "cwd": $0.cwd, "path": $0.path] }
-        // all: every transcript, so a session that is running now matches too (the filter above only narrows what is listed).
+        let refs = searchScope().map { ["id": $0.sessionId, "cwd": $0.cwd, "path": $0.path, "agent": $0.agent, "name": $0.name ?? ""] }
+        // all: every conversation of the three agents, so a session that is running now and one that is no longer listed match too.
         searchReq = store.call("sessions.search", ["query": term, "sessions": refs, "all": true]) { [weak self] r in
             guard let self, serial == self.searchSerial else { return }
             self.searching = false
@@ -387,8 +391,8 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
             } else if case let .failure(e) = r {
                 self.status.stringValue = "Search failed: \(describe(e))"
             }
-            self.transcript.highlightTerm = self.query.contentTerm
             self.applyFilter()
+            if !self.transcript.isHidden, let e = self.shownEntry { self.showTranscript(e) }
         }
     }
 
@@ -404,37 +408,46 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     var selectedEntry: HistoryEntry? { (outline.item(atRow: outline.selectedRow) as? SessionNode)?.entry }
     var selectedAgent: AgentRow? { (outline.item(atRow: outline.selectedRow) as? SessionNode)?.agent }
 
-    /// What a past row can do: Claude rows have a transcript file; Codex rows a transcript through the daemon; opencode rows only resume.
-    private func canView(_ e: HistoryEntry) -> Bool { e.isClaude || e.agent == "codex" }
+    /// Claude's and Codex's conversations can be written to a file.
+    private func canExport(_ e: HistoryEntry) -> Bool { e.isClaude || e.agent == "codex" }
 
     private func updateButtons() {
         let e = selectedEntry
-        let viewable = e.map(canView) ?? (selectedAgent?.isCodex == true)
+        let codex = selectedAgent?.isCodex == true
         resumeButton.isEnabled = e != nil || selectedAgent?.isCodex == true
-        exportButton.isEnabled = viewable; viewButton.isEnabled = viewable
+        exportButton.isEnabled = e.map(canExport) ?? codex; viewButton.isEnabled = e != nil || codex
         copyButton.isEnabled = e != nil || selectedAgent != nil
     }
 
     @objc func viewTapped() {
         if let e = selectedEntry { showTranscript(e) }
-        else if let a = selectedAgent, a.isCodex { viewCodex(a) }
+        else if let a = selectedAgent, a.isCodex || matches?[a.sessionId] != nil { viewLive(a) }
     }
 
-    /// Opens the preview panel on a past session. Search hits are marked (I6).
+    /// Opens the preview: during a search at the best place that was found, else at the end.
     func showTranscript(_ e: HistoryEntry) {
-        transcript.highlightTerm = query.contentTerm
-        switch e.agent {
-        case "claude": transcript.show(e, projectsRoot: store.home + "/.claude/projects")
-        case "codex":
-            wantedPreview = e.sessionId
+        wantedPreview = e.sessionId
+        let found = matches?[e.sessionId]
+        if found != nil || e.agent == "opencode" {
+            transcript.show(e, query: found == nil ? nil : query.contentTerm, message: found?.passages.first?.message) { [weak self] params, done in
+                self?.store.call("sessions.around", params) { r in
+                    switch r {
+                    case let .success(v): done((v as? [String: Any]).flatMap(ConversationPart.init(json:)).map(Result.success) ?? .failure(.init("unexpected answer")))
+                    case let .failure(e): done(.failure(.init(describe(e))))
+                    }
+                }
+            }
+        } else if e.isClaude {
+            transcript.show(e, projectsRoot: store.home + "/.claude/projects")
+        } else {
             readCodex(id: e.sessionId) { [weak self] markdown in
                 guard let self, self.wantedPreview == e.sessionId else { return }
                 self.transcript.show(id: e.sessionId, title: e.displayName, markdown: markdown)
             }
-        default: status.stringValue = "opencode keeps no conversation file Muya can show."
         }
     }
     private var wantedPreview: String?
+    private var shownEntry: HistoryEntry? { transcript.shownId.flatMap(entry(id:)) }
     var transcriptPanel: TranscriptPanel { transcript }
     var outlineForTests: NSView { outline }
     var searchText: String { search.stringValue }
@@ -447,7 +460,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
 
     /// The preview follows the selection while it is open (I6).
     private func followSelection() {
-        guard !transcript.isHidden, let e = selectedEntry, canView(e), transcript.shownId != e.sessionId else { return }
+        guard !transcript.isHidden, let e = selectedEntry, transcript.shownId != e.sessionId else { return }
         showTranscript(e)
     }
 
@@ -499,7 +512,8 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         }
     }
 
-    private func viewCodex(_ row: AgentRow) {
+    private func viewLive(_ row: AgentRow) {
+        if let e = entry(id: row.sessionId) { showTranscript(e); return }
         wantedPreview = row.sessionId
         readCodex(id: row.sessionId) { [weak self] markdown in
             self?.transcript.show(id: row.sessionId, title: row.name, markdown: markdown)
@@ -540,7 +554,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         NSPasteboard.general.setString(text, forType: .string)
     }
 
-    func entry(id: String) -> HistoryEntry? { entries.first { $0.sessionId == id || $0.sessionId.hasPrefix(id) } }
+    func entry(id: String) -> HistoryEntry? { SessionsLogic.withFound(entries, matches).first { $0.sessionId == id || $0.sessionId.hasPrefix(id) } }
 
     private static func isDirectory(_ path: String) -> Bool {
         var dir: ObjCBool = false
@@ -745,17 +759,21 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
     func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool { (item as? SessionNode).map { !$0.isHeader && !$0.isBanner } ?? false }
 
     func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
-        if (item as? SessionNode)?.agent != nil { return SessionCard.height + 6 }
         if (item as? SessionNode)?.isBanner == true { return 65 }
-        guard let e = (item as? SessionNode)?.entry else { return 26 }
-        return SessionCard.height + 6 + (matches?[e.sessionId]?.snippet.isEmpty == false ? SessionCard.snippetExtra : 0)
+        guard let n = item as? SessionNode, n.entry != nil || n.agent != nil else { return 26 }
+        return cardHeight(n) + 6
     }
 
     func outlineView(_ outlineView: NSOutlineView, shouldShowOutlineCellForItem item: Any) -> Bool { false }   // the two groups are always open
 
+    /// The two best places found in a conversation. A third would push the next session off the page.
+    private func passages(_ node: SessionNode) -> ArraySlice<MarkedText> {
+        (node.entry?.sessionId ?? node.agent?.sessionId).flatMap { matches?[$0]?.passages.prefix(2) } ?? []
+    }
+
     private func cardHeight(_ node: SessionNode) -> CGFloat {
-        guard let e = node.entry, matches?[e.sessionId]?.snippet.isEmpty == false else { return SessionCard.height }
-        return SessionCard.height + SessionCard.snippetExtra
+        let n = passages(node).count
+        return SessionCard.height + (n == 0 ? 0 : CGFloat(n) * SessionCard.snippetExtra + 4)
     }
 
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
@@ -781,7 +799,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
                 Kit.pin(h, in: cell, insets: NSEdgeInsets(top: 0, left: 20, bottom: 0, right: 20))
                 return cell
             }
-            let h = SessionSectionHeader("PAST SESSIONS (\(sec.entries.count))", color: .textMuted); Kit.pin(h, in: cell, insets: NSEdgeInsets(top: 0, left: 20, bottom: 0, right: 20))
+            let h = SessionSectionHeader("\(matches == nil ? "PAST SESSIONS" : "RESULTS, BEST FIRST") (\(sec.entries.count))", color: .textMuted); Kit.pin(h, in: cell, insets: NSEdgeInsets(top: 0, left: 20, bottom: 0, right: 20))
             cell.setAccessibilityLabel("Past sessions, \(sec.entries.count)")
             return cell
         }
@@ -809,7 +827,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
             if a.isCodex {
                 acts = [
                     (".md", .ghost, { [weak self] in self?.exportCodex(id: a.sessionId, name: a.name) }),
-                    ("View", .ghost, { [weak self] in self?.viewCodex(a) }),
+                    ("View", .ghost, { [weak self] in self?.viewLive(a) }),
                     ("Resume", .ghost, { [weak self] in self?.resumeCodex(a) }),
                 ]
             } else if a.isOpencode {
@@ -833,6 +851,8 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
             } else {
                 acts.append(("Open", .ghost, { [weak self] in self?.store.spawn(cwd: cwd, name: a.name); self?.onClose?() }))
             }
+            // What was found in a running session can be read here too.
+            if matches?[a.sessionId] != nil, !a.isCodex, let e = entry(id: a.sessionId) { acts.insert(("View", .ghost, { [weak self] in self?.showTranscript(e) }), at: 1) }
             card.actions = acts
             spoken = "\(a.name), \(a.status), \(card.agentMeta!.folder)"
         } else if let e = node.entry {
@@ -851,13 +871,18 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
             default: pills.append(.init(text: "CLAUDE", fg: .textMuted, bg: nil))
             }
             card.pills = pills
-            if let m = matches?[e.sessionId], !m.snippet.isEmpty { card.snippet = "…\(m.snippet)…" }
-            // opencode keeps no conversation file Muya can read: it only resumes (View / Export need a transcript).
             var acts: [(String, ThemedButton.Style, () -> Void)] = []
-            if canView(e) { acts += [(".md", .ghost, { [weak self] in self?.selectAndExport(e) }), ("View", .ghost, { [weak self] in self?.showTranscript(e) })] }
+            if canExport(e) { acts.append((".md", .ghost, { [weak self] in self?.selectAndExport(e) })) }
+            acts.append(("View", .ghost, { [weak self] in self?.showTranscript(e) }))
             acts += [("Resume", .ghost, { [weak self] in self?.resume(e) }), ("···", .ghost, { [weak self] in self?.rowMenu(e) })]
             card.actions = acts
             spoken = "\(e.displayName), \(e.agent), \(meta)"
+        }
+        let agent = node.entry?.agent ?? (node.agent?.isCodex == true ? "codex" : node.agent?.isOpencode == true ? "opencode" : "claude")
+        card.passages = passages(node).map { ($0.who(agent), $0.text, $0.marks) }
+        if let m = matches?[node.entry?.sessionId ?? node.agent?.sessionId ?? ""], m.matchCount > 0 {
+            card.pills.append(.init(text: m.matchCount == 1 ? "1 HIT" : "\(m.matchCount) HITS", fg: .textMuted, bg: nil))
+            spoken += ", \(m.matchCount) hits, " + (m.passages.first?.text ?? "")
         }
         card.selected = outline.row(forItem: node) == outline.selectedRow && outline.selectedRow >= 0
         card.translatesAutoresizingMaskIntoConstraints = false
@@ -915,8 +940,8 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
         let live = liveIds.contains(e.sessionId)
         return [
             item("Resume", #selector(resumeTapped)),
-            item("View", #selector(viewTapped), enabled: canView(e)),
-            item("Export .md…", #selector(exportTapped), enabled: canView(e)),
+            item("View", #selector(viewTapped)),
+            item("Export .md…", #selector(exportTapped), enabled: canExport(e)),
             item("Rename…", #selector(renameTapped), enabled: e.isClaude),
             item(pinned.contains(e.sessionId) ? "Unpin" : "Pin to top", #selector(pinTapped)),
             .separator(),
@@ -1024,7 +1049,7 @@ final class SessionsPage: PageView, NSOutlineViewDataSource, NSOutlineViewDelega
             else { lines.append("past\t\(sec.entries.count)") }
             // Every card carries its own folder (cwd, 4th field); then agent, branch, pinned, the folder as the card says it.
             for e in n.collapsed ? [] : sec.entries {
-                lines.append("  \(e.sessionId)\t\(e.displayName)\t\(matches?[e.sessionId]?.snippet ?? "")\t\(e.cwd)\t\(e.agent)\t\(e.gitBranch ?? "")\t\(pins.contains(e.sessionId) ? "pinned" : "-")\t\(e.folderLabel(home: store.home))\t\(SessionsLogic.relativeTime(ms: e.lastActivity, now: Date()))")
+                lines.append("  \(e.sessionId)\t\(e.displayName)\t\(matches?[e.sessionId]?.snippet ?? "")\t\(e.cwd)\t\(e.agent)\t\(e.gitBranch ?? "")\t\(pins.contains(e.sessionId) ? "pinned" : "-")\t\(e.folderLabel(home: store.home))\t\(matches?[e.sessionId]?.matchCount ?? 0)\t\(SessionsLogic.relativeTime(ms: e.lastActivity, now: Date()))")
             }
         }
         return lines.joined(separator: "\n")

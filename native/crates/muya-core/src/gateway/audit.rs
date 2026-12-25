@@ -319,6 +319,21 @@ pub fn record_agent_server(dir: &Path, tool: &str, server: &str, session: &str, 
     ok
 }
 
+/// One change of a model provider (docs/prd-agent-model-providers.md §9): names only, never an address, key, header
+/// value or note. `session` is the proposer's, `key_from` whether a Password Store entry was copied.
+pub fn record_model_provider(dir: &Path, action: &str, provider: &str, fields: &[&str], session: &str, key_from: bool) -> bool {
+    let now = Utc::now();
+    let row = serde_json::json!({
+        "v": 1, "ts": now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+        "session": session, "sessionVerified": !session.is_empty(),
+        "via": "model_provider", "tool": format!("model_provider.{action}"), "outcome": "ok",
+        "provider": provider, "changed": fields, "keyFrom": key_from,
+    });
+    let ok = append_at(dir, now, &row.to_string(), CAP_BYTES, &|_, len| len);
+    note_failure(!ok);
+    ok
+}
+
 pub(super) fn record_gateway_event(event: &str, fields: &Value) {
     let now = Utc::now();
     let mut record = fields.clone();

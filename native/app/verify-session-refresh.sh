@@ -16,17 +16,18 @@ trap 'exit 130' INT TERM
 cargo build --locked -p muyad -p muya-ptyd --features muyad/test-hooks >"$WORK/build" 2>&1 || { tail -20 "$WORK/build"; echo "FAIL building the daemons"; exit 1; }
 APP="$HERE/build/MuyaNative.app/Contents/MacOS/MuyaNative"
 [ -x "$APP" ] || bash app/build.sh >/dev/null || { echo "FAIL building the app"; exit 1; }
-H=$WORK/home; mkdir -p "$H/bin" "$H/project"
+H=$WORK/home; mkdir -p "$H/bin" "$H/live" "$H/project"
 echo 'PATH="$HOME/bin:$PATH"; export PATH' | tee "$H/.profile" > "$H/.zprofile"
 for v in 999.0.1 999.0.2; do
   mkdir -p "$H/claude/versions/$v"
   cat > "$H/claude/versions/$v/claude" <<'CLI'
 #!/bin/sh
 v=$(basename "$(dirname "$(readlink -f "$0")")")
-case "$1" in agents) cat "$HOME/agents.json" 2>/dev/null || echo '[]'; exit;; --version) echo "$v (Claude Code)"; exit;; --help) exit;; esac
+case "$1" in agents) printf '['; s=; for f in "$HOME"/live/*; do [ -f "$f" ] && kill -0 "${f##*/}" 2>/dev/null && { printf '%s' "$s"; cat "$f"; s=,; }; done; echo ']'; exit;; --version) echo "$v (Claude Code)"; exit;; --help) exit;; esac
 echo $$ >> "$HOME/pids"; echo "$v $*" >> "$HOME/argv"
 now=$(($(date +%s) * 1000))
-echo '[{"sessionId":"verify-refresh-1","pid":'$$',"cwd":"'$PWD'","kind":"interactive","status":"idle","startedAt":'$now'}]' > "$HOME/agents.json"
+id=$(printf '%s' "$*" | grep -o 'verify-refresh-[a-z0-9]*' | head -1)
+echo '{"sessionId":"'$id'","pid":'$$',"cwd":"'$PWD'","kind":"interactive","status":"idle","startedAt":'$now'}' > "$HOME/live/$$"
 case "$*" in *STUBBORN*) trap '' TERM;; *) trap 'exit 0' TERM;; esac
 stty -echo
 l=────────────────────────────────────────

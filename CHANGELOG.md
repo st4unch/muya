@@ -4,6 +4,44 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.28] - 2026-12-25
+
+### Added
+
+- **Your own model providers for background agents.** Agents → Configuration takes any OpenAI-compatible address with its key.
+  Test it there, choose its models, and Pi agents can run on them. The key stays in the password store: an agent never gets to see it.
+- **Take over providers you already use.** Muya finds them in the settings of Claude Code, Codex and OpenCode and shows what it would copy before it does.
+- **An agent can propose a provider,** and only you can accept it. It cannot turn one on or change an address by itself.
+- **The session that started a background agent hears when it is over.** Claude, Codex and OpenCode get one line in their tab when the agent has
+  finished, failed or needs you. It is never typed over something you are writing, or into a question on the screen: it waits until the line is free.
+- **Change the master password** of the password store: SSH → Password Store → More → Change master password. All entries stay. Backups and
+  other copies of the store still open with the old password.
+- **Agents ask Muya which models exist** instead of guessing a name that may be out of date.
+- **Search what was said in Claude, Codex and OpenCode sessions.** The search of the Sessions page reads the conversations of all three. All your words must occur,
+  in any order; "in quotes" is an exact phrase; "calisti" also finds "çalıştı". The best session comes first and its card shows
+  where the words are and who said them. View opens the conversation at that place, and Next goes to the next hit.
+- **OpenCode conversations can be read in Muya,** and old Codex and OpenCode sessions that are no longer listed can be found.
+- **Agents can search past conversations too,** with the new tools search_history and read_history.
+
+### Changed
+
+- **Short cards on the Agents page.** A card shows what the agent does and its state, no longer its whole output. The session that gave the work reads that.
+- **A model that is refused is a clear error:** the agent shows as failed and names the models that work, instead of standing idle.
+- **Update all open sessions at once.** When Claude, Codex or OpenCode has a new version, one line above the agents list says how many
+  sessions can move to it. "Update all" asks once and restarts them a few at a time. With "When idle", each Claude session waits until it has nothing to do.
+  You can put the line away until the next version.
+- **SSH passwords go only to the server they belong to.** A jump host that asks for a password needs a key now, also when it has the same
+  password as the server behind it.
+- **The update sign on a session is a small icon now,** so the session's name and folder are readable again.
+
+### Fixed
+
+- **Two copies of Muya that save to the password store** no longer overwrite each other's new entries. What an older copy still leaves out is put back.
+- **The model, context and cost fields at the bottom went empty after a Muya update.** Sessions that stayed open during the update had
+  no data any more, although the fields were chosen. They now keep it, and sessions this happened to get it back.
+- **OpenCode sessions never showed that a new version was installed.**
+- **A session whose old program file was already deleted by the update** is recognized too.
+
 ## [5.0.27] - 2026-12-24
 
 ### Added

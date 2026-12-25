@@ -1,0 +1,7 @@
+[1;1H  ┃  △ Permission required
+[2;1H  ┃    # Shell command
+[3;1H  ┃
+[4;1H  ┃  $ echo hello
+[5;1H  ┃
+[6;1H  ┃   Allow once   Allow always   Reject     ctrl+f fullscreen  ⇆ select  enter confirm
+[?25l

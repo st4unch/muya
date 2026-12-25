@@ -1,0 +1,1 @@
+R3-1 prd-agent-model-providers.md model table row 8 and AC-22 disagree with sections 12.5 and 13 for an unknown default

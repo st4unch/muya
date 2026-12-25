@@ -40,7 +40,8 @@ fn exe_of(pid: i32) -> Option<PathBuf> {
     })
 }
 
-fn argv_of(pid: i32) -> Option<Vec<String>> {
+/// What it was started with: the number of arguments, then its path, the arguments and the environment.
+fn started_with(pid: i32) -> Option<(usize, Vec<u8>)> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut len = 0usize;
     let call = |mib: &mut [i32; 3], buf: *mut libc::c_void, len: &mut usize| unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf, len, std::ptr::null_mut(), 0) };
@@ -52,13 +53,27 @@ fn argv_of(pid: i32) -> Option<Vec<String>> {
         return None;
     }
     b.truncate(len);
-    // argc, the path, padding, then the arguments. The environment that follows is not read.
     let argc = i32::from_ne_bytes(b[..4].try_into().ok()?) as usize;
-    let rest = &b[4..];
+    b.drain(..4);
+    Some((argc, b))
+}
+
+/// One variable of its environment. The system does not show the environment of its own programs (/bin/zsh).
+pub fn env_of(pid: i32, name: &str) -> Option<String> {
+    let (argc, b) = started_with(pid)?;
+    let end = b.iter().position(|c| *c == 0)?;
+    let first = end + b[end..].iter().position(|c| *c != 0)?;
+    b[first..].split(|c| *c == 0).skip(argc).find_map(|v| Some(std::str::from_utf8(v).ok()?.strip_prefix(name)?.strip_prefix('=')?.to_owned()))
+}
+
+/// The path it was started with, and its arguments.
+fn args_of(pid: i32) -> Option<(PathBuf, Vec<String>)> {
+    let (argc, rest) = started_with(pid)?;
+    // The path, padding, then the arguments. The environment that follows is not read.
     let end = rest.iter().position(|c| *c == 0)?;
     let first = end + rest[end..].iter().position(|c| *c != 0)?;
     let argv: Vec<String> = rest[first..].split(|c| *c == 0).take(argc).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-    (argv.len() == argc).then_some(argv)
+    (argv.len() == argc).then(|| (OsString::from_vec(rest[..end].to_vec()).into(), argv))
 }
 
 pub fn children(pid: i32) -> Vec<i32> {
@@ -68,7 +83,9 @@ pub fn children(pid: i32) -> Vec<i32> {
 }
 
 pub fn proc(pid: i32) -> Option<Proc> {
-    Some(Proc { pid, exe: exe_of(pid)?, argv: argv_of(pid)?, started: info(pid)?.pbi_start_tvsec as i64 })
+    let (path, argv) = args_of(pid)?;
+    // The system does not name the file of a program that was replaced or removed since, as an update does.
+    Some(Proc { pid, exe: exe_of(pid).unwrap_or(path), argv, started: info(pid)?.pbi_start_tvsec as i64 })
 }
 
 /// No program holds the terminal of the shell `pid`: it is at its prompt, or about to be.
@@ -76,13 +93,28 @@ pub fn shell_is_free(pid: i32) -> bool {
     info(pid).is_some_and(|i| i.e_tpgid == i.pbi_pgid && !children(pid).iter().any(|c| info(*c).is_some_and(|k| k.pbi_pgid == i.pbi_pgid)))
 }
 
+/// The process `pid` holds the terminal of the shell `leader`: what is typed there reaches it.
+pub fn holds_terminal(leader: i32, pid: i32) -> bool {
+    info(leader).zip(info(pid)).is_some_and(|(l, p)| p.pbi_pgid == l.e_tpgid)
+}
+
 /// The agent `kind` that holds the terminal of the shell `pid`.
 pub fn agent_in(pid: i32, kind: &str) -> Option<Proc> {
     let front = info(pid)?.e_tpgid;
-    children(pid).into_iter().filter(|c| info(*c).is_some_and(|i| i.pbi_pgid == front)).filter_map(proc).find(|p| {
-        let named = |s: &str| Path::new(s).file_name().is_some_and(|n| n.to_string_lossy().trim_end_matches(".js") == kind);
-        p.exe.file_name().is_some_and(|n| n == kind) || p.argv.iter().take(2).any(|a| named(a))
-    })
+    // A tab without a shell is one program, and what that started is not the program of the tab.
+    if let Some(p) = proc(pid).filter(|p| ["claude", "codex", "opencode"].iter().any(|k| is_agent(p, k))) {
+        return Some(p).filter(|p| is_agent(p, kind));
+    }
+    children(pid).into_iter().filter(|c| info(*c).is_some_and(|i| i.pbi_pgid == front)).filter_map(proc).find(|p| is_agent(p, kind))
+}
+
+/// `p` is the agent `kind`, by its executable or the name it was started with. A script counts by its own name (Codex from npm runs in
+/// node, a shim in a shell); the argument of any other program does not.
+pub fn is_agent(p: &Proc, kind: &str) -> bool {
+    let base = |s: &str| Path::new(s).file_name().map(|n| n.to_string_lossy().trim_end_matches(".js").to_string()).unwrap_or_default();
+    let runs = |s: &str| ["node", "bun", "deno", "sh", "bash", "zsh", "dash"].contains(&base(s).as_str());
+    let exe = p.exe.to_string_lossy();
+    base(&exe) == kind || p.argv.first().is_some_and(|a| base(a) == kind) || runs(&exe) && p.argv.get(1).is_some_and(|a| base(a) == kind)
 }
 
 fn version_in(path: &Path, kind: &str) -> Option<Version> {
@@ -106,6 +138,10 @@ fn changed(p: &Path) -> Option<i64> {
     std::fs::metadata(p).ok().map(|m| m.ctime())
 }
 
+fn answered(out: &str) -> Option<Version> {
+    out.split_whitespace().find_map(|w| crate::agents::parse_cli_version(w.trim_start_matches('v')))
+}
+
 /// What `program --version` says; asked again only when the file changed.
 fn installed(program: &Path) -> Option<Version> {
     static KNOWN: Mutex<Vec<(PathBuf, i64, Option<Version>)>> = Mutex::new(Vec::new());
@@ -120,7 +156,7 @@ fn installed(program: &Path) -> Option<Version> {
         c.env("PATH", std::env::join_paths(std::iter::once(d.to_path_buf()).chain(std::env::split_paths(&path))).ok()?);
     }
     let out = crate::opencode::output_capped(c.arg("--version"), crate::opencode::CLI_TIMEOUT).ok()?;
-    let v = String::from_utf8_lossy(&out.stdout).split_whitespace().find_map(crate::agents::parse_cli_version);
+    let v = answered(&String::from_utf8_lossy(&out.stdout));
     let mut known = KNOWN.lock().ok()?;
     known.retain(|k| k.0 != program);
     known.push((program.to_path_buf(), at, v));
@@ -203,6 +239,44 @@ pub fn kept_options(kind: &str, argv: &[String]) -> (Vec<String>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_answer_of_every_agent_is_understood() {
+        for (says, is) in [("2.1.358 (Claude Code)", (2, 1, 358)), ("codex-cli 0.179.0", (0, 179, 0)), ("opencode v2.5.1", (2, 5, 1))] {
+            assert_eq!(answered(says), Some(is), "{says}");
+        }
+        assert_eq!(answered("no idea"), None);
+    }
+
+    #[test]
+    fn a_running_program_is_known_after_its_file_was_replaced_or_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().canonicalize().unwrap().join("agent");
+        std::fs::copy("/bin/sleep", &p).unwrap();
+        let mut c = std::process::Command::new(&p).arg("30").spawn().unwrap();
+        let pid = c.id() as i32;
+        let exe = |what: &str| assert_eq!(proc(pid).map(|x| (x.exe, x.argv.len())), Some((p.clone(), 2)), "{what}");
+        // The system checks a new program before it lets it start.
+        (0..100).take_while(|_| proc(pid).is_none_or(|x| x.exe != p)).for_each(|_| std::thread::sleep(std::time::Duration::from_millis(50)));
+        exe("as started");
+        std::fs::copy("/bin/sleep", d.path().join("new")).unwrap();
+        std::fs::rename(d.path().join("new"), &p).unwrap();
+        exe("replaced");
+        std::fs::remove_file(&p).unwrap();
+        exe("removed");
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+    fn an_agent_is_known_by_its_own_name_and_not_by_an_argument() {
+        let is = |exe: &str, argv: &[&str], kind: &str| is_agent(&Proc { pid: 1, exe: exe.into(), argv: argv.iter().map(|a| a.to_string()).collect(), started: 0 }, kind);
+        assert!(is("/x/share/claude/versions/2.1.358", &["claude", "--resume", "a"], "claude"), "installed by its own installer");
+        assert!(is("/x/bin/node", &["node", "/x/bin/codex", "resume"], "codex") && is("/x/bin/node", &["node", "/x/codex/bin/codex.js"], "codex"), "from npm");
+        assert!(is("/bin/sh", &["/bin/sh", "/x/bin/claude"], "claude"), "a shim");
+        assert!(is("/x/opencode", &["opencode"], "opencode"));
+        assert!(!is("/usr/bin/vim", &["vim", "claude"], "claude") && !is("/usr/bin/less", &["less", "/x/codex"], "codex"));
+        assert!(!is("/x/bin/node", &["node", "server.js", "codex"], "codex") && !is("/x/codex", &["codex", "claude"], "claude"));
+    }
+
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn program(p: &Path, version: &str) {

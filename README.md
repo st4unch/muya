@@ -55,7 +55,7 @@ The tab is the session: every agent tab keeps its own conversation. Each termina
 | Filter the list | The filter tabs above the agents list (they fit the column) |
 | Change terminal colours, font and size | The **Aa** popover: size, colour scheme, font family, line and letter spacing |
 | Resume a session later | **Sessions** → Resume (or reopen Muya: sessions come back in their folders) |
-| Move an open session to a newly installed Claude, Codex or OpenCode | Click **Update** on its card: the agent restarts in the same tab with the same conversation. **When idle** (Claude) waits until it has nothing to do |
+| Move an open session to a newly installed Claude, Codex or OpenCode | Click **Update all** above the agents list, or the arrow on one session: the agents restart in their tabs with the same conversations. **When idle** (Claude) waits until a session has nothing to do |
 | Run a prompt on a timer | **Schedules** — pick a folder, a prompt and a time |
 
 ### 4. Close the window, keep working
@@ -123,6 +123,15 @@ Live and past sessions of all three agents in one list. Full-text search over th
 
 Run a prompt in a folder every few minutes, hourly, daily, on weekdays or **once**, with **Claude Code or Codex** as the headless agent. Each run's result and report are kept in History. Timers are kept by Muya's background service, so they run with the window closed. Agents manage schedules through the `schedule_*` tools.
 
+### Agents — background agents and your own model providers
+
+The **Agents** page starts Claude Code or Pi agents that work in the background. **Agents › Configuration** holds what they need: the Claude and Pi sign-ins, and **model providers** of your own (OpenAI, Anthropic or a gateway) for Pi.
+
+- **Add provider** takes an address, a key and model names. The key is kept in the Password Store and is never shown again. **Test** runs four checks and offers a setting when the server needs one.
+- **Default model for Pi** makes one of your models the one that automatic agents use.
+- A provider that was changed outside Muya, or has no key, is listed under **Waiting for you** until you review where it sends your work.
+- **Keep usable while the Password Store is locked** is per provider. **End all model access now** cuts every agent off at once and works while the store is locked.
+
 ### Resources — everything your agents can use
 
 One list of every MCP server, skill, agent, hook and plugin that Claude Code, Codex and opencode find in their config, with a Workspace picker and a Compare view. Install community skills and MCP servers for Claude Code, Codex or opencode, install Muya's own plugin, or let an agent scaffold a new resource. The scan runs in the background, so the window never freezes.
@@ -156,7 +165,7 @@ Muya ships an MCP server so a Claude Code, Codex or opencode agent can drive it:
 
 | Group | Tools |
 |---|---|
-| **Sessions and terminals** | `list_sessions`, `read_session`, `send_to_session`, `open_session`, `close_session`, `open_terminal`, `send_terminal`, `broadcast`, `compact_session`, `usage` |
+| **Sessions and terminals** | `list_sessions`, `read_session`, `send_to_session`, `open_session`, `close_session`, `open_terminal`, `send_terminal`, `broadcast`, `compact_session`, `usage`, `search_history`, `read_history` |
 | **Remote exec (SSH)** | `ssh_list_servers`, `ssh_run`, `ssh_open`, `ssh_send`, `ssh_session_open`, `ssh_session_exec`, `ssh_session_close`, `ssh_scp`, `ssh_add_server`, `ssh_update_server`, `ssh_remove_server`, `ssh_list_psmp_profiles` |
 | **Secrets** | `list_secrets`, `add_secret`, `get_secret`, `update_secret`, `run_with_secrets`, `http_request` |
 | **Operations** | `list_operations`, `run_operation` — operator-pinned commands that use a secret the agent never sees |

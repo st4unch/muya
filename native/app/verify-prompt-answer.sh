@@ -31,14 +31,14 @@ cat > "$DEV/home/fake-prompt.py" <<'PYEOF'
 import os, sys, termios, tty
 mode, start = sys.argv[1], int(sys.argv[2])   # mode: digit | arrows | none ; start: row (0-based) the marker begins on
 footer = sys.argv[3] if len(sys.argv) > 3 else "old"   # old: "Esc to cancel · Tab to amend" ; new: Claude Code 2.1.347's lower-case line
-rows = ["Yes", "Yes, and don't ask again for murat-personal-access commands in /tmp/x", "No"]
+rows = ["Yes", "Yes, and don't ask again for example-tools commands in /tmp/x", "No"]
 sel = start
 def draw():
     w = sys.stdout.write
     w("\x1b[2J\x1b[H")
     dash = "╌" * 60
     for l in ["    limit: 50", "  }", dash,
-              " About the murat-personal-access Tool:",
+              " About the example-tools Tool:",
               "  Dispatch to any tool available to this agent, including built-in platform tools…",
               " (ctrl+o to expand description)", "", " Do you want to proceed?"]:
         w(l + "\r\n")

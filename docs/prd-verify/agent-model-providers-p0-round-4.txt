@@ -1,0 +1,1 @@
+R4-1 prd-agent-model-providers.md key rule in section 7.1 contradicts AC-38 for providers without a vault entry
