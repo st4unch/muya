@@ -4,6 +4,39 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.29] - 2026-12-25
+
+### Added
+
+- **Agents can add a model provider on their own.** An agent in a Claude Code, Codex or OpenCode tab, a background agent or a crew names the
+  address, the model and an entry of the Password Store. Muya tests the model first and tells you what was added. The agent never sees the key.
+  You decide in Agents → Configuration whether they do it on their own or ask you each time.
+- **Give a background agent or a crew the entries it needs.** It can use these entries of the Password Store and no others, also after the
+  store has locked itself, for up to a day. Lock ends that at once. A crew hands them on to its agents.
+- **Pi installs on a Mac without Node.js.** Muya finds a Node.js you already have, also one of nvm, fnm, Volta, asdf or mise, and otherwise
+  brings its own copy when you click Install.
+
+### Changed
+
+- **Save and Approve test a provider first.** What does not pass is not saved as ready; you can still save it switched off.
+- **An agent that was given single entries is held to them everywhere,** for SSH servers and operations too.
+- **An agent's search of past conversations stays in its own folder** unless it asks for more, and stored passwords are masked in what it
+  reads. While the Password Store is locked it cannot search other folders.
+- **What an older Muya writes to the Password Store no longer sets a changed password back,** and entries that were put back are named.
+
+### Fixed
+
+- **"Copy from Password Store" in the provider form** did nothing when it was clicked.
+- **Muya fits a 14-inch display.** A window from a larger display is brought fully onto the smaller one, and dialogs are no longer higher than their window.
+- **Terminals no longer repeat or break lines** after the window, a panel or a tab changed their size.
+- **A session restart is no longer lost** when something looked at it at the same moment.
+- **A note deleted while it was being synced** no longer comes back.
+- **The Sessions page applies its filters to the whole search,** and says which conversations it could not read.
+
+### Good to know
+
+- Model providers and entries handed to agents are not known to Muya 5.0.27 and older. Do not go back to one of these after you set them up.
+
 ## [5.0.28] - 2026-12-25
 
 ### Added
