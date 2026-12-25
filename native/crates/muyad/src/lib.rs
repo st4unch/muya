@@ -750,6 +750,7 @@ impl Muyad {
             cfg,
             move |id, data| {
                 if let Some(me) = w1.upgrade() {
+                    me.notices.key(id, data.contains(&b'\r'));
                     me.send_input(id, data);
                 }
             },
@@ -1144,7 +1145,15 @@ impl Muyad {
                 self.encode_and_send(id, |reply| Cmd::Paste { text, reply })
             }
             Control::Mouse { id, col, row, button, action, mods } => {
-                self.encode_and_send(id, |reply| Cmd::Mouse { col, row, button, action, mods, reply })
+                if self.refresh.holds(id) {
+                    return Control::Ok;
+                }
+                // Counted only when the program gets it: most movements over a tab go nowhere.
+                let Some(bytes) = self.ask(id, |reply| Cmd::Mouse { col, row, button, action, mods, reply }) else { return no_session() };
+                if !bytes.is_empty() {
+                    self.notices.key(id, false);
+                }
+                self.sent(self.send_input(id, bytes))
             }
             Control::Resize { id, cols, rows } => {
                 let Some(tx) = self.actor(id) else { return no_session() };
@@ -1173,14 +1182,17 @@ impl Muyad {
         if self.refresh.holds(id) {
             return Control::Ok;
         }
-        match self.ask(id, make).map(|bytes| self.send_input(id, bytes)) {
-            Some(true) => Control::Ok,
-            Some(false) => Control::Error {
-                code: ErrorCode::Busy,
-                message: format!("not delivered: input held during the ptyd handoff is limited to {} bytes per session", handoff::HELD_INPUT_MAX),
-                detail: None,
-            },
-            None => no_session(),
+        self.ask(id, make).map_or_else(no_session, |bytes| self.sent(self.send_input(id, bytes)))
+    }
+
+    fn sent(&self, taken: bool) -> Control {
+        if taken {
+            return Control::Ok;
+        }
+        Control::Error {
+            code: ErrorCode::Busy,
+            message: format!("not delivered: input held during the ptyd handoff is limited to {} bytes per session", handoff::HELD_INPUT_MAX),
+            detail: None,
         }
     }
 }

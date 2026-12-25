@@ -301,6 +301,9 @@ fn main() {
                 if v["nofile"] == true {
                     let _ = std::fs::remove_file(&own);
                 }
+                if let Some(on) = v["mouse"].as_bool() {
+                    print!("\x1b[?1000{0}\x1b[?1006{0}", if on { 'h' } else { 'l' });
+                }
                 if let Some(on) = v["pastes"].as_bool() {
                     print!("\x1b[?2004{}", if on { 'h' } else { 'l' });
                 }

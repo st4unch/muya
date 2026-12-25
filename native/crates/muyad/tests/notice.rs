@@ -790,6 +790,77 @@ fn a_program_that_became_busy_gets_no_enter() {
     }
 }
 
+/// Enter would run the line in the operator's shell. The mark of that mode is cut off at 42 columns.
+#[test]
+fn nothing_is_typed_into_the_shell_mode_of_a_narrow_opencode() {
+    let env = Env::new("shell", &[("LOOK", 500)]);
+    let t = env.tab("opencode", "s", "");
+    let size = |cols: u16, rows: u16| {
+        let mut a = env.app();
+        a.send(Control::Resize { id: t.id, cols, rows });
+        a.reply(|c| matches!(c, Control::Ok).then_some(()));
+    };
+    size(42, 24);
+    t.do_it(json!({"show": "opencode/rebuilt-2.4.6-shell-mode-cut-42"}));
+    let id = t.hands_over("a", "hello");
+    t.state(&id, "idle");
+    until("held", SOON, || env.log().contains(&format!("{id}: tab {}: held: not recognised (opencode)", t.id)));
+    t.quiet(3000);
+    assert!(t.all().iter().all(|v| v["keys"].is_null()), "{:?}", t.all());
+    t.do_it(json!({"show": "opencode/rebuilt-2.4.6-empty-42"}));
+    t.quiet(1500);
+    size(100, 30);
+    t.do_it(json!({"show": null}));
+    assert_eq!(t.next("submit"), line("a", &id, "finished"));
+}
+
+/// Muya's own answer to a permission question is a key like any other: the Enter that was about to come would go to what follows it.
+#[test]
+fn an_automatic_answer_between_the_look_and_the_enter_stops_it() {
+    let env = Env::new("auto", &[]);
+    let prefs = env.home.join("Library/Application Support/MuyaNative");
+    std::fs::create_dir_all(&prefs).unwrap();
+    std::fs::write(prefs.join("prefs.json"), r#"{"autoApprove":true}"#).unwrap();
+    let t = env.tab("claude", "c", "");
+    env.stop_at("ENTER");
+    let id = t.hands_over("a", "hello");
+    env.waits_at("ENTER");
+    t.do_it(json!({"show": "claude/rebuilt-permission"}));
+    assert_eq!(t.next("keys"), "1", "Muya's answer");
+    env.goes_on("ENTER");
+    until("unconfirmed", SOON, || env.log().contains(&format!("{id}: tab {}: typed: unconfirmed", t.id)));
+    t.quiet(1500);
+    assert_eq!(t.all().iter().filter(|v| !v["keys"].is_null() || !v["submit"].is_null()).count(), 1, "{:?}", t.all());
+}
+
+/// A click can move the cursor in the box or open something.
+#[test]
+fn the_mouse_counts_as_a_key_when_the_program_gets_it() {
+    let env = Env::new("mouse", &[("QUIET", 2000), ("LOOK", 60_000)]);
+    let t = env.tab("opencode", "m", "");
+    let click = || {
+        let mut a = env.app();
+        a.send(Control::Mouse { id: t.id, col: 5, row: 5, button: "left".into(), action: "press".into(), mods: 0 });
+        a.reply(|c| matches!(c, Control::Ok).then_some(()));
+    };
+    let mut sent = |mouse: bool, name: &str| {
+        t.do_it(json!({"mouse": mouse}));
+        std::thread::sleep(Duration::from_millis(2300));
+        let id = t.hands_over(name, "SLOW");
+        t.state(&id, "working");
+        let end = Instant::now() + Duration::from_millis(3000);
+        while Instant::now() < end {
+            click();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let early = t.submits().iter().any(|s| s.contains(name));
+        assert_eq!(t.next("submit"), line(name, &id, "finished"));
+        early
+    };
+    assert!(!sent(true, "with"), "held while the mouse is used");
+    assert!(sent(false, "without"), "the program does not hear of it");
+}
+
 /// AC-14: what is taken back is only Muya's own line. A character that is typed meanwhile stays, and ends it.
 #[test]
 fn a_character_typed_while_the_line_is_taken_back_survives() {
