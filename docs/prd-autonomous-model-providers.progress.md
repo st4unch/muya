@@ -26,8 +26,18 @@ Before the review closed: AC-20 (form and review), the wording of §7.5 and §7.
 - **The operator's check is bound to what was shown** (`rev`, and the place for a review), like the approval itself.
 - **A crew member seated by an older Muya** has no known owner and does not count as the operator.
 - **A program that `run_with_secrets` starts belongs to the agent that asked for it,** although Muya is its parent: the same tools and entries. When that agent has ended, the program has none. (Found by the review of the merged release.)
+- **A running program of an agent is never forgotten.** Only programs that have ended leave the list; when 512 run, the next one is refused. (Second review of the same part.)
 - **The record is compared again under the lock,** right before the key is used for a check. (Same review.)
 - **An approved MCP server keeps using its own credentials** for an agent with single entries: the operator approved server and credential together, and attaching `mcp` is a choice.
 - **Masks are taken before and after a call,** so a lock in the middle lets nothing through.
 
+## Open
+
+- Providers that an agent added are not marked in the pickers for a model, only on the Configuration page.
+- An agent without a sandbox can reach what the operator's own programs reach. That was so before 5.0.29.
+
 ## Lessons
+
+- Live checks that start the app must not run beside each other when they replace the app: a new copy waits up to 20 s for every other copy with the same bundle id, and sends no terminal size until then.
+- Live checks must not run while the same `target` folder is being built, nor with daemons built without `test-hooks`.
+
