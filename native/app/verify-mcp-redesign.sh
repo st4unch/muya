@@ -5,5 +5,5 @@
 #   AC18/19 Import: filters, Select all visible, names that cannot be chosen, Review with one consent each, move, Retry, a locked store
 #   AC15 the Gateway draft against a change from elsewhere        AC20 every tab at 1024 to 2560 points, and 640 points high
 #   AC21 Tab reaches the controls of every tab                    AC22 the security texts, word for word
-# Pictures: native/app/screenshots/mcp-redesign-*.png (INV_SHOTS puts them elsewhere). Stops only what it started.
+# Pictures: mcp-redesign-*.png in native/app/screenshots, or where INV_SHOTS says; they are for looking at, not for committing. Stops only what it started.
 MUYA_MCP_CHECKS=verify-mcp-redesign exec bash "$(dirname "${BASH_SOURCE[0]}")/verify-mcp-layout.sh"

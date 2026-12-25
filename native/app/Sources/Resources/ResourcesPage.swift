@@ -305,7 +305,9 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     override var acceptsFirstResponder: Bool { scope == .mcp }
     override func keyDown(with event: NSEvent) {
         guard scope == .mcp, event.keyCode == 48 else { return super.keyDown(with: event) }
-        if event.modifierFlags.contains(.shift) { window?.selectKeyView(preceding: self) } else { window?.selectKeyView(following: self) }
+        // A Tab that the focused control does not take comes up to here: go on from that control, not from the page.
+        let from = (window?.firstResponder as? NSView).flatMap { $0.isDescendant(of: self) ? $0 : nil } ?? self
+        if event.modifierFlags.contains(.shift) { window?.selectKeyView(preceding: from) } else { window?.selectKeyView(following: from) }
     }
     override func didShow() { if scope == .mcp { keyboardWalk(true) }; shown = true; model.reload(); model.loadInventory(); if scope == .mcp { pendingApprovals.load(); activityView?.load(); gatewaySettings.load(); gatewayManager.load() } }
     override func didHide() { shown = false; if scope == .mcp { keyboardWalk(false) } }

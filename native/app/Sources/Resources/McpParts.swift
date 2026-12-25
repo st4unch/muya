@@ -169,6 +169,15 @@ enum McpUI {
         return row
     }
 
+    /// AppKit orders Tab by where the controls stand and does not look again when they only move: after a layout the order is read anew.
+    static func settleTabOrder(_ v: NSView) {
+        DispatchQueue.main.async { [weak v] in
+            guard let v, !v.isHiddenOrHasHiddenAncestor, let w = v.window, w.autorecalculatesKeyViewLoop else { return }
+            v.superview?.layoutSubtreeIfNeeded()
+            w.recalculateKeyViewLoop()
+        }
+    }
+
     #if MUYA_TEST_HOOKS
     /// Every text now on view under `root`.
     static func debugTexts(_ root: NSView) -> [String] {

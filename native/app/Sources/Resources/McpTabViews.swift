@@ -48,6 +48,7 @@ final class McpLayoutView: NSView {
         for (k, v) in views { v.isHidden = k != t }
         if lost { window?.makeFirstResponder(sequence(first: self as NSView, next: \.superview).first { $0 is PageView }) }
         onSelect?(t)
+        McpUI.settleTabOrder(self)
     }
 
     /// "Gateway · Compact" once the daemon told the tool mode.

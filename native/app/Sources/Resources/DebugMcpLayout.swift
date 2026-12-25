@@ -127,6 +127,7 @@ extension DebugServer {
             case "reveal": m.editor?.debugReveal()
             case "advanced": m.editor?.debugAdvanced()
             case "confirm": m.editor?.debugConfirm()
+            case "default": m.editor?.debugDefault()   // ⌘Return
             case "close": m.editor?.debugClose()
             case "snap": return m.editor?.debugPanel.map { DebugSnap.snapshot($0, to: x) } ?? "error: not open"
             default: break

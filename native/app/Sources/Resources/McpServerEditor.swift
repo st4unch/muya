@@ -316,6 +316,7 @@ final class McpServerEditor: NSObject {
     var debugState: String { "reviewed=\(preview != nil) addEnabled=\(preview != nil && commit.isEnabled) open=\(dialog.panel != nil) error=\(dialog.status.stringValue)" }
     func debugFill(_ definition: [String: Any]) { form = McpServerForm(definition); advanced = form.usesAdvanced; argumentsJSON = nil; checked = false; taken = nil; preview = nil; showForm() }
     func debugReview() { review() }
+    func debugDefault() { dialog.onDefault?() }
     func debugConfirm() { save() }
     func debugBack() { preview = nil; showForm() }
     func debugJSON(_ on: Bool) { argumentsJSON = on ? form.argumentsJSON : nil; showForm() }

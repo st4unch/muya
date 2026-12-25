@@ -61,7 +61,7 @@ Own table, filters, chips, Sources and Warnings panels, Compare and item drawer 
 | Check | Passed / failed |
 |---|---|
 | unit tests | 669 / 0 |
-| verify-mcp-redesign (new) | 121 / 0 |
+| verify-mcp-redesign (new) | 135 / 0 |
 | verify-mcp-layout | 118 / 0 |
 | verify-resources-inventory | 130 / 0 |
 | verify-mcp-tools | 108 / 0 |
@@ -69,6 +69,16 @@ Own table, filters, chips, Sources and Warnings panels, Compare and item drawer 
 | verify-laptop-layout | 111 / 0 |
 | verify-mcp-gateway | 200 / 6, the same six as the baseline |
 | verify-mcp-private-egress | not run: it needs a trusted TLS folder |
+| verify-pages | 180 / 3, the same three as 5.0.28 |
+| verify-p6 | 14 / 0 |
+| verify-agent-configuration | 252 / 1, the same one on 43fff30 |
+| verify-background-agents | 67 / 5 and then stops at a missing field, the same on 43fff30 |
+
+The app also compiles without the test hooks. Rust was not changed and its tests were not run.
+
+Changed on purpose: the count of the Inventory is "15 of 15" (was "15 of 15 entries"); `text-audit` measures the choice a pop-up shows, not its
+longest one. Shared controls: Tab stops at controls marked `keyboard` whatever the macOS setting, a switch reacts to Space only, a held
+Command-Return acts once.
 
 Security review: 1 High, 4 Medium, 7 Low. The High (masking could hide what a person allows) is closed by the Reveal rule; with the rule
 switched off one unit test and four live checks fail. The second pass found no way around it and three Low, fixed.

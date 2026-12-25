@@ -73,6 +73,10 @@ def rpc(method, params=None):
                     return json.loads(response["result"])
 
 
+def rows():
+    return jdebug("mcp-rows")
+
+
 def add(arg=""):
     return jdebug("mcp-add " + arg)
 
@@ -186,6 +190,12 @@ form["sandbox"] = {"enabled": False, "paths": []}
 check(add("fill " + json.dumps(form))["advanced"], "AC16 Advanced is open when it holds something")
 add("review")
 check(until(lambda: said(add(), "Sandbox disabled. This process can read and write files accessible to your account.")), "AC22 the sandbox text, word for word")
+add("back")
+add("review")
+check(until(lambda: add()["step"] == "review"), "Review again")
+add("default")
+time.sleep(1)
+check(add()["step"] == "review" and servers()["added-here"]["definition"]["sandbox"]["enabled"], "a second Command-Return right after Review opened allows nothing")
 add("close")
 check(servers()["added-here"]["definition"]["sandbox"]["enabled"], "closing the review changes nothing")
 add("open")
@@ -319,6 +329,20 @@ time.sleep(0.5)
 info = gw()
 check(info["narrowestText"] >= 260, "AC14 no text narrower than 260 points at 1024: " + json.dumps(info))
 
+# --- Space acts only on what is on view -------------------------------------------------------------------------------------------
+debug("mcp-tab servers")
+debug("mcp-select muya:added-here")
+debug("mcp-key escape")
+debug("mcp-query zz-last")
+check(debug("mcp-key space") == "ok handled=false", "Space leaves a selected server alone that the search hides")
+time.sleep(1)
+debug("mcp-query ")
+switch = lambda: next(r["switch"] for r in rows() if r["name"] == "added-here")
+check(switch() == "on", "and it is still on")
+check(debug("mcp-key space") == "ok handled=true" and until(lambda: switch() == "off"), "Space turns it off once it is on view again")
+debug("mcp-key space")
+check(until(lambda: switch() == "on"), "and on")
+
 # --- keyboard ----------------------------------------------------------------------------------------------------------------------
 debug("window 1440 900")
 debug("rail Control")
@@ -333,7 +357,21 @@ for tab, want in WANT.items():
     debug("rail Control")
     debug("rail MCP")
     debug("mcp-tab " + tab)
+    time.sleep(0.5)
     seen = jdebug("mcp-walk")
+    # The same walk with real key events, forwards and back.
+    debug("rail Control")
+    debug("rail MCP")
+    debug("mcp-tab " + tab)
+    time.sleep(0.5)
+    keys = []
+    for _ in range(len(seen) - 1):
+        debug("pressin main tab")
+        keys.append(debug("focusin main"))
+    names = [s.rsplit(" @", 1)[0].split(" ", 1)[1] for s in seen[:-1]]
+    check([k.split("label=", 1)[-1] for k in keys] == names, f"AC21 the Tab key takes the same way in {tab}: " + json.dumps(keys)[:1200])
+    debug("pressin main shift-tab")
+    check(debug("focusin main").split("label=", 1)[-1] == names[-2], f"AC21 Shift-Tab goes back in {tab}: " + debug("focusin main"))
     check(all(any(w in s for s in seen) for w in want), f"AC21 Tab reaches the controls of {tab}: " + json.dumps(seen)[:1500])
 
 for name, want in (("add", ["Server name", "Transport", "Command", "Edit as JSON", "Add Argument", "Advanced", "Cancel", "Review"]), ("import", ["Search servers of other clients", "Provider", "Connection type", "Select all visible servers", "Cancel"])):

@@ -235,10 +235,12 @@ private final class McpTableHeader: NSView {
     override func layout() {
         super.layout()
         let at = Dictionary(uniqueKeysWithValues: McpColumns.layout(columns, width: contentWidth > 0 ? contentWidth : bounds.width).map { ($0.id, $0) })
+        let before = titles.map(\.frame)
         for t in titles {
             t.isHidden = at[t.column.id] == nil
             if let c = at[t.column.id] { t.frame = NSRect(x: c.x, y: 0, width: c.width, height: bounds.height) }
         }
+        if titles.map(\.frame) != before { MainActor.assumeIsolated { McpUI.settleTabOrder(self) } }
     }
     override func draw(_ dirtyRect: NSRect) {
         Theme.dynamic(.bgTableHead).setFill(); bounds.fill()
