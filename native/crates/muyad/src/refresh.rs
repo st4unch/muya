@@ -31,6 +31,9 @@ enum Job {
 pub struct Refresh {
     jobs: Mutex<HashMap<String, Job>>,
     watching: std::sync::atomic::AtomicBool,
+    /// Runs between the first look at a job and what `refresh_status` or `refresh_look` makes of it.
+    #[cfg(test)]
+    meanwhile: Mutex<Option<Box<dyn Fn(&Refresh) + Send>>>,
 }
 
 struct Tab {
@@ -69,6 +72,26 @@ impl Refresh {
     #[cfg(test)]
     pub fn hold(&self, id: u64) {
         self.jobs().insert("test".into(), Job::Working(id));
+    }
+
+    #[cfg(test)]
+    fn meanwhile(&self) {
+        if let Some(f) = self.meanwhile.lock().unwrap().as_ref() {
+            f(self);
+        }
+    }
+
+    /// Ends a wait: with a failure, or without a trace. A restart that began since the caller looked is left alone, or its
+    /// terminal would take input while only the shell is there.
+    fn end_wait(&self, uuid: &str, failed: Option<String>) -> bool {
+        let mut jobs = self.jobs();
+        let waits = matches!(jobs.get(uuid), Some(Job::Waiting(..)));
+        match failed {
+            Some(why) if waits => drop(jobs.insert(uuid.into(), Job::Failed(why))),
+            None if waits => drop(jobs.remove(uuid)),
+            _ => {}
+        }
+        waits
     }
 
     /// Typed text would reach the shell instead of the agent.
@@ -137,20 +160,25 @@ impl Muyad {
     /// `refresh.status`
     pub fn refresh_status(&self) -> Value {
         let entries = self.registry().map(|r| r.entries()).unwrap_or_default();
-        self.refresh.jobs().retain(|u, _| entries.iter().any(|e| e.uuid == *u));
+        // A restart ends its own job.
+        self.refresh.jobs().retain(|u, j| matches!(j, Job::Working(_)) || entries.iter().any(|e| e.uuid == *u));
         let rows: Vec<Value> = entries.into_iter().filter(|e| e.state == State::Live && e.kind != Kind::Shell).filter_map(|e| {
             let (uuid, kind) = (e.uuid.clone(), e.kind);
+            let tab = self.refresh_tab_of(e).ok();
+            let new = tab.as_ref().and_then(|t| cli_version::update(name(kind), &t.agent, t.program.as_ref()));
+            #[cfg(test)]
+            self.refresh.meanwhile();
+            if new.is_none() {
+                // Someone restarted it by hand.
+                self.refresh.end_wait(&uuid, None);
+            }
             let (state, note) = match self.refresh.jobs().get(&uuid) {
                 None => ("ready", String::new()),
                 Some(Job::Waiting(_, n, _)) => ("waiting", n.clone()),
                 Some(Job::Working(_)) => ("working", String::new()),
                 Some(Job::Failed(n)) => ("failed", n.clone()),
             };
-            let tab = self.refresh_tab_of(e).ok();
-            let new = tab.as_ref().and_then(|t| cli_version::update(name(kind), &t.agent, t.program.as_ref()));
-            if new.is_none() && matches!(state, "ready" | "waiting") {
-                // Someone restarted it by hand.
-                self.refresh.jobs().remove(&uuid);
+            if new.is_none() && state == "ready" {
                 return None;
             }
             let u = new.unwrap_or(Update { from: String::new(), to: String::new(), tools_only: false });
@@ -219,10 +247,14 @@ impl Muyad {
 
     /// `refresh.cancel`
     pub fn refresh_cancel(&self, uuid: &str) -> Result<Value, String> {
-        if matches!(self.refresh.jobs().get(uuid), Some(Job::Working(_))) {
-            return Err("It is being restarted already.".into());
+        {
+            let mut jobs = self.refresh.jobs();
+            if matches!(jobs.get(uuid), Some(Job::Working(_))) {
+                return Err("It is being restarted already.".into());
+            }
+            jobs.remove(uuid);
         }
-        self.refresh_set(uuid, None);
+        let _ = self.emit_event("refresh-changed", &Value::Null);
         Ok(json!({"ok": true}))
     }
 
@@ -311,7 +343,14 @@ impl Muyad {
     fn refresh_look(self: &Arc<Self>, uuid: &str, status: &HashMap<i32, String>) {
         let tab = match self.refresh_tab(uuid) {
             Ok(t) => t,
-            Err(e) => return self.refresh_set(uuid, Some(Job::Failed(e))),
+            Err(e) => {
+                #[cfg(test)]
+                self.refresh.meanwhile();
+                if self.refresh.end_wait(uuid, Some(e)) {
+                    let _ = self.emit_event("refresh-changed", &Value::Null);
+                }
+                return;
+            }
         };
         let busy = || busy_with(&self.screen_lines(tab.id).unwrap_or_default(), status.get(&tab.agent.pid).map(String::as_str));
         let start = {
@@ -345,6 +384,75 @@ impl Muyad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TAB: &str = "11111111-2222-4333-8444-555555555555";
+
+    /// A daemon with one open tab whose agent is gone, so that nothing is left to restart in it.
+    fn with_a_tab(dir: &std::path::Path) -> Arc<Muyad> {
+        let m = Muyad::offline(std::path::Path::new("/nonexistent"), "0.1.0+0.0.0");
+        m.set_state_dir(dir);
+        let r = m.registry().unwrap();
+        r.on_spawn(TAB, 7, 1, "/");
+        r.annotate(&Annotate { uuid: TAB.into(), kind: Kind::Codex, agent_session_id: None, permission_mode: None, resume_argv: None }, |_| None).unwrap();
+        m
+    }
+
+    /// While a restart runs, the terminal takes no input: whoever looked before it began must not take the job away.
+    #[test]
+    fn a_restart_that_begins_while_its_wait_is_ended_keeps_the_terminal_held() {
+        let d = tempfile::tempdir().unwrap();
+        let m = with_a_tab(d.path());
+        let wait = || drop(m.refresh.jobs().insert(TAB.into(), Job::Waiting(None, String::new(), false)));
+        // Without the restart both end the wait.
+        wait();
+        assert_eq!(m.refresh_status()["tabs"], json!([]));
+        assert!(m.refresh.jobs().is_empty());
+        wait();
+        m.refresh_look(TAB, &HashMap::new());
+        assert!(matches!(m.refresh.jobs().get(TAB), Some(Job::Failed(_))));
+        // As `refresh_look` of the watching thread, or `refresh_now`, begins one.
+        *m.refresh.meanwhile.lock().unwrap() = Some(Box::new(|r| drop(r.jobs().insert(TAB.into(), Job::Working(7)))));
+        wait();
+        assert_eq!(m.refresh_status()["tabs"][0]["state"], "working");
+        assert!(m.not_refreshing(7).is_err(), "status");
+        wait();
+        m.refresh_look(TAB, &HashMap::new());
+        assert!(m.not_refreshing(7).is_err(), "look");
+        *m.refresh.meanwhile.lock().unwrap() = None;
+        m.registry().unwrap().remove(TAB);
+        m.refresh_status();
+        assert!(m.not_refreshing(7).is_err(), "a tab that is gone from the list");
+    }
+
+    #[test]
+    fn a_wait_that_was_cancelled_does_not_come_back_as_a_failure() {
+        let d = tempfile::tempdir().unwrap();
+        let m = with_a_tab(d.path());
+        *m.refresh.meanwhile.lock().unwrap() = Some(Box::new(|r| r.jobs().clear()));
+        m.refresh.jobs().insert(TAB.into(), Job::Waiting(None, String::new(), false));
+        m.refresh_look(TAB, &HashMap::new());
+        assert!(m.refresh.jobs().is_empty());
+    }
+
+    /// Two threads, because a cancel has no place of its own between its look and its removal.
+    #[test]
+    fn a_cancel_never_removes_a_restart() {
+        let m = Muyad::offline(std::path::Path::new("/nonexistent"), "0.1.0+0.0.0");
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancels = std::thread::spawn({
+            let (m, done) = (m.clone(), done.clone());
+            move || while !done.load(std::sync::atomic::Ordering::SeqCst) { let _ = m.refresh_cancel(TAB); }
+        });
+        let lost = (0..200_000).filter(|_| {
+            m.refresh.jobs().insert(TAB.into(), Job::Working(7));
+            std::hint::spin_loop();
+            // The end of the restart, as `refresh_run` writes it.
+            m.refresh.jobs().remove(TAB).is_none()
+        }).count();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        cancels.join().unwrap();
+        assert_eq!(lost, 0);
+    }
 
     #[test]
     fn claude_is_at_rest_only_when_every_sign_says_so() {
