@@ -543,7 +543,7 @@ It runs only on the operator's click, one at a time, through a one-time grant of
 | Check 1: no list | "This server gives no model list. Type the model names." |
 | `unreachable` | "Can't reach <host>. Check the address and VPN." With an HTTP proxy in use: "Can't reach <host> through your HTTP proxy." |
 | `tls` | "The certificate is not trusted on this Mac." |
-| 401, 403 | "The key was rejected." |
+| 401, 403 | "The server refused the sign-in. The key is wrong, or the address is not the path for models." (`docs/prd-autonomous-model-providers.md` §7.5) |
 | 404 | "No such path or model. Check `/v1` and the type." |
 | 3xx | "The server redirects to another address. Enter the final address." |
 | `text/html` | "This address answers with a web page, not with a model. Check the address." |
@@ -971,7 +971,7 @@ It is used by AC-1, AC-2, AC-4 to AC-12, AC-14, AC-15, AC-17, AC-20 to AC-22, AC
 | Component | Failure | Symptom | Detection | Recovery | Impact |
 |---|---|---|---|---|---|
 | Provider | down, timeout, 5xx | Card shows the text; Pi retries up to 3 times | log line `unreachable` or `timeout` | Send a message again; other providers are not affected | this provider's agents wait or fail |
-| Provider | 401 | "The key was rejected" | log, card | Edit, enter the new key | blocked until then |
+| Provider | 401 | "The server refused the sign-in" | log, card | Edit, enter the new key | blocked until then |
 | Provider | 429 | Pi waits as `retry-after` says | log | automatic | slower |
 | Provider | an answer in another format | Pi's error on the card | test, card | compat settings | blocked for this model |
 | Vault | locked after idle time | start refused, unless the provider stays usable | answer text | Unlock | new runs blocked, running ones continue |

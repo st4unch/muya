@@ -357,13 +357,21 @@ fn request(grant: &Grant, p: &Provider, ask: Ask, limit: Duration, cancel: &Canc
     })?;
     let why = match reply.status {
         300..=399 => "The server redirects to another address. Enter the final address.",
-        401 | 403 => "The key was rejected.",
+        401 | 403 => return Err(failed(refused_sign_in(p, &reply.body))),
         429 => "The server says there were too many requests. Try again later.",
         _ if reply.kind.starts_with("text/html") => "This address answers with a web page, not with a model. Check the address.",
         404 => "No such path or model. Check `/v1` and the type.",
         _ => return Ok(reply),
     };
     Err(failed(why))
+}
+
+/// A wrong path can answer like a wrong key: some gateways do so for models on the bare `/v1`.
+fn refused_sign_in(p: &Provider, body: &[u8]) -> String {
+    let base = "The server refused the sign-in. The key is wrong, or the address is not the path for models.";
+    let explained = serde_json::from_slice::<Value>(body).is_ok_and(|v| v["error"].is_object());
+    let bare = Url::parse(&p.base_url).is_ok_and(|u| u.path().trim_end_matches('/') == "/v1");
+    if explained && bare { format!("{base} Some gateways serve models under a longer path than /v1; look it up in the gateway's documentation.") } else { base.into() }
 }
 
 fn server_error(reply: &Reply) -> String {

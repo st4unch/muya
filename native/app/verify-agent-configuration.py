@@ -538,7 +538,11 @@ def outside_checks():
     stored = Fake("stored", [listing()])
     dbg("cfg-secret Team-key " + STORED)
     fill("Stored proxy", stored.url(), key="")
-    until(lambda: dbg("cfg-form copy") == "ok" and until(lambda: "ask" in cfg(), 2))
+    # A locked store asks for the unlock and then shows the list, without a second click.
+    dbg("cfg-lock")
+    until(lambda: cfg()["unlock"])
+    dbg("cfg-form copy")
+    check(unlock_with_master() and until(lambda: "ask" in cfg()), "a locked store is unlocked first, then its entries are offered", form())
     shots("copy-from-store")
     dbg("cfg-ask confirm")
     check(until(lambda: form().get("key") == "from-store" and not form()["keyEnabled"]), "an entry of the Password Store is chosen; the key field stays empty", form())

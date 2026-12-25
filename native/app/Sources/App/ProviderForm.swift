@@ -38,9 +38,10 @@ final class ProviderSecretFields: NSView {
     var debug: String { keyFrom != nil ? "from-store" : key.stringValue.isEmpty ? "empty" : "set" }
 }
 
-/// Asks which entry of the Password Store holds the key.
+/// Asks which entry of the Password Store holds the key. A locked store is unlocked first: once, so that a store that locks
+/// again right away ends in a message and not in a circle.
 @MainActor
-func pickStoreEntry(on sheet: ConfigSheet, store: Store, fields: ProviderSecretFields, fail: @escaping @MainActor (ConfigFailure) -> Void) {
+func pickStoreEntry(on sheet: ConfigSheet, store: Store, fields: ProviderSecretFields, unlocked: Bool = false, fail: @escaping @MainActor (ConfigFailure) -> Void) {
     SSHService(rpc: StoreSSHRpc(store: store)).secrets { [weak sheet, weak fields] state in
         guard let sheet, let fields else { return }
         switch state {
@@ -53,9 +54,15 @@ func pickStoreEntry(on sheet: ConfigSheet, store: Store, fields: ProviderSecretF
             }
             sheet.childSheet = ask
             ask.present(on: sheet.panel)
-        case .ready: fail(ConfigFailure("NOT_FOUND: The Password Store has no entry yet."))
-        case .locked: fail(ConfigFailure("VAULT_LOCKED: The Password Store is locked."))
-        case let .failed(why), let .notWired(why): fail(ConfigFailure(why))
+        case .ready: fail(ConfigFailure("KEY_REQUIRED: The Password Store has no entry yet."))
+        case .locked where !unlocked:
+            VaultUnlock.run(over: sheet.panel, store: store) { [weak sheet, weak fields] in
+                store.background.loadConfig()
+                guard let sheet, let fields else { return }
+                pickStoreEntry(on: sheet, store: store, fields: fields, unlocked: true, fail: fail)
+            }
+        case .locked: fail(ConfigFailure("KEY_REQUIRED: The Password Store is locked."))
+        case let .failed(why), let .notWired(why): fail(ConfigFailure("KEY_REQUIRED: \(why)"))
         case .loading: break
         }
     }

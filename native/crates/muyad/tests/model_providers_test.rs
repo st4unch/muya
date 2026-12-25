@@ -256,14 +256,19 @@ fn ac58_a_draft_with_another_host_and_no_key_is_refused_and_the_host_gets_nothin
     assert!(fake.log().is_empty());
 }
 
+const REFUSED: &str = "The server refused the sign-in. The key is wrong, or the address is not the path for models.";
+
 #[test]
 fn ac26_every_failure_carries_its_text() {
     let r = plain();
     let dir = r.d.dir.path().to_path_buf();
     let answer = |status: u64, kind: &str, body: &str| json!({"path": "/v1/chat/completions", "status": status, "headers": {"content-type": kind, "location": "http://127.0.0.1:9/"}, "body": body});
     let cases: Vec<(&str, Value, u64, &str)> = vec![
-        ("401", answer(401, "application/json", "{}"), 2, "The key was rejected."),
-        ("403", answer(403, "application/json", "{}"), 2, "The key was rejected."),
+        ("401", answer(401, "application/json", "{}"), 2, REFUSED),
+        ("403", answer(403, "application/json", "{}"), 2, REFUSED),
+        // A gateway that serves its models under a longer path.
+        ("longer path", answer(401, "application/json", r#"{"error":{"type":"authentication_error"}}"#), 2,
+            "The server refused the sign-in. The key is wrong, or the address is not the path for models. Some gateways serve models under a longer path than /v1; look it up in the gateway's documentation."),
         ("404", answer(404, "application/json", "{}"), 2, "No such path or model. Check `/v1` and the type."),
         ("302", answer(302, "text/plain", ""), 2, "The server redirects to another address. Enter the final address."),
         ("html", answer(200, "text/html; charset=utf-8", "<html>"), 2, "This address answers with a web page, not with a model. Check the address."),
