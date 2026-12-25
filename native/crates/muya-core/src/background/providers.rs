@@ -1080,18 +1080,10 @@ impl Providers {
             }
         }
 
-        // Switched off by an edit counts like the switch.
-        if old.as_ref().is_some_and(|o| o.enabled) && !new.enabled {
-            g.held.remove(&new.id);
-            self.end_of(&g, End::SwitchedOff, &new.id);
-        }
         // Address, format, header or key of a provider in use.
         let restarts = old.is_some() && (dest_changed || key_given || headers_given);
-        if restarts {
-            if !users.is_empty() && !req.close_agents {
-                return Err(in_use(&users));
-            }
-            self.end_of(&g, End::Over, &new.id);
+        if restarts && !users.is_empty() && !req.close_agents {
+            return Err(in_use(&users));
         }
 
         // The vault first: a failed file write takes its entry back (§13). Planned again from the entry that is replaced, because
@@ -1126,6 +1118,14 @@ impl Providers {
                 }
             }
             return Err(e);
+        }
+        // Only now that nothing can refuse the save, and still under the lock that every new grant needs. Switched off by an edit
+        // counts like the switch.
+        if old.as_ref().is_some_and(|o| o.enabled) && !new.enabled {
+            self.end_of(&g, End::SwitchedOff, &new.id);
+        }
+        if restarts {
+            self.end_of(&g, End::Over, &new.id);
         }
         // An edit forgets the held key; with the vault open it is held again as it is now.
         self.hold(&mut g, &new.id);
@@ -1180,7 +1180,6 @@ impl Providers {
         if vault == Vault::Locked && needs_secret(&old) && old.approval == Approval::Approved {
             return Err(vault_locked());
         }
-        self.end_of(&g, End::Over, id);
         let previous = match vault {
             Vault::Unlocked => credstore::model_secret_set(&self.cfg.vault, id, None).map_err(|e| format!("The key could not be deleted ({e})."))?,
             _ => None,
@@ -1196,6 +1195,7 @@ impl Providers {
             }
             return Err(e);
         }
+        self.end_of(&g, End::Over, id);
         g.held.remove(id);
         self.audit(action, id, &[], old.proposed_by.as_ref().map(|b| b.audit_session()).unwrap_or_default(), false);
         drop(g);
