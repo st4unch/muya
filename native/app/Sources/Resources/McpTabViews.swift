@@ -43,7 +43,10 @@ final class McpLayoutView: NSView {
     func select(_ t: McpTab) {
         tab = t
         tabs.selected = t.rawValue
+        // Focus inside the view that goes away would fall back to the terminal behind the page.
+        let old = window?.firstResponder as? NSView, lost = old.map { f in views.contains { $0.key != t && f.isDescendant(of: $0.value) } } ?? false
         for (k, v) in views { v.isHidden = k != t }
+        if lost { window?.makeFirstResponder(sequence(first: self as NSView, next: \.superview).first { $0 is PageView }) }
         onSelect?(t)
     }
 

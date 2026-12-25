@@ -72,6 +72,9 @@ final class McpTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
         table.onFocus = { [weak self] in self?.needsDisplay = true }
         scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.drawsBackground = false; scroll.borderType = .noBorder
         scroll.setAccessibilityLabel(label)
+        // The rows' width settles after this view's own layout (a page that was resized while hidden), so the header follows the rows themselves.
+        scroll.contentView.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(rowsResized), name: NSView.frameDidChangeNotification, object: scroll.contentView)
         header.onSort = { [weak self] id in self?.onSort?(id) }
         let clip = NSView(); clip.wantsLayer = true; clip.layer?.cornerRadius = 9; clip.layer?.masksToBounds = true
         for v in [header, scroll, empty] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; clip.addSubview(v) }
@@ -94,7 +97,7 @@ final class McpTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
     /// The titles stand over the cells: the rows are as wide as the header, a scroller that takes room or not.
-    override func layout() { super.layout(); header.contentWidth = scroll.contentView.bounds.width }
+    @objc private func rowsResized() { header.contentWidth = scroll.contentView.bounds.width }
 
     // MARK: Rows
 
@@ -171,7 +174,7 @@ final class McpTableView: NSTableView {
         let keys: [UInt16: McpTable.Key] = [126: .up, 125: .down, 115: .first, 119: .last, 36: .enter, 76: .enter, 49: .toggle]
         if let k = keys[event.keyCode] { if onKey?(k) == true { return } }
         if event.keyCode == 53 { cancelOperation(nil); return }
-        if event.keyCode == 48 { interpretKeyEvents([event]); return }
+        if event.keyCode == 48 { if event.modifierFlags.contains(.shift) { window?.selectKeyView(preceding: self) } else { window?.selectKeyView(following: self) }; return }
         super.keyDown(with: event)
     }
     /// Escape closes the drawer when one is open; otherwise it goes on up to the page, which closes itself.
@@ -203,6 +206,7 @@ private final class McpTableHeader: NSView {
         private var spoken: String { !column.sortable ? column.title : "Sort by \(column.title)" + (mine ? (sort!.ascending ? ", ascending" : ", descending") : "") }
         override var isFlipped: Bool { true }
         override var acceptsFirstResponder: Bool { column.sortable && !Theme.clicking }
+        override var canBecomeKeyView: Bool { acceptsFirstResponder && !isHiddenOrHasHiddenAncestor }
         override var focusRingMaskBounds: NSRect { bounds.insetBy(dx: -4, dy: 4) }
         override func drawFocusRingMask() { NSBezierPath(roundedRect: focusRingMaskBounds, xRadius: 5, yRadius: 5).fill() }
         override func draw(_ dirtyRect: NSRect) {

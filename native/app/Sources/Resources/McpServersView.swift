@@ -142,7 +142,7 @@ final class McpServersView: NSView, NSSearchFieldDelegate {
     }
 
     private func showBanner() {
-        let text = manager.notice
+        let text = McpMessage.sentence(manager.notice)
         guard text != shownBanner else { return }
         shownBanner = text
         banner?.removeFromSuperview(); banner = nil
@@ -226,7 +226,8 @@ final class McpServersView: NSView, NSSearchFieldDelegate {
             window?.layoutIfNeeded()
             window?.makeFirstResponder(inspector.drawer)
         case .toggle:
-            guard let r = inspectorState.selection.flatMap(row), r.switchState.offered else { return false }
+            // Only a server that is in the list now: a filter may hide the selected one.
+            guard let r = inspectorState.selection.flatMap({ key in visibleRows.first { $0.key == key } }), r.switchState.offered else { return false }
             toggle(r, !r.switchState.isOn)
         case .escape: return closeInspector()
         }
@@ -263,7 +264,7 @@ final class McpServersView: NSView, NSSearchFieldDelegate {
         case .enable: toggle(r, true)
         case .disable: toggle(r, false)
         case .login: manager.login(r.name)
-        case .moveIn: manager.openImport()
+        case .moveIn: manager.openImport(r.clientSource)
         case .moveBack: manager.moveBack(r.name)
         case .copy: manager.copyConfiguration(r)
         case .remove: manager.remove(r.name)

@@ -163,20 +163,54 @@ enum McpConsent {
     static let unsandboxed = "Sandbox disabled. This process can read and write files accessible to your account."
     static let connects = "Muya connects to the server when you add it and reads its tool list. Nothing has been started so far."
 
-    static func lines(_ proof: [String: Any]) -> [McpConsentLine] {
+    /// How many of the command, the address and the arguments are not shown in full. The masking rules guess, and a configuration can be written
+    /// to make them guess wrong, so nobody can allow a definition with hidden parts before they were revealed.
+    static func hiddenParts(_ proof: [String: Any]) -> Int {
+        guard let d = proof["definition"] as? [String: Any] else { return 0 }
+        let safe = McpTableLogic.safeDefinition(d), a = d["args"] as? [String] ?? [], b = safe["args"] as? [String] ?? []
+        return ["command", "url"].filter { d[$0] as? String != safe[$0] as? String }.count + (a.count == b.count ? zip(a, b).filter { $0 != $1 }.count : a.count)
+    }
+
+    /// Line breaks, control characters and characters that turn the direction of text are written out: one argument is one line, in its real order.
+    static func visible(_ s: String) -> String {
+        var space = false   // the second blank of a row is written out: padding must not push text onto what looks like a line of its own
+        return s.unicodeScalars.reduce(into: "") { out, c in
+            defer { space = c == " " }
+            if c == " ", space { out += "\\u{20}"; return }
+            switch c.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator, .surrogate, .unassigned, .privateUse: out += c == "\n" ? "\\n" : c == "\t" ? "\\t" : "\\u{" + String(c.value, radix: 16) + "}"
+            case .spaceSeparator where c != " ": out += "\\u{" + String(c.value, radix: 16) + "}"
+            default: out.unicodeScalars.append(c)
+            }
+        }
+    }
+
+    static func lines(_ proof: [String: Any], reveal: Bool = false) -> [McpConsentLine] {
         guard let d = proof["definition"] as? [String: Any] else { return [] }
-        let safe = McpTableLogic.safeDefinition(d), remote = d["kind"] as? String == "remote"
-        var out = [McpConsentLine(label: "Name", text: d["name"] as? String ?? ""), McpConsentLine(label: "Transport", text: remote ? "Remote URL" : "Local command"),
-                   McpConsentLine(label: remote ? "Endpoint" : "Command", text: safe[remote ? "url" : "command"] as? String ?? "", mono: true)]
-        if let args = safe["args"] as? [String], !args.isEmpty { out.append(McpConsentLine(label: "Arguments", text: args.joined(separator: "\n"), mono: true)) }
-        if remote { out.append(McpConsentLine(label: "Authentication", text: McpTableLogic.authTitle(d))) }
+        let safe = reveal ? d : McpTableLogic.safeDefinition(d), remote = d["kind"] as? String == "remote"
+        var out: [McpConsentLine] = []
+        // First, so that nothing a server's configuration holds can push it out of sight.
+        if proof["unsandboxed"] as? Bool == true { out.append(McpConsentLine(label: "Sandbox", text: unsandboxed, danger: true)) }
+        let hidden = hiddenParts(proof)
+        if hidden > 0, !reveal { out.append(McpConsentLine(label: "Hidden", text: "\(hidden == 1 ? "One part looks" : "\(hidden) parts look") like a credential and \(hidden == 1 ? "is" : "are") hidden. Choose Reveal and read all of it before you allow it.")) }
+        out += [McpConsentLine(label: "Name", text: visible(d["name"] as? String ?? "")), McpConsentLine(label: "Transport", text: remote ? "Remote URL" : "Local command"),
+                McpConsentLine(label: remote ? "Endpoint" : "Command", text: visible(safe[remote ? "url" : "command"] as? String ?? ""), mono: true)]
+        if let args = safe["args"] as? [String], !args.isEmpty {
+            out.append(McpConsentLine(label: "Arguments", text: args.enumerated().map { "\($0.offset + 1)  \(visible($0.element))" }.joined(separator: "\n"), mono: true))
+        }
+        if remote {
+            out.append(McpConsentLine(label: "Authentication", text: McpTableLogic.authTitle(d)))
+            let options = (d["auth"] as? [String: Any])?["options"] as? [String: Any] ?? [:], manual = options["manual"] as? [String: Any]
+            let facts: [(String, Any?)] = [("issuer", manual?["issuer"]), ("client ID", manual?["clientId"]), ("client metadata", options["metadataDocument"]), ("callback port", options["callbackPort"])]
+            let said = facts.compactMap { k, v in v.flatMap { $0 is NSNull ? nil : "\(k) \(visible("\($0)"))" } }
+            if !said.isEmpty { out.append(McpConsentLine(label: "OAuth", text: said.joined(separator: "\n"), mono: true)) }
+        }
         let refs = McpTableLogic.references(d)
-        if !refs.isEmpty { out.append(McpConsentLine(label: remote ? "Password Store" : "Environment", text: refs.map { "\($0.use) from \($0.entry)" }.joined(separator: "\n"), mono: true)) }
+        if !refs.isEmpty { out.append(McpConsentLine(label: remote ? "Password Store" : "Environment", text: refs.map { visible("\($0.use) from \($0.entry)") }.joined(separator: "\n"), mono: true)) }
         if let box = d["sandbox"] as? [String: Any], let paths = box["paths"] as? [String], !paths.isEmpty {
-            out.append(McpConsentLine(label: "Additional read paths", text: paths.joined(separator: "\n"), mono: true))
+            out.append(McpConsentLine(label: "Additional read paths", text: paths.map(visible).joined(separator: "\n"), mono: true))
         }
         out.append(McpConsentLine(label: "Network", text: network))
-        if proof["unsandboxed"] as? Bool == true { out.append(McpConsentLine(label: "Sandbox", text: unsandboxed, danger: true)) }
         return out
     }
 }
@@ -191,10 +225,23 @@ struct McpImportCandidate: Equatable {
     var caption: String { "\(owner) · \(workspace) · \(connection)" }
 }
 
+/// The daemon's answers begin with their kind ("invalid_arguments: Move …"): code reads that part, a person reads the sentence.
+enum McpMessage {
+    static func sentence(_ message: String) -> String {
+        guard let r = message.range(of: "^[a-z]+(_[a-z]+)*: ", options: .regularExpression), r.upperBound < message.endIndex else { return message }
+        let rest = message[r.upperBound...]
+        return rest.prefix(1).uppercased() + rest.dropFirst()
+    }
+}
+
 enum McpImportLogic {
     static let moves = "Moving takes a server out of its client's configuration and adds it to Muya. Credentials in it go into the Password Store. Move Back to Client returns it."
 
-    static func key(_ source: [String: Any]) -> String { "\(source["client"] as? String ?? ""):\(source["project"] as? String ?? "user"):\(source["name"] as? String ?? "")" }
+    static func key(_ source: [String: Any]) -> String {
+        // A colon in a path or name is written out, so two different servers never share a key.
+        func part(_ s: String) -> String { s.replacingOccurrences(of: "%", with: "%25").replacingOccurrences(of: ":", with: "%3A") }
+        return [source["client"] as? String ?? "", source["project"] as? String ?? "user", source["name"] as? String ?? ""].map(part).joined(separator: ":")
+    }
 
     static func candidates(entries: [[String: Any]], servers: [[String: Any]]) -> [McpImportCandidate] {
         var taken: [String: [String: Any]] = [:]
@@ -204,7 +251,7 @@ enum McpImportLogic {
             guard let source = e["source"] as? [String: Any], let name = source["name"] as? String, let client = source["client"] as? String else { return nil }
             let project = source["project"] as? String
             var c = McpImportCandidate(key: key(source), name: name, client: client, owner: McpPageLogic.ownerName(client: client),
-                                       workspace: project.map { names[$0] ?? ($0 as NSString).lastPathComponent } ?? "User", workspacePath: project ?? "",
+                                       workspace: McpConsent.visible(project.map { names[$0] ?? ($0 as NSString).lastPathComponent } ?? "User"), workspacePath: project ?? "",
                                        connection: e["kind"] as? String == "stdio" ? "Local" : "Remote", enabled: e["enabled"] as? Bool)
             if let from = taken[name], from.isEmpty || key(from) != c.key { c.blocked = "Muya already has a server named \(name)." }
             return c
@@ -219,19 +266,48 @@ enum McpImportLogic {
         }
     }
 
-    /// Of several chosen servers with one name only the first can be moved; the others say so.
-    static func clashes(_ chosen: [McpImportCandidate]) -> [String: String] {
-        var first: [String: McpImportCandidate] = [:], out: [String: String] = [:]
-        for c in chosen {
-            if let f = first[c.name] { out[c.key] = "\(f.owner)'s server of the same name is moved first. Muya keeps one server per name." } else { first[c.name] = c }
-        }
-        return out
+    /// Why this one cannot be chosen (too): Muya keeps one server per name.
+    static func refusal(_ c: McpImportCandidate, chosen: [McpImportCandidate]) -> String? {
+        if let b = c.blocked { return b }
+        guard let other = chosen.first(where: { $0.name == c.name && $0.key != c.key }) else { return nil }
+        return "\(c.name) of \(other.owner) · \(other.workspace) is already selected. Muya keeps one server per name."
     }
 
-    enum Step: Equatable { case waiting, previewing, ready, blocked(String), moving, moved(String), failed(String) }
+    /// What the move means for the client and for other sessions.
+    static func leaves(_ c: McpImportCandidate) -> String {
+        c.workspacePath.isEmpty ? "Leaves the user settings of \(c.owner). Muya then offers it in every session."
+            : "Leaves project \(c.workspace) of \(c.owner), where alone it worked so far. Muya then offers it in every session."
+    }
+
+    enum Step: Equatable { case waiting, previewing, ready, blocked(String), moving, moved(String), unconnected(String), failed(String), notStarted }
+    enum Next: Equatable { case review, stop, goOn }
+
+    /// The move is done as soon as the daemon answers; a warning only tells that the first connection did not work.
+    static func moved(warning: String?) -> Step {
+        guard let warning, !warning.isEmpty else { return .moved("") }
+        return warning.hasPrefix("server_disabled") ? .moved("It is off, as it was in its client.") : .unconnected(warning)
+    }
+    /// A locked Password Store stops every later server too; a changed configuration has to be read again.
+    static func afterFailure(_ message: String) -> Next { message.hasPrefix("vault_locked") ? .stop : message.hasPrefix("consent_required") ? .review : .goOn }
+
+    static func words(_ s: Step) -> (tone: McpTone, title: String, text: String) {
+        switch s {
+        case .waiting: return (.warn, "Changed, read it again", "")
+        case .previewing, .ready: return (.neutral, "Waiting", "")
+        case let .blocked(m): return (.danger, "Cannot be moved", McpMessage.sentence(m))
+        case .moving: return (.neutral, "Moving…", "")
+        case let .moved(m): return (.ok, "Moved", McpMessage.sentence(m))
+        case let .unconnected(m): return (.warn, "Moved but not connected", McpMessage.sentence(m))
+        case let .failed(m): return (.danger, "Failed", McpMessage.sentence(m))
+        case .notStarted: return (.neutral, "Not started", "It is still with its client.")
+        }
+    }
+    static func rank(_ s: Step) -> Int {
+        switch s { case .failed: return 0; case .waiting: return 1; case .blocked: return 2; case .unconnected: return 3; case .notStarted: return 4; default: return 5 }
+    }
     static func summary(_ steps: [Step]) -> String {
         var moved = 0, failed = 0, left = 0
-        for s in steps { switch s { case .moved: moved += 1; case .failed: failed += 1; case .blocked: left += 1; default: break } }
+        for s in steps { switch s { case .moved, .unconnected: moved += 1; case .failed: failed += 1; default: left += 1 } }
         var parts = ["\(moved) moved"]
         if failed > 0 { parts.append("\(failed) failed") }
         if left > 0 { parts.append("\(left) left with their client") }

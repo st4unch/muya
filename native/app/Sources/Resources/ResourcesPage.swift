@@ -301,8 +301,19 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         NSLayoutConstraint.activate([layout.topAnchor.constraint(equalTo: content.topAnchor), layout.leadingAnchor.constraint(equalTo: content.leadingAnchor), layout.trailingAnchor.constraint(equalTo: content.trailingAnchor), layout.bottomAnchor.constraint(equalTo: content.bottomAnchor)])
     }
 
-    override func didShow() { shown = true; model.reload(); model.loadInventory(); if scope == .mcp { pendingApprovals.load(); activityView?.load(); gatewaySettings.load(); gatewayManager.load() } }
-    override func didHide() { shown = false }
+    /// The MCP page takes the keyboard when it opens, so Tab walks the page and not the terminal behind it.
+    override var acceptsFirstResponder: Bool { scope == .mcp }
+    override func keyDown(with event: NSEvent) {
+        guard scope == .mcp, event.keyCode == 48 else { return super.keyDown(with: event) }
+        if event.modifierFlags.contains(.shift) { window?.selectKeyView(preceding: self) } else { window?.selectKeyView(following: self) }
+    }
+    override func didShow() { if scope == .mcp { keyboardWalk(true) }; shown = true; model.reload(); model.loadInventory(); if scope == .mcp { pendingApprovals.load(); activityView?.load(); gatewaySettings.load(); gatewayManager.load() } }
+    override func didHide() { shown = false; if scope == .mcp { keyboardWalk(false) } }
+    /// The tables, drawers and forms of this page come and go, so AppKit keeps the order of Tab up to date while it is shown.
+    private func keyboardWalk(_ on: Bool) {
+        window?.autorecalculatesKeyViewLoop = on
+        if on { window?.recalculateKeyViewLoop(); window?.makeFirstResponder(self) }
+    }
 
     // MARK: Data
 
@@ -685,7 +696,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
 
     private func statusLines(_ s: InventorySnapshot) -> (scanned: String, tools: [String], attention: [String], warnings: [String]) {
         let tools = s.tools.map { t in "\(t.tool): " + (t.installed ? "installed" + (t.version.isEmpty ? "" : ", \(t.version)") : (t.lookup == "timed-out" ? "lookup timed out" : "not installed")) }
-        let lookup = Dictionary(uniqueKeysWithValues: s.tools.map { ($0.tool, $0.lookup) })
+        let lookup = Dictionary(s.tools.map { ($0.tool, $0.lookup) }) { a, _ in a }
         let attention = s.sources.filter { $0.status != "ok" }.map { src in
             "\(src.id)\(src.root.isEmpty ? "" : " (\((src.root as NSString).lastPathComponent))"): " + InventoryLogic.sourceLabel(status: src.status, code: src.code, toolLookup: lookup[src.tool] ?? "")
         }

@@ -123,6 +123,14 @@ final class ResourcesService {
         rpc.call("gateway." + method, arguments, done: done)
     }
 
+    /// The names of the Password Store's entries; nil while it is locked. The daemon's list holds no values.
+    func vaultEntries(_ done: @escaping @MainActor ([String]?) -> Void) {
+        rpc.call(SSHMethod.vaultList, [:]) { r in
+            guard case let .success(v) = r, let rows = v as? [[String: Any]] else { return done(nil) }
+            done(rows.compactMap { SecretMeta(json: $0)?.label }.sorted { $0.localizedStandardCompare($1) == .orderedAscending })
+        }
+    }
+
     func searchModels(refresh: Bool, _ done: @escaping @MainActor (Result<Any, RpcFailure>) -> Void) {
         rpc.call("gateway.search_models", ["refresh": refresh], done: done)
     }

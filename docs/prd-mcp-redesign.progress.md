@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 prd: docs/prd-mcp-redesign.md
 started: 2026-12-25
 ---
@@ -44,3 +44,32 @@ Own table, filters, chips, Sources and Warnings panels, Compare and item drawer 
 - `GatewayCardView` and `ModelSearchCard` are gone; `gw-mode`, `gw-reply-format` and `gw-search-*` now pick and then save.
 
 668 unit tests, 0 failures. mcp-layout 118 / 0, mcp-tools 108 / 0, mcp-pending-approval 29 / 0.
+
+## Phase 4: Add Server and Import
+- `McpDialog` (steps, fixed footer), `McpServerEditor` (Configuration, Review) and `McpImportSheet` (Select, Review, Result) replace `GatewayServerEditor` and `GatewayImportSheet`.
+- Import moves accepted servers one after the other, each with its own hash. A changed configuration goes back to Review; a locked Password Store stops the rest.
+
+## Phase 5: the page as a whole
+- New check `verify-mcp-redesign.sh`: both dialogs, a server added and servers moved for real, every tab at 1024 to 2560 points and at 640 points high, Tab, and the texts that must stay.
+- Faults it found: table titles kept an old width after a resize in the background; the keyboard stayed in the terminal behind the page; Tab skipped buttons and pop-ups unless macOS' "Keyboard navigation" was on; the count was cut at 1024 points.
+
+## Limits
+- No Test Connection before a server is stored: the daemon tests stored servers only. No working directory or scope field: the daemon has none.
+- Tab does not stop at the page's Close button (shared by all pages) unless "Keyboard navigation" is on; Escape closes the page.
+
+## Final checks
+| Check | Passed / failed |
+|---|---|
+| unit tests | 669 / 0 |
+| verify-mcp-redesign (new) | 121 / 0 |
+| verify-mcp-layout | 118 / 0 |
+| verify-resources-inventory | 130 / 0 |
+| verify-mcp-tools | 108 / 0 |
+| verify-mcp-pending-approval | 29 / 0 |
+| verify-laptop-layout | 111 / 0 |
+| verify-mcp-gateway | 200 / 6, the same six as the baseline |
+| verify-mcp-private-egress | not run: it needs a trusted TLS folder |
+
+Security review: 1 High, 4 Medium, 7 Low. The High (masking could hide what a person allows) is closed by the Reveal rule; with the rule
+switched off one unit test and four live checks fail. The second pass found no way around it and three Low, fixed.
+Accepted: an unknown field of a stored search model is not shown.

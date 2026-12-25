@@ -693,6 +693,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         currentPage?.isHidden = true
         currentPage?.didHide()
         currentPage = page
+        TerminalView.covered = page != nil
         if let page {
             hideViewer()
             page.isHidden = false

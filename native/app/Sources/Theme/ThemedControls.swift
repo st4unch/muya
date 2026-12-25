@@ -14,6 +14,8 @@ public final class ThemedCheckbox: NSControl {
     public var onChange: ((Bool) -> Void)?
     /// Tab reaches it, Space turns it and it shows the focus ring.
     public var keyboard = false
+    /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
+    public override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
     public override var acceptsFirstResponder: Bool { keyboard && isEnabled && !Theme.clicking }
     public override var focusRingMaskBounds: NSRect { keyboard ? bounds : .zero }
     public override func drawFocusRingMask() { if keyboard { NSBezierPath(roundedRect: bounds, xRadius: 3.5, yRadius: 3.5).fill() } }
@@ -66,6 +68,8 @@ public final class ThemedSelect: NSControl {
     public override var isFlipped: Bool { true }
     /// Space, Return and the down arrow open it and it shows the focus ring.
     public var keyboard = false
+    /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
+    public override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
     public override var acceptsFirstResponder: Bool { !keyboard || (isEnabled && !Theme.clicking) }
     public override var focusRingMaskBounds: NSRect { keyboard ? bounds : .zero }
     public override func drawFocusRingMask() { if keyboard { NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill() } }

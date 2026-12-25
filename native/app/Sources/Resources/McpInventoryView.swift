@@ -55,7 +55,7 @@ final class McpInventoryView: NSView, NSSearchFieldDelegate {
         clear = McpUI.button("Clear", help: "Clear the search and every filter") { [weak self] in self?.clearFilters() }
         refresh = McpUI.icon(.refresh, "Scan the configuration files again") { [weak self] in self?.onRefresh?() }
         countLabel.setAccessibilityLabel("Inventory count"); scanned.setAccessibilityLabel("Inventory status")
-        for l in [countLabel, scanned] { l.lineBreakMode = .byTruncatingTail; l.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(300), for: .horizontal) }
+        for l in [countLabel, scanned] { l.lineBreakMode = .byTruncatingTail; l.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(l === countLabel ? 700 : 300), for: .horizontal) }
         func gap() -> NSView { let v = NSView(); v.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal); return v }
         let bar = Kit.hstack([search, workspaces, tools, origins, clear, gap(), countLabel, mode, refresh], spacing: 8); bar.distribution = .fill
         let scan = Kit.hstack([chips, gap(), scanned], spacing: 8); scan.distribution = .fill
@@ -94,7 +94,7 @@ final class McpInventoryView: NSView, NSSearchFieldDelegate {
         let rows = scan ? items.map { row($0, names) } : (s.legacy ?? []).map(row)
         let total = scan ? s.snapshot.map { InventoryLogic.items($0, tab: .mcps, root: nil, query: "").count } : nil
         onCount?(total)
-        countLabel.stringValue = scan ? "\(rows.count) of \(total ?? 0) entries" : "\(rows.count) servers"
+        countLabel.stringValue = scan ? "\(rows.count) of \(total ?? 0)" : "\(rows.count) servers"
         showScan()
         list.show(rows)
         list.select(s.selected)

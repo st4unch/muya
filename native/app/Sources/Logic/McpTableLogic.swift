@@ -261,6 +261,9 @@ enum McpTableLogic {
 
     static func looksKey(_ s: String) -> Bool {
         if ToolPolicyLogic.looksSecret(s) || keyPrefixes.contains(where: { s.hasPrefix($0) && s.count > $0.count + 6 }) { return true }
+        // Small letters and digits: one long mixed piece, with or without a prefix ("tvly-abc123…"). Names and dates have short pieces.
+        if s.count >= 20, s.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }),
+           s.split(whereSeparator: { $0 == "-" || $0 == "_" }).contains(where: { $0.count >= 12 && $0.contains(where: \.isLetter) && $0.filter(\.isNumber).count >= 3 }) { return true }
         guard s.count >= 20, !"/~.@-".contains(s.first!), s.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "+/=_-".contains($0)) }) else { return false }
         return s.contains(where: \.isUppercase) && s.contains(where: \.isLowercase) && s.contains(where: \.isNumber)
     }

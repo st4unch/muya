@@ -186,7 +186,7 @@ final class McpActivityView: NSView, NSSearchFieldDelegate {
     var problem: String? { failure }
     func debugFilter(_ edit: (inout McpActivityFilter) -> Void) { edit(&filter); render() }
     func debugOpen(_ i: Int?) { if let i, shown.indices.contains(i) { select(shown[i].key, open: true) } else { _ = close() } }
-    var debugInfo: [String: Any] { ["rows": list.rows.count, "count": countLabel.stringValue, "cut": list.debugCut, "drawer": drawer.isHidden ? "" : drawer.title.stringValue, "empty": note,
+    var debugInfo: [String: Any] { ["rows": list.rows.count, "count": countLabel.stringValue, "cut": list.debugCut, "drawer": drawer.isHidden ? "" : drawer.title.stringValue, "empty": note, "texts": McpUI.debugTexts(self),
                                     "copy": calls.first { $0.key == selected }.map(McpActivityLogic.safeJSON) ?? ""] }
     #endif
 }

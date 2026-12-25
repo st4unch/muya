@@ -335,6 +335,8 @@ final class ModalButton: NSControl {
     override var isFlipped: Bool { true }
     /// Shows the focus ring when Tab reaches it.
     var keyboard = false
+    /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
+    override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
     override var acceptsFirstResponder: Bool { isEnabled && !(keyboard && Theme.clicking) }
     override var focusRingMaskBounds: NSRect { keyboard ? bounds : .zero }
     override func drawFocusRingMask() { if keyboard { NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill() } }

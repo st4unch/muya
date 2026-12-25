@@ -30,6 +30,7 @@ extension GlyphIcon {
     static let circleCheck = GlyphIcon.paths([circle(12, 12, 10), "m9 12 2 2 4-4"])
     static let lock = GlyphIcon.paths([circle(12, 16, 1), box(3, 10, 18, 12, 2), "M7 10V7a5 5 0 0 1 10 0v3"])
     static let ellipsis = GlyphIcon.paths([circle(12, 12, 1), circle(19, 12, 1), circle(5, 12, 1)])
+    static let key = GlyphIcon.paths(["m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4", "m21 2-9.6 9.6", circle(7.5, 15.5, 5.5)])
     static let cable = GlyphIcon.paths(["M17 19a1 1 0 0 1-1-1v-2a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2a1 1 0 0 1-1 1z", "M17 21v-2", "M19 14V6.5a1 1 0 0 0-7 0v11a1 1 0 0 1-7 0V10", "M21 21v-2", "M3 5V3",
         "M4 10a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2a2 2 0 0 1-2 2z", "M7 5V3"])
 
@@ -168,6 +169,16 @@ enum McpUI {
         return row
     }
 
+    #if MUYA_TEST_HOOKS
+    /// Every text now on view under `root`.
+    static func debugTexts(_ root: NSView) -> [String] {
+        var out: [String] = []
+        func walk(_ v: NSView) { if v.isHidden { return }; if let l = v as? NSTextField, !l.stringValue.isEmpty { out.append(l.stringValue) }; v.subviews.forEach(walk) }
+        walk(root)
+        return out
+    }
+    #endif
+
     static func put(_ text: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string) }
 
     /// A menu under a button.
@@ -221,7 +232,14 @@ final class McpCallout: NSView {
 
 /// A line that opens to what lies under it. The content is built when it opens for the first time.
 final class McpDisclosure: NSView {
-    private let head = NSButton(title: "", target: nil, action: nil)
+    /// The clear button over the whole line: a stop of Tab with a ring; Space opens it.
+    private final class Head: NSButton {
+        override var acceptsFirstResponder: Bool { isEnabled && !Theme.clicking }
+        override var canBecomeKeyView: Bool { acceptsFirstResponder && !isHiddenOrHasHiddenAncestor }
+        override var focusRingMaskBounds: NSRect { bounds }
+        override func drawFocusRingMask() { NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill() }
+    }
+    private let head = Head(title: "", target: nil, action: nil)
     private let chevron = McpGlyph(.chevronRight, size: 12)
     private let stack = Kit.vstack([], spacing: 6)
     private let make: () -> NSView

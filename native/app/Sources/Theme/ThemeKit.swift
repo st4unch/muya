@@ -103,6 +103,8 @@ public final class ThemedButton: NSControl {
     public override var isFlipped: Bool { true }
     /// Shows the focus ring when Tab reaches it.
     public var keyboard = false
+    /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
+    public override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
     public override var acceptsFirstResponder: Bool { !keyboard || (isEnabled && !Theme.clicking) }
     public override var focusRingMaskBounds: NSRect { keyboard ? bounds : .zero }
     public override func drawFocusRingMask() { if keyboard { NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill() } }
@@ -172,6 +174,8 @@ public final class ThemedSegmented: NSControl {
     private var iconRoom: CGFloat { drawIcon == nil ? 0 : 21 }
     /// Tab reaches it, the arrows change it and it shows the focus ring (off: a mouse control, as on the older pages).
     public var keyboard = false
+    /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
+    public override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
     public override var acceptsFirstResponder: Bool { keyboard && isEnabled && !Theme.clicking }
     public override var focusRingMaskBounds: NSRect { keyboard ? bounds : .zero }
     public override func drawFocusRingMask() { if keyboard { NSBezierPath(roundedRect: bounds, xRadius: 9, yRadius: 9).fill() } }
@@ -237,11 +241,13 @@ public final class ThemedSwitch: NSControl {
     public override var intrinsicContentSize: NSSize { NSSize(width: 32, height: 18) }
     /// Tab reaches it, Space turns it and it shows the focus ring.
     public var keyboard = false
+    /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
+    public override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
     public override var acceptsFirstResponder: Bool { keyboard && isEnabled && !Theme.clicking }
     public override var focusRingMaskBounds: NSRect { keyboard ? bounds : .zero }
     public override func drawFocusRingMask() { if keyboard { NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: 32, height: 18), xRadius: 9, yRadius: 9).fill() } }
     public override func keyDown(with event: NSEvent) {
-        guard keyboard, isEnabled, event.keyCode == 49 || event.keyCode == 36 else { super.keyDown(with: event); return }
+        guard keyboard, isEnabled, event.keyCode == 49 else { super.keyDown(with: event); return }
         isOn.toggle(); onChange?(isOn); sendAction(action, to: target)
     }
     public override func accessibilityPerformPress() -> Bool { guard isEnabled else { return false }; isOn.toggle(); onChange?(isOn); return true }

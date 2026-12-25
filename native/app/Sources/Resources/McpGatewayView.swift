@@ -338,7 +338,7 @@ final class McpGatewayView: NSView, NSTextFieldDelegate {
         walk(doc)
         return ["columns": isWide == true ? 2 : 1, "narrowestText": Int(narrowest), "changed": settings.draft.isChanged, "save": save.isEnabled, "reset": reset.isEnabled, "test": probe.isEnabled,
                 "testHelp": probe.toolTip ?? "", "state": footerText.stringValue, "foreign": [modeForeign, formatForeign, modelForeign].filter { !$0.isHidden }.map(\.stringValue),
-                "shownMode": mode.selected == 1 ? "compact" : "full", "shownFormat": format.selected == 1 ? "json" : "toon", "status": status.stringValue]
+                "shownMode": mode.selected == 1 ? "compact" : "full", "shownFormat": format.selected == 1 ? "json" : "toon", "status": status.stringValue, "texts": McpUI.debugTexts(self)]
     }
     #endif
 }

@@ -97,6 +97,48 @@ extension DebugServer {
             default: break
             }
             return json(v.debugInfo)
+        case "mcp-walk":
+            // mcp-walk [sheet]: every stop of Tab, from the first one round to it again. AppKit's own Tab only works in a key window, which a
+            // checked app may not have; this calls the same method of the window.
+            guard let w = arg == "sheet" ? page.window?.attachedSheet : page.window else { return "error: no window" }
+            if arg != "sheet" { w.makeFirstResponder(page) }
+            var out: [String] = []
+            for _ in 0 ..< 200 {
+                var r = w.firstResponder as? NSView
+                // Out of a text field Tab goes on from the field, not from the window's shared editor in it.
+                if let e = r as? NSTextView, e.isFieldEditor, let f = e.delegate as? NSView { w.selectKeyView(following: f) } else { w.selectNextKeyView(nil) }
+                r = w.firstResponder as? NSView
+                if let e = r as? NSTextView, e.isFieldEditor, let f = e.delegate as? NSView { r = f }
+                let step = r.map { "\(type(of: $0)) \($0.accessibilityLabel() ?? "") @\(Int($0.convert(NSPoint.zero, to: nil).x)),\(Int($0.convert(NSPoint.zero, to: nil).y))" } ?? "none"
+                if out.contains(step) { break }
+                out.append(step)
+            }
+            return json(out)
+        case "mcp-add":
+            // mcp-add [open|edit <name>|fill <json>|review|back|json on|off|reveal|advanced|confirm|close|snap <file>]; answers what the dialog shows
+            let m = page.gatewayManager, w = arg.split(separator: " ", maxSplits: 1).map(String.init), x = w.count > 1 ? w[1] : ""
+            switch w.first {
+            case "open": m.edit(nil)
+            case "edit": m.edit(servers.allRows.first { $0.name == x && $0.definition != nil }?.definition)
+            case "fill": m.editor?.debugFill(x.data(using: .utf8).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:])
+            case "review": m.editor?.debugReview()
+            case "back": m.editor?.debugBack()
+            case "json": m.editor?.debugJSON(x == "on")
+            case "reveal": m.editor?.debugReveal()
+            case "advanced": m.editor?.debugAdvanced()
+            case "confirm": m.editor?.debugConfirm()
+            case "close": m.editor?.debugClose()
+            case "snap": return m.editor?.debugPanel.map { DebugSnap.snapshot($0, to: x) } ?? "error: not open"
+            default: break
+            }
+            return json(m.editor?.debugInfo ?? ["open": false])
+        case "mcp-import":
+            // mcp-import [open|query|client|connection|all|toggle|review|agree|reveal|back|move|retry|again|test|close|snap <file>]
+            let m = page.gatewayManager, w = arg.split(separator: " ", maxSplits: 1).map(String.init), x = w.count > 1 ? w[1] : ""
+            if w.first == "open" { m.openImport() }
+            if w.first == "snap" { return m.importSheet?.debugPanel.map { DebugSnap.snapshot($0, to: x) } ?? "error: not open" }
+            if let c = w.first { m.importSheet?.debug(c, x) }
+            return json(m.importSheet?.debugInfo ?? ["open": false])
         case "mcp-query": servers.setQuery(arg); return "ok"
         case "mcp-sort":
             // mcp-sort <server|workspace|owner|connection|status|enabled>: a click on that title
