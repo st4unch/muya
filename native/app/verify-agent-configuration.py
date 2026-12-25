@@ -251,7 +251,7 @@ def main_checks():
     dbg("cfg-view config")
     check(until(lambda: cfg()["claude"].startswith("Signed in|")), "Configuration shows the moved connection rows", cfg()["claude"])
     check("Claude plans work through Claude Code. Pi can use Claude only with an API key." in texts(), "AC-35: the sentence of the Claude block", texts())
-    check(cfg()["empty"].startswith("No model providers yet.") and cfg()["rows"] == [] and cfg()["defaults"] == ["ChatGPT default"], "the empty state", cfg())
+    check(until(lambda: cfg()["empty"].startswith("No model providers yet.")) and cfg()["rows"] == [] and cfg()["defaults"] == ["ChatGPT default"], "the empty state", cfg())
     check(cfg()["waiting"] == [] and cfg()["endEnabled"], "nothing waits; End all model access is there", cfg())
     audits("empty page")
     shots("empty")
@@ -1038,8 +1038,11 @@ def adding_checks():
     shots("crew-entries")
     runs = json.loads(dbg("bg-crews"))["runs"]
     check(any("gateway-key" in r["facts"].get("May use", "") for r in runs) or all(r["state"] in ("Done", "Stopped") for r in runs), "the run names the entries it was given while it works", runs)
+    # Its stand-in agents never give the answer a crew asks for, so the run waits for the user. Stop ends it.
+    at = next(i for i, r in enumerate(runs) if r["crew"] == "Adders")
+    check(until(lambda: json.loads(dbg("bg-crews"))["runs"][at]["state"] == "Needs you", 60) and dbg(f"bg-crew run {at} stop") == "ok", "the run is stopped", json.loads(dbg("bg-crews"))["runs"])
     ended = lambda: next((r for r in json.loads(dbg("bg-crews"))["runs"] if r["crew"] == "Adders" and r["state"] in ("Done", "Stopped")), {})
-    check(until(lambda: ended().get("whyNot"), 60) and not ended()["again"], "a run limited to single entries has no Run again, and says why", ended() or runs)
+    check(until(lambda: ended().get("whyNot"), 60) and not ended()["again"], "a run limited to single entries has no Run again, and says why", ended() or json.loads(dbg("bg-crews"))["runs"])
     dbg("cfg-view config")
 
     # Released to all, then the permission is taken back.

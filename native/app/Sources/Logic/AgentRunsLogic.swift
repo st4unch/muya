@@ -62,18 +62,20 @@ public enum AgentRunsLogic {
         public let label: String, value: String
         public init(_ label: String, _ value: String) { self.label = label; self.value = value }
     }
-    private static func upper(_ s: String) -> String { s.prefix(1).uppercased() + s.dropFirst() }
-    /// "started by docs tab" → "docs tab".
-    private static func by(_ s: String) -> String { upper(s.hasPrefix("started by ") ? String(s.dropFirst(11)) : s) }
+    /// "started by docs tab" → "docs tab", "started by you" → "You". The name of a session stays as the user wrote it.
+    private static func by(_ s: String, named: Bool) -> String {
+        let t = s.hasPrefix("started by ") ? String(s.dropFirst(11)) : s
+        return named ? t : t.prefix(1).uppercased() + t.dropFirst()
+    }
     public static func facts(_ a: BackgroundAgent, engine: String) -> [Fact] {
-        var f = [Fact("Model", engine), Fact("Started by", by(a.startedBy)), Fact("Folder", a.cwd)]
+        var f = [Fact("Model", engine), Fact("Started by", by(a.startedBy, named: a.crew.isEmpty && !a.owner.isEmpty && !a.ownerName.isEmpty)), Fact("Folder", a.cwd)]
         if !a.tools.isEmpty { f.append(Fact("Tools", a.tools.joined(separator: ", "))) }
         if !a.secrets.isEmpty { f.append(Fact("May use", a.secrets.joined(separator: ", "))) }
         if a.projectRules { f.append(Fact("Rules", "This project's rules")) }
         return f
     }
     public static func facts(_ r: CrewRun) -> [Fact] {
-        [Fact("Started by", by(r.startedBy)), Fact("Folder", r.cwd)] + (r.secrets.isEmpty ? [] : [Fact("May use", r.secrets.joined(separator: ", "))])
+        [Fact("Started by", by(r.startedBy, named: r.owner.contains("-tab-"))), Fact("Folder", r.cwd)] + (r.secrets.isEmpty ? [] : [Fact("May use", r.secrets.joined(separator: ", "))])
     }
 
     // MARK: Run again
