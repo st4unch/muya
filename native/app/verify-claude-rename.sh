@@ -2,7 +2,7 @@
 # muya-verify: headless
 # A tab's name follows a `/rename` inside its Claude session (classic parity): two tabs each run a fake `claude` typed at
 # the prompt (no launch record, no mode line), whose transcripts under the throwaway HOME gain `custom-title` records.
-# Tab A follows; tab B, renamed in Muya, keeps its name; an `ai-title` is never adopted. Own throwaway stack; the real
+# Tab A follows; tab B, renamed in Muya, keeps its name until Claude's session gets a newer one; an `ai-title` is never adopted. Own throwaway stack; the real
 # `claude` never runs (the fake logs every call and is first on PATH and on the login shell's PATH).
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -52,7 +52,7 @@ cat > "$WORK/agents.json" <<EOJ
 EOJ
 P="$H/.claude/projects/-x-api"; Q="$H/.claude/projects/-x-web"; mkdir -p "$P" "$Q"
 printf '{"type":"user","message":"hi"}\n{"type":"ai-title","aiTitle":"Auto summary"}\n' > "$P/$SA.jsonl"
-printf '{"type":"user","message":"hi"}\n' > "$Q/$SB.jsonl"
+printf '{"type":"user","message":"hi"}\n{"type":"custom-title","customTitle":"claude web","sessionId":"x"}\n' > "$Q/$SB.jsonl"
 title() { printf '{"type":"custom-title","customTitle":"%s","sessionId":"x"}\n' "$2" >> "$1"; }
 # poll_until <tab> <name>: run the follow-up (no 20 s wait) until the tab carries <name>, at most ~12 s.
 poll_until() { for _ in $(seq 60); do dbg "ac-claude-titles" >/dev/null; [ "$(name_of "$1")" = "$2" ] && return 0; sleep 0.2; done; return 1; }
@@ -64,7 +64,7 @@ dbg "ac-rename $B my web" >/dev/null
 grep -q ' agents --json' "$WORK/claude-argv.log" && ok "polls asked the fake claude" || no "the fake claude was never asked (argv: $(cat "$WORK/claude-argv.log"))"
 [ "$(name_of "$A")" = api ] && ok "an ai-title is not adopted (tab A still 'api')" || no "tab A took '$(name_of "$A")' from an ai-title"
 
-title "$P/$SA.jsonl" "release v5"; title "$Q/$SB.jsonl" "claude web"
+title "$P/$SA.jsonl" "release v5"
 poll_until "$A" "release v5" && ok "tab A follows /rename -> 'release v5'" || no "tab A is '$(name_of "$A")', not 'release v5'"
 [ "$(name_of "$B")" = "my web" ] && ok "tab B, renamed in Muya, keeps 'my web'" || no "tab B became '$(name_of "$B")'"
 title "$P/$SA.jsonl" "hotfix"
@@ -77,6 +77,10 @@ rm -f "$DEV/app-debug.sock"; ./run-dev.sh app >/dev/null; . "$TMPDIR/muya-native
 for _ in $(seq 100); do [ -S "$DEV/app-debug.sock" ] && [ "$(name_of "$B")" = "my web" ] && break; sleep 0.1; done
 poll_until "$A" never
 [ "$(name_of "$A"):$(name_of "$B"):$(dbg 'ac-claude-titles state')" = "hotfix:my web:renamed=$B" ] && ok "after an app restart: A 'hotfix', B 'my web', B still marked" || no "after restart: A '$(name_of "$A")' B '$(name_of "$B")' $(dbg 'ac-claude-titles state')"
+title "$Q/$SB.jsonl" "newer web"
+poll_until "$B" "newer web" && [ "$(dbg 'ac-claude-titles state')" = "renamed=" ] && ok "a /rename after the Muya rename wins in tab B" || no "tab B is '$(name_of "$B")' $(dbg 'ac-claude-titles state')"
+dbg "ac-rename $B mine again" >/dev/null; poll_until "$B" never
+[ "$(name_of "$B")" = "mine again" ] && ok "renamed in Muya once more: kept against the older /rename" || no "tab B is '$(name_of "$B")', not 'mine again'"
 grep -Ev ' (agents --json|--version|A|B)$' "$WORK/claude-argv.log" | grep -q . && no "unexpected claude calls: $(cat "$WORK/claude-argv.log")" || ok "only the fake claude ran, only for agents/version/the two tabs"
 echo "$fails failure(s)"
 exit $((fails > 0))

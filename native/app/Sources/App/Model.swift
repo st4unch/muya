@@ -896,7 +896,12 @@ final class Store: @unchecked Sendable {
 
     func rename(_ s: SessionModel, to name: String) {
         setName(s, name)
-        if uiMigrated, !ui.renamed.contains(s.uiKey) { ui.renamed.append(s.uiKey); saveUISoon() }
+        if uiMigrated {
+            if !ui.renamed.contains(s.uiKey) { ui.renamed.append(s.uiKey) }
+            ui.titleSeen[s.uiKey] = nil
+            saveUISoon()
+            followClaudeTitles(force: true)   // notes the name Claude has now, so that a later one is told from it
+        }
         delegate?.store(self, didUpdate: s)
     }
 

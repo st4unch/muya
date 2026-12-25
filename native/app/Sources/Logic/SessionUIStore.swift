@@ -13,8 +13,10 @@ public struct SessionUIState: Equatable, Sendable {
     public var openers: [String: String] = [:]
     public var selected: String?
     public var groups: [SplitGroup] = []
-    /// Sessions renamed in Muya: their name no longer follows a Claude `/rename` (ClaudeTitleLogic).
+    /// Sessions renamed in Muya: their name follows only a Claude `/rename` made after that (ClaudeTitleLogic.afterMuyaRename).
     public var renamed: [String] = []
+    /// For those: the conversation and the name it had when it was first looked at after the rename.
+    public var titleSeen: [String: String] = [:]
     /// Terminal groups of the agent list (PRD terminal-groups).
     public var tgroups: [TerminalGroup] = []
     /// Top-level keys this build does not know, kept as canonical JSON fragments and written back untouched (D11).
@@ -26,14 +28,14 @@ public struct SessionUIState: Equatable, Sendable {
     public init() {}
 
     public var uuids: Set<String> {
-        Set(names.keys).union(order).union(pins).union(openers.keys).union(selected.map { [$0] } ?? []).union(groups.flatMap(\.keys)).union(renamed).union(tgroups.flatMap(\.keys))
+        Set(names.keys).union(order).union(pins).union(openers.keys).union(selected.map { [$0] } ?? []).union(groups.flatMap(\.keys)).union(renamed).union(titleSeen.keys).union(tgroups.flatMap(\.keys))
     }
 
     /// Everything about `uuid` goes; a group left with one member dissolves. True when something changed.
     @discardableResult
     public mutating func forget(_ uuid: String) -> Bool {
         let before = self
-        names[uuid] = nil; openers[uuid] = nil
+        names[uuid] = nil; openers[uuid] = nil; titleSeen[uuid] = nil
         order.removeAll { $0 == uuid }; pins.removeAll { $0 == uuid }; renamed.removeAll { $0 == uuid }
         if selected == uuid { selected = nil }
         groups = SplitLogic.removeFromGroups(groups, uuid)
@@ -47,6 +49,7 @@ public struct SessionUIState: Equatable, Sendable {
         guard old != new else { return }
         if let n = names.removeValue(forKey: old), names[new] == nil { names[new] = n }
         if let o = openers.removeValue(forKey: old), openers[new] == nil { openers[new] = o }
+        if let t = titleSeen.removeValue(forKey: old), titleSeen[new] == nil { titleSeen[new] = t }
         order = Self.unique(order.map { $0 == old ? new : $0 })
         pins = Self.unique(pins.map { $0 == old ? new : $0 })
         renamed = Self.unique(renamed.map { $0 == old ? new : $0 })
@@ -114,6 +117,7 @@ public struct SessionUIState: Equatable, Sendable {
         d["order"] = order.filter(keep)
         d["pins"] = pins.filter(keep)
         if !renamed.isEmpty { d["renamed"] = renamed.filter(keep) }
+        if !titleSeen.isEmpty { d["titleSeen"] = titleSeen.filter { keep($0.key) } }
         d["openers"] = openers.filter { keep($0.key) }
         if let s = selected, keep(s) { d["selected"] = s }
         d["groups"] = SplitLogic.encode(groups.map { SplitGroup(id: $0.id, keys: $0.keys.filter(keep)) }.filter { $0.keys.count > 1 })
@@ -141,6 +145,7 @@ public struct SessionUIState: Equatable, Sendable {
         s.order = ((d["order"] as? [String]) ?? []).filter(ok)
         s.pins = ((d["pins"] as? [String]) ?? []).filter(ok)
         s.renamed = ((d["renamed"] as? [String]) ?? []).filter(ok)
+        s.titleSeen = ((d["titleSeen"] as? [String: String]) ?? [:]).filter { ok($0.key) }
         s.openers = ((d["openers"] as? [String: String]) ?? [:]).filter { ok($0.key) }
         s.selected = (d["selected"] as? String).flatMap { ok($0) ? $0 : nil }
         s.groups = (SplitLogic.decode(d["groups"]) ?? []).map { SplitGroup(id: $0.id, keys: $0.keys.filter(ok)) }.filter { $0.keys.count > 1 }
@@ -153,7 +158,7 @@ public struct SessionUIState: Equatable, Sendable {
         return .ok(s)
     }
 
-    static let knownKeys: Set<String> = ["schema", "migrated", "names", "order", "pins", "renamed", "openers", "selected", "groups", "tgroups", "pending"]
+    static let knownKeys: Set<String> = ["schema", "migrated", "names", "order", "pins", "renamed", "titleSeen", "openers", "selected", "groups", "tgroups", "pending"]
 
     /// The daemon's form (`muya_proto::is_uuid`): lowercase v4, RFC 4122 variant.
     public static func isUUID(_ s: String) -> Bool {
