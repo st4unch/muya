@@ -32,7 +32,7 @@ Search by meaning (embeddings), archived sessions, files on another Mac, an inde
 5. The page shows two passages per card with the words marked and the number of hits. While a search is active the flat list is in this order; grouping by project stays as chosen.
 6. The preview opens at the best passage, with the messages around it, and steps through the hits. It works for OpenCode too.
 7. MCP: `search_history {query, agent?, folder?, all_folders?, days?, tool_output?, limit?}` returns the same results without the caller's own session. `read_history {session, message?, folder?, all_folders?, tool_output?, limit?}` reads around a passage.
-   Since 5.0.29 an agent gets by default only its own folder and no tool output; values of the Password Store are masked before anything is matched, counted or cut (`masking: "patterns"` while it is locked);
+   Since 5.0.29 an agent gets by default only its own folder and no tool output; values of the Password Store are masked before anything is matched, counted or cut (`masking: "patterns"` while it is locked or absent; while it is locked, `all_folders`, another folder and `tool_output` are refused with `VAULT_LOCKED`). What was masked reads `[masked]`, without the name of the entry;
    one search at a time, at most 10 s, then `complete: false` with the newest first; `unreadable` names what could not be read; `notes` says what was left out.
 
 ## 5. How it fits in

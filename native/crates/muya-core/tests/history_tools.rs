@@ -10,7 +10,7 @@ fn said(text: &str, cwd: &str) -> Value {
 }
 
 fn asker(own: &str) -> Asker {
-    Asker { folder: None, own: Some(own.to_owned()).filter(|o| !o.is_empty()).into_iter().collect(), mask: Mask::patterns() }
+    Asker { folder: None, own: Some(own.to_owned()).filter(|o| !o.is_empty()).into_iter().collect(), mask: Mask::absent() }
 }
 
 #[test]
@@ -53,10 +53,10 @@ fn an_agent_searches_and_reads() {
     assert_eq!((one["sessions"].as_array().unwrap().len(), &one["more"]), (1, &json!(2)));
     let hit = ask(json!({"query": "ferret codex"}), "").unwrap()["sessions"][0].clone();
     assert_eq!((&hit["agent"], &hit["folder"], &hit["passages"][0]["who"]), (&json!("codex"), &json!("/w/shop"), &json!("user")));
-    let read = tool_read(json!({"session": hit["session"], "message": hit["passages"][0]["message"], "limit": 1, "all_folders": true}), &asker("")).unwrap();
+    let read = tool_read(json!({"session": hit["session"], "message": hit["passages"][0]["message"], "limit": 1, "all_folders": true}), &asker(""), &go).unwrap();
     assert!(read["messages"][0]["text"] == "ferret in codex" && read["agent"] == "codex", "{read}");
     for bad in [json!({"session": "../aaa", "all_folders": true}), json!({"session": "zzz", "all_folders": true}), json!({"session": "aaa", "all_folders": true, "path": "/etc/hosts"})] {
-        assert!(tool_read(bad.clone(), &asker("")).is_err(), "{bad}");
+        assert!(tool_read(bad.clone(), &asker(""), &go).is_err(), "{bad}");
     }
     for bad in [json!({"query": " "}), json!({"query": "xx", "agent": "pi"}), json!({})] {
         assert!(ask(bad.clone(), "").is_err(), "{bad}");

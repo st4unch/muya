@@ -146,6 +146,10 @@ pub trait BrokerHost: Send + Sync + 'static {
     /// counterpart: half the server records hold a name (agent-added) and half an id
     /// (picked in the UI), so an id-only lookup is always a latent bug.
     fn vault_secret_for_ref(&self, reference: &str) -> Result<Zeroizing<String>, String>;
+    /// This Mac has no Password Store. Only when that is sure: one that cannot be looked at is there.
+    fn vault_is_absent(&self) -> bool {
+        false
+    }
     /// Name and value of every entry, to mask them. An entry that cannot be read is an error, not a gap.
     fn vault_values(&self) -> Result<Vec<(String, Zeroizing<String>)>, String> {
         self.vault_list_meta()?.into_iter().map(|m| self.vault_secret_for_ref(&m.label).map(|v| (m.label, v))).collect()
@@ -1607,12 +1611,12 @@ fn is_history(op: &str) -> bool {
 fn history_mask<H: BrokerHost>(host: &H) -> Result<crate::history_search::Mask, String> {
     use crate::history_search::Mask;
     if !host.vault_is_unlocked() {
-        return Ok(Mask::patterns());
+        return Ok(if host.vault_is_absent() { Mask::absent() } else { Mask::locked() });
     }
     match host.vault_values() {
         Ok(values) => Mask::of(&values),
         // It was locked in between.
-        Err(_) if !host.vault_is_unlocked() => Ok(Mask::patterns()),
+        Err(_) if !host.vault_is_unlocked() => Ok(Mask::locked()),
         Err(_) => Err("The Password Store could not be read, so its values could not be masked. Nothing was read from the histories; try again.".into()),
     }
 }
@@ -1655,30 +1659,29 @@ impl Drop for Gone {
     }
 }
 
-/// Agents search one after the other; so many can wait, and so long.
+/// Agents search one after the other, and so many read at the same time. For each of the two so many can wait, and so long.
+const HISTORY_READS: usize = 2;
 const HISTORY_WAITING: usize = 4;
 const HISTORY_WAIT: Duration = Duration::from_secs(30);
 
 async fn handle_history<H: BrokerHost>(host: &H, mut req: BrokerReq, guest: Option<crate::background::tools::Guest>) -> String {
-    static TURN: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(1)));
-    static PLACES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(HISTORY_WAITING);
+    use tokio::sync::Semaphore;
+    static SEARCHES: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+    static READS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(HISTORY_READS)));
+    static PLACES: [Semaphore; 2] = [const { Semaphore::const_new(HISTORY_WAITING) }; 2];
     let busy = || err_resp("Other agents are searching the histories just now. Try again in a minute.");
     let args = req.resource_args.take().unwrap_or_else(|| json!({}));
     let search = req.op == "search_history";
-    let turn = if search {
-        let turn = match TURN.clone().try_acquire_owned() {
-            Ok(t) => t,
-            Err(_) => {
-                let Ok(_place) = PLACES.try_acquire() else { return busy() };
-                match tokio::time::timeout(HISTORY_WAIT, TURN.clone().acquire_owned()).await {
-                    Ok(Ok(t)) => t,
-                    _ => return busy(),
-                }
+    let turns = if search { &SEARCHES } else { &READS };
+    let turn = match (*turns).clone().try_acquire_owned() {
+        Ok(t) => t,
+        Err(_) => {
+            let Ok(_place) = PLACES[usize::from(search)].try_acquire() else { return busy() };
+            match tokio::time::timeout(HISTORY_WAIT, (*turns).clone().acquire_owned()).await {
+                Ok(Ok(t)) => t,
+                _ => return busy(),
             }
-        };
-        Some(turn)
-    } else {
-        None
+        }
     };
     // After the wait: the store can have changed or been locked meanwhile.
     let asker = match history_asker(host, &req, guest.as_ref()).await {
@@ -1690,10 +1693,11 @@ async fn handle_history<H: BrokerHost>(host: &H, mut req: BrokerReq, guest: Opti
     let r = tokio::task::spawn_blocking(move || {
         // Kept until the threads are done, also when the caller is gone.
         let _turn = turn;
-        if search { crate::history_search::tool_search(args, &asker, &flag) } else { crate::history_search::tool_read(args, &asker) }
+        if search { crate::history_search::tool_search(args, &asker, &flag) } else { crate::history_search::tool_read(args, &asker, &flag) }
     }).await;
     match r {
-        Ok(Ok(data)) => redact_resp(host, json!({ "ok": true, "data": data }).to_string()),
+        // Masked already, all of it. `redact_resp` would put the name of an entry there.
+        Ok(Ok(data)) => json!({ "ok": true, "data": data }).to_string(),
         Ok(Err(e)) => err_resp(e),
         Err(_) => err_resp("The histories could not be searched."),
     }

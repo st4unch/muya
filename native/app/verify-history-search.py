@@ -215,7 +215,7 @@ def check(home, sock, broker, mcp, shots):
     r = found({"query": "gibbon"})[1]
     ok("a message of another session is not the person's", [p["who"] for p in r["sessions"][0]["passages"]] == ["session"], r)
     r = found({"query": "wombat key"})[1]
-    ok("without the Password Store what looks like a key is masked", "[masked key]" in json.dumps(r) and "Q7W8" not in json.dumps(r) and r["masking"] == "patterns", r)
+    ok("without the Password Store what looks like a key is masked", "[masked]" in json.dumps(r) and "Q7W8" not in json.dumps(r) and r["masking"] == "patterns", r)
     ok("...and cannot be asked for", found({"query": "Q7W8e9r0"})[0] == [])
     search("Q7W8e9r0")
     ok("the operator's own search still finds it", rows() == ["hist-tool-0002"], rows())

@@ -239,6 +239,15 @@ impl BrokerHost for MuyadBrokerHost {
         credstore::secret_for_ref(&self.0.vault, reference).map_err(locked_or)
     }
 
+    fn vault_is_absent(&self) -> bool {
+        // `initialized` is also false when the file cannot be looked at, which is not the same.
+        let looked = std::env::var_os("HOME").is_some_and(|h| {
+            let vault = std::path::Path::new(&h).join(".claude/muya-ssh-vault.enc");
+            std::fs::symlink_metadata(vault).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        });
+        looked && credstore::credstore_status(&self.0.vault).is_ok_and(|s| !s.initialized)
+    }
+
     fn vault_values(&self) -> Result<Vec<(String, Zeroizing<String>)>, String> {
         // By id: two entries can have the same name.
         credstore::list_meta(&self.0.vault)?.into_iter().map(|m| credstore::secret_for_ref(&self.0.vault, &m.id).map(|v| (m.label, v))).collect()

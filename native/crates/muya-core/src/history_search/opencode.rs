@@ -70,6 +70,8 @@ const FORMS: [Sql; 2] = [
 /// More changed conversations than this are read with all the others.
 const SINGLE: usize = 200;
 const LIMIT: Duration = Duration::from_secs(60);
+/// Most that one question to the database may bring: it is all in memory at once.
+const MOST: u64 = 128 * 1024 * 1024;
 
 pub(super) fn path() -> Option<PathBuf> {
     let data = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| Some(dirs_next::home_dir()?.join(".local/share")))?;
@@ -79,7 +81,7 @@ pub(super) fn path() -> Option<PathBuf> {
 fn rows(db: &Path, sql: &str) -> Result<Vec<Value>, String> {
     let mut c = std::process::Command::new("/usr/bin/sqlite3");
     c.args(["-readonly", "-init", "/dev/null", "-cmd", ".timeout 1000", "-json"]).arg(db).arg(sql);
-    let out = crate::opencode::output_capped(&mut c, LIMIT).map_err(|e| e.to_string())?;
+    let out = crate::opencode::output_within(&mut c, LIMIT, MOST).map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(format!("{}: {}", out.status, String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or_default()));
     }

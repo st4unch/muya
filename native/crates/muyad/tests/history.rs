@@ -181,6 +181,68 @@ fn what_the_password_store_holds_is_masked_as_the_store_changes() {
     assert_eq!(count(&search(&env, json!({"query": "quagga"}))), 0);
     rpc(&env, "vault.lock", json!({})).unwrap();
     assert_eq!(search(&env, json!({"query": "takes"}))["data"]["masking"], "patterns");
+    let refused = |r: Value| assert!(r["error"].as_str().unwrap_or_default().starts_with("VAULT_LOCKED: "), "{r}");
+    refused(search(&env, json!({"query": "takes", "all_folders": true})));
+    // A store that nobody can look at is not a store that is not there.
+    let claude = env.home.join(".claude");
+    let mode = |m: u32| std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    let r = search(&env, json!({"query": "takes", "all_folders": true}));
+    mode(0o700);
+    refused(r);
+}
+
+/// The names come from Codex itself; the conversations do not.
+#[test]
+fn a_codex_that_does_not_list_costs_only_the_names() {
+    let env = verified("codex");
+    // No store on this Mac, so nothing is refused.
+    write(&env, "a", &said("a tapir"));
+    let dir = env.home.join(".codex/sessions/2026/12/01");
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = "019a0000-0000-7000-8000-000000000001";
+    let said = json!({"type": "response_item", "timestamp": "2026-12-01T10:00:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "a tapir"}]}});
+    std::fs::write(dir.join(format!("rollout-2026-12-01T10-00-00-{id}.jsonl")), format!("{}\n{said}\n", json!({"type": "session_meta", "payload": {"id": id, "cwd": "/w/shop"}}))).unwrap();
+    let r = search(&env, json!({"query": "tapir", "all_folders": true}));
+    assert!(count(&r) == 2 && r["data"]["notes"].to_string().contains("Codex did not list"), "{r}");
+    assert!(!search(&env, json!({"query": "tapir", "agent": "claude"}))["data"]["notes"].to_string().contains("Codex did not list"));
+}
+
+/// A reading has a limit of time, few go on at once, and none for one that is gone.
+#[test]
+fn a_long_reading_ends_waits_its_turn_and_stops_with_its_caller() {
+    let env = verified("read");
+    // Every line is parsed on the way back to the last message that is no tool's.
+    let tool = format!("{}\n", json!({"type": "user", "cwd": "/w/shop", "message": {"role": "user", "content": [{"type": "tool_result", "content": "x"}]}}));
+    write(&env, "long", &tool.repeat((480 << 20) / tool.len()));
+    write(&env, "small", &said("a tapir"));
+    let ask = |session: &str| {
+        let mut s = connect(&env.dir.join("b.sock"));
+        writeln!(s, "{}", json!({"op": "read_history", "resource_args": {"session": session}})).unwrap();
+        s
+    };
+    let answer = |s: UnixStream| -> Value {
+        let mut out = String::new();
+        BufReader::new(s).read_line(&mut out).unwrap();
+        serde_json::from_str(&out).unwrap()
+    };
+    assert_eq!(answer(ask("small"))["ok"], true);
+    let t = Instant::now();
+    let long = [ask("long"), ask("long")];
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(answer(ask("small"))["ok"], true);
+    let waited = t.elapsed();
+    for r in long.map(answer) {
+        assert!(r["error"].as_str().unwrap_or_default().contains("no time to read"), "{r}");
+    }
+    assert!((Duration::from_secs(9)..Duration::from_secs(18)).contains(&waited), "it waited for one of the two: {waited:?}");
+    // The callers leave: their turns are over at once.
+    let t = Instant::now();
+    let gone = [ask("long"), ask("long")];
+    std::thread::sleep(Duration::from_millis(500));
+    drop(gone);
+    assert_eq!(answer(ask("small"))["ok"], true);
+    assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
 }
 
 #[test]

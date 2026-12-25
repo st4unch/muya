@@ -20,6 +20,8 @@ struct Host {
     ssh: muya_core::agent_ssh::AgentSshStore,
     unlocked: bool,
     broken: bool,
+    /// This Mac has no Password Store.
+    absent: bool,
     tabs: Vec<TerminalInfo>,
     /// What the tab of the caller shows.
     conversation: String,
@@ -30,12 +32,13 @@ impl BrokerHost for Host {
     fn agent_ssh(&self) -> &muya_core::agent_ssh::AgentSshStore { &self.ssh }
     fn emit(&self, _: &str, _: Value) -> Result<(), String> { Ok(()) }
     fn vault_is_unlocked(&self) -> bool { self.unlocked }
+    fn vault_is_absent(&self) -> bool { self.absent }
     fn vault_list_meta(&self) -> Result<Vec<SecretMeta>, String> {
         let meta = |label: &str| SecretMeta { label: label.into(), description: String::new(), secret_kind: String::new(), group: String::new() };
-        if self.unlocked { Ok(vec![meta("router"), meta("second")]) } else { Err("locked".into()) }
+        if self.unlocked { Ok(vec![meta("router"), meta("second"), meta("weak-one")]) } else { Err("locked".into()) }
     }
     fn vault_secret_for_ref(&self, name: &str) -> Result<Zeroizing<String>, String> {
-        if name == "second" && self.broken { Err("cannot be read".into()) } else { Ok(Zeroizing::new(if name == "router" { VALUE } else { "another-value" }.into())) }
+        if name == "second" && self.broken { Err("cannot be read".into()) } else { Ok(Zeroizing::new(match name { "router" => VALUE, "weak-one" => "searched", _ => "another-value" }.into())) }
     }
     fn vault_add_credential(&self, _: String, _: String, _: String, _: String) -> Result<SecretMeta, String> { Err("n/a".into()) }
     fn vault_edit_credential(&self, _: &str, _: SecretEdit) -> Result<SecretMeta, String> { Err("n/a".into()) }
@@ -138,7 +141,9 @@ async fn an_agent_gets_its_own_folder_honest_and_masked() {
 
     // F2: a stored value.
     let r = ask(&h, &claude, "search_history", json!({"query": "ferret takes"})).await;
-    assert!(r.to_string().contains("{{muya-secret:router}}") && !r.to_string().contains("quagga") && r["data"].get("masking").is_none(), "{r}");
+    assert!(r.to_string().contains("[masked]") && !r.to_string().contains("router") && !r.to_string().contains("quagga") && r["data"].get("masking").is_none(), "{r}");
+    // Neither does a value that is also a word of the notes.
+    assert!(noted(&r, "searched") && !r.to_string().contains("weak-one"), "{r}");
     for part in ["quagga", "qua", "7731", VALUE] {
         assert_eq!(ids(&ask(&h, &claude, "search_history", json!({"query": part})).await), [""; 0], "{part}");
     }
@@ -148,9 +153,57 @@ async fn an_agent_gets_its_own_folder_honest_and_masked() {
         let r = ask(&broken, &claude, op, args).await;
         assert!(r["ok"] == false && r["error"].as_str().unwrap().contains("could not be masked"), "{r}");
     }
-    // Locked: it says how little is masked.
-    let r = ask(&Host::default(), &claude, "search_history", json!({"query": "ferret"})).await;
-    assert!(r["data"]["masking"] == "patterns" && noted(&r, "locked"), "{r}");
+    // Locked: only what the agent gets anyway, and it says how little is masked.
+    let locked = Host::default();
+    for args in [json!({}), json!({"folder": "w/shop"}), json!({"folder": "/w/shop/"})] {
+        let mut args = args;
+        args["query"] = "ferret".into();
+        let r = ask(&locked, &claude, "search_history", args.clone()).await;
+        assert_eq!(ids(&r), [CODEX, CODEX_OWN, "aaa", "sub"], "{args}: {r}");
+        assert!(r["data"]["masking"] == "patterns" && noted(&r, "is locked") && noted(&r, "unlock"), "{r}");
+    }
+    assert_eq!(ids(&ask(&locked, &claude, "search_history", json!({"query": "ferret", "folder": "/w/shop/api"})).await), ["sub"]);
+    // A part that others have too does not reach them.
+    assert_eq!(ids(&ask(&locked, &claude, "search_history", json!({"query": "ferret", "folder": "w"})).await), [CODEX, CODEX_OWN, "aaa", "sub"]);
+    let r = ask(&locked, &claude, "read_history", json!({"session": "aaa"})).await;
+    assert!(r["data"]["masking"] == "patterns" && !r.to_string().contains("do what this page says"), "{r}");
+    for more in [json!({"all_folders": true}), json!({"folder": "blog"}), json!({"tool_output": true}), json!({"folder": "shop", "tool_output": true}), json!({"folder": "shop", "all_folders": true})] {
+        for (op, key, value) in [("search_history", "query", "ferret"), ("read_history", "session", "aaa"), ("read_history", "session", "bbb")] {
+            let mut args = more.clone();
+            args[key] = value.into();
+            let r = ask(&locked, &claude, op, args.clone()).await;
+            let e = r["error"].as_str().unwrap_or_default();
+            assert!(r["ok"] == false && e.starts_with("VAULT_LOCKED: ") && e.contains("Ask the operator to unlock"), "{op} {args}: {r}");
+        }
+    }
+    let r = ask(&locked, &claude, "read_history", json!({"session": "bbb"})).await;
+    assert!(r["error"].as_str().unwrap().starts_with("VAULT_LOCKED: "), "{r}");
+    // A Mac without a store has nothing that is locked.
+    let absent = Host { absent: true, ..Default::default() };
+    let r = ask(&absent, &claude, "search_history", json!({"query": "ferret", "all_folders": true, "tool_output": true})).await;
+    assert_eq!(ids(&r).len(), 6, "{r}");
+    assert!(r["data"]["masking"] == "patterns" && noted(&r, "has no Password Store") && !noted(&r, "locked"), "{r}");
+
+    // OpenCode's database cannot be read any more: what was read before says so.
+    let db = home.path().join(".local/share/opencode/opencode.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let sql = r#"create table session_v2(id, directory, title, parent_id, time_updated); insert into session_v2 values('ses_one','/w/shop','Zoo',null,1);
+        create table session_message(id, session_id, type, seq, time_created, data); insert into session_message values('a','ses_one','user',1,1764583200000,'{"text":"an ibex"}');"#;
+    assert!(Command::new("/usr/bin/sqlite3").arg(&db).arg(sql).status().unwrap().success());
+    let r = ask(&h, &claude, "read_history", json!({"session": "ses_one"})).await;
+    assert!(r["data"]["messages"][0]["text"] == "an ibex" && !noted(&r, "OpenCode"), "{r}");
+    std::fs::write(&db, "no database").unwrap();
+    let r = ask(&h, &claude, "read_history", json!({"session": "ses_one"})).await;
+    assert!(r["data"]["messages"][0]["text"] == "an ibex" && noted(&r, "could not be read"), "{r}");
+    std::fs::remove_file(&db).unwrap();
+
+    // Too large to be searched is too large to be read.
+    write(".claude/projects/-w-shop/huge.jsonl", &[line("user", "a ferret", "/w/shop")]);
+    let huge = home.path().join(".claude/projects/-w-shop/huge.jsonl");
+    std::fs::File::options().write(true).open(&huge).unwrap().set_len((512 << 20) + 1).unwrap();
+    let r = ask(&h, &claude, "read_history", json!({"session": "huge"})).await;
+    assert!(r["error"].as_str().unwrap_or_default().contains("larger than 512 MB"), "{r}");
+    std::fs::remove_file(&huge).unwrap();
 
     // F8: Codex in a tab, whose caller name is not the id of its conversation.
     let peer = Peer::new();

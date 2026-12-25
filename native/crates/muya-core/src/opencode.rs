@@ -92,11 +92,16 @@ pub(crate) const CALLER_WAIT: Duration = Duration::from_millis(1000);
 
 /// `cmd.output()` with a deadline: the child is killed when it outlives `limit`.
 pub(crate) fn output_capped(cmd: &mut Command, limit: Duration) -> std::io::Result<std::process::Output> {
+    output_within(cmd, limit, u64::MAX - 1)
+}
+
+/// `output_capped`, and an error when the child writes more than `most` bytes. No more than that is ever in memory.
+pub(crate) fn output_within(cmd: &mut Command, limit: Duration, most: u64) -> std::io::Result<std::process::Output> {
     use std::io::Read;
     use std::process::Stdio;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let mut out = child.stdout.take();
-    let mut err = child.stderr.take();
+    let mut out = child.stdout.take().map(|r| r.take(most + 1));
+    let mut err = child.stderr.take().map(|r| r.take(most + 1));
     let o = std::thread::spawn(move || { let mut b = Vec::new(); if let Some(r) = out.as_mut() { let _ = r.read_to_end(&mut b); } b });
     let e = std::thread::spawn(move || { let mut b = Vec::new(); if let Some(r) = err.as_mut() { let _ = r.read_to_end(&mut b); } b });
     let deadline = Instant::now() + limit;
@@ -111,7 +116,11 @@ pub(crate) fn output_capped(cmd: &mut Command, limit: Duration) -> std::io::Resu
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    Ok(std::process::Output { status, stdout: o.join().unwrap_or_default(), stderr: e.join().unwrap_or_default() })
+    let (stdout, stderr) = (o.join().unwrap_or_default(), e.join().unwrap_or_default());
+    if stdout.len().max(stderr.len()) as u64 > most {
+        return Err(std::io::Error::new(std::io::ErrorKind::FileTooLarge, format!("the answer is larger than {} MB", most >> 20)));
+    }
+    Ok(std::process::Output { status, stdout, stderr })
 }
 
 /// Auto-approve flag — opencode's analogue of `--dangerously-skip-permissions`.

@@ -746,7 +746,9 @@ impl Rpc {
         }
         // Tab names are the app's: no agent needs other sessions' titles.
         // What was said is masked for agents, and only the tools search_history and read_history do that.
-        if matches!(method, "sessions.titles" | "sessions.rename" | "sessions.search" | "sessions.around") && caller != crate::rpc_bridge::Caller::Operator {
+        if matches!(method, "sessions.titles" | "sessions.rename" | "sessions.search" | "sessions.around" | "sessions.history" | "sessions.export" | "sessions.transcript"
+            | "sessions.archive" | "sessions.archived" | "sessions.restore")
+            && caller != crate::rpc_bridge::Caller::Operator {
             return Err(format!("BadRequest: {method} is app-only"));
         }
         if matches!(method, "gateway.search_models" | "gateway.search_test" | "gateway.search_status")
@@ -1393,14 +1395,17 @@ mod operator_only_tests {
 
     /// The answers of these hold what was said as it is; for agents it is masked and scoped by the tools of the broker.
     #[test]
-    fn an_agent_caller_is_refused_the_search_of_the_page() {
+    fn an_agent_caller_is_refused_what_the_page_does_with_histories() {
         let rpc = Rpc::new(schedules::ScheduleState::client());
         let cancel = AtomicBool::new(false);
-        for m in ["sessions.search", "sessions.around"] {
-            let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, "{}", &cancel).unwrap_err();
+        for m in ["sessions.search", "sessions.around", "sessions.history", "sessions.export", "sessions.transcript", "sessions.archive", "sessions.archived", "sessions.restore"] {
+            let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, r#"{"agents":[]}"#, &cancel).unwrap_err();
             assert_eq!(e, format!("BadRequest: {m} is app-only"));
-            let e = rpc.call_as(crate::rpc_bridge::Caller::Operator, m, "{}", &cancel).unwrap_err();
-            assert!(!e.contains("app-only"), "{m}: {e}");
+            // These two take anything and would read the real histories; tests/rpc.rs asks them as the app.
+            if !matches!(m, "sessions.history" | "sessions.archived") {
+                let e = rpc.call_as(crate::rpc_bridge::Caller::Operator, m, "[1]", &cancel).unwrap_err();
+                assert!(!e.contains("app-only"), "{m}: {e}");
+            }
         }
     }
 
