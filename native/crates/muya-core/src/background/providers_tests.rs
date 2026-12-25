@@ -428,7 +428,15 @@ fn the_check_before_a_save_uses_a_stored_key_only_where_the_save_would_take_it()
     let (mut f, fake) = (fx(), Fake::start(false));
     let url = fake.url();
     let id = f.add(&url, false);
-    let ask = |f: &Fx, req: Value, saving: bool| f.providers.trial(serde_json::from_value(req).unwrap(), true, saving).map(|_| Value::Null);
+    let ask = |f: &Fx, mut req: Value, saving: bool| {
+        if req["shown"].is_null() {
+            req["shown"] = f.view(req["id"].as_str().unwrap())["rev"].clone();
+        }
+        f.providers.trial(serde_json::from_value(req).unwrap(), true, saving).map(|_| Value::Null)
+    };
+    let other = Fake::start(false);
+    assert_eq!(code(ask(&f, json!({"id": id, "provider": {"baseUrl": other.url()}}), true)), "KEY_REQUIRED", "another server");
+    assert_eq!(code(ask(&f, json!({"id": id, "shown": "older", "key": "typed", "place": "this Mac", "provider": {"enabled": true}}), true)), "CHANGED", "not what was shown");
     let path = json!({"id": id, "provider": {"baseUrl": format!("{url}/deeper")}});
     assert!(ask(&f, path.clone(), true).is_ok());
     assert_eq!(code(ask(&f, path, false)), "KEY_REQUIRED", "a test alone does not");

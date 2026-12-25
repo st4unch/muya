@@ -1487,6 +1487,10 @@ impl Providers {
         let shell = (self.cfg.shell)();
         let login = (self.cfg.login)();
         let old = req.id.as_deref().map(|id| self.find(&self.lock(), id).cloned()).transpose()?;
+        // `as_shown` looked before the name was resolved; the record may be another one by now.
+        if saving && old.as_ref().is_some_and(|o| req.shown.as_deref() != Some(rev(o).as_str())) {
+            return Err(changed_since());
+        }
         let is_draft = req.provider.is_some() || req.key.is_some() || req.key_from.is_some() || !req.headers.is_empty();
         let (temp, run) = (format!("muya-test-{:012x}", rand::rng().random::<u64>() & 0xffff_ffff_ffff), "provider-test");
         if !is_draft {
@@ -1543,6 +1547,11 @@ impl Providers {
         // The copy of a Password Store entry is not used once the operator has locked it again.
         if key_from && self.vault_state() != Vault::Unlocked {
             return Err(vault_locked());
+        }
+        if let Some(old) = old.as_ref().filter(|_| saving) {
+            if self.find(&g, &old.id).map(rev) != Ok(rev(old)) {
+                return Err(changed_since());
+            }
         }
         let had = stored(&g)?;
         let borrows = had.is_some();

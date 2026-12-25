@@ -264,12 +264,17 @@ struct Running {
     asked: bool,
 }
 
+/// More than can run at a time; the oldest are forgotten first.
+const MAX_CHILDREN: usize = 4096;
+
 #[derive(Default)]
 struct Inner {
     records: Vec<Record>,
     running: HashMap<String, Running>,
     /// The kernel's number of the first agent process of this run. Numbers only grow, so what is younger may stem from an agent.
     first: Option<u64>,
+    /// Programs this process started for an agent: the kernel's number, and the agent's id.
+    children: Vec<(u64, String)>,
 }
 
 pub struct Manager {
@@ -326,7 +331,7 @@ impl Manager {
             cfg,
             me: me.clone(),
             changed: Box::new(changed),
-            inner: Mutex::new(Inner { records, running: HashMap::new(), first: None }),
+            inner: Mutex::new(Inner { records, running: HashMap::new(), first: None, children: vec![] }),
             awaited: Default::default(),
             answers: Default::default(),
             bell: Default::default(),
@@ -776,13 +781,36 @@ impl Manager {
         // SAFETY: plain getsid(2).
         chain.push(unsafe { libc::getsid(pid) });
         let g = self.lock();
-        let Some((id, run)) = g.running.iter().find(|(_, r)| chain.contains(&r.worker.pid())) else {
-            drop(g);
-            chain.pop();
-            return super::lineage::cut_loose(&chain, first).then(|| super::tools::Guest { id: String::new(), pid, cwd: String::new(), files: Files::Read, given: vec![], name: String::new(), owner: String::new(), list: None });
+        let stems = || chain.iter().filter_map(|p| super::lineage::number(*p)).find_map(|n| g.children.iter().find(|(c, _)| *c == n)).map(|(_, id)| id.clone());
+        let by_child = || stems().map(|id| g.running.get_key_value(&id).ok_or(()));
+        let nobody = || super::tools::Guest { id: String::new(), pid, cwd: String::new(), files: Files::Read, given: vec![], name: String::new(), owner: String::new(), list: None };
+        let (id, run) = match g.running.iter().find(|(_, r)| chain.contains(&r.worker.pid())).map(Ok).or_else(by_child) {
+            Some(Ok(found)) => found,
+            // Started for an agent that has ended since.
+            Some(Err(())) => return Some(nobody()),
+            None => {
+                drop(g);
+                chain.pop();
+                return super::lineage::cut_loose(&chain, first).then(nobody);
+            }
         };
         let r = g.records.iter().find(|r| r.id == *id)?;
         Some(super::tools::Guest { id: id.clone(), pid: run.worker.pid(), cwd: r.cwd.clone(), files: r.files, given: r.tools.clone(), name: r.name.clone(), owner: owner_of(r), list: r.limited.then(|| list_of(r)) })
+    }
+
+    /// Starts a program for the caller `pid`. One of an agent stays that agent's: what it asks for is held to the same
+    /// tools and entries, although this process is its parent.
+    pub fn spawn_for<C>(&self, pid: i32, spawn: impl FnOnce() -> std::io::Result<C>, pid_of: impl Fn(&C) -> Option<u32>) -> std::io::Result<C> {
+        let Some(agent) = self.guest(pid) else { return spawn() };
+        // Under the lock, so that `guest` cannot answer for it before it is noted.
+        let mut g = self.lock();
+        let child = spawn()?;
+        if let Some(number) = pid_of(&child).and_then(|p| super::lineage::number(p as i32)) {
+            g.children.push((number, agent.id));
+            let over = g.children.len().saturating_sub(MAX_CHILDREN);
+            g.children.drain(..over);
+        }
+        Ok(child)
     }
 
     /// Set once by the daemon, after both exist.

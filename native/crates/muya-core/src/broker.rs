@@ -1442,7 +1442,11 @@ async fn handle_run_with_secrets<H: BrokerHost>(host: &H, req: &mut BrokerReq) -
     })
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
-    let mut child = match cmd.spawn() {
+    let started = match (req.caller_pid, host.background()) {
+        (Some(pid), Some(m)) => blocking(|| m.spawn_for(pid, || cmd.spawn(), |c| c.id())),
+        _ => cmd.spawn(),
+    };
+    let mut child = match started {
         Ok(c) => c,
         Err(e) => return err_resp(format!("could not start '{}': {e}", argv[0])),
     };

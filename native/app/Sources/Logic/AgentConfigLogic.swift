@@ -421,7 +421,7 @@ public enum AgentConfigLogic {
     /// The review: which entry the agent named. The name is unknown while the store is locked.
     public static func suggestedKeyLine(_ p: ModelProviderRecord) -> String? {
         guard p.suggestedKey != nil else { return nil }
-        return p.suggestedKeyName.isEmpty ? "The agent chose an entry of the Password Store. Unlock it to see which one." : "Key: entry \(p.suggestedKeyName), chosen by the agent"
+        return p.suggestedKeyName.isEmpty ? "The agent chose an entry of the Password Store. Unlock it to see which one." : "Key: entry “\(oneLine(p.suggestedKeyName))”, chosen by the agent"
     }
     public static func addedNotice(name: String, session: String, server: String) -> String {
         "\(oneLine(session)) added the model provider \(oneLine(name)) (\(oneLine(server))). Only that session can use it until you release it under Agents › Configuration."
