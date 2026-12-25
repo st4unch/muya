@@ -222,7 +222,7 @@ final class CrewForm: NSObject {
     }
     func present(on window: NSWindow) {
         parent = window; scrim = ModalScrim(over: window) {}
-        window.beginSheet(panel) { _ in }
+        window.beginFittedSheet(panel)
         panel.makeFirstResponder(text)
     }
     func close() {

@@ -917,7 +917,10 @@ struct InspectorFileRow: Equatable {
 /// The terminal area plus the Inspector on its right (320px, 260-520); the pane starts hidden (View > Inspector, ⌥⌘I).
 final class InspectorSplit: HidingDividerSplit, NSSplitViewDelegate {
     let inspector: InspectorPane
-    private var width: CGFloat = ThemeMetric.inspectorWidth
+    /// What the operator chose. Only a drag of the divider or `place` changes it: a layout pass (a smaller window, the sidebar
+    /// coming back) divides the change between the panes, and taking its result as the choice moved the pane a little each time.
+    private(set) var width: CGFloat = ThemeMetric.inspectorWidth
+    private var arranging = false
 
     init(content: NSView, inspector: InspectorPane) {
         self.inspector = inspector
@@ -936,16 +939,27 @@ final class InspectorSplit: HidingDividerSplit, NSSplitViewDelegate {
 
     func toggle() {
         let show = inspector.isHidden
-        let wanted = width   // the layout pass below resizes the pane and splitViewDidResizeSubviews would overwrite `width` with that
         inspector.isHidden = !show
-        if show { layoutSubtreeIfNeeded(); width = wanted; setPosition(max(bounds.width - wanted, 320), ofDividerAt: 0) }
+        if show { layoutSubtreeIfNeeded() }
         adjustSubviews()
+    }
+
+    func place(width w: CGFloat) { width = w; adjustSubviews() }
+
+    /// The pane keeps its width and the content takes the rest, never below 320.
+    override func adjustSubviews() {
+        guard !arranging else { return super.adjustSubviews() }
+        arranging = true; defer { arranging = false }
+        super.adjustSubviews()
+        if !inspector.isHidden, bounds.width > 0 {
+            setPosition(max(bounds.width - dividerThickness - min(max(width, ThemeMetric.inspectorWidthMin), ThemeMetric.inspectorWidthMax), 320), ofDividerAt: 0)
+        }
     }
 
     func splitView(_ s: NSSplitView, constrainMinCoordinate p: CGFloat, ofSubviewAt i: Int) -> CGFloat { max(320, s.bounds.width - ThemeMetric.inspectorWidthMax) }
     func splitView(_ s: NSSplitView, constrainMaxCoordinate p: CGFloat, ofSubviewAt i: Int) -> CGFloat { s.bounds.width - ThemeMetric.inspectorWidthMin }
     func splitView(_ s: NSSplitView, canCollapseSubview v: NSView) -> Bool { false }
-    func splitViewDidResizeSubviews(_ n: Notification) { if !inspector.isHidden, inspector.frame.width > 100 { width = inspector.frame.width } }
+    func splitViewDidResizeSubviews(_ n: Notification) { if !arranging, !inspector.isHidden, inspector.frame.width > 100 { width = inspector.frame.width } }
 }
 
 extension MainController {

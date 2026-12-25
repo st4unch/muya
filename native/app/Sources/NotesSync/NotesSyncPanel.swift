@@ -314,7 +314,7 @@ final class NotesSyncPanel: NSObject, NSTextFieldDelegate {
         closed = false
         NotificationCenter.default.addObserver(self, selector: #selector(daemonEvent(_:)), name: Store.eventNotification, object: nil)
         reload()
-        parent?.beginSheet(window)
+        parent?.beginFittedSheet(window)
         window.makeFirstResponder(nil)   // the sheet would focus the name field, and a focused field is never refreshed
     }
 

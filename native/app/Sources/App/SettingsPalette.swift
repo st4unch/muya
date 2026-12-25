@@ -502,6 +502,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             if let host = NSApp.windows.first(where: { $0 !== window && $0.isVisible && $0.canBecomeMain }) {
                 window.setFrameOrigin(NSPoint(x: host.frame.midX - window.frame.width / 2, y: host.frame.midY - window.frame.height / 2))
             } else { window.center() }
+            window.fitOntoScreen()
         }
         window.makeKeyAndOrderFront(nil)
         scrim?.attach(window)
@@ -572,7 +573,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         w.contentView = root
         w.setAccessibilityLabel("Third-party licences")
         licencesSheet = w
-        window.beginSheet(w)
+        window.beginFittedSheet(w)
     }
 
     @objc func closeLicences() {

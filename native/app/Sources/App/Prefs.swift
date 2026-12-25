@@ -44,7 +44,7 @@ final class PanelPrefs {
                 self.c.toggleInspector()
                 split.layoutSubtreeIfNeeded()
                 let w = PrefCodec.number(self.l.get(PrefKeys.inspectorWidth), min: PrefKeys.inspectorWidthRange.min, max: PrefKeys.inspectorWidthRange.max) ?? Double(ThemeMetric.inspectorWidth)
-                split.setPosition(max(split.bounds.width - CGFloat(w), 320), ofDividerAt: 0)
+                split.place(width: CGFloat(w))
                 self.c.panelLayoutLocked = was
             }
         }
@@ -95,7 +95,7 @@ final class PanelPrefs {
                 c.toggleInspector()
                 let w = PrefCodec.number(l.get(PrefKeys.inspectorWidth), min: PrefKeys.inspectorWidthRange.min, max: PrefKeys.inspectorWidthRange.max) ?? Double(ThemeMetric.inspectorWidth)
                 @MainActor func place() {
-                    split.layoutSubtreeIfNeeded(); split.setPosition(max(split.bounds.width - CGFloat(w), 320), ofDividerAt: 0)
+                    split.layoutSubtreeIfNeeded(); split.place(width: CGFloat(w))
                     // No saved agents width: the default of the window's size class (usePanelLayout: 296, 264 at <= 1360), not whatever the resize left
                     if Self.agentsWidth(l) == nil, !c.sidebarCollapsed, c.currentPage == nil, !c.gridMode {
                         c.rootSplit.setPosition(Self.agentsWidth(l, window: c.rootSplit.bounds.width), ofDividerAt: 0)
@@ -149,8 +149,8 @@ final class PanelPrefs {
         // The inspector's open / closed is saved where the operator toggles it (onInspectorChoice), never inferred from the layout: a narrow
         // window (< 1280 px), a page or the grid hide it without it being a choice (today's usePanelLayout).
         let inspectorIsOperatorChoice = !narrowWindow && c.currentPage == nil && resizeSettle?.isValid != true
-        if inspectorIsOperatorChoice, !c.inspector.isHidden, c.inspector.frame.width > 100 {
-            l.set(PrefKeys.inspectorWidth, PrefCodec.encode(number: min(max(c.inspector.frame.width, PrefKeys.inspectorWidthRange.min), PrefKeys.inspectorWidthRange.max)))
+        if inspectorIsOperatorChoice, !c.inspector.isHidden, let split = c.inspector.superview as? InspectorSplit {
+            l.set(PrefKeys.inspectorWidth, PrefCodec.encode(number: min(max(split.width, PrefKeys.inspectorWidthRange.min), PrefKeys.inspectorWidthRange.max)))
         }
     }
 

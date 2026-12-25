@@ -221,7 +221,7 @@ extension MainController {
                         self.rootSplit.setPosition(PanelPrefs.agentsWidth(self.store.legacy, window: self.rootSplit.bounds.width), ofDividerAt: 0)
                         if let split = self.inspector.superview as? InspectorSplit, !self.inspector.isHidden,
                            let w = PrefCodec.number(self.store.legacy.get(PrefKeys.inspectorWidth), min: PrefKeys.inspectorWidthRange.min, max: PrefKeys.inspectorWidthRange.max) {
-                            split.layoutSubtreeIfNeeded(); split.setPosition(max(split.bounds.width - CGFloat(w), 320), ofDividerAt: 0)
+                            split.layoutSubtreeIfNeeded(); split.place(width: CGFloat(w))
                         }
                     }
                 }

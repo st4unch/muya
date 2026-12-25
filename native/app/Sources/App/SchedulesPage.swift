@@ -765,7 +765,7 @@ final class ScheduleEditor: NSObject, NSTextFieldDelegate {
         parent = window
         fitHeight(host: window)
         scrim = ModalScrim(over: window) {}   // today's overlay dims the app behind the dialog
-        window.beginSheet(panel) { _ in }
+        window.beginFittedSheet(panel)
         panel.makeFirstResponder(name)
     }
 
@@ -900,7 +900,7 @@ final class ScheduleHistory: NSObject, NSTableViewDataSource, NSTableViewDelegat
 
     func present(on window: NSWindow) {
         parent = window
-        window.beginSheet(panel) { _ in }
+        window.beginFittedSheet(panel)
         load()
         panel.makeFirstResponder(table)
     }

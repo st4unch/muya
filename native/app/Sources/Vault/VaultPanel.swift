@@ -151,7 +151,7 @@ final class VaultConfigPanel: NSObject, NSTextFieldDelegate {
     func present() {
         refresh()
         guard let parent else { return }
-        parent.beginSheet(window)
+        parent.beginFittedSheet(window)
     }
 
     func close() {
