@@ -227,7 +227,7 @@ A background agent cannot use `search_history` or `read_history`, and `read_sess
 
 - `model_provider_propose`: "Add a model provider for Pi agents, or propose one. Name the Password Store entry with its key in `secret`; never send a key itself. Muya tests the server before it stores anything. Without `models` you get the server's list to choose from. The answer says whether it is ready, waits for the operator, or what failed. If the operator typed the key into this chat, store it with add_secret first, and tell them that it stays readable in this conversation's files, so a new key entered in the Password Store is safer."
 - `secret`: "Name of a Password Store entry. Never the key itself."
-- `secrets` (four tools): "Names of Password Store entries this agent may use, at most 16. It can name no other entry. Attached servers and operations bring their own stored credentials."
+- `secrets` (four tools): "Names of Password Store entries this agent may use, at most 16. It can name no other entry. Attached SSH servers and operations work only with these entries too."
 - Answers: `ready` "Ready. Start an agent with engine pi and one of these models: …" · `choose_models` "Nothing is stored yet. Call again with up to 4 of these models: …" · `failed` "Not added. The sentence of the failed check follows." · `pending` as today.
 
 ## 8. Frontend
