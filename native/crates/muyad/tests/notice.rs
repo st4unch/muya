@@ -804,9 +804,10 @@ fn nothing_is_typed_into_the_shell_mode_of_a_narrow_opencode() {
     t.do_it(json!({"show": "opencode/rebuilt-2.4.6-shell-mode-cut-42"}));
     let id = t.hands_over("a", "hello");
     t.state(&id, "idle");
+    std::thread::sleep(Duration::from_millis(3000));
+    let keys: Vec<Value> = t.all().into_iter().filter(|v| !v["keys"].is_null()).collect();
+    assert!(keys.is_empty(), "typed into a shell: {keys:?}");
     until("held", SOON, || env.log().contains(&format!("{id}: tab {}: held: not recognised (opencode)", t.id)));
-    t.quiet(3000);
-    assert!(t.all().iter().all(|v| v["keys"].is_null()), "{:?}", t.all());
     t.do_it(json!({"show": "opencode/rebuilt-2.4.6-empty-42"}));
     t.quiet(1500);
     size(100, 30);
