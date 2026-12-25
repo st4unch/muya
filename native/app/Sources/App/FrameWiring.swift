@@ -199,6 +199,8 @@ extension MainController {
         // service…") belongs to the terminal. While a page or the Files screen covers that area it is
         // just text lying under other text, waiting for a gap to show through, so it steps aside.
         banner.isHidden = page != nil || filesMode
+        store.terminalsCovered(page != nil || filesMode || !viewer.isHidden)
+        if !store.areTerminalsCovered, !gridMode, terminal.lastGrid.cols > 0 { store.grid = terminal.lastGrid }
         MainActor.assumeIsolated { pendingBar.suppressed = page != nil || filesMode; backgroundBar.suppressed = page != nil || filesMode }   // the bar belongs to the Control page
         filesHome.isHidden = !ScreenRoute(page: page == nil ? nil : "page", filesMode: filesMode).filesEmptyStateVisible(fileOpen: !viewer.isHidden)
         filesHome.count = viewer.isHidden ? 0 : 1

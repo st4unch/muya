@@ -65,6 +65,7 @@ final class PanelPrefs {
     private var auto = AutoHidden.none   // why the inspector is hidden without the operator having closed it
 
     private func windowResized() {
+        c.store.panelsMoving(true)
         resizeSettle?.invalidate()   // act once the resizing has stopped: the split view must have its final width
         resizeSettle = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: false) { [weak self] _ in MainActor.assumeIsolated { self?.settleResize() } }
     }
@@ -74,6 +75,8 @@ final class PanelPrefs {
         let narrow = narrowWindow
         defer { lastNarrow = narrow }
         syncInspector(crossed: lastNarrow.map { $0 != narrow } ?? false)
+        // After the inspector's second placement, a turn later (syncInspector).
+        DispatchQueue.main.async { [weak self] in DispatchQueue.main.async { self?.c.store.panelsMoving(false) } }
     }
 
     /// The inspector belongs to the Control view (today's Control screen): a page or the grid hides it and the way back shows it

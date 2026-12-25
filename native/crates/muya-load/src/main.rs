@@ -81,7 +81,7 @@ impl Client {
                 Frame::Control(Control::Attached { id, .. }) => self.pending_snapshot = Some(id),
                 // Replies to fire-and-forget requests (Attach during the run).
                 Frame::Control(Control::Ok) if self.ignore_ok > 0 => self.ignore_ok -= 1,
-                Frame::Control(Control::Exited { .. } | Control::Screen { .. }) => {}
+                Frame::Control(Control::Exited { .. } | Control::Screen { .. } | Control::Resized { .. }) => {}
                 Frame::Control(c) => self.controls.push(c),
                 Frame::Input { .. } => {}
             }

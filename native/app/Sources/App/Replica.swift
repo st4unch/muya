@@ -65,9 +65,13 @@ final class Replica: @unchecked Sendable {
     func armProbe(_ bytes: Data, hit: @escaping () -> Void) { lock.lock(); probe = (bytes, hit); lock.unlock() }
     func disarmProbe() { lock.lock(); probe = nil; lock.unlock() }
 
-    func resize(cols: Int, rows: Int, cellW: Int, cellH: Int) {
+    /// Pixel size of a cell in the view that shows this session.
+    func setCell(_ w: Int, _ h: Int) { lock.lock(); cell = (w, h); lock.unlock() }
+    private var cell = (w: 8, h: 16)
+
+    func resize(cols: Int, rows: Int) {
         lock.lock()
-        ghostty_terminal_resize(terminal, UInt16(cols), UInt16(rows), UInt32(cellW), UInt32(cellH))
+        ghostty_terminal_resize(terminal, UInt16(cols), UInt16(rows), UInt32(cell.w), UInt32(cell.h))
         self.cols = cols
         self.rows = rows
         lock.unlock()

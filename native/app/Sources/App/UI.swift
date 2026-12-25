@@ -1093,7 +1093,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     private func gridChanged(_ view: TerminalView, _ cols: Int, _ rows: Int) {
-        if !gridMode { store.grid = (cols, rows) }
+        if !gridMode, !store.areTerminalsCovered { store.grid = (cols, rows) }
         if let s = view.session { store.ensureSize(s, cols: cols, rows: rows); view.requestDraw() }
         updateChrome()
     }

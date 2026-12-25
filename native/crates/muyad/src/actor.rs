@@ -169,6 +169,13 @@ impl Persisting {
         self.apply(f, term, end_seq);
     }
 
+    /// The bytes kept so far were written for another size; a restore replays the file into one terminal of one size.
+    fn resized(&mut self, term: &Terminal, end_seq: u64) {
+        if self.started && !self.p.hub.session_failed(&self.p.uuid) {
+            self.base(term, end_seq);
+        }
+    }
+
     fn output(&mut self, seq: u64, data: &[u8], term: &Terminal, end_seq: u64) {
         if !self.started || self.p.hub.session_failed(&self.p.uuid) {
             return;
@@ -338,6 +345,7 @@ pub fn run(
             }
             Cmd::Subscribe { key, sink, reply } => {
                 sinks.retain(|e| e.0 != key);
+                sink(&Frame::Control(muya_proto::Control::Resized { id, cols, rows }));
                 // The snapshot is the first output frame after Attached; live output continues
                 // from end_seq.
                 sink(&Frame::Control(muya_proto::Control::Attached {
@@ -364,8 +372,19 @@ pub fn run(
                 sinks.push((key, sink, true));
             }
             Cmd::Resize { cols: c, rows: r } => {
+                if (c, r) == (cols, rows) {
+                    continue;
+                }
                 (cols, rows) = (c, r);
                 let _ = term.resize(c, r, 8, 16);
+                // The app's copy takes the size here, between the same two bytes as this terminal: a wrapped line is
+                // broken differently when output for the old width arrives on the other side of the change.
+                let sized = Frame::Control(muya_proto::Control::Resized { id, cols, rows });
+                sinks.retain(|s| !s.2 || (s.1)(&sized));
+                screen_dirty = true;
+                if let Some(p) = persisting.as_mut() {
+                    p.resized(&term, end_seq);
+                }
             }
             Cmd::Key {
                 key,
@@ -455,7 +474,9 @@ fn plain_text(term: &Terminal) -> String {
 fn snapshot(term: &Terminal) -> Vec<u8> {
     let opts = FormatterOptions::new()
         .with_format(Format::Vt)
-        .with_unwrap(false)
+        // A soft-wrapped line goes out as one line, so the replica wraps it itself and joins it again when it gets wider.
+        // Not with autowrap off: the modes come first in the stream, and the replica would drop the rest of the line.
+        .with_unwrap(term.mode(Mode::WRAPAROUND).unwrap_or(false))
         .with_trim(false)
         .with_modes(true)
         .with_scrolling_region(true)
@@ -594,6 +615,83 @@ mod tests {
 
     fn cursor(t: &Terminal) -> (u16, u16) {
         (t.cursor_y().unwrap(), t.cursor_x().unwrap())
+    }
+
+    /// Scrollback and screen, row by row.
+    fn all_rows(t: &Terminal) -> Vec<String> {
+        plain_text(t).lines().map(|l| l.trim_end().to_string()).collect()
+    }
+
+    /// The transcript of a program at `cols`: numbered rows almost as wide as the terminal, each ending in `|`.
+    fn transcript(cols: u16) -> Vec<String> {
+        (1..=30).map(|i| format!("<{i:02}{}|", "-".repeat(cols as usize - 7))).collect()
+    }
+
+    /// A program that repaints itself in the normal screen after each resize, as Claude 2.1.358 does without its full-screen
+    /// mode (home, `CSI 2 K` on each row, its last rows for the new width), leaves no row that holds two of its rows. Needs
+    /// native/patches/ghostty-soft-wrap.patch: the plain library keeps the wrap of the erased rows and joins them.
+    #[test]
+    fn a_repaint_after_a_resize_never_joins_unrelated_rows() {
+        let mut seed = 7u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % n
+        };
+        for round in 0..200 {
+            let mut t = Terminal::new(Options { cols: 100, rows: 12, max_scrollback: 1_000_000 }).unwrap();
+            t.vt_write(transcript(100).join("\r\n").as_bytes());
+            let mut sizes = vec![(100, 12)];
+            for _ in 0..6 {
+                let (cols, rows) = (40 + next(120) as u16, 6 + next(20) as u16);
+                sizes.push((cols, rows));
+                t.resize(cols, rows, 8, 16).unwrap();
+                if next(4) == 0 {
+                    // "/clear": the rows of the erased scrollback are used again
+                    t.vt_write(b"\x1b[2J\x1b[3J\x1b[H");
+                    t.vt_write(transcript(cols).join("\r\n").as_bytes());
+                    continue;
+                }
+                let all = transcript(cols);
+                let erase = vec!["\x1b[2K"; rows as usize].join("\x1b[1B");
+                t.vt_write(format!("\x1b[H{erase}\x1b[H{}", all[all.len() - rows as usize..].join("\r\n")).as_bytes());
+            }
+            for row in all_rows(&t) {
+                assert!(row.matches('<').count() <= 1 && !row.contains("|<"), "round {round}, sizes {sizes:?}: {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_snapshot_keeps_long_lines_with_autowrap_off() {
+        let mut src = term(20, 6);
+        src.vt_write(format!("{}\r\n\x1b[?7l$ ", "n".repeat(50)).as_bytes());
+        let mut replica = term(20, 6);
+        replica.vt_write(&snapshot(&src));
+        assert_eq!((visible_lines(&replica), cursor(&replica)), (visible_lines(&src), cursor(&src)));
+    }
+
+    /// A replica that starts from the snapshot breaks and joins wrapped lines like the terminal it was taken from.
+    #[test]
+    fn the_snapshot_keeps_soft_wraps_for_later_resizes() {
+        for script in [
+            format!("one\r\n{}\r\nexactly twenty chars\r\nnext\r\nlast\r\nz", "y".repeat(50)),
+            format!("{}\r\n\x1b[31m{}\x1b[0m\r\n$ ", "ab ".repeat(30), "c d".repeat(12)),
+            format!("{}\r\nend\r\n{}", "\u{4e2d}\u{6587}x".repeat(11), "w".repeat(45)),
+            format!("{}\x1b[2;1H", "q".repeat(70)),
+        ] {
+            let mut src = term(20, 6);
+            src.vt_write(script.as_bytes());
+            let mut replica = term(20, 6);
+            replica.vt_write(&snapshot(&src));
+            assert_eq!((visible_lines(&replica), cursor(&replica)), (visible_lines(&src), cursor(&src)), "{script:?}");
+            for cols in [60, 33, 20, 11] {
+                for t in [&mut src, &mut replica] {
+                    t.resize(cols, 6, 8, 16).unwrap();
+                }
+                assert_eq!(all_rows(&replica), all_rows(&src), "{cols} columns, {script:?}");
+                assert_eq!(cursor(&replica), cursor(&src), "{cols} columns, {script:?}");
+            }
+        }
     }
 
     /// Replaying the attach snapshot into a fresh terminal lands the cursor where the source's is,
