@@ -280,9 +280,10 @@ impl<T: SyncTransport> Round<'_, T> {
             return self.set_base(p, &remote, None);
         }
         // The merge ancestor must be the exact bytes both sides agreed on; skip if the file moved on.
-        let bytes = resolve_in(self.root, p).ok().and_then(|f| std::fs::read(f).ok());
-        match bytes {
-            Some(b) if sha256_hex(&b) == local.hash => self.set_base(p, &remote, Some(&b)),
+        match resolve_in(self.root, p).map(std::fs::read) {
+            Ok(Ok(b)) if sha256_hex(&b) == local.hash => self.set_base(p, &remote, Some(&b)),
+            // Deleted since the scan. Both sides had it, and without a base the next round would take it back from the peer.
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => self.set_base(p, &remote, None),
             _ => Ok(()),
         }
     }
@@ -863,6 +864,28 @@ mod tests {
     fn a_bad_content_error_names_no_file() {
         let e = SyncError::BadContent(rp("secret-title.md"));
         assert!(!e.to_string().contains("secret"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_note_deleted_while_a_round_adopts_it_stays_deleted() {
+        let w = World::new();
+        World::put(&w.a, "n.md", b"n\n");
+        World::put(&w.a, "edited.md", b"one\n");
+        w.round_b().await.unwrap();
+        // A has no base yet; its first round fetches `a.md` and then adopts the other two.
+        World::put(&w.b, "a.md", b"a\n");
+        let mut t = MemTransport::new(&w.b.root, &w.b.state);
+        let root = w.a.root.clone();
+        t.before_fetch = Some(Box::new(move |_| {
+            fs::remove_file(root.join("n.md")).unwrap();
+            fs::write(root.join("edited.md"), "two\n").unwrap();
+        }));
+        World::round(&w.a, w.b.device, &mut t, None).await.unwrap();
+        w.quiet().await;
+        assert!(!w.a.root.join("n.md").exists() && !w.b.root.join("n.md").exists());
+        assert!(versions_hold(&w.b.state, b"n\n"), "the peer keeps the deleted note in its history");
+        let kept = files(&w.a.root);
+        assert!(kept == files(&w.b.root) && kept.values().any(|b| b == b"two\n"), "an edit made meanwhile is not lost: {kept:?}");
     }
 
     #[tokio::test]
