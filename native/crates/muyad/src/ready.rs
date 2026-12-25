@@ -152,6 +152,8 @@ fn codex(s: &Screen) -> Look {
 /// opencode's box, by its form (read from the code inside opencode 2.4.6; the excerpts of 1.18.32 have the same): a line `┃` on the left, an
 /// empty row, the text, an empty row, a row about the agent, the edge `╹▀▀▀`, and a row of hints. The agent can have any name. The box
 /// has the cursor only while nothing else takes the keys: a dialog, a viewer or a question takes it away.
+/// Its shell mode and its search box are drawn the same, and there Enter runs a command. So the box counts only with proof that it is the
+/// one for prompts: what tells the others apart can be cut off in a narrow window, and then nothing is known.
 fn opencode(s: &Screen) -> Look {
     let lines = s.lines();
     let seen = muya_core::opencode::parse_screen(&lines);
@@ -162,15 +164,13 @@ fn opencode(s: &Screen) -> Look {
     let blank = |x: usize, y: usize| cell(x, y).trim().is_empty();
     let Some((x, end)) = (0..cx).filter(|x| cell(*x, cy) == "┃").find_map(|x| {
         let end = (cy..s.rows.len()).find(|y| cell(x, *y) != "┃")?;
-        // A theme without a background has no edge there, but an empty row.
-        ((cell(x, end) == "╹" && cell(x + 1, end) == "▀") || s.rows[end].iter().all(|c| c.text.trim().is_empty())).then_some((x, end))
+        (cell(x, end) == "╹" && cell(x + 1, end) == "▀").then_some((x, end))
     }) else {
         return out;
     };
     let top = (0..cy).rev().find(|y| cell(x, *y) != "┃").map_or(0, |y| y + 1);
     // What stands beside the box is not in it: the edge is as wide as the box.
-    let edge = s.rows[end][x + 1..].iter().take_while(|c| c.text == "▀").count();
-    let right = if edge > 0 { x + 1 + edge } else { s.rows[end].len() };
+    let right = x + 1 + s.rows[end][x + 1..].iter().take_while(|c| c.text == "▀").count();
     let empty = |y: usize| (x + 1..right).all(|x| blank(x, y));
     let hints = s.rows.get(end + 1).map(|r| text(&r[x.min(r.len())..right.min(r.len())])).unwrap_or_default();
     let mut words = hints.split_whitespace();
@@ -184,7 +184,19 @@ fn opencode(s: &Screen) -> Look {
     if end < top + 4 || !empty(top) || !empty(end - 2) || empty(end - 1) || !(top + 1..end - 2).contains(&cy) {
         return out;
     }
+    // Shell mode has no model beside its name. While it is busy nothing is typed, and the hints may be others.
+    let about = lines[end - 1].contains(" · ");
+    if !out.busy && !(about && for_prompts(&hints)) {
+        return out;
+    }
     let rows: Vec<&[Cell]> = s.rows[top + 1..end - 2].iter().map(|r| r.get(x + 1..right.min(r.len())).unwrap_or_default()).collect();
     out.text = Some(typed(&rows));
     out
+}
+
+/// The row ends with the key for the list of commands, whole, after what stands on its left. opencode shows it only below the box for prompts.
+fn for_prompts(hints: &str) -> bool {
+    let Some((left, key)) = hints.strip_suffix(" commands").and_then(|h| h.rsplit_once("  ")) else { return false };
+    let chord = ["ctrl+", "alt+", "shift+", "super+", "meta+", "cmd+"].iter().any(|m| key.strip_prefix(m).is_some_and(|k| !k.is_empty()));
+    chord && !key.contains(' ') && !left.trim().is_empty()
 }

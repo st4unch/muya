@@ -1,0 +1,13 @@
+[1;1H[0;2m╭──────────────────────────────────────────╮[0m
+[2;1H[0;2m│ >_ [0;1mOpenAI Codex[0;2m (v0.144.4)               │[0m
+[3;1H[0;2m│                                          │[0m
+[4;1H[0;2m│ model:     [0mstub-model[0;2m   [0;38;5;6m/model[0;2m to change │[0m
+[5;1H[0;2m│ directory: [0m/private/tmp/mr/codex/work[0;2m    │[0m
+[6;1H[0;2m╰──────────────────────────────────────────╯[0m
+[8;1H  [0;1mTip:[0m Our most capable model yet. GPT-5.6 Sol can tackle complex code changes,
+[9;1H  dig into research, produce polished documents, and take on your most ambitious
+[10;1H  work. Sol is highly capable at lower reasoning efforts—try starting lower,
+[11;1H  then turn it up for harder jobs.
+[14;1H[0;1m›[0m [0;2mRun /review on my current changes[0m
+[16;1H  [0;2mreverse-i-search: [0m
+[16;21H
