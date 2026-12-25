@@ -51,7 +51,7 @@ public struct HistoryEntry: Equatable, Sendable {
 public struct MarkedText: Equatable, Sendable {
     /// Its number in the conversation.
     public var message: Int64
-    /// "user" | "assistant" | "tool"
+    /// "user" | "assistant" | "tool" | "session" (from another session, a paired Mac or a program)
     public var role: String
     public var at: Int64?
     public var text: String
@@ -70,6 +70,7 @@ public struct MarkedText: Equatable, Sendable {
         switch role {
         case "user": return "You"
         case "tool": return "Tool"
+        case "session": return "Message"
         default: return agent == "codex" ? "Codex" : agent == "opencode" ? "opencode" : "Claude"
         }
     }
@@ -123,6 +124,40 @@ public struct ContentMatch: Equatable, Sendable {
         entry = (d["entry"] as? [String: Any]).flatMap(HistoryEntry.init(json:))
         snippet = (d["snippet"] as? String) ?? ""
         matchCount = (d["matchCount"] as? NSNumber)?.intValue ?? 0
+    }
+}
+
+/// The answer to `sessions.search`: the matches, and what is not among them.
+public struct SearchReport: Equatable, Sendable {
+    public var matches: [String: ContentMatch] = [:]
+    /// How many there are, also those the daemon cut.
+    public var total = 0
+    /// What could not be read, and why.
+    public var unreadable: [String] = []
+    /// OpenCode's conversations were still being read.
+    public var late = false
+
+    public init() {}
+
+    /// A daemon from before this answer sends the matches alone.
+    public init(_ v: Any) {
+        let d = v as? [String: Any]
+        let list = (d?["matches"] ?? v) as? [[String: Any]] ?? []
+        matches = Dictionary(list.compactMap(ContentMatch.init(json:)).map { ($0.sessionId, $0) }, uniquingKeysWith: { a, _ in a })
+        total = (d?["total"] as? NSNumber)?.intValue ?? matches.count
+        unreadable = d?["unreadable"] as? [String] ?? []
+        late = d?["late"] as? Bool ?? false
+    }
+
+    /// For the status line; nil when nothing is missing.
+    public var note: String? {
+        var out: [String] = []
+        if total > matches.count { out.append("best \(matches.count) of \(total) matches") }
+        if unreadable.contains("opencode") { out.append("OpenCode's conversations could not be read") }
+        else if late { out.append("OpenCode's conversations are still being read") }
+        let files = unreadable.filter { $0 != "opencode" }.count
+        if files > 0 { out.append(files == 1 ? "1 session could not be read" : "\(files) sessions could not be read") }
+        return out.isEmpty ? nil : out.joined(separator: " · ")
     }
 }
 
@@ -217,15 +252,31 @@ public enum SessionsLogic {
         }
     }
 
-    /// The filter bar on top of the query: agent and recency (by the last message). `now` / `calendar` are parameters so the tests are exact.
-    public static func filter(_ entries: [HistoryEntry], _ f: SessionFilters, now: Foundation.Date, calendar: Calendar = .current) -> [HistoryEntry] {
+    /// What the daemon leaves out before it reads and cuts: never more than the page itself would hide. `live` are the running
+    /// sessions, which have no date filter and whose names and folders the daemon may not know.
+    public static func searchFilter(_ q: SessionQuery, _ f: SessionFilters, live: [String], now: Foundation.Date, calendar: Calendar = .current) -> [String: Any] {
+        var out: [String: Any] = ["keep": live]
+        if f.agent != .all { out["agent"] = f.agent.rawValue }
+        if let c = cutoff(f.date, now: now, calendar: calendar) { out["since"] = Int64(c) }
+        if !q.path.isEmpty { out["folder"] = q.path }
+        if !q.name.isEmpty { out["name"] = q.name }
+        if !q.id.isEmpty { out["id"] = q.id }
+        return out
+    }
+
+    static func cutoff(_ date: SessionFilters.Recency, now: Foundation.Date, calendar: Calendar) -> Double? {
         let nowMs = now.timeIntervalSince1970 * 1000
-        let cutoff: Double? = switch f.date {
+        return switch date {
         case .any: nil
         case .today: calendar.startOfDay(for: now).timeIntervalSince1970 * 1000
         case .week: nowMs - 7 * 86_400_000
         case .month: nowMs - 30 * 86_400_000
         }
+    }
+
+    /// The filter bar on top of the query: agent and recency (by the last message). `now` / `calendar` are parameters so the tests are exact.
+    public static func filter(_ entries: [HistoryEntry], _ f: SessionFilters, now: Foundation.Date, calendar: Calendar = .current) -> [HistoryEntry] {
+        let cutoff = cutoff(f.date, now: now, calendar: calendar)
         return entries.filter { e in
             if f.agent != .all, e.agent != f.agent.rawValue { return false }
             if let cutoff, Double(e.lastActivity) < cutoff { return false }
