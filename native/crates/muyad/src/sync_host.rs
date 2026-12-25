@@ -2480,10 +2480,12 @@ mod tests {
     fn a_local_edit_while_passive_claims_and_notifies() {
         let (a, b) = pair(Mode::Realtime);
         put(&b, "first.md", "1");
+        vault_changed(&b);
         wait("first note reaches a", 15, || has(&a, "first.md", "1"));
         // a's sync can fetch the note before b's watcher fires; b's claim then lands after a's edit and wins.
         wait("b claimed and a knows", 15, || b.host.status().claim_confirmed && a.host.status().active.as_deref() == Some("beta"));
         put(&a, "second.md", "2");
+        vault_changed(&a);
         wait("second note reaches b", 15, || has(&b, "second.md", "2"));
         wait("a took over", 10, || a.host.status().this_is_active && !b.host.status().this_is_active);
         assert_eq!(b.host.status().active.as_deref(), Some("alpha"));
