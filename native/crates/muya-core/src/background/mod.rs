@@ -12,6 +12,7 @@ pub(crate) mod notice_reply;
 pub mod pi;
 pub mod roles;
 pub mod sandbox;
+mod pi_node;
 pub mod pi_setup;
 pub mod provider_import;
 pub mod provider_test;
