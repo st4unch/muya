@@ -264,8 +264,24 @@ struct Running {
     asked: bool,
 }
 
-/// More than can run at a time; the oldest are forgotten first.
-const MAX_CHILDREN: usize = 4096;
+/// How many programs of agents can run at a time.
+const MAX_CHILDREN: usize = 512;
+
+/// A program this process started for an agent: its pid with the kernel's number, and the agent's id.
+struct Child {
+    pid: i32,
+    number: u64,
+    agent: String,
+}
+
+/// Forgets those that have ended, and only those: one that still runs and is not known would count as nobody's.
+fn room_for_child(children: &mut Vec<Child>) -> std::io::Result<()> {
+    children.retain(|c| super::lineage::number(c.pid) == Some(c.number));
+    if children.len() < MAX_CHILDREN {
+        return Ok(());
+    }
+    Err(std::io::Error::other("too many programs of background agents are running; wait until some have ended"))
+}
 
 #[derive(Default)]
 struct Inner {
@@ -273,8 +289,7 @@ struct Inner {
     running: HashMap<String, Running>,
     /// The kernel's number of the first agent process of this run. Numbers only grow, so what is younger may stem from an agent.
     first: Option<u64>,
-    /// Programs this process started for an agent: the kernel's number, and the agent's id.
-    children: Vec<(u64, String)>,
+    children: Vec<Child>,
 }
 
 pub struct Manager {
@@ -781,7 +796,7 @@ impl Manager {
         // SAFETY: plain getsid(2).
         chain.push(unsafe { libc::getsid(pid) });
         let g = self.lock();
-        let stems = || chain.iter().filter_map(|p| super::lineage::number(*p)).find_map(|n| g.children.iter().find(|(c, _)| *c == n)).map(|(_, id)| id.clone());
+        let stems = || chain.iter().filter_map(|p| super::lineage::number(*p)).find_map(|n| g.children.iter().find(|c| c.number == n)).map(|c| c.agent.clone());
         let by_child = || stems().map(|id| g.running.get_key_value(&id).ok_or(()));
         let nobody = || super::tools::Guest { id: String::new(), pid, cwd: String::new(), files: Files::Read, given: vec![], name: String::new(), owner: String::new(), list: None };
         let (id, run) = match g.running.iter().find(|(_, r)| chain.contains(&r.worker.pid())).map(Ok).or_else(by_child) {
@@ -794,7 +809,7 @@ impl Manager {
                 return super::lineage::cut_loose(&chain, first).then(nobody);
             }
         };
-        let r = g.records.iter().find(|r| r.id == *id)?;
+        let Some(r) = g.records.iter().find(|r| r.id == *id) else { return Some(nobody()) };
         Some(super::tools::Guest { id: id.clone(), pid: run.worker.pid(), cwd: r.cwd.clone(), files: r.files, given: r.tools.clone(), name: r.name.clone(), owner: owner_of(r), list: r.limited.then(|| list_of(r)) })
     }
 
@@ -804,11 +819,10 @@ impl Manager {
         let Some(agent) = self.guest(pid) else { return spawn() };
         // Under the lock, so that `guest` cannot answer for it before it is noted.
         let mut g = self.lock();
+        room_for_child(&mut g.children)?;
         let child = spawn()?;
-        if let Some(number) = pid_of(&child).and_then(|p| super::lineage::number(p as i32)) {
-            g.children.push((number, agent.id));
-            let over = g.children.len().saturating_sub(MAX_CHILDREN);
-            g.children.drain(..over);
+        if let Some((pid, number)) = pid_of(&child).and_then(|p| Some((p as i32, super::lineage::number(p as i32)?))) {
+            g.children.push(Child { pid, number, agent: agent.id });
         }
         Ok(child)
     }
@@ -1303,6 +1317,20 @@ fn end_leftover(pid: i32, session_id: &str) {
 #[cfg(test)]
 mod seat_tests {
     use super::*;
+
+    #[test]
+    fn a_running_program_of_an_agent_is_never_forgotten() {
+        let me = std::process::id() as i32;
+        let number = super::super::lineage::number(me).unwrap();
+        let running = || Child { pid: me, number, agent: "a".into() };
+        // The same pid with another number is a program that has ended.
+        let mut all: Vec<Child> = (1..MAX_CHILDREN as u64 + 9).map(|n| Child { pid: me, number: number + n, agent: "b".into() }).collect();
+        all.insert(0, running());
+        room_for_child(&mut all).unwrap();
+        assert!(all.len() == 1 && all[0].agent == "a");
+        all.extend((1..MAX_CHILDREN).map(|_| running()));
+        assert!(room_for_child(&mut all).is_err() && all.len() == MAX_CHILDREN);
+    }
 
     #[test]
     fn a_member_seated_by_an_older_muya_does_not_count_as_the_operator() {

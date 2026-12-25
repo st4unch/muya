@@ -765,7 +765,7 @@ impl Rpc {
         }
         // Tab names are the app's: no agent needs other sessions' titles.
         // What was said is masked for agents, and only the tools search_history and read_history do that.
-        if matches!(method, "sessions.titles" | "sessions.rename" | "sessions.search" | "sessions.around" | "sessions.history" | "sessions.export" | "sessions.transcript"
+        if matches!(method, "sessions.tail" | "sessions.send_command" | "sessions.titles" | "sessions.rename" | "sessions.search" | "sessions.around" | "sessions.history" | "sessions.export" | "sessions.transcript"
             | "sessions.archive" | "sessions.archived" | "sessions.restore")
             && caller != crate::rpc_bridge::Caller::Operator {
             return Err(format!("BadRequest: {method} is app-only"));
@@ -1423,7 +1423,7 @@ mod operator_only_tests {
     fn an_agent_caller_is_refused_what_the_page_does_with_histories() {
         let rpc = Rpc::new(schedules::ScheduleState::client());
         let cancel = AtomicBool::new(false);
-        for m in ["sessions.search", "sessions.around", "sessions.history", "sessions.export", "sessions.transcript", "sessions.archive", "sessions.archived", "sessions.restore"] {
+        for m in ["sessions.tail", "sessions.send_command", "sessions.search", "sessions.around", "sessions.history", "sessions.export", "sessions.transcript", "sessions.archive", "sessions.archived", "sessions.restore"] {
             let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, r#"{"agents":[]}"#, &cancel).unwrap_err();
             assert_eq!(e, format!("BadRequest: {m} is app-only"));
             // These two take anything and would read the real histories; tests/rpc.rs asks them as the app.

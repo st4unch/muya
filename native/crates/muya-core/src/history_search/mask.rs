@@ -51,6 +51,15 @@ impl Mask {
         Self { generation: 1, store: Store::Locked, forms: vec![], any: None }
     }
 
+    /// For a store that is locked while agents still use copies of some entries.
+    pub fn locked_with(copies: &[(String, Zeroizing<String>)]) -> Result<Self, String> {
+        if copies.is_empty() {
+            return Ok(Self::locked());
+        }
+        let m = Self::of(copies)?;
+        Ok(Self { generation: m.generation ^ (1 << 63), store: Store::Locked, ..m })
+    }
+
     /// For a Mac without a store.
     pub fn absent() -> Self {
         Self { store: Store::Absent, ..Self::locked() }
@@ -135,6 +144,15 @@ mod tests {
         for t in ["sk-learn-has-a-long-name-here", "basic understanding-of-it", "task-1234567890123456789", "eyJ is how they start"] {
             assert_eq!(m.hide(t.into()), t);
         }
+    }
+
+    #[test]
+    fn a_copy_that_is_in_use_goes_while_the_store_is_locked() {
+        let copy = [("router".to_string(), Zeroizing::new("wombat-Q7x9".to_string()))];
+        let m = Mask::locked_with(&copy).unwrap();
+        assert_eq!(m.hide("is wombat-Q7x9.".into()), "is [masked].");
+        assert!(m.store == Store::Locked && m.generation != Mask::of(&copy).unwrap().generation);
+        assert_eq!(Mask::locked_with(&[]).unwrap().generation, Mask::locked().generation);
     }
 
     /// A guess in a conversation gets the same answer whichever entry it hits, or none that is stored.

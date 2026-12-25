@@ -1663,13 +1663,18 @@ fn is_history(op: &str) -> bool {
 /// What to mask for an agent that reads histories. An open store that cannot be read is an error: nothing may go out unmasked.
 fn history_mask<H: BrokerHost>(host: &H) -> Result<crate::history_search::Mask, String> {
     use crate::history_search::Mask;
+    // Copies of handed entries are used while the store is locked, so they are masked then too.
+    let copies = || handed(host).map(|h| h.masks()).unwrap_or_default();
     if !host.vault_is_unlocked() {
-        return Ok(if host.vault_is_absent() { Mask::absent() } else { Mask::locked() });
+        return if host.vault_is_absent() { Ok(Mask::absent()) } else { Mask::locked_with(&copies()) };
     }
     match host.vault_values() {
-        Ok(values) => Mask::of(&values),
+        Ok(mut values) => {
+            values.extend(copies());
+            Mask::of(&values)
+        }
         // It was locked in between.
-        Err(_) if !host.vault_is_unlocked() => Ok(Mask::locked()),
+        Err(_) if !host.vault_is_unlocked() => Mask::locked_with(&copies()),
         Err(_) => Err("The Password Store could not be read, so its values could not be masked. Nothing was read from the histories; try again.".into()),
     }
 }
