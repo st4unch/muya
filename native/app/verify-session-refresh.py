@@ -85,7 +85,7 @@ for theme in ("dark", "light"):
     said = dbg(f"refresh-click {uuid}")
     check(said == "ok", f"a click on the mark asks first ({theme})", said)
     dbg(f"refresh-shot {SHOTS}/refresh-dialog-{theme}.png")
-check(len(argv()) == 1, "asking alone restarts nothing", argv())
+check(len(argv()) == 1, "asking alone restarts nothing, and the app started no Claude of its own", argv())
 before = tabs()
 dbg(f"refresh-now {uuid}")
 check(until(lambda: not rows(), 40), "the mark goes", rows())

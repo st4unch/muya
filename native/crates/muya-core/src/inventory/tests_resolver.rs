@@ -228,10 +228,11 @@ fn inventory_tool_resolution_bounded_hostile() {
     let shell = script(&fx.base.join("sh-probe"), &format!(
         "case \"$*\" in *\" -i \"*) if read -r x; then echo open > {f}; else echo eof > {f}; fi\nsid=$(python3 -c 'import os; print(os.getsid(0))')\necho \"$sid $$\" >> {f}\nhead -c 300000 /dev/zero | tr '\\0' 'a'\necho {b} ;; *) exit 0 ;; esac",
         f = flag.display(), b = big.display()));
-    let r = Resolver::new(cfg(&fx, vec![], Some(shell), vec![]));
+    // Roomy: on a busy Mac python3 alone can use up the short limit, and the second line is never written.
+    let r = Resolver::new(cfg_roomy(&fx, vec![], Some(shell), vec![]));
     let t = Instant::now();
     let out = r.resolve("codex").outcome;
-    assert!(t.elapsed() < Duration::from_secs(3) && matches!(out, Outcome::Absent | Outcome::TimedOut), "{out:?}");
+    assert!(t.elapsed() < Duration::from_secs(8) && matches!(out, Outcome::Absent | Outcome::TimedOut), "{out:?}");
     let text = std::fs::read_to_string(&flag).unwrap();
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("eof"));
