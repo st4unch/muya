@@ -363,7 +363,7 @@ def session_start(name, task):
     with open(HOME + "/registry", "w") as f:
         json.dump([{"sessionId": "sess-docs", "pid": int(open(WORK + "/tab.pid").read()), "kind": "interactive", "cwd": HOME + "/project", "name": "docs tab", "status": "idle"}], f)
     with open(WORK + "/start.req", "w") as f:
-        f.write(json.dumps({"op": "start_background_agent", "name": name, "task": task, "cwd": HOME + "/project", "engine": "claude"}) + "\n")
+        f.write(json.dumps({"op": "start_background_agent", "name": name, "task": task, "cwd": HOME + "/project", "engine": "claude", "tools": ["skills", "ssh_run"]}) + "\n")
     dbg("type " + json.dumps(f"/usr/bin/nc -U -w 15 {WORK}/b.sock < {WORK}/start.req > {WORK}/start.out\n"))
     until(lambda: os.path.exists(WORK + "/start.out") and os.path.getsize(WORK + "/start.out") > 0, 20)
     dbg("rail Agents")
@@ -402,6 +402,11 @@ for name in ("Report", "Handed"):
     dbg(f"bg-press {name} close")
     check(until(lambda: card(name).get("state") == "Closed"), f"{name} is closed", card(name))
 check(card("Handed")["facts"]["Started by"] == "docs tab" and card("Handed").get("result") == "The result is for docs tab.", "a session's agent says whom the result is for", card("Handed"))
+check(dbg("bg-press Handed again") == "ok" and dbg("bg-form see-tools").startswith("skills,ssh_run|") and "also gets ssh_run" in dbg("bg-form see-tools"), "Run again keeps a single tool, and says so", dbg("bg-form see-tools"))
+shots("again-tools")
+dbg("bg-form role Worker")
+check(dbg("bg-form see-tools").startswith("skills|") and "ssh_run" not in dbg("bg-form see-tools"), "another role leaves it out", dbg("bg-form see-tools"))
+dbg("bg-form cancel")
 check(card("Report").get("result") == "", "the operator's agent has no such line", card("Report"))
 check(card("Report").get("held", 9999) <= 300 and card("Handed").get("held", 9999) <= 300, "the list carries no whole reply", [card(n).get("held") for n in ("Report", "Handed")])
 shots("long-closed")

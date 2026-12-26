@@ -103,13 +103,14 @@ extension DebugServer {
             switch p.first {
             case "name": f.name.stringValue = v; case "task": f.task.string = v; case "folder": f.folder.stringValue = v; case "model": f.model.stringValue = v
             case "engine": f.choose(engine: v == "auto" ? "" : v)
-            case "role": f.roleSelect.selected = max(0, f.roleSelect.titles.firstIndex(of: v) ?? 0); f.showRole()
+            case "role": f.roleSelect.selected = max(0, f.roleSelect.titles.firstIndex(of: v) ?? 0); f.roleSelect.onChange?(f.roleSelect.selected)
             case "tools":
                 f.toolButtons.filter { v.split(separator: ",").contains(Substring($0.title)) }.forEach { $0.performClick(nil) }
                 if let b = f.toolButtons.last { b.scrollToVisible(b.bounds.insetBy(dx: 0, dy: -40)) }
                 return f.toolButtons.map { ($0.state == .on ? "+" : "") + $0.title }.joined(separator: ",")
             case "task-help": return f.taskHelpText
             case "see-task": return f.task.string
+            case "see-tools": return f.pickedTools.joined(separator: ",") + "|" + f.toolHelpText
             case "see": return "\(f.role?.name ?? "None")|\(f.name.stringValue)|\(f.engine.options.joined(separator: ","))|\(f.engineID)|\(f.permission.isHiddenOrHasHiddenAncestor ? "fixed" : f.permission.titles.joined(separator: ","))"
             case "pi-model": if let i = f.piModel.titles.firstIndex(of: v), !f.piModel.disabled.contains(i) { f.piModel.selected = i; f.piModel.onChange?(i) }; return f.piModel.titles.joined(separator: ",")
             case "see-pi": return "\(f.piModel.titleOfSelectedItem ?? "")|\(f.engineHelpText)|\(f.rulesNoteText)|\(f.piModel.disabled.sorted().map { f.piModel.titles[$0] }.joined(separator: ","))"

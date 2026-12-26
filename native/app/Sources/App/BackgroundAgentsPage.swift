@@ -554,7 +554,10 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
     var rulesNoteText: String { rulesNote.isHidden ? "" : rulesNote.stringValue }
     private let toolGroups: [BackgroundToolGroup], toolHelp = ThemedText.plainHelper("")
     let toolButtons: [DayToggle]
-    var pickedTools: [String] { toolButtons.filter { $0.state == .on }.map { toolGroups[$0.tag].id } }
+    /// From the run before, without a button here.
+    private var otherTools: [String] = []
+    var pickedTools: [String] { toolButtons.filter { $0.state == .on }.map { toolGroups[$0.tag].id } + otherTools }
+    var toolHelpText: String { toolHelp.stringValue }
     private let roles: [BackgroundRole], roleHelp = ThemedText.plainHelper("")
     let roleSelect: ThemedSelect
     private var modelGroup = NSView(), permissionGroup = NSView()
@@ -593,7 +596,7 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
         error.textColor = Theme.dynamic(.dangerText); error.isHidden = true
         error.widthAnchor.constraint(equalToConstant: 310).isActive = true
         let frame = ModalFrame.make(title: panel.title, footerLeft: BackgroundAskParts.fill([hint, error], spacing: 0), footerRight: [cancel, start], width: 540, height: min(672, max(420, room)))
-        roleSelect.setAccessibilityLabel("Role"); roleSelect.onChange = { [weak self] _ in self?.showRole() }
+        roleSelect.setAccessibilityLabel("Role"); roleSelect.onChange = { [weak self] _ in self?.otherTools = []; self?.showRole() }
         frame.add(frame.group("Role", roleSelect, helper: roleHelp))
         frame.add(frame.group("Name", FieldBox(name)))
         frame.add(frame.group("Task", taskFrame, helper: taskHelp))
@@ -623,6 +626,7 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
         name.stringValue = a.name; task.string = a.task; rules.isOn = a.projectRules
         if let n = AgentRunsLogic.taskNote(a.task) { taskHelp.stringValue = n; taskHelp.textColor = Theme.dynamic(.warningText) }
         for b in toolButtons where a.tools.contains(toolGroups[b.tag].id) { b.state = .on }
+        otherTools = AgentRunsLogic.otherTools(a.tools, groups: toolGroups.map(\.id)); showToolHelp()
         if !a.permission.isEmpty { wantedPermission = a.permission }
         choose(engine: a.engine)
         if isPi { fillModels(keep: a.model) } else { model.stringValue = a.model }
@@ -635,10 +639,15 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
     func showRole() {
         let was = engine.options.count == 3 ? BackgroundRole.engineIDs[engine.selected] : ""
         roleHelp.stringValue = role.map { $0.description + ($0.readsOnly ? " The folder is closed for writing." : "") } ?? "It gets only your task, with no ready-made instructions."
-        toolHelp.stringValue = role?.readsOnly == true ? "This role gets only the tools that read." : "None are needed for work in the folder. They run outside the agent's sandbox."
+        showToolHelp()
         if name.stringValue == filled { filled = role?.name ?? ""; name.stringValue = filled }
         engine.options = role == nil ? ["Claude", "Pi"] : ["Automatic", "Claude", "Pi"]
         choose(engine: role == nil && was.isEmpty ? "claude" : was)
+    }
+
+    private func showToolHelp() {
+        let usual = role?.readsOnly == true ? "This role gets only the tools that read." : "None are needed for work in the folder. They run outside the agent's sandbox."
+        toolHelp.stringValue = [usual, AgentRunsLogic.otherToolsNote(otherTools)].compactMap { $0 }.joined(separator: " ")
     }
 
     private var choices: [BackgroundAgentsLogic.PermissionChoice] { BackgroundAgentsLogic.permissions(engine: engineID) }

@@ -31,7 +31,7 @@ The page is one long list of cards. With a few runs, the crews and the answer of
 - [ ] AC4: Details offers all of: answer in full with Copy, questions with Allow and Deny, message field, Stop, Close, Remove, problems and notes; for a crew its steps, the answer field, Stop and Remove.
 - [ ] AC5: When the page opens and an agent asks something, that agent's details are open.
 - [ ] AC6: A message that is being typed survives every change of the list and of the selection.
-- [ ] AC7: Run again opens the form with name, engine, model, folder, role, tools, permission and project rules of that run, and starts nothing by itself. The task is filled in while Muya still has it; when it is gone or was cut, the form says so.
+- [ ] AC7: Run again opens the form with name, engine, model, folder, role, tools, permission and project rules of that run, and starts nothing by itself. The task is filled in while Muya still has it; when it is gone or was cut, the form says so. Single tools, which have no button in the form, go along and are named.
 - [ ] AC8: An agent or crew run that was limited to entries of the Password Store has no Run again, and the details say why.
 - [ ] AC9: Below 760 points the details open over the list, and × goes back to it.
 - [ ] AC10: Colours come from Theme tokens only.

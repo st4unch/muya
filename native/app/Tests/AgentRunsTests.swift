@@ -48,6 +48,10 @@ func runAgentRunsTests() {
         }
         check(L.whyNotAgain(agent("a", "closed")) == nil && L.canRunAgain(run("r", "done"), crewExists: true) && !L.canRunAgain(run("r", "done"), crewExists: false) && !L.canRunAgain(run("r", "running"), crewExists: true), "crews")
     }
+    test("agent runs: tools without a button go along and are named") {
+        let other = L.otherTools(["skills", "ssh_run", "all"], groups: ["ssh", "skills"])
+        check(other == ["ssh_run", "all"] && L.otherToolsNote(other)?.contains("ssh_run, all of Muya's tools.") == true && L.otherToolsNote([]) == nil, "\(other)")
+    }
     test("agent runs: the form says when the task is gone or cut") {
         check(L.taskNote("") != nil && L.taskNote("Short…") == nil && L.taskNote(String(repeating: "x", count: 4000) + "…") != nil && L.taskNote(String(repeating: "x", count: 4000)) == nil, "note")
     }
