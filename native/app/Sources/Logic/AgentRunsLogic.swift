@@ -91,6 +91,12 @@ public enum AgentRunsLogic {
     public static func whyNotAgain(_ a: BackgroundAgent) -> String? { ended(a) && a.limited ? limitedWhy : nil }
     public static func whyNotAgain(_ r: CrewRun) -> String? { !r.canStop && r.limited ? limitedWhy : nil }
 
+    /// The tools of the run before that the form has no button for: single ones, or "all". They go along unchanged and are named in the form.
+    public static func otherTools(_ tools: [String], groups: [String]) -> [String] { tools.filter { !groups.contains($0) } }
+    public static func otherToolsNote(_ tools: [String]) -> String? {
+        tools.isEmpty ? nil : "As before, it also gets \(tools.map { $0 == "all" ? "all of Muya's tools" : $0 }.joined(separator: ", ")). Choose another role to leave that out."
+    }
+
     /// The daemon keeps the task in memory only, and no more than 4000 bytes of it, cut with "…".
     public static func taskNote(_ task: String) -> String? {
         if task.isEmpty { return "Muya no longer has the task: it is never stored. Write it again." }
