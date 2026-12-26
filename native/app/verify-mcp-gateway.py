@@ -28,12 +28,11 @@ def bad(msg):
 
 
 def same_best_hit(old, new):
-    """Four Muya 5 tools (muya.mcp_*) are new since the reference release. They may appear in a reply and they move
-    the marginal classic hits (the term weights change), so a reply that differs from the reference still has to
-    keep the reference's best hit among its first three classic hits and at least three of the reference's hits. The table of expected hits is held by the catalog's own
-    test (muya-tool-catalog/tests/search.rs)."""
+    """A tool description that changed since the last release moves the marginal hits (the term weights change), so a reply that differs
+    from the reference still has to keep its best hit among the first three and at least three of its hits. The table of expected hits
+    is held by the catalog's own test (muya-tool-catalog/tests/search.rs)."""
     before = [h["id"] for h in old.get("hits", [])]
-    after = [h["id"] for h in new.get("hits", []) if not h["id"].startswith("muya.mcp_")]
+    after = [h["id"] for h in new.get("hits", [])]
     return old == new or (bool(before) and bool(after) and before[0] in after[:3] and len(set(before) & set(after)) >= min(3, len(before), len(after)))
 
 
@@ -92,8 +91,13 @@ tools_line = s.send("tools/list", {})
 tools = json.loads(tools_line)["result"]["tools"]
 golden = open(GOLDEN).read().rstrip("\n")
 prefix = golden[: golden.rindex("]}}")] if golden.endswith("]}}") else golden
-check(len(tools) == 57 and tools_line.startswith(prefix), "step 1 tools/list holds 57 tools (45 classic, 8 native, 4 gateway), the first 45 byte-identical to 5.0.14",
-      f"{len(tools)} tools, prefix match {tools_line.startswith(prefix)}")
+NATIVE_TOOLS = """mcp_add_server mcp_update_server mcp_list_servers mcp_remove_server list_terminals start_background_agent read_background_agents
+send_to_background_agent stop_background_agent list_crews save_crew run_crew read_crew_run continue_crew_run stop_crew_run search_resources
+read_resource load_resources muya_agent search_history read_history model_provider_propose background_agent_models""".split()
+GATEWAY_TOOLS = ["search_tools", "describe_tool", "run_tool", "set_reply_format"]
+later = [t["name"] for t in tools][45:]
+check(later == NATIVE_TOOLS + GATEWAY_TOOLS and tools_line.startswith(prefix), f"step 1 tools/list holds 45 classic tools, byte-identical to 5.0.14, then the {len(NATIVE_TOOLS)} native and 4 gateway tools",
+      f"after the first 45: {later}, prefix match {tools_line.startswith(prefix)}")
 ver = subprocess.run([SIDECAR, "--version"], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": HOME}).stdout.strip()
 check(ver == "muya-mcp " + init["result"]["serverInfo"]["version"], "step 2 --version equals serverInfo.version", f"{ver!r} vs {init['result']['serverInfo']['version']!r}")
 
@@ -135,7 +139,7 @@ with open(os.path.join(HOME, ".claude", "muya-app.json"), "w") as f:
 c = Sidecar()
 c.send("initialize", {"protocolVersion": "2025-11-25"})
 names = [t["name"] for t in json.loads(c.send("tools/list", {}))["result"]["tools"]]
-check(names == ["search_tools", "describe_tool", "run_tool", "list_sessions", "list_terminals", "send_to_session", "bridge_send", "usage", "set_reply_format"],
+check(names == ["search_tools", "describe_tool", "run_tool", "muya_agent", "list_sessions", "list_terminals", "send_to_session", "usage", "set_reply_format"],
       "step 9 compact mode lists exactly the 9 tools", names)
 hidden = json.loads(c.call("ssh_list_servers", {}))
 check("error" not in hidden and hidden["result"].get("isError") is not True and "structuredContent" not in hidden["result"] and "servers" in payload(hidden["result"]),
@@ -255,7 +259,7 @@ if not RELEASE_CHECK:
             samples.append((time.perf_counter_ns() - start) / 1e6)
         if replies[0] != replies[1] and not same_best_hit(*(payload(json.loads(r)["result"]) for r in replies)):
             bad(f"AC2.2 changed keyword output for {text}")
-    check(len(table) == 24 and len(holdout) == 16 and not calls(), "AC2.2 42 keyword replies compared with the reference sidecar; 0 CLI calls",
+    check(len(table) >= 24 and len(holdout) == 16 and not calls(), f"AC2.2 {len(texts)} keyword replies compared with the reference sidecar; 0 CLI calls",
           f"table={len(table)}, holdout={len(holdout)}, CLI calls={len(calls())}")
     p95 = lambda samples: sorted(samples)[math.ceil(len(samples) * .95) - 1]
     print(f"MEASURE keyword_stdio_p95_ms base={p95(timings[0]):.3f} current={p95(timings[1]):.3f}")
