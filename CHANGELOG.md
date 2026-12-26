@@ -32,6 +32,10 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **"Copy from Password Store" in the provider form** did nothing when it was clicked.
 - **Muya fits a 14-inch display.** A window from a larger display is brought fully onto the smaller one, and dialogs are no longer higher than their window.
 - **Terminals no longer repeat or break lines** after the window, a panel or a tab changed their size.
+- **Terminals no longer show pieces of colour codes or leftover rows** after you covered the window or switched tabs while an agent was
+  writing. Muya copied the screen in the middle of a code; full-screen programs such as Claude never corrected it.
+- **A search on the Agents page that finds nothing** says so instead of leaving an empty list, and Run again keeps single tools.
+- **Installing the Muya plugin** uses the newest Claude on your Mac when an older one is installed too.
 - **A tab you renamed in Muya follows Claude again.** The name given last counts: a later `/rename`, or a new name on the Sessions page, reaches the open tab.
 - **A session restart is no longer lost** when something looked at it at the same moment.
 - **A note deleted while it was being synced** no longer comes back.
