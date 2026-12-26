@@ -100,7 +100,10 @@ def error(reply):
 
 
 def children():
-    return subprocess.run(["pgrep", "-P", DAEMON], text=True, capture_output=True).stdout.split()
+    """The daemon's child processes, without the short `git rev-parse` the open window asks for every three seconds."""
+    rows = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], text=True, capture_output=True).stdout.splitlines()
+    found = [row.split(None, 2) for row in rows]
+    return [r[0] for r in found if len(r) == 3 and r[1] == str(DAEMON) and not (r[2].startswith("git -C ") or r[2] == "(git)")]
 
 
 def rss():

@@ -25,16 +25,16 @@ The page is one long list of cards. With a few runs, the crews and the answer of
 - Out: storing the task of an agent. It may hold a secret and stays in memory only.
 
 ## 3. Acceptance Criteria
-- [ ] AC1: Crews and ready-made agents show as cards, with Start on the card and Change/Delete/Edit in its menu.
-- [ ] AC2: Running holds every agent that is open and every crew run that can be stopped; History holds the others. Both tabs show their count.
-- [ ] AC3: Search filters both tabs by name, engine, model, folder, task, goal, state and who started it.
-- [ ] AC4: Details offers all of: answer in full with Copy, questions with Allow and Deny, message field, Stop, Close, Remove, problems and notes; for a crew its steps, the answer field, Stop and Remove.
-- [ ] AC5: When the page opens and an agent asks something, that agent's details are open.
-- [ ] AC6: A message that is being typed survives every change of the list and of the selection.
-- [ ] AC7: Run again opens the form with name, engine, model, folder, role, tools, permission and project rules of that run, and starts nothing by itself. The task is filled in while Muya still has it; when it is gone or was cut, the form says so. Single tools, which have no button in the form, go along and are named.
-- [ ] AC8: An agent or crew run that was limited to entries of the Password Store has no Run again, and the details say why.
-- [ ] AC9: Below 760 points the details open over the list, and × goes back to it.
-- [ ] AC10: Colours come from Theme tokens only.
+- [x] AC1: Crews and ready-made agents show as cards, with Start on the card and Change/Delete/Edit in its menu.
+- [x] AC2: Running holds every agent that is open and every crew run that can be stopped; History holds the others. Both tabs show their count.
+- [x] AC3: Search filters both tabs by name, engine, model, folder, task, goal, state and who started it.
+- [x] AC4: Details offers all of: answer in full with Copy, questions with Allow and Deny, message field, Stop, Close, Remove, problems and notes; for a crew its steps, the answer field, Stop and Remove.
+- [x] AC5: When the page opens and an agent asks something, that agent's details are open.
+- [x] AC6: A message that is being typed survives every change of the list and of the selection.
+- [x] AC7: Run again opens the form with name, engine, model, folder, role, tools, permission and project rules of that run, and starts nothing by itself. The task is filled in while Muya still has it; when it is gone or was cut, the form says so. Single tools, which have no button in the form, go along and are named.
+- [x] AC8: An agent or crew run that was limited to entries of the Password Store has no Run again, and the details say why.
+- [x] AC9: Below 760 points the details open over the list, and × goes back to it.
+- [x] AC10: Colours come from Theme tokens only.
 
 ## 4. Protection List
 - `background.*` calls and their parameters; `BackgroundAskCard` (what is approved is what is read); the Control bar; the forms' checks.

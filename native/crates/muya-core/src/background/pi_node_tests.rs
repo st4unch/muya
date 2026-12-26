@@ -288,7 +288,7 @@ fn the_shells_proxy_is_used_and_named_without_its_password() {
     assert_eq!(*proxy.first_line.lock().unwrap(), "GET http://node.example.test/node.tar.xz HTTP/1.1");
     let direct = serve(ok(body.clone()));
     get(&release(&direct.url, &body), &[("HTTPS_PROXY", "http://127.0.0.1:1"), ("no_proxy", "example.test, 127.0.0.1:80")]).0.unwrap();
-    let f = get(&r, &[("ALL_PROXY", "http://me:secret@127.0.0.1:1/")]).0.unwrap_err();
+    let f = get(&r, &[("ALL_PROXY", "http://me:secret@127.0.0.1:1/")]).0.unwrap_err(); // a made-up address; git-verify:allow
     assert_eq!(f, Fail::Offline(Some("127.0.0.1:1".into())));
     assert_eq!(get(&r, &[("ALL_PROXY", "socks5h://127.0.0.1:1")]).0.unwrap_err(), Fail::Socks);
     assert_eq!(get(&release("http://127.0.0.1:1/x", &body), &[]).0.unwrap_err(), Fail::Offline(None));

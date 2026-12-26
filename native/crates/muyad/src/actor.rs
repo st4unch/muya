@@ -2,6 +2,7 @@
 //! Everything that reads or changes the terminal goes through this thread's channel, so a
 //! snapshot and the start of live output for a new subscriber are atomic.
 
+use crate::screen_copy::Screen;
 use libghostty_vt::fmt::{Format, Formatter, FormatterOptions};
 use libghostty_vt::screen::CellWide;
 use libghostty_vt::style;
@@ -126,7 +127,7 @@ struct Persisting {
 }
 
 impl Persisting {
-    fn base(&mut self, term: &Terminal, end_seq: u64) {
+    fn base(&mut self, term: &Screen, end_seq: u64) {
         let snap = muya_core::scrollback::bound_base(&snapshot(term), muya_core::scrollback::SCROLLBACK_PERSIST_BYTES);
         self.policy.based_at(end_seq);
         self.epoch = self.p.hub.epoch();
@@ -136,7 +137,7 @@ impl Persisting {
         }
     }
 
-    fn apply(&mut self, f: Option<muya_core::scrollback::Flush>, term: &Terminal, end_seq: u64) {
+    fn apply(&mut self, f: Option<muya_core::scrollback::Flush>, term: &Screen, end_seq: u64) {
         match f {
             // After a dropped write the file has a gap: nothing is appended until a new base is queued.
             Some(muya_core::scrollback::Flush::Segment { .. }) if self.p.hub.needs_rebase(&self.p.uuid) => {}
@@ -149,7 +150,7 @@ impl Persisting {
     }
 
     /// The first base waits for replay: an existing file is what a restore reads, so it is replaced only then.
-    fn tick(&mut self, term: &Terminal, replaying: bool, end_seq: u64) {
+    fn tick(&mut self, term: &Screen, replaying: bool, end_seq: u64) {
         use crate::scrollback_host::KeyState;
         if self.p.hub.session_failed(&self.p.uuid) {
             return;
@@ -170,13 +171,13 @@ impl Persisting {
     }
 
     /// The bytes kept so far were written for another size; a restore replays the file into one terminal of one size.
-    fn resized(&mut self, term: &Terminal, end_seq: u64) {
+    fn resized(&mut self, term: &Screen, end_seq: u64) {
         if self.started && !self.p.hub.session_failed(&self.p.uuid) {
             self.base(term, end_seq);
         }
     }
 
-    fn output(&mut self, seq: u64, data: &[u8], term: &Terminal, end_seq: u64) {
+    fn output(&mut self, seq: u64, data: &[u8], term: &Screen, end_seq: u64) {
         if !self.started || self.p.hub.session_failed(&self.p.uuid) {
             return;
         }
@@ -185,7 +186,7 @@ impl Persisting {
         }
     }
 
-    fn flush(&mut self, term: &Terminal, end_seq: u64) {
+    fn flush(&mut self, term: &Screen, end_seq: u64) {
         if self.started && !self.p.hub.session_failed(&self.p.uuid) {
             let f = self.policy.flush_now();
             self.apply(f, term, end_seq);
@@ -213,6 +214,7 @@ pub fn run(
     .expect("terminal");
     // Grapheme clustering on, like the Ghostty app (keeps 👍🏽 and 🇹🇷 in one cell; S1).
     let _ = term.set_mode(Mode::new(2027, ModeKind::Dec), true);
+    let mut term = Screen::new(term);
     // While the ring is replayed, the program's old queries must not be answered again: the
     // replies would reach it as unexpected input.
     let replay = Rc::new(Cell::new(replaying));
@@ -318,7 +320,7 @@ pub fn run(
                 settle_at = Some(std::time::Instant::now() + SCREEN_SETTLE);
             }
             Cmd::Replayed { modes } => {
-                term.vt_write(modes.as_bytes());
+                term.insert(modes.as_bytes());
                 replay.set(false);
             }
             Cmd::Exited(status) => {
@@ -469,9 +471,9 @@ fn plain_text(term: &Terminal) -> String {
     }
 }
 
-/// A VT stream that rebuilds the terminal (screen, scrollback, styles, modes, cursor) on a fresh
+/// A VT stream that rebuilds the terminal (screen, scrollback, styles, modes, cursor, the sequence under way) on a fresh
 /// replica: what the app's renderer starts from when it attaches.
-fn snapshot(term: &Terminal) -> Vec<u8> {
+fn snapshot(term: &Screen) -> Vec<u8> {
     let opts = FormatterOptions::new()
         .with_format(Format::Vt)
         // A soft-wrapped line goes out as one line, so the replica wraps it itself and joins it again when it gets wider.
@@ -491,7 +493,9 @@ fn snapshot(term: &Terminal) -> Vec<u8> {
         Ok(v) => {
             let mut out = [b"\x1bc".as_slice(), &v].concat();
             out.extend_from_slice(&blank_row_padding(term, &out));
+            out.extend_from_slice(&term.save_cursor_again());
             out.extend_from_slice(&final_cursor_position(term));
+            out.extend_from_slice(term.unfinished());
             out
         }
         Err(_) => Vec::new(),
@@ -569,7 +573,7 @@ fn pending_wrap_suffix(term: &Terminal, x: u16, y: u16) -> Vec<u8> {
 }
 
 /// A full SGR sequence for `st`: reset, then every attribute that is set.
-fn sgr(st: &style::Style) -> String {
+pub(crate) fn sgr(st: &style::Style) -> String {
     let mut p: Vec<String> = vec!["0".into()];
     for (on, code) in [
         (st.bold, "1"),
@@ -609,8 +613,8 @@ fn sgr(st: &style::Style) -> String {
 mod tests {
     use super::*;
 
-    fn term(cols: u16, rows: u16) -> Terminal<'static, 'static> {
-        Terminal::new(Options { cols, rows, max_scrollback: 10_000 }).expect("terminal")
+    fn term(cols: u16, rows: u16) -> Screen<'static, 'static> {
+        Screen::new(Terminal::new(Options { cols, rows, max_scrollback: 10_000 }).expect("terminal"))
     }
 
     fn cursor(t: &Terminal) -> (u16, u16) {
@@ -735,6 +739,36 @@ mod tests {
             replica.vt_write(&snap);
             assert_eq!(visible_lines(&replica), visible_lines(&src), "rows differ for {script:?}");
             assert_eq!(cursor(&replica), cursor(&src), "cursor differs for {script:?}");
+        }
+    }
+
+    /// A copy may be taken between any two bytes, also in the middle of an escape sequence or a character: the rest must
+    /// not come out as text ("107;128m" on the operator's screen) and nothing it did may be missing.
+    #[test]
+    fn a_copy_taken_at_any_byte_goes_on_like_the_source() {
+        let full_screen = concat!(
+            "$ claude\r\n\x1b]0;\u{2733} title\x07\x1b[?1049h\x1b[2J\x1b[H\x1b[?2026h\x1b[38;2;255;107;128m-316\x1b[0m one\r\n\u{23bf} ",
+            "\x1b[1mDeleted\x1b[22m \u{e7}al\u{131}\u{15f} \u{1f44d}\u{1f3fd}\x1b[?2026l\x1b[2;6r\x1b[6;1H\r\nscrolled\x1b[2S\x1b[r\x1b[8;1H",
+            "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\x1b7\x1b[3;5H\x1b[38;5;9mred\x1b8 back\x1b[4;1H\x1b[2L\x1b[1;4H\x1b[3P",
+            "\x1bP+q544e\x1b\\\x1b[7;1Hab\x1b[4b\x1b[7;30H\x1b[1K\x1b(0qqq\x1b(B end"
+        );
+        let normal = concat!("one\r\ntwo\x1b[31m red\x1b[0m\r\n", "\u{2500}\u{2500}\x1b[1A\x1b[2K\r\x1b[38;2;1;2;3mx\x1b[4;12Hy\x1b[0m\r\n");
+        for script in [full_screen, normal] {
+            let bytes = script.as_bytes();
+            let mut bad = Vec::new();
+            for cut in 0..=bytes.len() {
+                let mut src = term(40, 9);
+                src.vt_write(&bytes[..cut]);
+                let mut replica = term(40, 9);
+                replica.vt_write(&snapshot(&src));
+                for t in [&mut src, &mut replica] {
+                    t.vt_write(&bytes[cut..]);
+                }
+                if (visible_lines(&replica), cursor(&replica)) != (visible_lines(&src), cursor(&src)) {
+                    bad.push((cut, String::from_utf8_lossy(&bytes[cut.saturating_sub(12)..cut]).into_owned()));
+                }
+            }
+            assert!(bad.is_empty(), "{} of {} cuts differ: {bad:?}", bad.len(), bytes.len() + 1);
         }
     }
 

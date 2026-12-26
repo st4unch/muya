@@ -347,7 +347,7 @@ fn agent_id(w: &World, name: &str) -> String {
 #[test]
 fn ac9_a_background_agent_uses_only_the_entries_it_was_given() {
     let w = ready(true);
-    entry_named(&w, "other-key", "SENTINEL-OTHER-1234");
+    entry_named(&w, "other-key", "SENTINEL-OTHER-1234"); // a made-up value; git-verify:allow gitleaks:allow
     let p = server(&w, "p", works(1));
     let tab = w.tab("sess-A", Some("docs tab"));
     let run = |name: &str| json!({"command": ["/bin/sh", "-c", "printf %s \"$K\" | wc -c"], "cwd": w.d.work(), "env": {"K": format!("{{{{muya-secret:{name}}}}}")}});
@@ -513,7 +513,7 @@ fn ac10_only_members_that_may_change_files_use_the_entries_of_a_run() {
 #[test]
 fn ac9_an_operation_or_ssh_server_brings_no_other_entry() {
     let w = ready(true);
-    entry_named(&w, "other-key", "SENTINEL-OTHER-1234");
+    entry_named(&w, "other-key", "SENTINEL-OTHER-1234"); // a made-up value; git-verify:allow gitleaks:allow
     let op = |name: &str, entry: &str| json!({"name": name, "program": "/bin/sh", "pinnedArgv": ["-c", "printf %s \"$K\" | wc -c"], "secretId": entry, "envMap": {"K": "{{secret}}"}});
     std::fs::write(w.d.home().join(".claude/muya-agent-ops.json"), json!({"operations": [op("mine", "gateway-key"), op("theirs", "other-key")]}).to_string()).unwrap();
     // Nothing listens on that port, so a sign-in that is allowed ends there.
@@ -542,7 +542,7 @@ fn ac9_an_operation_or_ssh_server_brings_no_other_entry() {
 #[test]
 fn ac9_a_program_the_agent_starts_is_held_to_the_list_too() {
     let w = ready(true);
-    entry_named(&w, "other-key", "SENTINEL-OTHER-1234");
+    entry_named(&w, "other-key", "SENTINEL-OTHER-1234"); // a made-up value; git-verify:allow gitleaks:allow
     let far = json!({"id": "far", "label": "far", "host": "127.0.0.1", "port": 9, "username": "u", "connectionType": "direct", "credentialSource": {"kind": "local", "localCredId": "other-key"}, "agentAccess": true});
     std::fs::write(w.d.home().join(".claude/muya-ssh-config.json"), json!({"servers": [far]}).to_string()).unwrap();
     let asks = |request: Value| {

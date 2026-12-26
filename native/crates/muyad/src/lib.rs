@@ -6,6 +6,7 @@
 //! long ago repaint them.
 
 pub mod actor;
+mod screen_copy;
 pub mod bridge_host;
 pub mod broker_host;
 pub mod folder_access;
