@@ -96,15 +96,16 @@ mkdir -p "$HOME_DIR/work/beta-with-a-rather-long-project-folder-name-for-truncat
 SHOTS=${INV_SHOTS:-$HERE/screenshots}
 mkdir -p "$SHOTS"
 env HOME="$HOME_DIR" PATH="$WORK/bin:/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="$WORK" MUYA_SOCKET="$WORK/m.sock" \
-  MUYA_DEBUG_SOCKET="$WORK/app.sock" "$APP" >"$WORK/app.log" 2>&1 &
+  MUYA_DEBUG_SOCKET="$WORK/app.sock" "$APP" ${MUYA_APP_ARGS:-} >"$WORK/app.log" 2>&1 &
 PIDS+=($!); APPPID=$!
 for _ in $(seq 100); do [ -S "$WORK/app.sock" ] && break; sleep 0.1; done
 [ -S "$WORK/app.sock" ] || { bad "the throwaway app never bound its debug socket"; exit 1; }
 
-python3 -I "$HERE/verify-mcp-layout.py" "$SIDECAR" "$HOME_DIR" "$WORK/b.sock" "$WORK/m.sock" "$WORK/app.sock" "$SHOTS" \
+CHECKS=${MUYA_MCP_CHECKS:-verify-mcp-layout}   # verify-mcp-redesign.sh runs its own checks on this stack
+python3 -I "$HERE/$CHECKS.py" "$SIDECAR" "$HOME_DIR" "$WORK/b.sock" "$WORK/m.sock" "$WORK/app.sock" "$SHOTS" \
   || fails=$((fails + 1))
 kill -0 "$DAEMON" 2>/dev/null || bad "the throwaway muyad died during the run"
 kill -0 "$APPPID" 2>/dev/null || bad "the throwaway app died during the run"
 
-echo "verify-mcp-layout: $fails failure(s)"
+echo "$CHECKS: $fails failure(s)"
 [ "$fails" = 0 ]

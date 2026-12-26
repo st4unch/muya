@@ -59,6 +59,9 @@ final class TerminalView: MTKView, NSTextInputClient {
     required init(coder: NSCoder) { fatalError() }
 
     override var acceptsFirstResponder: Bool { true }
+    /// A page lies over the terminals: Tab must not leave it for a terminal that nobody sees.
+    static var covered = false
+    override var canBecomeKeyView: Bool { !Self.covered && super.canBecomeKeyView }
 
     // MARK: Accessibility (AC10 / AC26): the terminal is one text area whose value is the visible screen.
     // Screen readers and the Accessibility API read the rows; asked for only on demand (main thread).

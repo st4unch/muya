@@ -12,6 +12,14 @@ private func fillRounded(_ r: NSRect, radius: CGFloat, fill: NSColor?, stroke: N
 public final class ThemedCheckbox: NSControl {
     public var isOn: Bool { didSet { needsDisplay = true } }
     public var onChange: ((Bool) -> Void)?
+    /// Tab reaches it, Space turns it and it shows the focus ring.
+    public var keyboard = false
+    /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
+    public override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
+    public override var acceptsFirstResponder: Bool { keyboard && isEnabled && !Theme.clicking }
+    public override var focusRingMaskBounds: NSRect { keyboard ? bounds : .zero }
+    public override func drawFocusRingMask() { if keyboard { NSBezierPath(roundedRect: bounds, xRadius: 3.5, yRadius: 3.5).fill() } }
+    public override func keyDown(with event: NSEvent) { if keyboard, isEnabled, event.keyCode == 49 { toggle() } else { super.keyDown(with: event) } }
     public init(on: Bool = false) {
         isOn = on
         super.init(frame: NSRect(x: 0, y: 0, width: 16, height: 16))
@@ -37,7 +45,7 @@ public final class ThemedCheckbox: NSControl {
             fillRounded(r, radius: 3.5, fill: Theme.dynamic(.bgInput), stroke: Theme.dynamic(.borderControl))
         }
     }
-    public override func mouseDown(with event: NSEvent) { toggle() }
+    public override func mouseDown(with event: NSEvent) { if isEnabled { toggle() } }
     public override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
@@ -58,7 +66,17 @@ public final class ThemedSelect: NSControl {
     }
     required init?(coder: NSCoder) { fatalError() }
     public override var isFlipped: Bool { true }
-    public override var acceptsFirstResponder: Bool { true }
+    /// Space, Return and the down arrow open it and it shows the focus ring.
+    public var keyboard = false
+    /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
+    public override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
+    public override var acceptsFirstResponder: Bool { !keyboard || (isEnabled && !Theme.clicking) }
+    public override var focusRingMaskBounds: NSRect { keyboard ? bounds : .zero }
+    public override func drawFocusRingMask() { if keyboard { NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill() } }
+    public override func keyDown(with event: NSEvent) {
+        if keyboard, isEnabled, [36, 49, 125].contains(event.keyCode) { openMenu() } else { super.keyDown(with: event) }
+    }
+    public override func accessibilityPerformPress() -> Bool { guard isEnabled else { return false }; openMenu(); return true }
     public override func accessibilityValue() -> Any? { titles.indices.contains(selected) ? titles[selected] : nil }
     private var textFont: NSFont { ThemeFont.sans(13) }
     public override var intrinsicContentSize: NSSize {
@@ -88,7 +106,8 @@ public final class ThemedSelect: NSControl {
             p.lineWidth = 1.3; p.lineCapStyle = .round; p.lineJoinStyle = .round; p.stroke()
         }
     }
-    public override func mouseDown(with event: NSEvent) {
+    public override func mouseDown(with event: NSEvent) { if isEnabled { openMenu() } }
+    private func openMenu() {
         let menu = NSMenu()
         menu.autoenablesItems = false
         for (i, t) in titles.enumerated() {

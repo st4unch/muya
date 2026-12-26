@@ -567,6 +567,45 @@ fn ac9_a_program_the_agent_starts_is_held_to_the_list_too() {
     assert!(got[0].0.contains("FORBIDDEN"), "{}", got[0].0);
 }
 
+/// The program goes on while its agent is closed and opened again with more tools, and while the daemon is replaced.
+#[test]
+fn a_program_that_outlives_its_agent_gets_no_tools_again() {
+    let mut w = ready(true);
+    let tab = w.tab("sess-A", Some("docs tab"));
+    let (asks, sock) = (w.d.path("asks"), w.d.path("b.sock"));
+    std::fs::write(&asks, format!("{}\n", json!({"op": "background_tools"}))).unwrap();
+    // Asks whenever a file named "go-N" appears, and writes the answer to "got-N". Only programs of the system, which show no mark.
+    let script = "for n in 1 2 3; do while [ ! -e go-$n ]; do sleep 0.1; done; /usr/bin/nc -w 8 -U \"$1\" < \"$0\" > part; mv part got-$n; done";
+    let command = json!({"command": ["/bin/sh", "-c", script, asks.display().to_string(), sock.display().to_string()], "cwd": w.d.work(), "timeout": 300});
+    put_calls(&w, &[("run_with_secrets", command)]);
+    let given = json!({"name": "one", "task": "PROVIDERCALLS", "cwd": w.d.work(), "engine": "claude", "secrets": ["gateway-key"], "tools": ["run_with_secrets"]});
+    let (text, failed) = tab.tool("start_background_agent", given);
+    assert!(!failed, "{text}");
+    let work = w.d.work();
+    let answer = |n: u32| {
+        std::fs::write(work.join(format!("go-{n}")), "").unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while !work.join(format!("got-{n}")).exists() {
+            assert!(std::time::Instant::now() < end, "no answer {n}; the agent got {:?}", std::fs::read_to_string(work.join("../home/agent-out")));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::fs::read_to_string(work.join(format!("got-{n}"))).unwrap()
+    };
+    assert!(answer(1).contains("run_with_secrets"), "its agent runs");
+    let state = |w: &World| w.d.agents().iter().find(|a| a["name"] == "one").unwrap()["state"].clone();
+    assert!(!tab.tool("stop_background_agent", json!({"target": "one", "close": true})).1);
+    wait_until("the agent to close", Duration::from_secs(30), || state(&w) == "closed");
+    let (text, failed) = tab.tool("send_to_background_agent", json!({"target": "one", "text": "go on"}));
+    assert!(!failed, "{text}");
+    let nothing = |text: &str| serde_json::from_str::<Value>(text).is_ok_and(|v| v["ok"] == true && v["tools"] == json!([]));
+    let again = answer(2);
+    assert!(nothing(&again), "{again}");
+    drop(tab);
+    w.d.restart();
+    let later = answer(3);
+    assert!(nothing(&later), "taken for the operator's: {later}");
+}
+
 #[test]
 fn ac18_a_value_stays_masked_when_the_store_is_locked_during_the_call() {
     let w = ready(true);

@@ -166,7 +166,8 @@ func runToolPolicyTests() {
         check(McpPageLogic.activity([aliased, plain], tool: "inspect_fixture", failuresOnly: false).count == 1, "filtering by the original name keeps calls made by alias")
         check(McpPageLogic.activity([aliased, plain], tool: "look", failuresOnly: false).count == 1 && McpPageLogic.activity([aliased, plain], tool: "other", failuresOnly: false).count == 1, "and by the alias or another tool")
         check(ToolPolicyLogic.activityDetail(["tool": "inspect_fixture", "server": "loc", "canonicalTool": "inspect_fixture", "decision": "allow"]).isEmpty, "plain allow of an unaliased call shows nothing")
-        check(McpPageLogic.dockedInspectorWidth(subtab: .tools, kind: .managed) == 560 && McpPageLogic.dockedInspectorWidth(subtab: .tools, kind: .client) == 320
-              && McpPageLogic.dockedInspectorWidth(subtab: .overview, kind: .managed) == 320, "the inspector is wide only on Tools of a managed server")
+        let width = McpPageLogic.drawerWidth
+        check(width(1200, false, true) == 560 && width(1100, false, false) == 380 && width(2400, false, false) == 480 && width(1500, false, false) == 450, "beside the table 380 to 480, 560 for Tools")
+        check(width(650, true, false) == 650 && width(900, true, true) == 405 && width(1040, true, false) == 468, "over the table, the whole width when that is narrow")
     }
 }

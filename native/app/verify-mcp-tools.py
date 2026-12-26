@@ -341,11 +341,11 @@ debug("mcp-tool-test-close")
 check(until(lambda: not tools()["test"]), "T5 the sheet closes")
 
 # the Activity sub-tab: the tool filter and the via/decision detail
-debug("mcp-subtab activity")
-check(until(lambda: any("via=test" in l for l in jdebug("mcp-inspector-detail")["activity"])), "T5 the Activity sub-tab shows the test call: " + json.dumps(jdebug("mcp-inspector-detail")["activity"])[:200])
-check(any("decision: deny" in l for l in jdebug("mcp-inspector-detail")["activity"]), "T5 Activity shows a denied decision")
-check(any("alias for inspect_fixture" in l for l in jdebug("mcp-inspector-detail")["activity"]), "T3 Activity shows the canonical tool of a call made by alias")
-check(until(lambda: {"inspect_fixture", "look"} <= set(jdebug("mcp-inspector-detail")["toolFilter"])), "T5 the Activity tool filter offers the original name and the alias: " + json.dumps(jdebug("mcp-inspector-detail")["toolFilter"]))
+debug("mcp-subtab diagnostics")
+check(until(lambda: any("via=test" in l for l in jdebug("mcp-inspector-detail")["activity"])), "T5 Diagnostics shows the test call: " + json.dumps(jdebug("mcp-inspector-detail")["activity"])[:200])
+check(any("decision: deny" in l for l in jdebug("mcp-inspector-detail")["activity"]), "T5 Diagnostics shows a denied decision")
+check(any("alias for inspect_fixture" in l for l in jdebug("mcp-inspector-detail")["activity"]), "T3 Diagnostics shows the canonical tool of a call made by alias")
+check(until(lambda: {"inspect_fixture", "look"} <= set(jdebug("mcp-inspector-detail")["toolFilter"])), "T5 the Diagnostics tool filter offers the original name and the alias: " + json.dumps(jdebug("mcp-inspector-detail")["toolFilter"]))
 check(debug("mcp-activity-tool inspect_fixture") == "ok" and all("inspect_fixture" in l for l in jdebug("mcp-inspector-detail")["activity"]) and len(jdebug("mcp-inspector-detail")["activity"]) == 4
       and any(l.startswith("look ") for l in jdebug("mcp-inspector-detail")["activity"]),
       "T5 filtering by the original name keeps calls made by alias: " + str(len(jdebug("mcp-inspector-detail")["activity"])))

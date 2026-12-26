@@ -17,7 +17,8 @@ final class BetaSection: NSObject {
     private var kind = "release"
     /// The `.native` beta / bridge app (known from its own bundle id): its update is a move to Muya 5.
     private let legacy = Bundle.main.bundleIdentifier?.hasSuffix(".native") == true
-    private var available: String?
+    private var available: String? { didSet { UpdateCenter.set(available) } }
+    private let running = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     private var none = false
     private var upToDate = false
     private var busy = false { didSet { refresh() } }
@@ -58,8 +59,7 @@ final class BetaSection: NSObject {
             guard let self, case let .success(v) = r, let o = v as? [String: Any] else { return }
             self.installed = (o["installed"] as? String) ?? ""
             self.kind = (o["kind"] as? String) ?? "release"
-            self.available = (o["pending"] as? [String: Any])?["version"] as? String
-            UpdateCenter.set(self.available)
+            self.available = UpdateCenter.offered((o["pending"] as? [String: Any])?["version"] as? String, running: self.running)
             self.refresh()
         }
     }
@@ -96,7 +96,6 @@ final class BetaSection: NSObject {
                 self.none = (o["none"] as? Bool) ?? false
                 self.available = (o["available"] as? Bool) == true ? o["version"] as? String : nil
                 self.upToDate = self.available == nil
-                UpdateCenter.set(self.available)
                 self.refresh(); done?(nil)
             case let .failure(e): self.progress = describe(e); done?(describe(e))
             }
@@ -159,8 +158,8 @@ final class BetaSection: NSObject {
             // The other app is up (muyad waited for its handshake): this one steps aside.
             if e.stepsAside(initiatedHere: initiatedHere) { DispatchQueue.main.asyncAfter(deadline: .now() + SwitchTakeover.stepAsideAfter) { NSApp.terminate(nil) } }
         case "muya://update-available":
-            if let v = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any], let ver = v["version"] as? String {
-                available = ver; UpdateCenter.set(ver); refresh()
+            if let v = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any], let ver = UpdateCenter.offered(v["version"] as? String, running: running) {
+                available = ver; refresh()
                 Toasts.center?.show(title: "\(AppInfo.name) \(ver) is available", message: "Open Settings > Updates to install it.", seconds: 10)
             }
         default: break

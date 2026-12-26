@@ -39,3 +39,14 @@ Second review (11 findings, all fixed):
   managers set PATH in `.zshrc`.
 - Asked without naming Muya, the real Claude, Codex and OpenCode each started a crew for a team task and nothing for a small question
   (`live_the_real_*_finds_muyas_agents`).
+
+## 5.0.30: whose program is it
+Reviewed twice by GPT through a background agent (read-only). First: 3 High, 3 Medium, 1 Low, all addressed; second: 2 High, 3 Medium, 1 Low, of
+which repaired: a failed write of `background-origin.json` is tried again, an agent that ended by itself gives no tools, a stricter live test.
+Accepted, and why:
+- A pid given out again between two system calls of one check: the Mac would have to go through all of its about 100,000 pids in that moment.
+- No origin file in the first start after 5.0.29, for a program of an agent that survived that update.
+- After a restart, an orphan of the old daemon with a terminal and only programs of the system in its chain. An agent without a sandbox can
+  use launchd to the same end.
+- An orphan without a terminal that an operator's command left behind can count as an agent's. The rule is the one from before.
+- A connection belongs to the process that opened it. If that one has ended, there are no rights.

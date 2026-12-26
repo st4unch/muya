@@ -120,9 +120,18 @@ final class RailView: FillView {
         switcher.frame = NSRect(x: 0, y: 0, width: bounds.width - 1, height: Self.switcherHeight)
         let top = Self.switcherHeight + 2, bottom = settingsFrame.minY - 4
         sessionsPane.frame = NSRect(x: 0, y: top, width: bounds.width - 1, height: max(0, bottom - top))
+        refreshToolTips(); needsDisplay = true
     }
 
-    private func frameFor(_ i: Int) -> NSRect { NSRect(x: 8, y: itemsTop + CGFloat(i) * 54, width: 48, height: 48) }
+    private func menuCell(_ i: Int) -> (y: CGFloat, height: CGFloat, label: Bool) { RailMenu.cell(i, of: RailItem.allCases.count, top: itemsTop, bottom: settingsFrame.minY - 4) }
+    private func frameFor(_ i: Int) -> NSRect { let c = menuCell(i); return NSRect(x: 8, y: c.y, width: 48, height: c.height) }
+    private func refreshToolTips() {   // a name that is not drawn is shown under the pointer
+        removeAllToolTips()
+        guard !pages.showsSessions, !menuCell(0).label else { return }
+        for (i, item) in RailItem.allCases.enumerated() { addToolTip(frameFor(i), owner: item.rawValue as NSString, userData: nil) }
+    }
+    /// For the live check: the lowest point of the pages, the top of the settings button, and whether names are drawn.
+    func debugMenu() -> String { "bottom=\(Int(frameFor(RailItem.allCases.count - 1).maxY.rounded(.up))) settings=\(Int(settingsFrame.minY)) labels=\(menuCell(0).label)" }
     private var settingsFrame: NSRect { NSRect(x: 8, y: bounds.height - 56, width: 48, height: 48) }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -131,15 +140,15 @@ final class RailView: FillView {
             if active { let p = NSBezierPath(roundedRect: r, xRadius: 10, yRadius: 10); Theme.dynamic(.bgRailActive).setFill(); p.fill() }
             let color = Theme.dynamic(active ? .text : .textMuted)
             guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-            ctx.saveGState(); ctx.translateBy(x: r.midX - 10, y: r.minY + (label == nil ? 14 : 7))
+            ctx.saveGState(); ctx.translateBy(x: r.midX - 10, y: label == nil ? r.midY - 10 : r.minY + 7 * r.height / 48)
             ThemeIcons.draw(icon, in: ctx, size: 20, color: color); ctx.restoreGState()
             if let label {
                 let a: [NSAttributedString.Key: Any] = [.font: ThemeFont.sans(10, active ? .semibold : .medium), .foregroundColor: color]
                 let s = (label as NSString).size(withAttributes: a)
-                (label as NSString).draw(at: NSPoint(x: r.midX - s.width / 2, y: r.minY + 30), withAttributes: a)
+                (label as NSString).draw(at: NSPoint(x: r.midX - s.width / 2, y: r.minY + 30 * r.height / 48), withAttributes: a)
             }
         }
-        if !pages.showsSessions { for (i, item) in RailItem.allCases.enumerated() { cell(frameFor(i), item.icon, item.rawValue, active: item == active) } }
+        if !pages.showsSessions { for (i, item) in RailItem.allCases.enumerated() { cell(frameFor(i), item.icon, menuCell(i).label ? item.rawValue : nil, active: item == active) } }
         cell(settingsFrame, .settingsRail, nil, active: false)
     }
     override func mouseDown(with event: NSEvent) {

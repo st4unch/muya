@@ -65,11 +65,12 @@ extension DebugServer {
             // the gateway's mode and call list: the mode row lives on the Gateway tab, the call rows on the Activity tab
             controller.mcpPage.window?.layoutIfNeeded()
             let mp = controller.mcpPage
-            let g = mp.gatewayCard
-            var out = ["position=tabs mode=\(g.currentMode) helper=\(g.helperVisible ? "visible" : "hidden") rows=\(g.rowFields.count) switch=\(g.switchEnabled ? "enabled" : "disabled") error=\(clean(g.errorShown))"]
-            out.append("note \(clean(g.listNote))")
-            if g.helperVisible { out.append("helper \(clean(GatewayCardLogic.helperText))") }
-            for r in g.rowFields { out.append("row\ttime=\(clean(r.time))\tsession=\(clean(r.session))\tvia=\(clean(r.via))\ttool=\(clean(r.tool))\toutcome=\(clean(r.outcome))") }
+            guard let v = mp.activityView else { return "error: no activity" }
+            let s = mp.gatewaySettings, rows = v.rowFields
+            let error = s.unavailable ? GatewayCardLogic.modeUnavailableText : s.outcomeTone == .danger ? s.outcome : "-"
+            var out = ["position=tabs mode=\(s.stored?.mode ?? "full") helper=visible rows=\(rows.count) switch=\(s.stored != nil && !s.saving && !s.unavailable ? "enabled" : "disabled") error=\(clean(error))"]
+            out.append("note \(clean(v.note))"); out.append("helper \(clean(GatewayCardLogic.helperText))")
+            for r in rows { out.append("row\ttime=\(clean(r.time))\tsession=\(clean(r.session))\tvia=\(clean(r.via))\ttool=\(clean(r.tool))\toutcome=\(clean(r.outcome))") }
             return out.joined(separator: "\n")
         case "gw-pending-rows":
             // gw-pending-rows <control|mcp>: one line per pending card on that page (name, network, error)
@@ -142,25 +143,26 @@ extension DebugServer {
                 "\($0["server"] ?? "") \($0["tool"] ?? "") \($0["outcome"] ?? "")"
             }.joined(separator: "\n") ?? ""
         case "gw-search-show": controller.mcpPage.revealModelSearch(); return "ok"
-        case "gw-search-refresh": controller.mcpPage.modelSearchCard.load(refresh: true); return "ok"
-        case "gw-search-off": controller.mcpPage.modelSearchCard.debugOff(); return "ok"
-        case "gw-search-card": return controller.mcpPage.modelSearchCard.debugState
-        case "gw-search-test": controller.mcpPage.modelSearchCard.testSelection(); return "ok"
+        case "gw-search-refresh": controller.mcpPage.gatewaySettings.load(refreshModels: true); return "ok"
+        case "gw-search-off": controller.mcpPage.gatewayView?.debugOff(); controller.mcpPage.gatewaySettings.save(); return "ok"
+        case "gw-search-card": return controller.mcpPage.gatewayView?.debugState ?? "error: no gateway"
+        case "gw-search-test": controller.mcpPage.gatewaySettings.test(); return "ok"
         case "gw-search-pick":
             let parts = arg.split(separator: " ").map(String.init)
             guard parts.count == 3,
-                  controller.mcpPage.modelSearchCard.debugPick(cli: parts[0], model: parts[1], mode: parts[2]) else {
+                  controller.mcpPage.gatewayView?.debugPick(cli: parts[0], model: parts[1], mode: parts[2]) == true else {
                 return "error: gw-search-pick <cli> <model> <weak|always>"
             }
+            controller.mcpPage.gatewaySettings.save()
             return "ok"
         case "gw-reply-format":
             guard ["toon", "json"].contains(arg) else { return "error: gw-reply-format toon|json" }
-            controller.mcpPage.gatewayManager.pickReplyFormat(arg); return "ok"
-        case "gw-reply-format-state": return controller.mcpPage.gatewayManager.replyFormatState
+            controller.mcpPage.gatewaySettings.edit { $0.set(format: arg) }; controller.mcpPage.gatewaySettings.save(); return "ok"
+        case "gw-reply-format-state": let s = controller.mcpPage.gatewaySettings; return s.saving ? "saving" : s.unavailable ? "unavailable" : s.stored?.format ?? "unavailable"
         case "gw-mode":
-            // gw-mode <full|compact>: the same path a click on the switch takes
+            // gw-mode <full|compact>: a pick on the switch, then Save Changes
             guard GatewayCardLogic.modes.contains(arg) else { return "error: gw-mode full|compact" }
-            controller.mcpPage.gatewayCard.pick(arg); return "ok"
+            controller.mcpPage.gatewaySettings.edit { $0.set(mode: arg) }; controller.mcpPage.gatewaySettings.save(); return "ok"
         case "inv-click":
             // inv-click <n>: clicks the n-th rendered row the way a mouse does; answers the time the click took on the main thread
             guard let n = Int(arg), p.renderedRows.indices.contains(n) else { return "error: inv-click <row index>" }

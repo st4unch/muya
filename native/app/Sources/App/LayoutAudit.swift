@@ -112,11 +112,18 @@ enum LayoutAudit {
         "[\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))×\(Int(r.height))]"
     }
 
+    /// A pop-up asks for the width of its longest choice; what has to fit is the one it shows.
+    private static func needed(_ v: NSView) -> CGFloat {
+        guard let s = v as? ThemedSelect else { return v.intrinsicContentSize.width }
+        let font: [NSAttributedString.Key: Any] = [.font: ThemeFont.sans(13)]
+        return ceil(((s.titleOfSelectedItem ?? "") as NSString).size(withAttributes: font).width) + 40
+    }
+
     /// Buttons and pop-ups that draw their own title, narrower than it: the title runs over the neighbour or is cut.
     private static func drawn(_ v: NSView) -> [String] {
         guard !v.isHidden, v.alphaValue > 0.05 else { return [] }
         var out: [String] = []
-        if v is ThemedButton || v is ModalButton || (v as? ThemedSelect)?.plain == false, v.bounds.width > 1, v.intrinsicContentSize.width > v.bounds.width + (v is ThemedSelect ? 1 : 16) {   // 16 of a button's 24 are air
+        if v is ThemedButton || v is ModalButton || (v as? ThemedSelect)?.plain == false, v.bounds.width > 1, needed(v) > v.bounds.width + (v is ThemedSelect ? 1 : 16) {   // 16 of a button's 24 are air
             let title = (v as? ThemedButton)?.title ?? (v as? ModalButton)?.title ?? (v as? ThemedSelect)?.titleOfSelectedItem ?? ""
             out.append("CLIPPED '\(one(title))' needs \(Int(v.intrinsicContentSize.width))pt of width, has \(Int(v.bounds.width)) in \(place(v))")
         }

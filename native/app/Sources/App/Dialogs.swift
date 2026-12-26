@@ -10,7 +10,7 @@ final class DialogPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override func cancelOperation(_ sender: Any?) { onCancel?() }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.contains(.command), event.keyCode == 36 { onDefault?(); return true }
+        if event.modifierFlags.contains(.command), event.keyCode == 36, !event.isARepeat { onDefault?(); return true }
         return super.performKeyEquivalent(with: event)
     }
 }

@@ -71,6 +71,12 @@ title "$P/$SA.jsonl" "hotfix"
 poll_until "$A" "hotfix" && ok "a second /rename follows too" || no "tab A is '$(name_of "$A")', not 'hotfix'"
 ui=$(find "$H" -name session-ui.json 2>/dev/null | head -1)
 [ -n "$ui" ] && grep -q '"renamed"' "$ui" && grep -q '"hotfix"' "$ui" && ok "names and the renamed flag are saved ($ui)" || no "session-ui.json lacks the name or the flag (${ui:-none})"
+# Right after an update the old service still names the version that was just installed (5.0.29: "Update ready" stayed for good).
+VER=$(sed -n 's/^  "version": "\(.*\)",/\1/p' ../../package.json)
+dbg "update-said $VER" >/dev/null; sleep 0.3; u=$(dbg update-said)
+[ "$u" = "offered=- strip=hidden" ] && ok "the running version ($VER) is not offered as an update" || no "the running version $VER: $u"
+dbg "update-said 99.0.0" >/dev/null; sleep 0.3; u=$(dbg update-said)
+[ "$u" = "offered=99.0.0 strip=shown" ] && ok "a newer version is" || no "a newer version: $u"
 # Restart only this stack's app: the flag and the names come back from session-ui.json, and B still does not follow.
 kill "$APP_PID" 2>/dev/null; for _ in $(seq 50); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.1; done
 rm -f "$DEV/app-debug.sock"; ./run-dev.sh app >/dev/null; . "$TMPDIR/muya-native-dev.state"

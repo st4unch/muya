@@ -4,6 +4,27 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.30] - 2026-12-26
+
+### Changed
+
+- **A new MCP page.** Servers, Inventory and Activity are tables you can search, filter and sort; the row you pick opens beside the list with
+  its configuration, tools and diagnostics. Gateway has its settings in two columns with Reset, Test and Save. Adding or importing a server
+  ends with a review of what will be written and what the server may reach.
+
+### Fixed
+
+- **"Update ready" stayed at the bottom of the window after an update** and offered the version that was already running.
+- **In a low window the settings button lay over the last pages of the left bar.** The pages now move closer together and show only their
+  icons when there is no room for the names.
+
+### Security
+
+- **What a background agent starts stays the agent's** also when it runs in a terminal of its own, such as tmux, behind a login, or below very
+  many other programs. Such a program could use Muya's tools as if you had started it.
+- **A program that outlives its agent gets no tools any more,** neither when the agent is opened again with others nor after Muya's background
+  service was restarted, as in an update.
+
 ## [5.0.29] - 2026-12-26
 
 ### Added

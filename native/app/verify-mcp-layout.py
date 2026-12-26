@@ -160,6 +160,7 @@ time.sleep(0.5)
 s = state()
 print("INFO width", s["width"], "listed", s["listed"], "fully visible", s["fullyVisibleRows"], flush=True)
 check(s["fullyVisibleRows"] >= 10, f"AC4 at 1440 x 900 at least ten server rows are visible: {s['fullyVisibleRows']}")
+check(s["cut"] == [], "no cell cuts a text that has room: " + json.dumps(s["cut"])[:200])
 check(shot("servers", "dark") and shot("servers", "light"), "AC7 Servers screenshots, both themes")
 
 # An agent adds a server: it waits for approval and must stay visible above every tab.
@@ -188,6 +189,20 @@ check(debug("gw-mode compact") == "ok" and until(lambda: "Gateway · Compact" in
 debug("gw-mode full")
 until(lambda: "Gateway · Full" in state()["tabTitle"])
 check(shot("gateway", "dark") and shot("gateway", "light"), "AC7 Gateway screenshots")
+gw = lambda arg="": jdebug("mcp-gateway " + arg)
+info = gw("mode compact")
+check(info["changed"] and info["save"] and info["reset"] and info["shownMode"] == "compact" and info["state"] == "Unsaved changes", "AC15 a pick is a draft: " + json.dumps(info))
+check("Gateway · Full" in state()["tabTitle"] and "gateway mode=full" in "gateway " + debug("gw-card").splitlines()[0].replace("position=tabs ", ""), "AC15 the title keeps the stored mode: " + state()["tabTitle"])
+check(shot("gateway-draft", "dark"), "Gateway draft screenshot")
+debug("mcp-tab servers"); debug("mcp-tab gateway")
+check(gw()["changed"], "AC15 leaving the tab keeps the draft")
+info = gw("reset")
+check(not info["changed"] and not info["save"] and not info["reset"] and info["shownMode"] == "full", "AC15 Reset goes back, Save is off without changes")
+gw("format json"); gw("save")
+check(until(lambda: gw()["state"] == "Saved" and debug("gw-reply-format-state") == "json"), "AC15 Save stores the reply format")
+gw("format toon"); gw("save")
+check(until(lambda: debug("gw-reply-format-state") == "toon"), "and stores it back")
+check(info["narrowestText"] >= 260, "AC14 no text is squeezed: " + str(info["narrowestText"]))
 
 # --- 6. Activity tab ---------------------------------------------------------------------------------------------------------------
 debug("mcp-tab activity")
@@ -198,6 +213,16 @@ check(until(lambda: 1 <= debug("gw-card").count("\nrow\t") <= 4) and "outcome=ok
 check(shot("activity-errors", "dark"), "AC7 Activity (errors only) screenshot")
 debug("mcp-errors off")
 check(shot("activity", "dark") and shot("activity", "light"), "AC7 Activity screenshots")
+info = jdebug("mcp-activity")
+check(info["rows"] == 8 and not info["cut"], "AC12 eight recorded calls are eight rows: " + json.dumps(info)[:240])
+debug("mcp-errors on"); debug("mcp-activity open 0")
+info = jdebug("mcp-activity")
+check(info["drawer"] and "argsSummary" not in info["copy"] and "resultPreview" not in info["copy"] and "outcome" in info["copy"], "AC13 a call opens its details; Copy holds neither arguments nor the answer: " + json.dumps(info)[:300])
+check(shot("activity-details", "dark") and shot("activity-details", "light"), "Activity details screenshots")
+debug("mcp-activity close"); debug("mcp-activity clear")
+check(jdebug("mcp-activity query zzz")["empty"].startswith("No call matches"), "a search without a hit says so")
+debug("mcp-activity clear")
+check(until(lambda: jdebug("mcp-activity")["rows"] == 8), "Clear brings every call back")
 
 # --- 7. Inventory tab ---------------------------------------------------------------------------------------------------------------
 debug("mcp-tab inventory")
@@ -205,8 +230,23 @@ check(until(lambda: "state=ready" in debug("inv-state") or "state=" in debug("in
 check(state()["workspaceFilter"], "AC1 the Inventory tab shows its workspace filter in List")
 check(debug("inv-view compare") == "ok" and not state()["workspaceFilter"], "AC1 Compare hides the workspace filter (it spans every root)")
 check(shot("inventory-compare", "dark"), "AC7 Inventory Compare screenshot")
+cmp = jdebug("mcp-inventory compare alpha beta-with")["compare"]
+check(any(l.startswith("Workspace=alpha|") and l.endswith("|different") for l in cmp) and any(l.startswith("Command=") and l.endswith("|same") for l in cmp), "Compare marks what differs between two entries of one name: " + json.dumps(cmp)[:300])
+check(any(l == "Arguments=Not reported|Not reported|same" for l in cmp), "what the scan does not read is Not reported, not a difference")
+check(shot("inventory-compare", "light"), "Compare screenshot, light")
+check(all(l.endswith("|different") for l in jdebug("mcp-inventory only on")["compare"]), "Show differences only hides the rest")
+debug("mcp-inventory only off")
 check(debug("inv-view list") == "ok" and state()["workspaceFilter"], "AC1 List brings the workspace filter back")
 check(shot("inventory", "dark") and shot("inventory", "light"), "AC7 Inventory screenshots")
+check(jdebug("mcp-inventory")["cut"] == [], "no Inventory cell cuts a text that has room")
+for name in ("sources", "warnings"):
+    if jdebug("mcp-inventory " + name)["drawer"]:
+        check(shot("inventory-" + name, "dark"), f"the scan's {name} open in the drawer")
+debug("mcp-inventory none")
+debug("inv-click 0")
+check(jdebug("mcp-inventory")["drawer"] != "", "a click opens the entry's details")
+check(shot("inventory-details", "dark") and shot("inventory-details", "light"), "Inventory details screenshots")
+debug("mcp-inventory none")
 
 # --- 8. search, owner filter and count ------------------------------------------------------------------------------------------
 debug("mcp-tab servers")
@@ -235,20 +275,20 @@ check(inspector()["visible"] and inspector()["key"] == "builtin:muya", "AC3 Retu
 check(debug("mcp-key escape").startswith("ok handled=true") and not inspector()["visible"], "AC3 Escape closes it")
 check(debug("mcp-key escape").startswith("ok handled=false"), "AC3 Escape with nothing open goes on to the page")
 check(debug("mcp-select muya:managed-fixture") == "ok" and inspector()["visible"] and inspector()["key"] == "muya:managed-fixture", "AC3 a click selects and opens the inspector")
-for sub in ("overview", "tools", "activity", "settings"):
+for sub in ("overview", "configuration", "tools", "diagnostics"):
     check(debug("mcp-subtab " + sub) == "ok" and inspector()["subtab"] == sub, f"AC3 the {sub} sub-tab opens")
-    if sub == "activity":
-        check(until(lambda: len(jdebug("mcp-inspector-detail")["activity"]) >= 3), "the Activity sub-tab lists this server's calls only: " + json.dumps(jdebug("mcp-inspector-detail")["activity"]))
+    if sub == "diagnostics":
+        check(until(lambda: len(jdebug("mcp-inspector-detail")["activity"]) >= 3), "Diagnostics lists this server's calls only: " + json.dumps(jdebug("mcp-inspector-detail")["activity"]))
         check(all("inspect_fixture" in l or "list_things" in l for l in jdebug("mcp-inspector-detail")["activity"]), "no other server's calls leak into it")
     if sub == "tools":
         check("tool" in jdebug("mcp-inspector-detail")["tools"].lower(), "the Tools sub-tab says what is known: " + jdebug("mcp-inspector-detail")["tools"])
 debug("mcp-subtab overview")
 check(shot("inspector-overview", "dark") and shot("inspector-overview", "light"), "AC7 inspector Overview screenshots")
-debug("mcp-subtab settings")
-check(shot("inspector-settings", "dark") and shot("inspector-settings", "light"), "AC7 inspector Settings screenshots")
-debug("mcp-subtab activity")
-check(shot("inspector-activity", "dark"), "AC7 inspector Activity screenshot")
-check(debug("mcp-select client:claude:user:tavily") == "ok" and debug("mcp-subtab settings") == "ok", "a Claude row selects")
+debug("mcp-subtab configuration")
+check(shot("inspector-configuration", "dark") and shot("inspector-configuration", "light"), "AC7 drawer Configuration screenshots")
+debug("mcp-subtab diagnostics")
+check(shot("inspector-diagnostics", "dark"), "AC7 drawer Diagnostics screenshot")
+check(debug("mcp-select client:claude:user:tavily") == "ok" and debug("mcp-subtab configuration") == "ok", "a Claude row selects")
 check(debug("mcp-select muya:agent-added") == "ok" and inspector()["key"] == "muya:agent-added", "a pending row selects (and stays inactive)")
 
 # --- 10. the switch ------------------------------------------------------------------------------------------------------------------

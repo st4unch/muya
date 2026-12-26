@@ -322,6 +322,8 @@ final class ModalButton: NSControl {
     var hpad: CGFloat = 12 { didSet { invalidateIntrinsicContentSize() } }
     /// With `iconOnly`: on a round button of its own, instead of the bare icon.
     var round = false { didSet { needsDisplay = true } }
+    /// The least of three buttons: no fill and no border until it is pressed.
+    var quiet = false { didSet { needsDisplay = true } }
     private var pressed = false
     init(_ title: String, style: ThemedButton.Style = .ghost, icon: GlyphIcon? = nil, height: CGFloat = 28, iconOnly: Bool = false, label: String? = nil) {
         self.title = title; self.style = style; self.icon = icon; self.height = height; self.iconOnly = iconOnly
@@ -331,7 +333,14 @@ final class ModalButton: NSControl {
     }
     required init?(coder: NSCoder) { fatalError() }
     override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { isEnabled }
+    /// Shows the focus ring when Tab reaches it.
+    var keyboard = false
+    /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
+    override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
+    override var acceptsFirstResponder: Bool { isEnabled && !(keyboard && Theme.clicking) }
+    override var focusRingMaskBounds: NSRect { keyboard ? bounds : .zero }
+    override func drawFocusRingMask() { if keyboard { NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill() } }
+    override func accessibilityPerformPress() -> Bool { guard isEnabled else { return false }; onClick?(); return true }
     private var labelFont: NSFont { ThemeFont.sans(13, style == .primary ? .semibold : .regular) }
     private var fg: NSColor {
         if iconOnly { return Theme.dynamic(style == .danger ? .dangerText : round ? .text : .textMuted) }
@@ -352,8 +361,8 @@ final class ModalButton: NSControl {
             case .danger: fill = Theme.dynamic(.dangerBtnBg); stroke = Theme.dynamic(.dangerBorder)
             }
             let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
-            fill.withAlphaComponent(alpha).setFill(); path.fill()
-            if let stroke { stroke.withAlphaComponent(alpha).setStroke(); path.lineWidth = 1; path.stroke() }
+            if !quiet { fill.withAlphaComponent(alpha).setFill(); path.fill() }
+            if let stroke, !quiet { stroke.withAlphaComponent(alpha).setStroke(); path.lineWidth = 1; path.stroke() }
             if pressed { NSColor.black.withAlphaComponent(0.12).setFill(); path.fill() }
         } else if round {
             let path = NSBezierPath(ovalIn: bounds.insetBy(dx: 0.5, dy: 0.5))

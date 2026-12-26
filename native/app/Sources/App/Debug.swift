@@ -429,7 +429,7 @@ extension DebugServer {
         case "ws-rows", "ws-select", "ws-choose", "ws-list", "ws-palette", "ws-state": return runWorkspaceScope(cmd, arg)
         case "of-state", "of-scroll", "of-overdraw", "of-click": return runFilesPanel(cmd, arg)
         case "gw-reply-format", "gw-reply-format-state": return runInventory(cmd, arg)
-        case "rail-state", "rail-flip", "rail-key", "rail-pick", "sidebar-set", "mock-many": return runRail(cmd, arg)
+        case "rail-state", "rail-menu", "update-said", "rail-flip", "rail-key", "rail-pick", "sidebar-set", "mock-many": return runRail(cmd, arg)
         default:
             if let r = runRestore(cmd, arg) { return r }
             if let r = runIdentity(cmd, arg) { return r }

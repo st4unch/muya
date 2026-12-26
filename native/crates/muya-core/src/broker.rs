@@ -1451,7 +1451,16 @@ async fn handle_run_with_secrets<H: BrokerHost>(host: &H, req: &mut BrokerReq) -
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
     let started = match (req.caller_pid, host.background()) {
-        (Some(pid), Some(m)) => blocking(|| m.spawn_for(pid, || cmd.spawn(), |c| c.id())),
+        (Some(pid), Some(m)) => {
+            let spawn = |agent: bool| {
+                if agent {
+                    // It can outlive this daemon, and the next one knows it only by this.
+                    cmd.env(crate::background::lineage::MARK, "1");
+                }
+                cmd.spawn()
+            };
+            blocking(|| m.spawn_for(pid, spawn, |c| c.id()))
+        }
         _ => cmd.spawn(),
     };
     let mut child = match started {
@@ -5100,27 +5109,32 @@ async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
 
 /// Parent pid (macOS `proc_pidinfo`), `None` when unreadable.
 pub(crate) fn parent_of(pid: i32) -> Option<i32> {
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let rc = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&mut info as *mut libc::proc_bsdinfo).cast(),
-            size,
-        )
-    };
-    (rc == size).then_some(info.pbi_ppid as i32)
+    /// `proc_bsdshortinfo` of <sys/proc_info.h>. Unlike PROC_PIDTBSDINFO it is also answered for a process of another user:
+    /// `login` runs as root between a terminal and its shell.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Short {
+        pid: u32,
+        parent: u32,
+        rest: [u32; 14],
+    }
+    const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+    let mut info = Short::default();
+    let size = std::mem::size_of::<Short>() as libc::c_int;
+    // SAFETY: plain data, and the buffer has the size that is passed.
+    let rc = unsafe { libc::proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, (&mut info as *mut Short).cast(), size) };
+    (rc == size).then_some(info.parent as i32)
 }
 
 /// `pid` and its ancestors (nearest first), via `parent`. Capped; stops at launchd or an unreadable link.
 pub(crate) fn ancestors_via(pid: i32, parent: impl Fn(i32) -> Option<i32>) -> Vec<i32> {
     let mut out = vec![pid];
+    let mut seen = std::collections::HashSet::from([pid]);
     let mut cur = pid;
-    for _ in 0..64 {
+    // More than a user can have processes: a chain that is cut short would hide who is above it.
+    for _ in 0..20_000 {
         match parent(cur) {
-            Some(p) if p > 1 && !out.contains(&p) => {
+            Some(p) if p > 1 && seen.insert(p) => {
                 out.push(p);
                 cur = p;
             }
@@ -5170,6 +5184,7 @@ async fn serve_connection<H: BrokerHost>(stream: tokio::net::UnixStream, host: A
             .await;
         return;
     };
+    let peer = crate::background::lineage::number(peer_pid.unwrap_or(0));
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     loop {
@@ -5177,6 +5192,11 @@ async fn serve_connection<H: BrokerHost>(stream: tokio::net::UnixStream, host: A
             Ok(LineRead::Line(line)) => {
                 if line.trim().is_empty() {
                     continue;
+                }
+                // Every check below looks at the pid. It must not be another process by now that got the same one.
+                if crate::background::lineage::replaced(peer_pid.unwrap_or(0), peer) {
+                    let _ = write_half.write_all(format!("{}\n", err_resp("the process that opened this connection has ended")).as_bytes()).await;
+                    return;
                 }
                 // A sidecar's long-lived channel subscription takes over the connection.
                 if let Some(session_id) = subscribe_request(&line) {

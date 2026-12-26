@@ -30,7 +30,7 @@ impl Ptyd {
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !sock.exists() {
+        while std::os::unix::net::UnixStream::connect(&sock).is_err() {
             assert!(Instant::now() < deadline, "ptyd did not start");
             std::thread::sleep(Duration::from_millis(10));
         }

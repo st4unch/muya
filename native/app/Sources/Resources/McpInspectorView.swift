@@ -1,227 +1,180 @@
-// The inspector of the MCP page's Servers tab (docs/prd-mcp-layout.md): 320 pt beside the list, or a full-width overlay
-// with Back on narrow windows. Four sub-tabs for the selected server: Overview, Tools, Activity, Settings. Settings holds
-// the controls the old server cards had (Edit, Log In, Move Back, Remove, the switch), moved here without changing them.
+// The drawer of the Servers tab (docs/prd-mcp-redesign.md): Overview, Configuration, Tools and Diagnostics of the selected server and,
+// always in sight, what can be done with it. Everything shown comes from the daemon; values that look like credentials are masked.
 
 import AppKit
 
 @MainActor
-final class McpInspectorView: NSView {
+final class McpServerDrawer {
+    let drawer = McpDrawer(tabs: McpSubtab.allCases.map(\.title), label: "Server details")
     private let service: ResourcesService
-    private let manager: GatewayManager
-    private(set) var row: McpRow?
+    private unowned let manager: GatewayManager
     private(set) var subtab = McpSubtab.overview
-    /// Back (overlay) or the close button (docked).
-    var onClose: (() -> Void)?
-    /// The Enabled switch: the Servers view owns the call and the rollback, so list and inspector act alike.
-    var onToggle: ((McpRow, Bool, ThemedSwitch?) -> Void)?
-    /// The docked width the current sub-tab wants (Tools of a managed server is wider).
-    var onWidth: ((CGFloat) -> Void)?
-    var overlay = false { didSet { back.isHidden = !overlay; close.isHidden = overlay } }
-
-    private let card = ThemedBox(.card)
-    private let tile = McpIconTile(size: 28)
-    private let title = ThemedText.title("")
-    private let back = ThemedButton("Back", style: .ghost)
-    private let close = ThemedButton("Close", style: .ghost)
-    private let tabs = ThemedSegmented(options: McpSubtab.allCases.map(\.title))
-    private let body = FlippedBody()
-    private let scroll = NSScrollView()
+    private var row: McpRow?
+    private var shownSignature = ""
     private var activity: McpServerActivityView?
     private var tools: ServerToolsView?
-    private var shownSignature = ""
+    /// Everything a person can do with the server goes through the tab, which owns the menu too.
+    var onAction: ((McpAction, McpRow) -> Void)?
+    var onToggle: ((McpRow, Bool) -> Void)?
+    var onMenu: ((McpRow, NSView) -> Void)?
+    var onWide: ((Bool) -> Void)?
 
     init(service: ResourcesService, manager: GatewayManager) {
-        self.service = service
-        self.manager = manager
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        card.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(card)
-        Kit.pin(card, in: self)
-        close.setAccessibilityLabel("Close inspector")
-        close.onClick = { [weak self] in self?.onClose?() }
-        back.setAccessibilityLabel("Back to the server list")
-        back.onClick = { [weak self] in self?.onClose?() }
-        back.isHidden = true
-        title.lineBreakMode = .byTruncatingTail
-        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        tabs.compact = true
-        tabs.setAccessibilityLabel("Server details")
-        tabs.onChange = { [weak self] i in self?.select(subtab: McpSubtab(rawValue: i) ?? .overview) }
-        let head = Kit.hstack([back, tile, title, NSView(), close], spacing: 10)
-        head.distribution = .fill
-        scroll.documentView = body; scroll.hasVerticalScroller = true; scroll.drawsBackground = false; scroll.borderType = .noBorder
-        scroll.setAccessibilityLabel("Server details content")
-        body.translatesAutoresizingMaskIntoConstraints = false
-        for v in [head, tabs, scroll] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; card.addSubview(v) }
-        NSLayoutConstraint.activate([
-            head.topAnchor.constraint(equalTo: card.topAnchor, constant: 16), head.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16), head.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
-            tabs.topAnchor.constraint(equalTo: head.bottomAnchor, constant: 14), tabs.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
-            tabs.trailingAnchor.constraint(lessThanOrEqualTo: card.trailingAnchor, constant: -16),
-            scroll.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 10), scroll.leadingAnchor.constraint(equalTo: card.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -4),
-            body.topAnchor.constraint(equalTo: scroll.contentView.topAnchor), body.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor), body.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-        ])
-        setAccessibilityElement(true); setAccessibilityRole(.group); setAccessibilityLabel("Server inspector")
-        close.setAccessibilityLabel("Close inspector")
+        self.service = service; self.manager = manager
+        drawer.onTab = { [weak self] i in self?.select(subtab: McpSubtab(rawValue: i) ?? .overview) }
     }
-    required init?(coder: NSCoder) { fatalError() }
 
-    override var acceptsFirstResponder: Bool { true }
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { onClose?() } else { super.keyDown(with: event) }
-    }
-    /// Escape anywhere inside the inspector closes it (the page itself only closes when no inspector is open).
-    override func cancelOperation(_ sender: Any?) { onClose?() }
-
-    // MARK: Showing a server
-
-    /// A new selection, or the same row after a reload. The sub-tab stays; a row that changed nothing visible is not redrawn
-    /// (its Activity filters and scroll position stay).
-    func show(_ new: McpRow, forceRender: Bool = false) {
-        let changedServer = row?.key != new.key
-        let signature = new.signature + "\(new.toolCount ?? -1)\(new.toolNames)\(new.auth)\(new.importedFrom)\(new.oauthEligible)\(new.expiry ?? "")\(new.lastCall ?? "")"
-        row = new
-        title.stringValue = new.name
-        title.toolTip = new.scopePath.isEmpty ? new.name : "\(new.name)\n\(new.scopePath)"
-        if changedServer { activity = nil; tools = nil; scroll.contentView.scroll(to: .zero) }
-        guard forceRender || changedServer || signature != shownSignature else { return }
+    /// A new selection, or the same row after a reload. The tab stays; a row that changed nothing visible is not drawn again
+    /// (its filters and scroll position stay).
+    func show(_ new: McpRow, names: [String: String]) {
+        let changed = row?.key != new.key
+        let signature = new.signature + "\(new.toolCount ?? -1)\(new.toolNames)\(new.auth)\(new.importedFrom)\(new.oauthEligible)\(new.expiry ?? "")\(new.lastCall ?? "")\(new.unsandboxed)"
+            + McpTableLogic.json(new.definition ?? [:]) + (manager.tests[new.key].map { "\($0)" } ?? "") + (names[new.scopePath] ?? "")
+        row = new; self.names = names
+        if changed { activity = nil; tools = nil }
+        guard changed || signature != shownSignature else { return }
         shownSignature = signature
-        render()
+        render(keepScroll: !changed)
     }
+    private var names: [String: String] = [:]
 
     func select(subtab t: McpSubtab) {
-        subtab = t
-        tabs.selected = t.rawValue
-        render()
+        subtab = t; drawer.tabs.selected = t.rawValue
+        render(keepScroll: false)
     }
 
-    private func render() {
-        body.subviews.forEach { $0.removeFromSuperview() }
-        guard let row else { return }
-        onWidth?(McpPageLogic.dockedInspectorWidth(subtab: subtab, kind: row.kind))
-        let stack = Kit.vstack([], spacing: 12)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        body.addSubview(stack)
-        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: 16), stack.trailingAnchor.constraint(equalTo: body.trailingAnchor, constant: -16),
-                                     stack.topAnchor.constraint(equalTo: body.topAnchor, constant: 6), stack.bottomAnchor.constraint(equalTo: body.bottomAnchor, constant: -16)])
-        func add(_ v: NSView) { stack.addArrangedSubview(v); v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+    private func render(keepScroll: Bool) {
+        guard let r = row else { return }
+        let status = NSTextField(labelWithString: "\(r.status.text) · \(r.connection)")
+        status.font = ThemeFont.sans(12); status.textColor = Theme.dynamic(.textMuted); status.lineBreakMode = .byTruncatingTail
+        drawer.head(Self.icon(r), r.name, help: r.scopePath.isEmpty ? r.name : "\(r.name)\n\(r.scopePath)", sub: [McpStatusDot(r.status.tone), status])
+        onWide?(subtab == .tools && r.kind == .managed)
+        let views: [NSView]
         switch subtab {
-        case .overview: overview(row).forEach(add)
+        case .overview: views = overview(r)
+        case .configuration: views = configuration(r)
         case .tools:
-            let v = tools ?? ServerToolsView(service: service, serverKey: row.key, serverName: row.name, kind: row.kind)
-            v.toolNames = row.toolNames; v.toolCount = row.toolCount
-            v.serverEnabled = row.switchState == .on; v.serverPending = row.pending
-            tools = v
-            v.load()
-            add(v)
-        case .activity:
-            let v = activity ?? McpServerActivityView(service: service, serverName: row.name, kind: row.kind)
-            activity = v
-            add(v)
-            v.load()
-        case .settings: settings(row).forEach(add)
+            let v = tools ?? ServerToolsView(service: service, serverKey: r.key, serverName: r.name, kind: r.kind)
+            v.toolNames = r.toolNames; v.toolCount = r.toolCount
+            v.serverEnabled = r.switchState == .on; v.serverPending = r.pending
+            tools = v; v.load(); views = [v]
+        case .diagnostics: views = diagnostics(r)
         }
+        drawer.show(views, keepScroll: keepScroll)
+        foot(r)
+    }
+
+    static func icon(_ r: McpRow) -> GlyphIcon { r.kind == .builtin ? .blocks : r.connection == "Remote" ? .globe : .terminal }
+
+    private func foot(_ r: McpRow) {
+        let can = McpTableLogic.actions(r), testing = manager.tests[r.key]?.running == true
+        var views: [NSView] = []
+        if can.contains(.test) {
+            let b = McpUI.button(testing ? "Testing…" : "Test Connection", .cable, help: McpTableLogic.testHelp(r)) { [weak self] in self?.onAction?(.test, r) }
+            b.isEnabled = !testing; views.append(b)
+        }
+        if can.contains(.edit) { views.append(McpUI.button("Edit", .pencil) { [weak self] in self?.onAction?(.edit, r) }) }
+        if can.contains(.moveIn) { views.append(McpUI.button("Move to Muya…", .download, help: "Muya shows you what it takes over before anything changes.") { [weak self] in self?.onAction?(.moveIn, r) }) }
+        if r.pending { views.append(McpUI.button("Copy Configuration", .copy) { [weak self] in self?.onAction?(.copy, r) }) }
+        else if can.count > 2 {
+            var more: ModalButton!
+            more = McpUI.button("More", .ellipsis, label: "More actions for \(r.name)") { [weak self] in self?.onMenu?(r, more) }
+            views.append(more)
+        }
+        drawer.foot(views)
+    }
+
+    private func testResult(_ r: McpRow) -> NSView? {
+        guard let t = manager.tests[r.key] else { return nil }
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
+        return McpCallout(t.running ? "Testing the connection…" : "\(t.text)  (\(f.string(from: t.at)))", tone: t.tone, icon: t.running || t.tone == .neutral ? .cable : nil)
     }
 
     // MARK: Overview
 
-    private func pair(_ name: String, _ value: String, tone: McpTone? = nil) -> NSView {
-        let k = NSTextField(labelWithString: name)
-        k.font = ThemeFont.sans(12); k.textColor = Theme.dynamic(.textMuted)
-        k.translatesAutoresizingMaskIntoConstraints = false; k.widthAnchor.constraint(equalToConstant: 104).isActive = true
-        let v = WrappingLabel(wrappingLabelWithString: value)
-        v.font = ThemeFont.sans(13); v.textColor = tone?.color ?? Theme.dynamic(.text); v.isSelectable = true
-        v.maximumNumberOfLines = 0
-        v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        var parts: [NSView] = [k]
-        if let tone { parts.append(McpStatusDot(tone)) }
-        parts.append(v)
-        let line = Kit.hstack(parts, spacing: 6, alignment: tone == nil ? .firstBaseline : .centerY)
-        line.setAccessibilityLabel("\(name): \(value)")
-        return line
-    }
-
     private func overview(_ r: McpRow) -> [NSView] {
-        var out: [NSView] = [pair("Managed by", r.owner), pair("Scope", r.scope), pair("Connection", r.connection),
-                             pair("Status", r.status.text, tone: r.status.tone), pair("Authentication", r.auth.isEmpty ? "None" : r.auth)]
-        let tools: String
-        switch r.kind {
-        case .managed: tools = r.toolCount.map { $0 == 0 ? "None discovered yet" : "\($0) discovered" } ?? "Not reported"
-        case .client: tools = r.toolCount.map { "\($0) reported" } ?? "Not available to Muya"
-        case .builtin: tools = "Listed by the gateway"
-        }
-        out.append(pair("Tools", tools))
-        out.append(pair("Source", r.source))
-        if !r.scopePath.isEmpty { out.append(pair("Project", r.scopePath)) }
-        if r.unsandboxed { out.append(pair("Sandbox", "Disabled", tone: .danger)) }
-        if let a = r.addedBy { out.append(pair("Added by", "Agent \(String(a.prefix(12)))")) }
-        if let e = r.expiry { out.append(pair("Token expires", e)) }
-        if let l = r.lastCall { out.append(pair("Last call", l)) }
-        if r.pending, let w = r.wants {
-            let warn = ThemedText.plainHelper("Waiting for your approval. Nothing is connected or started until you approve. Review the request at the top of this page.")
-            warn.textColor = Theme.dynamic(.warningText)
-            let wants = ThemedText.plainHelper(GatewayManager.wantsText(w)); wants.textColor = Theme.dynamic(.textMuted)
-            out += [warn, wants]
-        }
-        return out
-    }
-
-    // MARK: Settings
-
-    private func settings(_ r: McpRow) -> [NSView] {
-        func help(_ s: String) -> NSTextField { let l = ThemedText.plainHelper(s); l.textColor = Theme.dynamic(.textMuted); return l }
         var out: [NSView] = []
-        switch r.kind {
-        case .builtin:
-            out.append(help("These are Muya's own tools. They are always available to agents. Choose how many appear in a session on the Gateway tab."))
-        case .managed:
-            if r.pending {
-                out.append(help("This server waits for your approval. Use Approve or Reject in the request at the top of the page."))
-                break
-            }
-            if r.switchState.offered { out.append(switchRow(r)) }
-            let edit = ThemedButton("Edit", style: .ghost); edit.onClick = { [weak self] in self?.manager.edit(r.definition) }
-            edit.setAccessibilityLabel("Edit \(r.name)")
-            var buttons: [NSView] = [edit]
-            if r.oauthEligible {
-                let login = ThemedButton("Log In", style: .ghost); login.onClick = { [weak self] in self?.manager.login(r.name) }
-                login.setAccessibilityLabel("Log in to \(r.name)")
-                buttons.append(login)
-            }
-            if r.importedFrom {
-                let move = ThemedButton("Move Back", style: .ghost); move.onClick = { [weak self] in self?.manager.moveBack(r.name) }
-                move.setAccessibilityLabel("Move \(r.name) back to its client")
-                buttons.append(move)
-            }
-            let row = Kit.hstack(buttons + [NSView()], spacing: 8)
-            row.distribution = .fill
-            out.append(row)
-            if r.importedFrom { out.append(help("Move Back returns this server to its original client configuration.")) }
-            let remove = ThemedButton("Remove server", style: .danger); remove.onClick = { [weak self] in self?.manager.remove(r.name) }
-            remove.setAccessibilityLabel("Remove \(r.name)")
-            out.append(Kit.hstack([remove, NSView()], spacing: 8))
-        case .client:
-            if r.switchState.offered { out.append(switchRow(r)) }
-            if r.client == "claude" {
-                out.append(help("Claude manages this server, so Muya shows it read-only. To manage it from Muya, import it; Muya asks you to review it first."))
-            } else if r.client == "opencode" && !r.switchState.offered {
-                out.append(help("OpenCode does not report a switch for this server, so Muya shows it read-only."))
-            } else {
-                out.append(help("The switch changes this server in \(r.owner)'s own configuration. Muya leaves everything else in it alone."))
-            }
-            let imp = ThemedButton("Import…", style: .ghost); imp.onClick = { [weak self] in self?.manager.openImport() }
-            imp.setAccessibilityLabel("Import servers from other clients")
-            out.append(Kit.hstack([imp, NSView()], spacing: 8))
+        if r.pending, let w = r.wants {
+            out.append(McpCallout("Waiting for your approval. Nothing is connected or started until you approve. Review the request at the top of this page."))
+            out.append(McpUI.text(GatewayManager.wantsText(w)))
         }
+        if let t = testResult(r) { out.append(t) }
+        if r.unsandboxed { out.append(McpCallout("Sandbox disabled. This process can read and write files accessible to your account.", tone: .danger, icon: .warning)) }
+        out.append(McpUI.fact("Status", r.status.text, tone: r.status.tone, help: McpTableLogic.statusHelp(r)))
+        out.append(r.switchState.offered ? switchRow(r) : McpUI.fact("Enabled", McpTableLogic.lockReason(r)))
+        out.append(McpUI.fact("Managed by", r.owner))
+        out.append(McpUI.fact("Workspace", McpTableLogic.workspaceTitle(r, names: names) + (r.scopePath.isEmpty ? " (\(McpTableLogic.workspaceHelp(r)))" : "")))
+        if !r.scopePath.isEmpty { out.append(McpUI.fact("Project", r.scopePath, copy: r.scopePath)) }
+        out.append(McpUI.fact("Connection", r.connection))
+        out.append(McpUI.fact("Authentication", r.auth.isEmpty ? "None" : r.auth))
+        switch r.kind {
+        case .managed: out.append(McpUI.fact("Tools", r.toolCount.map { $0 == 0 ? "None discovered yet" : "\($0) discovered" } ?? "Not reported"))
+        case .client: out.append(McpUI.fact("Tools", r.toolCount.map { "\($0) reported" } ?? "Not available to Muya"))
+        case .builtin: out.append(McpUI.fact("Tools", "Listed by the gateway"))
+        }
+        out.append(McpUI.fact("Source", r.source))
+        if let a = r.addedBy { out.append(McpUI.fact("Added by", "Agent \(String(a.prefix(12)))")) }
+        if let e = r.expiry { out.append(McpUI.fact("Token expires", e)) }
         return out
     }
 
     private func switchRow(_ r: McpRow) -> NSView {
-        let sw = ThemedSwitch(isOn: r.switchState.isOn)
+        let k = NSTextField(labelWithString: "Enabled"); k.font = ThemeFont.sans(12); k.textColor = Theme.dynamic(.textMuted)
+        k.translatesAutoresizingMaskIntoConstraints = false; k.widthAnchor.constraint(equalToConstant: 112).isActive = true
+        let sw = ThemedSwitch(isOn: r.switchState.isOn); sw.keyboard = true
         sw.setAccessibilityLabel("Enable \(r.name)")
-        sw.onChange = { [weak self, weak sw] on in guard let self else { return }; self.onToggle?(r, on, sw) }
-        return ModalLayout.settingRow(title: "Enabled", helper: nil, control: sw)
+        sw.onChange = { [weak self] on in self?.onToggle?(r, on) }
+        return McpUI.line([k, sw], spacing: 6)
+    }
+
+    // MARK: Configuration
+
+    private func configuration(_ r: McpRow) -> [NSView] {
+        switch r.kind {
+        case .builtin:
+            return [McpUI.text("These are Muya's own tools. They have no settings of their own. Choose how many appear in a session on the Gateway tab.")]
+        case .client:
+            var out = [McpUI.fact("Client", r.owner), McpUI.fact("Kept in", r.source)]
+            if !r.scopePath.isEmpty { out.append(McpUI.fact("Project", r.scopePath, copy: r.scopePath)) }
+            out.append(McpUI.text("\(r.owner) owns this configuration. The Inventory tab shows what the scan found in it."))
+            out.append(McpUI.text(r.switchState.offered ? "The switch changes this server in \(r.owner)'s own configuration. Muya leaves everything else in it alone." : McpTableLogic.lockReason(r)))
+            return out
+        case .managed:
+            guard let d = r.definition else { return [McpUI.text("The daemon sent no configuration for this server.")] }
+            var out: [NSView] = []
+            if d["kind"] as? String == "remote" {
+                out.append(McpUI.fact("Endpoint", McpTableLogic.safeText(d["url"] as? String ?? ""), mono: true))
+                out.append(McpUI.fact("Authentication", McpTableLogic.authTitle(d)))
+            } else {
+                out.append(McpUI.fact("Command", McpTableLogic.safeText(d["command"] as? String ?? ""), mono: true))
+                let args = McpTableLogic.safeArguments(d["args"] as? [String] ?? [])
+                out.append(args.isEmpty ? McpUI.fact("Arguments", "None") : McpUI.fact("Arguments", args.joined(separator: "\n"), mono: true))
+                let box = d["sandbox"] as? [String: Any], paths = box?["paths"] as? [String] ?? []
+                out.append(McpUI.fact("Sandbox", box?["enabled"] as? Bool == false ? "Disabled" : "On", tone: box?["enabled"] as? Bool == false ? .danger : nil))
+                if !paths.isEmpty { out.append(McpUI.fact("May also read", paths.joined(separator: "\n"), mono: true)) }
+            }
+            let refs = McpTableLogic.references(d)
+            for ref in refs { out.append(McpUI.fact(ref.use, "From Password Store: \(ref.entry)")) }
+            out.append(McpUI.text("Values that look like credentials are hidden. Entries of the Password Store appear by name only."))
+            if r.importedFrom { out.append(McpUI.text("Moved here from a client. Move Back returns it to that client's configuration.")) }
+            return out + [McpDisclosure("Definition as JSON") { McpCodeBox(McpTableLogic.json(McpTableLogic.safeDefinition(d)), copyLabel: nil) },
+                          McpUI.line([McpUI.button("Copy Configuration", .copy, help: "Without the values that look like credentials") { [weak self] in self?.onAction?(.copy, r) }])]
+        }
+    }
+
+    // MARK: Diagnostics
+
+    private func diagnostics(_ r: McpRow) -> [NSView] {
+        var out: [NSView] = []
+        if let t = testResult(r) { out.append(t) }
+        out.append(McpUI.fact("Status", r.status.text, tone: r.status.tone, help: McpTableLogic.statusHelp(r)))
+        if r.kind == .managed { out.append(McpUI.fact("Last call", r.lastCall ?? "No successful call since Muya's service started")) }
+        out.append(ThemedText.title("Recent calls through Muya"))
+        let v = activity ?? McpServerActivityView(service: service, serverName: r.name, kind: r.kind)
+        activity = v; v.load()
+        out.append(v)
+        if r.kind != .builtin { out.append(McpUI.text("A failed call says nothing about whether the server is healthy.")) }
+        return out
     }
 
     #if MUYA_TEST_HOOKS
@@ -229,8 +182,6 @@ final class McpInspectorView: NSView {
     var debugTools: ServerToolsView? { tools }
     #endif
 }
-
-private final class FlippedBody: NSView { override var isFlipped: Bool { true } }
 
 /// The Activity sub-tab: the redacted gateway audit for this one server, with an optional tool and a failures filter,
 /// both applied locally to the latest 80 records the daemon returned.

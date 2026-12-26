@@ -676,15 +676,18 @@ impl Muyad {
     /// The tab and the agent program that `pid`, verified as `caller`, runs in.
     pub(crate) fn tab_of_caller(&self, pid: i32, caller: &str) -> Option<OwnerTab> {
         let chain = ancestors(pid);
-        let Some(info) = self.sessions().into_iter().find(|s| s.exited.is_none() && chain.contains(&s.pid)) else {
-            // In no tab. A listener below another Claude is not the channel of this one.
+        // In no tab. A listener below another Claude is not the channel of this one.
+        let outside = || {
             let (me, listener) = (claude_above(pid)?, claude_above(muya_core::broker::channel_pid(caller)?)?);
-            return ((me.pid, me.started) == (listener.pid, listener.started)).then_some(me);
+            ((me.pid, me.started) == (listener.pid, listener.started)).then_some(me)
         };
+        let Some(info) = self.sessions().into_iter().find(|s| s.exited.is_none() && chain.contains(&s.pid)) else { return outside() };
         // The child of the tab's shell that everything else hangs below, or the program itself where a tab has no shell.
         let at = chain.iter().position(|p| *p == info.pid)?;
         let program = if caller.starts_with("codex-tab-") { "codex" } else if caller.starts_with("opencode-tab-") { "opencode" } else { "claude" };
-        let p = cli_version::proc(info.pid).filter(|p| at == 0 || cli_version::is_agent(p, program)).or_else(|| cli_version::proc(*chain.get(at.checked_sub(1)?)?))?;
+        let p = cli_version::proc(info.pid).filter(|p| at == 0 || cli_version::is_agent(p, program)).or_else(|| cli_version::proc(*chain.get(at.checked_sub(1)?)?));
+        // The system tells nothing about a program of root, as `login` is.
+        let Some(p) = p else { return outside() };
         let mut conversation = self.conversation_of(info.id, program, &p, true);
         if program == "claude" && conversation.is_empty() {
             conversation = caller.to_string();

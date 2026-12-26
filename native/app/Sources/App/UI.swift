@@ -542,7 +542,25 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         return false
     }
 
-    func confirmQuit() -> Bool {
+    func confirmQuit() -> Bool { confirmUnsavedFiles() && confirmUnsavedGateway() }
+
+    /// Changes on the MCP page's Gateway tab live in memory until Save Changes.
+    private func confirmUnsavedGateway() -> Bool {
+        guard MainActor.assumeIsolated({ mcpPage.gatewaySettings.hasChanges }) else { return true }
+        #if MUYA_TEST_HOOKS
+        if let a = EditorGuard.testAnswer { EditorGuard.testAnswer = nil; return a == "discard" }
+        #endif
+        let a = NSAlert()
+        a.messageText = "Quit without saving the gateway settings?"
+        a.informativeText = "The Gateway tab of the MCP page has changes that are not saved. They will be lost."
+        a.addButton(withTitle: "Go Back"); a.addButton(withTitle: "Quit Without Saving")
+        if a.runModal() == .alertSecondButtonReturn { return true }
+        showPage(mcpPage)
+        MainActor.assumeIsolated { mcpPage.mcpLayout?.select(.gateway) }
+        return false
+    }
+
+    private func confirmUnsavedFiles() -> Bool {
         let dirty = viewer.dirtyPaths
         guard !dirty.isEmpty else { return true }
         #if MUYA_TEST_HOOKS
@@ -675,6 +693,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         currentPage?.isHidden = true
         currentPage?.didHide()
         currentPage = page
+        TerminalView.covered = page != nil
         if let page {
             hideViewer()
             page.isHidden = false

@@ -118,6 +118,11 @@ func runUpdateStatusTests() {
         check(UpdateStatusText.toast(name: "Muya", installed: "5.0.0", available: "5.1.0", error: nil).0 == "Muya 5.1.0 is available", "toast available")
         check(UpdateStatusText.toast(name: "Muya", installed: "5.0.0", available: nil, error: "network error").0 == "Could not check for updates", "toast error")
     }
+    test("updates: only a version above the running one is offered") {
+        check(UpdateCenter.offered("5.0.29", running: "5.0.29") == nil, "the version that was just installed")
+        check(UpdateCenter.offered("5.0.9", running: "5.0.10") == nil && UpdateCenter.offered(nil, running: "5.0.29") == nil, "an older one, none")
+        check(UpdateCenter.offered("5.0.30", running: "5.0.9") == "5.0.30" && UpdateCenter.offered("5.0.30", running: "") == "5.0.30", "a newer one")
+    }
     test("updates: the update centre notifies only on a change") {
         nonisolated(unsafe) var n = 0
         let o = NotificationCenter.default.addObserver(forName: UpdateCenter.changed, object: nil, queue: nil) { _ in n += 1 }

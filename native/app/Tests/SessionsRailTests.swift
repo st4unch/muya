@@ -3,6 +3,16 @@
 import Foundation
 
 func runSessionsRailTests() {
+    test("rail: the pages never reach the settings button") {
+        for bottom in stride(from: CGFloat(250), through: 900, by: 10) {
+            let c = (0..<10).map { RailMenu.cell($0, of: 10, top: 40, bottom: bottom) }
+            check(c[9].y + c[9].height <= bottom, "ends above \(bottom)")
+            check(zip(c, c.dropFirst()).allSatisfy { $0.y + $0.height < $1.y }, "no page over the next at \(bottom)")
+        }
+        let roomy = RailMenu.cell(1, of: 10, top: 8, bottom: 700), low = RailMenu.cell(1, of: 10, top: 40, bottom: 300)
+        check(roomy == (62, 48, true), "as designed with room, got \(roomy)")
+        check(low.height == 24 && !low.label, "icons only in a low window, got \(low)")
+    }
     test("rail pages: closing the column starts on Sessions, opening goes back to Menu") {
         var p = RailPages()
         check(p.page == .menu && !p.showsSessions, "open column: Menu")
