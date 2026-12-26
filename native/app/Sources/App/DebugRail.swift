@@ -2,6 +2,8 @@
 // Test-hook commands of the sessions rail; only while MUYA_DEBUG_SOCKET is set.
 //   rail-state            "collapsed=… page=… selected=… order=… pane: items=… offset=…"
 //   rail-flip sessions|menu     what ‹ › do        rail-key left|right|up|down    a ⌃⌥ arrow through the shortcut router (no system event)
+//   rail-menu             where the pages end, where the settings button begins, whether names are drawn
+//   update-said [<ver>]   the service names <ver> as an update; answers what is offered and whether the strip above the box shows
 //   rail-pick <id>        a click on a rail item   sidebar-set open|closed     the header toggle, to a known state
 //   mock-many             adds the 12-session mock list (a split group, a waiting one, an agent-opened one) for screenshots
 
@@ -14,6 +16,7 @@ extension DebugServer {
         case "rail-state":
             let r = c.frameView.rail
             return "collapsed=\(c.sidebarCollapsed) page=\(c.railPages.page) showsSessions=\(c.railPages.showsSessions) selected=\(c.store.selected.map { String($0.id) } ?? "-") order=\(c.agentsPanel.onScreenSessions.map { String($0.id) }.joined(separator: ",")) pane: \(r.sessionsPane.debugState()) paneHidden=\(r.sessionsPane.isHidden) switcherHidden=\(r.switcher.isHidden)"
+        case "rail-menu": return c.frameView.rail.debugMenu()
         case "rail-flip": return c.railFlip(arg == "menu" ? .menu : .sessions) ? "ok" : "no-op"
         case "rail-key":
             let code: [String: UInt16] = ["left": VK.left, "right": VK.right, "up": VK.up, "down": VK.down]
@@ -21,6 +24,9 @@ extension DebugServer {
             let used = (NSApp.delegate as? AppDelegate)?.shortcuts.handle(e) == nil
             return used ? "handled" : "passed-through"
         case "rail-pick": guard let id = UInt64(arg) else { return "error: rail-pick <id>" }; c.railPick(id); return "ok"
+        case "update-said":
+            if !arg.isEmpty { NotificationCenter.default.post(name: Store.eventNotification, object: c.store, userInfo: ["name": "muya://update-available", "payload": "{\"version\":\"\(arg)\"}"]) }
+            return "offered=\(UpdateCenter.available ?? "-") strip=\(!c.statusStrip.isHidden ? "shown" : "hidden")"
         case "sidebar-set":
             if c.sidebarCollapsed != (arg == "closed") { c.toggleSidebar() }
             return "collapsed=\(c.sidebarCollapsed)"

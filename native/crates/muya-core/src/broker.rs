@@ -5100,25 +5100,29 @@ async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
 
 /// Parent pid (macOS `proc_pidinfo`), `None` when unreadable.
 pub(crate) fn parent_of(pid: i32) -> Option<i32> {
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let rc = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&mut info as *mut libc::proc_bsdinfo).cast(),
-            size,
-        )
-    };
-    (rc == size).then_some(info.pbi_ppid as i32)
+    /// `proc_bsdshortinfo` of <sys/proc_info.h>. Unlike PROC_PIDTBSDINFO it is also answered for a process of another user:
+    /// `login` runs as root between a terminal and its shell.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Short {
+        pid: u32,
+        parent: u32,
+        rest: [u32; 14],
+    }
+    const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+    let mut info = Short::default();
+    let size = std::mem::size_of::<Short>() as libc::c_int;
+    // SAFETY: plain data, and the buffer has the size that is passed.
+    let rc = unsafe { libc::proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, (&mut info as *mut Short).cast(), size) };
+    (rc == size).then_some(info.parent as i32)
 }
 
 /// `pid` and its ancestors (nearest first), via `parent`. Capped; stops at launchd or an unreadable link.
 pub(crate) fn ancestors_via(pid: i32, parent: impl Fn(i32) -> Option<i32>) -> Vec<i32> {
     let mut out = vec![pid];
     let mut cur = pid;
-    for _ in 0..64 {
+    // More than a user can have processes: a chain that is cut short would hide who is above it.
+    for _ in 0..20_000 {
         match parent(cur) {
             Some(p) if p > 1 && !out.contains(&p) => {
                 out.push(p);

@@ -66,6 +66,18 @@ for size in "1512 900" "1352 800" "1147 700"; do
   dbg settings-close >/dev/null; sleep 0.4
 done
 
+# In a low window the pages of the rail stay clear of the settings button, with and without the row that flips the rail.
+size="low window"
+for side in open closed; do
+  dbg "sidebar-set $side" >/dev/null; dbg "rail-flip menu" >/dev/null
+  for h in 420 520 600 640 700; do
+    dbg "window 1147 $h" >/dev/null; sleep 0.5; m=$(dbg rail-menu); b=${m#bottom=}; b=${b%% *}; s=${m#*settings=}; s=${s%% *}
+    if [ "${b:-9999}" -le "${s:-0}" ] 2>/dev/null; then echo "PASS rail at height $h, sidebar $side ($m)"; else echo "FAIL rail at height $h, sidebar $side: $m"; fails=$((fails + 1)); fi
+    [ -z "$SHOTS" ] || dbg "snap $SHOTS/rail-$side-$h.png" >/dev/null
+  done
+done
+dbg "sidebar-set open" >/dev/null
+
 # A window of a large display, seen on a smaller one: x y w h of the free part of that screen.
 size="large to small"
 for room in "0 70 1512 875" "0 64 1352 780" "0 60 1147 650"; do

@@ -45,6 +45,16 @@ public enum RailGeometry {
     public static func clamp(offset: CGFloat, content: CGFloat, viewport: CGFloat) -> CGFloat { max(0, min(offset, max(0, content - viewport))) }
 }
 
+/// The pages in the rail: as high as designed while there is room, closer together in a low window, and only icons when a name no
+/// longer fits. They never reach the settings button below them.
+public enum RailMenu {
+    public static let step: CGFloat = 54, gap: CGFloat = 6, labelled: CGFloat = 40
+    public static func cell(_ i: Int, of count: Int, top: CGFloat, bottom: CGFloat) -> (y: CGFloat, height: CGFloat, label: Bool) {
+        let s = min(step, max(0, (bottom - top) / CGFloat(max(1, count)))), h = max(0, s - (s < step ? 2 : gap))
+        return (top + CGFloat(i) * s, h, h >= labelled)
+    }
+}
+
 public enum RailMonogram {
     /// 2-3 letters: initials of the name's words ("muya-all" -> "MA", "claude control plane" -> "CCP"), else the first two letters.
     public static func make(_ name: String) -> String {

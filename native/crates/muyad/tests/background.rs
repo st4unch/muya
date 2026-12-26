@@ -29,6 +29,7 @@ while IFS= read -r line; do
     *LONG*) ;;
     *MCP*) SIDECAR --agent < "$HOME/calls" > "$HOME/agent-out"; SIDECAR < "$HOME/calls" > "$HOME/plain-out"; result "resumed=$resumed mcp=$mcp";;
     *SLOW*) sleep 1.5; result slow;;
+    *TERMINAL*) perl -MPOSIX -e 'fork && exit; setsid; fork && exit; sleep 1; exec @ARGV' /usr/bin/script -q /dev/null /bin/sh -c 'SIDECAR < "$HOME/calls" > "$HOME/loose.part"; mv "$HOME/loose.part" "$HOME/loose-out"' </dev/null >/dev/null 2>&1; result terminal;;
     *LOOSE*) perl -MPOSIX -e 'fork && exit; setsid; fork && exit; sleep 1; exec @ARGV' /bin/sh -c 'SIDECAR < "$HOME/calls" > "$HOME/loose.part"; mv "$HOME/loose.part" "$HOME/loose-out"'; result loose;;
     *) result "resumed=$resumed";;
   esac
@@ -784,6 +785,11 @@ fn an_agent_cannot_slip_out_of_its_limits_and_can_be_answered() {
         assert!(t.contains("was separated from what started it"), "{what}: {t}");
     };
     loose("a detached process");
+    // As in tmux, which an agent may well use.
+    let (t, err) = tool(&env, "send_to_background_agent", json!({"target": "one", "text": "TERMINAL"}));
+    assert!(!err, "{t}");
+    loose("a detached process with a terminal of its own");
+    tool(&env, "read_background_agents", json!({"target": "one", "waitSeconds": 20}));
     let (t, err) = tool(&env, "send_to_background_agent", json!({"target": "one", "text": "LOOSE"}));
     assert!(!err, "{t}");
     tool(&env, "read_background_agents", json!({"target": "one", "waitSeconds": 20}));

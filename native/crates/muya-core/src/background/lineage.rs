@@ -1,7 +1,10 @@
 //! Where a process came from, also after its parents are gone. Everything that stems from one launchd job shares a coalition, through
 //! fork, exec and setsid; launchd gives each of its own jobs another one.
 
-use crate::broker::parent_of;
+use crate::broker::{ancestors_via, parent_of};
+
+/// In the environment of every agent.
+pub(crate) const MARK: &str = "MUYA_BACKGROUND";
 
 /// `proc_uniqidentifierinfo` of <sys/proc_info.h>. Numbers only grow and are never used twice.
 #[repr(C)]
@@ -51,6 +54,21 @@ fn has_terminal(pid: i32) -> bool {
     n == size && i.e_tdev != u32::MAX
 }
 
+/// `pid` and what is above it, up to launchd. None if one of them ended meanwhile, each time it was tried: what is above it is
+/// then not known, and that must not read as "belongs to nobody".
+pub(crate) fn whole_chain(pid: i32) -> Option<Vec<i32>> {
+    (0..20).find_map(|_| {
+        let chain = ancestors_via(pid, parent_of);
+        chain.last().and_then(|top| parent_of(*top)).is_some_and(|above| above <= 1).then_some(chain)
+    })
+}
+
+/// One of them carries the mark that every agent is started with. It outlives setsid, a new parent and a terminal of its own (tmux,
+/// script). Leaving it out on purpose is possible, so its absence proves nothing.
+pub(crate) fn marked(chain: &[i32]) -> bool {
+    chain.iter().any(|p| crate::cli_version::env_of(*p, MARK).is_some())
+}
+
 /// `chain` (a process and what is above it) hangs on nothing: its top was adopted by launchd, stems from the same job as this process
 /// and is younger than `first`, and nobody sits at a terminal in it, as in tmux.
 pub(crate) fn cut_loose(chain: &[i32], first: u64) -> bool {
@@ -65,7 +83,82 @@ pub(crate) fn cut_loose(chain: &[i32], first: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::broker::ancestors_via;
+
+    /// Starts `args`, and gives what runs below them under the name `leaf`.
+    fn below(leaf: &str, args: &[&str]) -> (std::process::Child, i32) {
+        let quiet = || std::process::Stdio::null();
+        let c = std::process::Command::new(args[0]).args(&args[1..]).env(MARK, "1").stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn().unwrap();
+        for _ in 0..200 {
+            let o = std::process::Command::new("/usr/bin/pgrep").args(["-f", &format!("^-?{leaf}( |$)")]).output().unwrap();
+            if let Some(p) = String::from_utf8_lossy(&o.stdout).lines().next().and_then(|l| l.parse().ok()) {
+                return (c, p);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("{leaf} did not start");
+    }
+
+    #[test]
+    fn a_program_of_the_system_in_between_does_not_hide_what_is_above() {
+        // `login` belongs to root, asks no password for one's own user, and starts a terminal session.
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("leaf-login");
+        std::fs::write(&leaf, "#!/usr/bin/perl\nsleep 20;\n").unwrap();
+        std::fs::set_permissions(&leaf, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let user = std::env::var("USER").unwrap();
+        let (mut c, pid) = below("/usr/bin/perl .*leaf-login", &["/usr/bin/script", "-q", "/dev/null", "/usr/bin/login", "-fpq", &user, leaf.to_str().unwrap()]);
+        let chain = whole_chain(pid).unwrap();
+        // SAFETY: the process started above.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let _ = (c.kill(), c.wait());
+        assert!(chain.contains(&(std::process::id() as i32)), "{chain:?} ends at login");
+    }
+
+    #[test]
+    fn many_shells_inside_each_other_do_not_hide_what_is_above() {
+        let script = "my $n = shift; for (1..$n) { my $p = fork; if ($p) { waitpid $p, 0; exit } } open(F, '>', $ARGV[0]); print F $$; close F; sleep 20";
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pid");
+        let mut c = std::process::Command::new("/usr/bin/perl").args(["-e", script, "90"]).arg(&file).spawn().unwrap();
+        let pid = (0..200).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            std::fs::read_to_string(&file).ok()?.parse::<i32>().ok()
+        });
+        let chain = whole_chain(pid.unwrap()).unwrap();
+        // SAFETY: the process started above; the ones over it end with it.
+        unsafe { libc::kill(pid.unwrap(), libc::SIGKILL) };
+        c.wait().unwrap();
+        assert!(chain.len() > 90 && chain.contains(&(std::process::id() as i32)), "{} of them", chain.len());
+    }
+
+    #[test]
+    fn the_mark_is_seen_through_a_terminal_of_its_own_and_an_ended_process_has_no_chain() {
+        // Its own copy: the system does not show the environment of its own programs.
+        let me = std::env::current_exe().unwrap();
+        let run = |mark: bool| {
+            let mut c = std::process::Command::new("/usr/bin/script");
+            c.args(["-q", "/dev/null"]).arg(&me).args(["--ignored", "--exact", "background::lineage::tests::waits"]);
+            if mark { c.env(MARK, "1") } else { c.env_remove(MARK) };
+            let mut c = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let kid = crate::cli_version::children(c.id() as i32)[0];
+            let found = (has_terminal(kid), marked(&[kid]));
+            // SAFETY: the process started above.
+            unsafe { libc::kill(kid, libc::SIGKILL) };
+            c.wait().unwrap();
+            (found, kid)
+        };
+        let ((terminal, mark), kid) = run(true);
+        assert!(terminal && mark);
+        assert_eq!(run(false).0, (true, false));
+        assert_eq!(whole_chain(kid), None);
+    }
+
+    #[test]
+    #[ignore = "started by the test above"]
+    fn waits() {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    }
 
     #[test]
     fn an_orphan_is_cut_loose_only_when_it_is_younger() {

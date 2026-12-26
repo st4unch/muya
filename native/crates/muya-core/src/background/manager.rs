@@ -11,7 +11,6 @@ use super::providers::{DefaultModel, Providers, Runs};
 use super::roles::{self, Files, Ready, Roles};
 use super::worker::{Engine, Worker};
 use super::{Permission, Snapshot, State, Tokens};
-use crate::broker::{ancestors_via, parent_of};
 use crate::fsutil::{atomic_write, new_id};
 use crate::schedules::kill_group;
 use serde::{Deserialize, Serialize};
@@ -786,19 +785,24 @@ impl Manager {
     }
 
     /// The agent that `pid` belongs to. A process that was cut loose from its parents and may stem from an agent counts as an
-    /// agent with nothing attached. (An agent that is not sandboxed can still have launchd or another app start something.)
+    /// agent with nothing attached, and so does one that has ended before it could be looked at. (An agent that is not sandboxed can
+    /// still have launchd or another app start something.)
     pub fn guest(&self, pid: i32) -> Option<super::tools::Guest> {
-        let first = self.lock().first?;
         if pid <= 1 {
             return None;
         }
-        let mut chain = ancestors_via(pid, parent_of);
+        let nobody = || super::tools::Guest { id: String::new(), pid, cwd: String::new(), files: Files::Read, given: vec![], name: String::new(), owner: String::new(), list: None };
+        let chain = super::lineage::whole_chain(pid);
+        let Some(first) = self.lock().first else {
+            // None was started since this daemon began, but one may have been left behind by the daemon before it.
+            return chain.filter(|c| super::lineage::marked(c)).map(|_| nobody());
+        };
+        let Some(mut chain) = chain else { return Some(nobody()) };
         // SAFETY: plain getsid(2).
         chain.push(unsafe { libc::getsid(pid) });
         let g = self.lock();
         let stems = || chain.iter().filter_map(|p| super::lineage::number(*p)).find_map(|n| g.children.iter().find(|c| c.number == n)).map(|c| c.agent.clone());
         let by_child = || stems().map(|id| g.running.get_key_value(&id).ok_or(()));
-        let nobody = || super::tools::Guest { id: String::new(), pid, cwd: String::new(), files: Files::Read, given: vec![], name: String::new(), owner: String::new(), list: None };
         let (id, run) = match g.running.iter().find(|(_, r)| chain.contains(&r.worker.pid())).map(Ok).or_else(by_child) {
             Some(Ok(found)) => found,
             // Started for an agent that has ended since.
@@ -806,7 +810,7 @@ impl Manager {
             None => {
                 drop(g);
                 chain.pop();
-                return super::lineage::cut_loose(&chain, first).then(nobody);
+                return (super::lineage::marked(&chain) || super::lineage::cut_loose(&chain, first)).then(nobody);
             }
         };
         let Some(r) = g.records.iter().find(|r| r.id == *id) else { return Some(nobody()) };

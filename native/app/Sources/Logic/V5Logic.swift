@@ -151,6 +151,11 @@ public enum LegacyDomain {
 public enum UpdateCenter {
     nonisolated(unsafe) public static var available: String?
     public static let changed = Notification.Name("muya.update-available-changed")
+    /// What may be offered to the app that runs as `running`. Right after an update the new window can still reach the old
+    /// service, which goes on naming the version that was just installed.
+    public static func offered(_ v: String?, running: String) -> String? {
+        v.flatMap { running.compare($0, options: .numeric) == .orderedAscending ? $0 : nil }
+    }
     public static func set(_ v: String?) {
         guard available != v else { return }
         available = v
