@@ -34,12 +34,14 @@ final class McpGatewaySettings {
         return installed.contains(m.cli) ? nil : "\(McpSearchModel.name(m.cli)) is not available."
     }
 
-    func load(refreshModels: Bool = false) {
+    /// `models` false: only what is stored. Listing the models starts the CLIs of Claude, Codex and OpenCode, so it waits until the page is shown.
+    func load(refreshModels: Bool = false, models: Bool = true) {
         seq += 1; let mine = seq
         service.gatewayMode { [weak self] r in
             guard let self, mine == self.seq, !self.saving else { return }
             if case let .success(v) = r, let values = McpGatewayValues(v) { self.draft.load(values); self.unavailable = false } else { self.unavailable = true }
             self.onChange?()
+            guard models else { return }
             if self.modelsLoaded, !refreshModels { self.loadStatus() } else { self.loadModels(refresh: refreshModels) }
         }
     }

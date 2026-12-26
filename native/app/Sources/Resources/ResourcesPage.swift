@@ -199,7 +199,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         // The model loads at its own construction; a page draws from what it holds and again on every change (D4).
         model.observe(change: { [weak self] in self?.modelChanged() }, connect: { [weak self] in
             guard let self, self.scope == .mcp else { return }
-            self.activityView?.load(); self.gatewaySettings.load()
+            self.activityView?.load(); self.gatewaySettings.load(models: self.shown)
             if self.shown { self.gatewayManager.load() }
         })
         NotificationCenter.default.addObserver(self, selector: #selector(windowFocused), name: NSWindow.didBecomeKeyNotification, object: nil)
