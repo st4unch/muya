@@ -22,6 +22,8 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **What a background agent starts stays the agent's** also when it runs in a terminal of its own, such as tmux, behind a login, or below very
   many other programs. Such a program could use Muya's tools as if you had started it.
+- **A program that outlives its agent gets no tools any more,** neither when the agent is opened again with others nor after Muya's background
+  service was restarted, as in an update.
 
 ## [5.0.29] - 2026-12-26
 

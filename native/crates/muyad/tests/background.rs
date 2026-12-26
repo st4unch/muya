@@ -29,7 +29,7 @@ while IFS= read -r line; do
     *LONG*) ;;
     *MCP*) SIDECAR --agent < "$HOME/calls" > "$HOME/agent-out"; SIDECAR < "$HOME/calls" > "$HOME/plain-out"; result "resumed=$resumed mcp=$mcp";;
     *SLOW*) sleep 1.5; result slow;;
-    *TERMINAL*) perl -MPOSIX -e 'fork && exit; setsid; fork && exit; sleep 1; exec @ARGV' /usr/bin/script -q /dev/null /bin/sh -c 'SIDECAR < "$HOME/calls" > "$HOME/loose.part"; mv "$HOME/loose.part" "$HOME/loose-out"' </dev/null >/dev/null 2>&1; result terminal;;
+    *TERMINAL*) perl -MPOSIX -e 'fork && exit; setsid; fork && exit; sleep 1; exec @ARGV' /usr/bin/script -q /dev/null /bin/sh -c ': < /dev/tty && SIDECAR < "$HOME/calls" > "$HOME/loose.part"; mv "$HOME/loose.part" "$HOME/loose-out"' </dev/null >/dev/null 2>&1; result terminal;;
     *LOOSE*) perl -MPOSIX -e 'fork && exit; setsid; fork && exit; sleep 1; exec @ARGV' /bin/sh -c 'SIDECAR < "$HOME/calls" > "$HOME/loose.part"; mv "$HOME/loose.part" "$HOME/loose-out"'; result loose;;
     *) result "resumed=$resumed";;
   esac

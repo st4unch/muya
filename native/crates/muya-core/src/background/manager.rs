@@ -266,11 +266,13 @@ struct Running {
 /// How many programs of agents can run at a time.
 const MAX_CHILDREN: usize = 512;
 
-/// A program this process started for an agent: its pid with the kernel's number, and the agent's id.
+/// A program this process started for an agent: its pid with the kernel's number, the agent's id, and the kernel's number of the
+/// agent's process at that time. The agent can be opened again later, with other tools.
 struct Child {
     pid: i32,
     number: u64,
     agent: String,
+    run: Option<u64>,
 }
 
 /// Forgets those that have ended, and only those: one that still runs and is not known would count as nobody's.
@@ -282,12 +284,16 @@ fn room_for_child(children: &mut Vec<Child>) -> std::io::Result<()> {
     Err(std::io::Error::other("too many programs of background agents are running; wait until some have ended"))
 }
 
+fn origin_file(records: &Path) -> PathBuf {
+    records.with_file_name("background-origin.json")
+}
+
 #[derive(Default)]
 struct Inner {
     records: Vec<Record>,
     running: HashMap<String, Running>,
-    /// The kernel's number of the first agent process of this run. Numbers only grow, so what is younger may stem from an agent.
-    first: Option<u64>,
+    /// Since when programs of agents exist; also from an earlier daemon.
+    origin: Option<super::lineage::Origin>,
     children: Vec<Child>,
 }
 
@@ -339,13 +345,13 @@ impl Manager {
                 r.state = State::Closed;
             }
         }
-        let every = cfg.sweep_every;
+        let (every, origin) = (cfg.sweep_every, super::lineage::Origin::load(&origin_file(&cfg.file)));
         let m = Arc::new_cyclic(|me: &Weak<Manager>| Self {
             roles: Roles::open(&cfg.file.with_file_name("background-roles.json")),
             cfg,
             me: me.clone(),
             changed: Box::new(changed),
-            inner: Mutex::new(Inner { records, running: HashMap::new(), first: None, children: vec![] }),
+            inner: Mutex::new(Inner { records, running: HashMap::new(), origin, children: vec![] }),
             awaited: Default::default(),
             answers: Default::default(),
             bell: Default::default(),
@@ -536,7 +542,7 @@ impl Manager {
         )?;
         let spent = r.tokens;
         r.pid = Some(worker.pid());
-        g.first = g.first.or(Some(super::lineage::number(worker.pid()).unwrap_or(0)));
+        super::lineage::Origin::note(&mut g.origin, worker.pid(), &origin_file(&self.cfg.file));
         apply(r, &worker.snapshot(), spent);
         let access = ready.grant.clone().map(Access);
         g.running.insert(id.into(), Running { access, before: None, spent, worker, idle_since: None, asked: false });
@@ -793,24 +799,24 @@ impl Manager {
         }
         let nobody = || super::tools::Guest { id: String::new(), pid, cwd: String::new(), files: Files::Read, given: vec![], name: String::new(), owner: String::new(), list: None };
         let chain = super::lineage::whole_chain(pid);
-        let Some(first) = self.lock().first else {
-            // None was started since this daemon began, but one may have been left behind by the daemon before it.
-            return chain.filter(|c| super::lineage::marked(c)).map(|_| nobody());
-        };
         let Some(mut chain) = chain else { return Some(nobody()) };
+        let Some(origin) = self.lock().origin.clone() else {
+            // None was started since this daemon began, but one may have been left behind by the daemon before it.
+            return super::lineage::marked(&chain).then(nobody);
+        };
         // SAFETY: plain getsid(2).
         chain.push(unsafe { libc::getsid(pid) });
         let g = self.lock();
-        let stems = || chain.iter().filter_map(|p| super::lineage::number(*p)).find_map(|n| g.children.iter().find(|c| c.number == n)).map(|c| c.agent.clone());
-        let by_child = || stems().map(|id| g.running.get_key_value(&id).ok_or(()));
+        let stems = || chain.iter().filter_map(|p| super::lineage::number(*p)).find_map(|n| g.children.iter().find(|c| c.number == n)).map(|c| (c.agent.clone(), c.run));
+        let by_child = || stems().map(|(id, run)| g.running.get_key_value(&id).filter(|(_, r)| run.is_some() && super::lineage::number(r.worker.pid()) == run).ok_or(()));
         let (id, run) = match g.running.iter().find(|(_, r)| chain.contains(&r.worker.pid())).map(Ok).or_else(by_child) {
-            Some(Ok(found)) => found,
-            // Started for an agent that has ended since.
-            Some(Err(())) => return Some(nobody()),
+            Some(Ok(found)) if !found.1.worker.is_ending() => found,
+            // Its agent has ended since, or is about to.
+            Some(_) => return Some(nobody()),
             None => {
                 drop(g);
                 chain.pop();
-                return (super::lineage::marked(&chain) || super::lineage::cut_loose(&chain, first)).then(nobody);
+                return (super::lineage::marked(&chain) || super::lineage::cut_loose(&chain, &origin)).then(nobody);
             }
         };
         let Some(r) = g.records.iter().find(|r| r.id == *id) else { return Some(nobody()) };
@@ -818,15 +824,15 @@ impl Manager {
     }
 
     /// Starts a program for the caller `pid`. One of an agent stays that agent's: what it asks for is held to the same
-    /// tools and entries, although this process is its parent.
-    pub fn spawn_for<C>(&self, pid: i32, spawn: impl FnOnce() -> std::io::Result<C>, pid_of: impl Fn(&C) -> Option<u32>) -> std::io::Result<C> {
-        let Some(agent) = self.guest(pid) else { return spawn() };
+    /// tools and entries, although this process is its parent. `spawn` is told whether it is for an agent.
+    pub fn spawn_for<C>(&self, pid: i32, spawn: impl FnOnce(bool) -> std::io::Result<C>, pid_of: impl Fn(&C) -> Option<u32>) -> std::io::Result<C> {
+        let Some(agent) = self.guest(pid) else { return spawn(false) };
         // Under the lock, so that `guest` cannot answer for it before it is noted.
         let mut g = self.lock();
         room_for_child(&mut g.children)?;
-        let child = spawn()?;
+        let child = spawn(true)?;
         if let Some((pid, number)) = pid_of(&child).and_then(|p| Some((p as i32, super::lineage::number(p as i32)?))) {
-            g.children.push(Child { pid, number, agent: agent.id });
+            g.children.push(Child { pid, number, agent: agent.id, run: super::lineage::number(agent.pid) });
         }
         Ok(child)
     }
@@ -1326,9 +1332,9 @@ mod seat_tests {
     fn a_running_program_of_an_agent_is_never_forgotten() {
         let me = std::process::id() as i32;
         let number = super::super::lineage::number(me).unwrap();
-        let running = || Child { pid: me, number, agent: "a".into() };
+        let running = || Child { pid: me, number, agent: "a".into(), run: None };
         // The same pid with another number is a program that has ended.
-        let mut all: Vec<Child> = (1..MAX_CHILDREN as u64 + 9).map(|n| Child { pid: me, number: number + n, agent: "b".into() }).collect();
+        let mut all: Vec<Child> = (1..MAX_CHILDREN as u64 + 9).map(|n| Child { pid: me, number: number + n, agent: "b".into(), run: None }).collect();
         all.insert(0, running());
         room_for_child(&mut all).unwrap();
         assert!(all.len() == 1 && all[0].agent == "a");
