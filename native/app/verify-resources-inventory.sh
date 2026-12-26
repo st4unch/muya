@@ -356,8 +356,11 @@ step_fallback() {
     wait_state 60 mode=fallback || { fail "$variant: not in fallback mode: $(state_line)"; stack_down; continue; }
     eq "$variant: inv-state reports mode=fallback" "$(field mode "$(state_line)")" fallback
     if [ $variant = prefsoff ]; then has "prefs.json keeps its key after the app started" "$(cat "$H/Library/Application Support/MuyaNative/prefs.json")" resourcesInventory; fi
-    dbg "inv-raw list" >/dev/null; sleep 2
-    raw=$(dbg "inv-raw-show list")
+    # The daemon asks every client for its list, which takes longer than a moment on a busy Mac.
+    dbg "inv-raw list" >/dev/null; t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+    for _ in $(seq 150); do raw=$(dbg "inv-raw-show list"); [ "$raw" = pending ] || break; sleep 0.1; done
+    echo "info $variant: resources.list answered after $(($(python3 -c 'import time; print(int(time.time()*1000))') - t0)) ms"
+    for _ in $(seq 50); do [ "$(count_of mcps)" -gt 0 ] && break; sleep 0.1; done
     fb_want=$(python3 -I -c 'import json,sys; print(sorted(m["name"] for m in json.loads(sys.argv[1])["mcps"]))' "$raw") || fb_want=bad
     out=$(dbg "inv-rows mcps")
     got=$(printf '%s\n' "$out" | tail -n +2 | tf name | python3 -I -c 'import sys; print(sorted(l.rstrip("\n").split("  ")[0] for l in sys.stdin))')

@@ -83,3 +83,8 @@ Command-Return acts once.
 Security review: 1 High, 4 Medium, 7 Low. The High (masking could hide what a person allows) is closed by the Reveal rule; with the rule
 switched off one unit test and four live checks fail. The second pass found no way around it and three Low, fixed.
 Accepted: an unknown field of a stored search model is not shown.
+
+## 5.0.30 (2026-12-26)
+Merged with 5.0.29. mcp-redesign, mcp-layout, mcp-tools, mcp-pending-approval, pages and rail pass; resources-inventory 130 / 0, mcp-gateway 204 / 0
+(memory against 5.0.29). The fallback step of resources-inventory waited a fixed 2 s for an answer that takes 0.5 to 0.9 s on a quiet Mac
+and longer on a busy one; it now waits for the answer.
