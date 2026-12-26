@@ -43,10 +43,14 @@ public struct CrewItem: Equatable, Sendable {
 public struct CrewRun: Equatable, Sendable {
     public enum State: String, Sendable { case running, waiting, needsYou, done, stopped }
     public let id: String, crew: String, goal: String, cwd: String, owner: String, state: State, note: String, items: [CrewItem], createdMs: Int64, endedMs: Int64, read: Int, cached: Int, written: Int
+    /// Names of the Password Store entries the run was given.
+    public let secrets: [String]
+    /// It was given single entries, also when those have ended since.
+    public let limited: Bool
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String, let state = State(rawValue: json["state"] as? String ?? "") else { return nil }
-        self.id = id; self.state = state
+        self.id = id; self.state = state; secrets = json["secrets"] as? [String] ?? []; limited = json["limited"] as? Bool ?? !secrets.isEmpty
         func s(_ k: String) -> String { json[k] as? String ?? "" }
         crew = s("crew"); goal = s("goal"); cwd = s("cwd"); owner = s("owner"); note = s("note")
         items = (json["items"] as? [[String: Any]] ?? []).compactMap(CrewItem.init(json:))

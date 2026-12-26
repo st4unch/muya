@@ -100,7 +100,8 @@ final class BackgroundAsksBar: NSView {
     private let center: BackgroundCenter
     private(set) var asks: [BackgroundAsk] = []
     private(set) var buttons: [String: [String: ModalButton]] = [:]
-    var onOpen: (() -> Void)?
+    /// The agent whose question is to be reviewed; nil: only the page.
+    var onOpen: ((String?) -> Void)?
     var suppressed = false { didSet { isHidden = asks.isEmpty || suppressed } }
     private var errors: [String: String] = [:]
 
@@ -122,7 +123,7 @@ final class BackgroundAsksBar: NSView {
         guard !asks.isEmpty else { return }
         var rows = asks.prefix(Self.limit).map(row)
         if asks.count > Self.limit {
-            let more = ModalButton("+\(asks.count - Self.limit) more — open Agents"); more.onClick = { [weak self] in self?.onOpen?() }
+            let more = ModalButton("+\(asks.count - Self.limit) more — open Agents"); more.onClick = { [weak self] in self?.onOpen?(nil) }
             rows.append(Kit.hstack([BackgroundAskParts.spacer(), more]))
         }
         let box = ThemedBox(.popover)
@@ -138,7 +139,7 @@ final class BackgroundAsksBar: NSView {
         else { lines.append(BackgroundAskParts.text("The request is too long to show here. Review it before you allow it.")) }
         if let e = errors[key] { lines.append(BackgroundAskParts.text(e, ThemeFont.sans(12), .dangerText)) }
         let review = ModalButton("Review", label: "Review the request of \(a.agentName)"), deny = ModalButton("Deny", label: "Deny \(a.agentName) the use of \(a.tool)")
-        review.onClick = { [weak self] in self?.onOpen?() }
+        review.onClick = { [weak self] in self?.onOpen?(a.agentID) }
         deny.onClick = { [weak self] in self?.answer(a, key, false) }
         var set = ["review": review, "deny": deny], order = [review, deny]
         if a.fitsOneLine {

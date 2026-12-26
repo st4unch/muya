@@ -5,6 +5,8 @@
   "piDefaultModel": "",
   "defaultState": "ok",
   "rolesWithBuiltinModel": [],
+  "agentsAdd": false,
+  "agentsAddSeenAt": 0,
   "claude": {
     "signedIn": true,
     "source": "account",

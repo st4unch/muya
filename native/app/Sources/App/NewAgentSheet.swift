@@ -233,7 +233,7 @@ final class NewAgentSheet: NSObject {
             panel.setContentSize(NSSize(width: 520, height: hc.constant))
         }
         scrim = ModalScrim(over: window, alpha: 0.38) {}   // beginSheet dims the window once more (~20 %): together they come to today's 50 %
-        window.beginSheet(panel) { _ in }
+        window.beginFittedSheet(panel)
         // toasts stay under the dialog (they used to be lifted above it and covered its tabs)
         panel.makeFirstResponder(workspace)
         workspace.currentEditor()?.selectedRange = NSRange(location: workspace.stringValue.count, length: 0)   // focused, not select-all

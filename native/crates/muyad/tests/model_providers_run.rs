@@ -266,11 +266,11 @@ fn ac64_end_access_ends_a_stream_every_grant_and_every_held_key() {
     let (_, plain) = keyed(&d, "Plain", &streaming, json!({}));
     assert_eq!(d.run_agent("one", "READ 4", json!({"model": plain})).1, "paused");
     wait_until("the idle lock", Duration::from_secs(40), || d.locked());
-    assert_eq!(d.status(), json!({"grants": 1, "heldKeys": 1}));
+    assert_eq!(d.status(), json!({"grants": 1, "heldKeys": 1, "waitingKeys": 0, "handedCopies": 0}));
     let at = rig::now_ms();
     assert_eq!(d.config("endAccess", json!({})).unwrap(), json!({}));
     closed_within_a_second(&streaming, 0, at);
-    assert_eq!(d.status(), json!({"grants": 0, "heldKeys": 0}));
+    assert_eq!(d.status(), json!({"grants": 0, "heldKeys": 0, "waitingKeys": 0, "handedCopies": 0}));
     for model in [&kept, &plain] {
         assert_eq!(d.start_agent("two", "hello", json!({"model": model})).unwrap_err(), muya_core::credstore::LOCKED_MSG);
     }

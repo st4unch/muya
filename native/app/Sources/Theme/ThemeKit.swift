@@ -163,6 +163,9 @@ public final class ThemedSegmented: NSControl {
     public var onChange: ((Int) -> Void)?
     /// Dense toolbar variant (the grid header's layout picker): padding 3, gap 4, 28px buttons of their own width (text 12 + 2x10), track radius 8, button radius 6.
     public var compact = false { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
+    /// Draws the 14 pt icon before an option, at the origin (not in the compact variant).
+    public var drawIcon: ((Int, CGContext, NSColor) -> Void)? { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
+    private var iconRoom: CGFloat { drawIcon == nil ? 0 : 21 }
     private var compactFont: NSFont { ThemeFont.sans(12) }
     private func compactWidths() -> [CGFloat] { options.map { ceil(($0 as NSString).size(withAttributes: [.font: compactFont]).width) + 20 } }
     public init(options: [String], selected: Int = 0) {
@@ -174,7 +177,7 @@ public final class ThemedSegmented: NSControl {
     public override var isFlipped: Bool { true }
     public override var intrinsicContentSize: NSSize {
         if compact { return NSSize(width: compactWidths().reduce(0, +) + 6 + 4 * CGFloat(max(0, options.count - 1)), height: 34) }
-        let w = options.map { ($0 as NSString).size(withAttributes: [.font: ThemeFont.sans(13, .semibold)]).width + 28 }.max() ?? 40
+        let w = options.map { ($0 as NSString).size(withAttributes: [.font: ThemeFont.sans(13, .semibold)]).width + 28 + iconRoom }.max() ?? 40
         return NSSize(width: w * CGFloat(options.count) + 6 + 2 * CGFloat(max(0, options.count - 1)), height: 36)
     }
     private func segment(_ i: Int) -> NSRect {
@@ -190,7 +193,11 @@ public final class ThemedSegmented: NSControl {
             let a: [NSAttributedString.Key: Any] = [.font: compact ? ThemeFont.sans(12, active ? .medium : .regular) : ThemeFont.sans(13, active ? .semibold : .medium),
                 .foregroundColor: Theme.dynamic(active ? .text : .textMuted)]
             let sz = (o as NSString).size(withAttributes: a)
-            (o as NSString).draw(at: NSPoint(x: r.midX - sz.width / 2, y: r.midY - sz.height / 2), withAttributes: a)
+            let room = compact ? 0 : iconRoom, x = r.midX - (sz.width + room) / 2
+            if room > 0, let drawIcon, let ctx = NSGraphicsContext.current?.cgContext {
+                ctx.saveGState(); ctx.translateBy(x: x, y: r.midY - 7); drawIcon(i, ctx, Theme.dynamic(active ? .accent : .textMuted)); ctx.restoreGState()
+            }
+            (o as NSString).draw(at: NSPoint(x: x + room, y: r.midY - sz.height / 2), withAttributes: a)
         }
     }
     public override func mouseDown(with event: NSEvent) {

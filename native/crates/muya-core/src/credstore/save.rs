@@ -2,7 +2,8 @@
 //! after it nothing counts as a failure and what is left to say is a note.
 
 use super::process_lock::{self, ProcessLock, BUSY, WAIT};
-use super::{files, marker, open, open_blob, parse_blob, seal, CredStore, KdfParams, SealedBlob, StoreData, Unlocked, BLOB_VERSION, KEY_LEN, MAGIC};
+use super::{files, marker, open, open_blob, parse_blob, seal, CredStore, Credential, KdfParams, SealedBlob, StoreData, Unlocked, BLOB_VERSION, KEY_LEN, MAGIC};
+use sha2::{Digest, Sha256};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -41,6 +42,7 @@ pub(super) fn edit_store<T>(
         Edit::Nothing(out) if !matches!(current, Ok(true)) => Ok(out),
         Edit::Nothing(out) | Edit::Write(out) => {
             current?;
+            remember(&before, &mut u.data);
             u.data.takes_over = true;
             let written = write(path, &lock, &u.key, &u.kdf, &u.data)?;
             u.nonce = written.nonce;
@@ -58,7 +60,7 @@ pub(super) fn edit_store<T>(
 
 /// Brings memory up to what another copy of Muya saved with the same password. The salt marks a password generation: a change
 /// writes a fresh one, an ordinary save keeps it and changes the nonce. A missing file may be written again, because the entries
-/// in memory are then the last copy. True when memory has entries again that an older Muya had lost from the file: they must be written.
+/// in memory are then the last copy. True when memory has again what an older Muya had lost from the file: it must be written.
 fn refresh(path: &Path, u: &mut Unlocked) -> Result<bool, String> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -72,24 +74,95 @@ fn refresh(path: &Path, u: &mut Unlocked) -> Result<bool, String> {
     if blob.nonce == u.nonce {
         return Ok(false);
     }
-    let had = std::mem::replace(u, open_blob(blob, u.key.clone()).map_err(|_| UNREADABLE)?);
+    let had = std::mem::replace(u, open_blob(blob, u.key.clone()).map_err(|_| UNREADABLE)?).data;
     crate::debuglog::log("[vault] another copy of Muya had saved the store file; its entries were taken over");
-    Ok(!u.data.takes_over && put_back(&mut u.data, had.data))
+    let read = u.data.clone();
+    if !read.takes_over {
+        put_back(&mut u.data, had.clone());
+    }
+    remember(&had, &mut u.data);
+    Ok(u.data != read)
 }
 
-/// A Muya before 5.0.28 writes only what it knew when it was unlocked, so what is missing in its file was lost, not removed.
-/// An entry that both have stays as in the file.
-fn put_back(file: &mut StoreData, had: StoreData) -> bool {
+/// How many earlier values of an entry are known: sign-ins get a new one every hour, and an older Muya may run for days.
+const REPLACED_KEPT: usize = 200;
+
+fn digest(parts: &[&str]) -> Zeroizing<String> {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    Zeroizing::new(hash.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect())
+}
+
+fn value_of(c: &Credential) -> Zeroizing<String> {
+    digest(&[&c.secret, c.key_passphrase.as_ref().map_or("", |p| p)])
+}
+
+/// The keys of `StoreData::replaced`.
+fn credential(id: &str) -> String {
+    format!("credential:{id}")
+}
+
+fn sign_in(name: &str) -> String {
+    format!("sign-in:{name}")
+}
+
+/// Notes the values of `before` that `now` has no longer. Nothing stays about a credential that was removed.
+fn remember(before: &StoreData, now: &mut StoreData) {
+    let mut gone = Vec::new();
+    for b in &before.credentials {
+        if now.credentials.iter().any(|n| n.id == b.id && (&n.secret, &n.key_passphrase) != (&b.secret, &b.key_passphrase)) {
+            gone.push((credential(&b.id), value_of(b)));
+        }
+    }
+    for (name, token) in &before.gateway_oauth {
+        if now.gateway_oauth.get(name) != Some(token) {
+            gone.push((sign_in(name), digest(&[token])));
+        }
+    }
+    for (entry, value) in gone {
+        let values = now.replaced.entry(entry).or_default();
+        if !values.contains(&value) {
+            values.push(value);
+            let drop = values.len().saturating_sub(REPLACED_KEPT);
+            values.drain(..drop);
+        }
+    }
+    let there = |id: &str| now.credentials.iter().any(|c| c.id == id);
+    now.replaced.retain(|entry, _| entry.strip_prefix("credential:").is_none_or(there));
+    now.put_back.retain(|id| there(id));
+}
+
+/// A Muya before 5.0.28 writes only what it knew when it was unlocked, so what is missing in its file was lost, not removed, and
+/// a secret that was replaced before is set back, not chosen. Any other entry that both have stays as in the file.
+fn put_back(file: &mut StoreData, had: StoreData) {
     let mut back = 0;
+    let replaced = |entry: String, value| had.replaced.get(&entry).is_some_and(|values| values.contains(&value));
+    file.put_back = had.put_back;
     for c in had.credentials {
-        if !file.credentials.iter().any(|f| f.id == c.id) {
-            file.credentials.push(c);
-            back += 1;
+        let id = c.id.clone();
+        match file.credentials.iter_mut().find(|f| f.id == c.id) {
+            None => file.credentials.push(c),
+            Some(f) if value_of(f) != value_of(&c) && replaced(credential(&id), value_of(f)) => {
+                (f.secret, f.secret_kind, f.key_passphrase) = (c.secret, c.secret_kind, c.key_passphrase);
+            }
+            Some(_) => continue,
+        }
+        back += 1;
+        if !file.put_back.contains(&id) {
+            file.put_back.push(id);
         }
     }
     for (name, token) in had.gateway_oauth {
-        file.gateway_oauth.entry(name).or_insert_with(|| { back += 1; token });
+        let lost = file.gateway_oauth.get(&name).is_none_or(|f| *f != token && replaced(sign_in(&name), digest(&[f])));
+        if lost {
+            file.gateway_oauth.insert(name, token);
+            back += 1;
+        }
     }
+    file.replaced = had.replaced;
     for (id, secret) in had.model_providers {
         file.model_providers.entry(id).or_insert_with(|| { back += 1; secret });
     }
@@ -97,9 +170,8 @@ fn put_back(file: &mut StoreData, had: StoreData) -> bool {
         file.other.entry(field).or_insert_with(|| { back += 1; value });
     }
     if back > 0 {
-        crate::debuglog::log(&format!("[vault] an older Muya had written the store file without {back} entries; they were put back"));
+        crate::debuglog::log(&format!("[vault] an older Muya had lost {back} entries from the store file or set them back; they were put back"));
     }
-    back > 0
 }
 
 /// Removes the temporary file unless it took the vault's name.

@@ -97,7 +97,7 @@ impl App {
         while let Ok(Some(f)) = self.dec.next_frame() {
             match f {
                 Frame::Output { session, data, .. } => self.output.entry(session).or_default().extend_from_slice(&data),
-                Frame::Control(Control::Exited { .. } | Control::Attached { .. } | Control::Screen { .. }) => {}
+                Frame::Control(Control::Exited { .. } | Control::Attached { .. } | Control::Resized { .. } | Control::Screen { .. }) => {}
                 Frame::Control(c) => self.controls.push(c),
                 Frame::Input { .. } => {}
             }

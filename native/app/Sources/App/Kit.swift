@@ -86,6 +86,14 @@ enum Kit {
         return b
     }
 
+    /// A separator box takes itself for a horizontal line until it has a tall frame: it asks for a height of 1 and, pinned to the top and
+    /// bottom of a page's content, presses that content flat. So its height must never count.
+    static func verticalDivider() -> NSView {
+        let b = divider()
+        b.setContentHuggingPriority(.init(1), for: .vertical)
+        return b
+    }
+
     static func sectionTitle(_ s: String) -> NSTextField { label(s.uppercased(), size: 11, bold: true, color: Token.textSecondary) }
 
     /// A scroll view around a table / outline, labelled for accessibility.

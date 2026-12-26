@@ -40,6 +40,7 @@ let samples: [Frame] = [
     .control(.detach(id: 1)),
     .control(.attached(id: 1, startSeq: 0, endSeq: 9, modes: "2004=1")),
     .control(.resize(id: 1, cols: 120, rows: 40)),
+    .control(.resized(id: 1, cols: 120, rows: 40)),
     .control(.close(id: 1)),
     .control(.key(id: 1, key: "enter", mods: 6, text: nil)),
     .control(.key(id: 1, key: "a", mods: 0, text: "a")),
@@ -171,7 +172,7 @@ test("parses the JSON the Rust daemon produces") {
 
 test("hello keeps the v1 wire shape (sorted keys, role snake_case)") {
     let body = Frame.control(.hello(role: "app", build: "b")).encoded().dropFirst(5)
-    check(String(decoding: body, as: UTF8.self) == #"{"build":"b","major":1,"minor":4,"role":"app","type":"hello"}"#, "got \(String(decoding: body, as: UTF8.self))")
+    check(String(decoding: body, as: UTF8.self) == #"{"build":"b","major":1,"minor":6,"role":"app","type":"hello"}"#, "got \(String(decoding: body, as: UTF8.self))")
 }
 
 test("snapshot repair re-applies the cursor position that tab stops moved") {
@@ -440,6 +441,8 @@ runPageTests()
 runFaz4eTests()
 runInspectorTests()
 runSplitTests()
+runSettledSizesTests()
+runWindowFitTests()
 runCommandTests()
 runServiceIdentityTests()
 runServiceTakeoverTests()
@@ -453,8 +456,9 @@ runSidebarTests()
 runOpenFilesLayoutTests()
 runSidebarControlFilesTests()
 runFilesEmptyStateTests()
-runBackgroundAgentsTests(); runCrewsTests()
+runBackgroundAgentsTests(); runCrewsTests(); runAgentRunsTests()
 runAgentConfigTests()
+runAgentsAddTests()
 runAgentsWidthTests()
 runSessionsRailTests()
 runUiFixesTests()

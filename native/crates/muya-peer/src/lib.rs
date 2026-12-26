@@ -681,12 +681,18 @@ mod tests {
     }
 
     /// `file_gone` turns true once the running file is deleted; the kernel still reports the cdhash.
+    /// Muya's programs have one slice. macOS 27 ships its own with a third one that the kernel does not pick here, but
+    /// that a look at the file takes for the native one.
+    fn one_slice(from: &str, to: &std::path::Path) {
+        assert!(std::process::Command::new("/usr/bin/lipo").args([from, "-thin", "arm64e", "-output"]).arg(to).status().unwrap().success());
+    }
+
     #[test]
     fn file_gone_after_unlink_and_kernel_still_knows_the_cdhash() {
         let dir = std::env::temp_dir().join(format!("muya-peer-gone-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let copy = dir.join("sleeper");
-        std::fs::copy("/bin/sleep", &copy).unwrap();
+        one_slice("/bin/sleep", &copy);
         let st = std::process::Command::new("/usr/bin/codesign").args(["-f", "-s", "-"]).arg(&copy).output().unwrap();
         assert!(st.status.success(), "{st:?}");
         let expect = static_cdhash(&copy, "x", None).unwrap();
@@ -711,7 +717,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mpf-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (copy, sock) = (dir.join("nc"), dir.join("s"));
-        std::fs::copy("/usr/bin/nc", &copy).unwrap();
+        one_slice("/usr/bin/nc", &copy);
         assert!(std::process::Command::new("/usr/bin/codesign").args(["-f", "-s", "-"]).arg(&copy).output().unwrap().status.success());
         let expect = static_cdhash(&copy, "x", None).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();

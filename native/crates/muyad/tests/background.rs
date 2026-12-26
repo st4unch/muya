@@ -369,7 +369,7 @@ fn an_agent_uses_only_the_muya_tools_attached_to_it() {
     let (t, err) = begin("three", json!({"tools": ["sessions", "secrets"], "role": "planner"}));
     assert!(!err, "{t}");
     done("three");
-    assert_eq!(from_inside(&env).0, ["list_sessions", "read_session", "list_secrets", "list_terminals", "search_history", "read_history"]);
+    assert_eq!(from_inside(&env).0, ["list_sessions", "read_session", "list_secrets", "list_terminals"]);
     for (tools, why) in [(json!(["open_terminal"]), "must not change"), (json!(["start_background_agent"]), "cannot be attached"), (json!(["run_crew"]), "cannot be attached"), (json!(["everything"]), "ssh, secrets, mcp, skills")] {
         let (t, err) = begin("four", json!({"tools": tools, "role": "planner"}));
         assert!(err && t.contains(why), "{t}");

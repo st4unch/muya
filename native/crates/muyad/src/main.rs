@@ -246,6 +246,9 @@ fn main() {
             }
         })
     });
+    if let (Some(b), Some(t)) = (&background, rpc.tester()) {
+        b.set_tester(t);
+    }
     let crews = background.as_ref().zip(muyad.state_dir()).map(|(b, dir)| {
         let weak = std::sync::Arc::downgrade(&muyad);
         muya_core::background::crew_run::Crews::open(muya_core::background::crew_run::Config::standard(&dir), b.clone(), move || {
@@ -263,6 +266,8 @@ fn main() {
                 let _ = m.emit_event("background-pi-changed", &serde_json::Value::Null);
             }
         });
+        let old = pi.clone();
+        std::thread::spawn(move || old.tidy());
         rpc = rpc.with_background(b.clone(), c.clone(), pi);
     }
     // A test-hooks build can make the two inventory methods unknown, to exercise the app's fallback.

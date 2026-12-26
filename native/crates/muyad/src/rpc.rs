@@ -154,6 +154,11 @@ struct SearchParams {
     /// Also search every other conversation of the three agents, live ones included.
     #[serde(default)]
     all: bool,
+    #[serde(default)]
+    filter: muya_core::history_search::Filter,
+    /// Answer with the matches and what is not among them, instead of the matches alone.
+    #[serde(default)]
+    report: bool,
 }
 
 #[derive(Deserialize)]
@@ -306,7 +311,7 @@ pub fn vault_operator_only(method: &str) -> bool {
     matches!(
         method,
         "vault.reveal" | "vault.save" | "vault.remove" | "vault.add" | "vault.update" | "vault.export_backup" | "vault.export_master" | "vault.export_cred" | "vault.import_key" | "vault.import_secret"
-            | "vault.change_password" | "vault.init" | "vault.unlock" | "vault.lock" | "vault.activity" | "vault.touchid.enable" | "vault.touchid.disable"
+            | "vault.change_password" | "vault.init" | "vault.unlock" | "vault.lock" | "vault.activity" | "vault.put_back_seen" | "vault.touchid.enable" | "vault.touchid.disable"
     )
 }
 
@@ -325,6 +330,11 @@ struct VaultUnlockParams {
     /// After a master-password unlock, also turn Touch ID on (writes this app's own Keychain item).
     #[serde(default, rename = "enableTouchId")]
     enable_touch_id: bool,
+}
+
+#[derive(Deserialize)]
+struct VaultNamesParams {
+    names: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -396,10 +406,14 @@ impl Rpc {
         self
     }
 
+    pub fn tester(&self) -> Option<std::sync::Arc<muya_core::background::provider_test::Tester>> {
+        self.tester.clone()
+    }
+
     /// `background.config.*` (docs/prd-agent-model-providers.md §7.1); the caller was checked to be the app.
     fn config_call(&self, method: &str, params: &str) -> Result<Value, String> {
         use muya_core::background::provider_test::{CancelReq, TestReq};
-        use muya_core::background::providers::{ClaudeSignInReq, DefaultReq, IdReq, SaveReq};
+        use muya_core::background::providers::{ClaudeSignInReq, DefaultReq, GetReq, IdReq, SaveReq};
         // Parsed straight into the typed request, so that a key is never held in a value tree. serde's own text is not
         // shown: it quotes what it could not read.
         fn read<T: serde::de::DeserializeOwned + Default>(params: &str) -> Result<T, String> {
@@ -414,12 +428,22 @@ impl Rpc {
         match method {
             "background.config.claudeSignIn" => p.claude_sign_in(read::<ClaudeSignInReq>(params)?.on).map(empty),
             "background.config.test" => tester()?.test(read::<TestReq>(params)?),
+            "background.config.check" => tester()?.check(read::<TestReq>(params)?),
             "background.config.models" => tester()?.models(read::<TestReq>(params)?),
             "background.config.testCancel" => {
                 tester()?.cancel(&read::<CancelReq>(params)?.test_id);
                 Ok(json!({}))
             }
-            "background.config.get" => Ok(p.get(self.background.as_ref().map(|m| m.roles().builtin_pi_models()).unwrap_or_default())),
+            "background.config.get" => {
+                let q: GetReq = read(params)?;
+                let all = p.get(self.background.as_ref().map(|m| m.roles().builtin_pi_models()).unwrap_or_default());
+                if q.seen {
+                    p.seen();
+                }
+                Ok(all)
+            }
+            "background.config.agentsAdd" => p.set_agents_add(read::<ClaudeSignInReq>(params)?.on).map(empty),
+            "background.config.share" => p.share(&read::<IdReq>(params)?.id).map(empty),
             "background.config.import" => Ok(p.import()),
             "background.config.save" => p.save(read::<SaveReq>(params)?),
             "background.config.approve" => p.approve(read::<SaveReq>(params)?),
@@ -443,7 +467,7 @@ impl Rpc {
                 Ok(json!({}))
             }
             #[cfg(feature = "test-hooks")]
-            "background.config.testStatus" => Ok(json!({ "grants": p.proxy().status().grants, "heldKeys": p.held_keys() })),
+            "background.config.testStatus" => Ok(json!({ "grants": p.proxy().status().grants, "heldKeys": p.held_keys(), "waitingKeys": p.waiting_keys(), "handedCopies": p.handed().masks().len() })),
             other => Err(format!("unknown method {other}")),
         }
     }
@@ -740,7 +764,10 @@ impl Rpc {
             return Err("BadRequest: folder_access.probe is app-only".into());
         }
         // Tab names are the app's: no agent needs other sessions' titles.
-        if matches!(method, "sessions.titles" | "sessions.rename") && caller != crate::rpc_bridge::Caller::Operator {
+        // What was said is masked for agents, and only the tools search_history and read_history do that.
+        if matches!(method, "sessions.tail" | "sessions.send_command" | "sessions.titles" | "sessions.rename" | "sessions.search" | "sessions.around" | "sessions.history" | "sessions.export" | "sessions.transcript"
+            | "sessions.archive" | "sessions.archived" | "sessions.restore")
+            && caller != crate::rpc_bridge::Caller::Operator {
             return Err(format!("BadRequest: {method} is app-only"));
         }
         if matches!(method, "gateway.search_models" | "gateway.search_test" | "gateway.search_status")
@@ -795,8 +822,8 @@ impl Rpc {
             }
             "sessions.search" => {
                 let p: SearchParams = parse(params)?;
-                let found = muya_core::history_search::search_page(&p.query, &p.sessions, p.all, cancel);
-                to_value(&found)
+                let found = muya_core::history_search::search_page(&p.query, &p.sessions, p.all, &p.filter, cancel);
+                if p.report { to_value(&found) } else { to_value(&found.matches) }
             }
             "sessions.around" => {
                 let p: AroundParams = parse(params)?;
@@ -1126,9 +1153,10 @@ impl Rpc {
                     "earlierPassword": file.earlier_password,
                     "changing": changing,
                 });
-                // Its notes are for the one who changed the password.
+                // Its notes are for the one who changed the password, and what was put back is for the operator to check.
                 if caller == crate::rpc_bridge::Caller::Operator {
                     status["lastChange"] = self.changing.last();
+                    status["putBack"] = json!(credstore::put_back_labels(&self.vault));
                 }
                 Ok(status)
             }
@@ -1140,6 +1168,10 @@ impl Rpc {
             "vault.activity" => {
                 self.idle.touch();
                 Ok(Value::Null)
+            }
+            "vault.put_back_seen" => {
+                let p: VaultNamesParams = crate::rpc_vault::parse(params)?;
+                credstore::put_back_seen(&self.vault, &p.names).map(|()| Value::Null)
             }
             "vault.init" => {
                 let p: VaultMasterParams = crate::rpc_vault::parse(params)?;
@@ -1345,7 +1377,7 @@ mod operator_only_tests {
             assert!(!e.contains("operator-only"), "{m}: {e}");
         }
         // Without the operator's half: some of these work without parameters, and a unit test has no home of its own.
-        for m in ["vault.change_password", "vault.init", "vault.unlock", "vault.lock", "vault.activity", "vault.touchid.enable", "vault.touchid.disable"] {
+        for m in ["vault.change_password", "vault.init", "vault.unlock", "vault.lock", "vault.activity", "vault.put_back_seen", "vault.touchid.enable", "vault.touchid.disable"] {
             let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, "{}", &cancel).unwrap_err();
             assert!(e.contains("operator-only"), "{m}: {e}");
         }
@@ -1368,9 +1400,10 @@ mod operator_only_tests {
         }
         let rpc = Rpc::new(schedules::ScheduleState::client());
         let status = |caller| rpc.call_as(caller, "vault.status", "{}", &AtomicBool::new(false)).unwrap();
-        assert!(status(crate::rpc_bridge::Caller::Operator).get("lastChange").is_some());
+        let mine = status(crate::rpc_bridge::Caller::Operator);
+        assert!(mine.get("lastChange").is_some() && mine.get("putBack").is_some());
         let other = status(crate::rpc_bridge::Caller::Agent);
-        assert!(other.get("lastChange").is_none() && other["changing"] == false, "{other}");
+        assert!(other.get("lastChange").is_none() && other.get("putBack").is_none() && other["changing"] == false, "{other}");
     }
 
     #[test]
@@ -1385,6 +1418,22 @@ mod operator_only_tests {
         }
     }
 
+    /// The answers of these hold what was said as it is; for agents it is masked and scoped by the tools of the broker.
+    #[test]
+    fn an_agent_caller_is_refused_what_the_page_does_with_histories() {
+        let rpc = Rpc::new(schedules::ScheduleState::client());
+        let cancel = AtomicBool::new(false);
+        for m in ["sessions.tail", "sessions.send_command", "sessions.search", "sessions.around", "sessions.history", "sessions.export", "sessions.transcript", "sessions.archive", "sessions.archived", "sessions.restore"] {
+            let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, r#"{"agents":[]}"#, &cancel).unwrap_err();
+            assert_eq!(e, format!("BadRequest: {m} is app-only"));
+            // These two take anything and would read the real histories; tests/rpc.rs asks them as the app.
+            if !matches!(m, "sessions.history" | "sessions.archived") {
+                let e = rpc.call_as(crate::rpc_bridge::Caller::Operator, m, "[1]", &cancel).unwrap_err();
+                assert!(!e.contains("app-only"), "{m}: {e}");
+            }
+        }
+    }
+
     #[test]
     fn an_agent_caller_is_refused_the_model_providers_and_a_single_agent() {
         let rpc = Rpc::new(schedules::ScheduleState::client());
@@ -1393,7 +1442,7 @@ mod operator_only_tests {
             "background.get", "background.config.get", "background.config.import", "background.config.save", "background.config.approve",
             "background.config.remove", "background.config.enable", "background.config.setDefault", "background.config.place",
             "background.config.reject", "background.config.endAccess", "background.config.claudeSignIn", "background.config.test",
-            "background.config.models", "background.config.testCancel", "background.config.testStatus",
+            "background.config.models", "background.config.check", "background.config.agentsAdd", "background.config.share", "background.config.testCancel", "background.config.testStatus",
         ];
         // A call that is added must be added above.
         let routed = include_str!("rpc.rs").lines().filter_map(|l| l.trim().strip_prefix('"')?.split_once("\" =>").map(|(m, _)| m));

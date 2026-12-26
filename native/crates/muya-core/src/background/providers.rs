@@ -26,6 +26,10 @@ use zeroize::Zeroizing;
 #[path = "providers_agent.rs"]
 mod agent;
 pub use agent::{Proposed, MAX_WAITING, MAX_WAITING_PER_SESSION};
+#[path = "providers_add.rs"]
+mod add;
+pub use add::{Adder, MAX_ADDED};
+pub(super) use add::{Plan, Planned};
 
 const SCHEMA: u64 = 1;
 const MAX_PROVIDERS: usize = 64;
@@ -38,6 +42,7 @@ const MAX_KEY: usize = 8 << 10;
 const MAX_TOKENS_LIMIT: u64 = 10_000_000;
 const PROPOSAL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const NEWER: &str = "These settings were made by a newer Muya, so nothing can be changed here.";
+const OTHER_SESSION: &str = "This provider was added by another session. The operator can release it with \"Use for all agents\" in Agents › Configuration.";
 const STUCK: &str = "The settings file cannot be read or moved aside, so nothing can be changed here.";
 
 const APIS: [&str; 3] = ["openai-completions", "openai-responses", "anthropic-messages"];
@@ -94,6 +99,16 @@ pub struct ProposedBy {
     pub changes: u8,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AddedBy {
+    /// The session whose agents may use it until it is shared; empty = the operator started the agent.
+    pub owner: String,
+    /// The name shown.
+    pub session: String,
+    pub at: u64,
+}
+
 fn is_zero(n: &u8) -> bool {
     *n == 0
 }
@@ -140,6 +155,15 @@ pub struct Provider {
     pub proposed_by: Option<ProposedBy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_test: Option<Value>,
+    /// An agent added it on its own (docs/prd-autonomous-model-providers.md §6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<AddedBy>,
+    /// The operator released a provider of an agent for everyone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+    /// The Password Store entry a proposal names; only while it waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_secret: Option<String>,
     /// A vault entry was written for it: a missing one then reads as lost, not as never entered. No secret.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub key_stored: bool,
@@ -155,6 +179,9 @@ struct Saved {
     pi_default_model: String,
     default_lost: bool,
     claude_user_sign_in: bool,
+    /// When the page last showed what agents added.
+    #[serde(skip_serializing_if = "is_never")]
+    agents_add_seen_at: u64,
     /// Removed providers whose vault entry could not be deleted then; done at the next unlock.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     keys_to_delete: Vec<String>,
@@ -202,6 +229,12 @@ pub struct SaveReq {
     keep_while_locked: Option<bool>,
     close_agents: bool,
     place: Option<String>,
+    /// A check of exactly this record (`background.config.check`).
+    check_id: Option<String>,
+}
+
+fn is_never(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Default, Deserialize)]
@@ -210,6 +243,13 @@ pub struct IdReq {
     pub id: String,
     pub close_agents: bool,
     pub on: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GetReq {
+    /// From the open page: what agents added is on the screen.
+    pub seen: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -299,6 +339,8 @@ pub enum Refused {
     ChangedOutside,
     Missing,
     Unavailable,
+    /// An agent of another session added it.
+    OtherSession,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,6 +370,14 @@ struct Inner {
     read_only: Option<&'static str>,
     /// Keys of providers with "Keep usable while the Password Store is locked", from an unlock until §9 forgets them.
     held: HashMap<String, ModelSecret>,
+    /// Keys of providers that were added while the store was locked, until the next unlock writes them.
+    waiting: HashMap<String, ModelSecret>,
+    /// Counts the operator's Locks, so that what began before one does not end after it.
+    locks: u64,
+    /// The mode as the vault last said it.
+    adds: bool,
+    /// Checks of the app that passed or failed, for the save that follows.
+    checked: HashMap<String, add::Checked>,
     /// Tests of a draft that use a stored key: the temporary id and whose key it is, so that what ends one ends both.
     borrowed: HashMap<String, String>,
     /// When each session last changed a waiting proposal (`propose`).
@@ -343,6 +393,7 @@ pub struct Providers {
     file: PathBuf,
     runs: OnceLock<Arc<dyn Runs>>,
     inner: Mutex<Inner>,
+    handed: super::handed::Handed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -543,6 +594,9 @@ fn draft(old: Option<&Provider>, patch: &Patch) -> Result<Provider, String> {
         source: "manual".into(),
         proposed_by: None,
         last_test: None,
+        added_by: None,
+        shared: false,
+        suggested_secret: None,
         key_stored: false,
         created_at: now,
         changed_at: now,
@@ -720,7 +774,8 @@ impl Providers {
                 }
             }
         };
-        let providers = Arc::new(Self { cfg, file, changes: Default::default(), runs: OnceLock::new(), inner: Mutex::new(Inner { saved, read_only, held: HashMap::new(), borrowed: HashMap::new(), changed_proposals: HashMap::new(), #[cfg(test)] skew: Duration::ZERO }) });
+        let handed = super::handed::Handed::new(cfg.vault.clone());
+        let providers = Arc::new(Self { cfg, file, handed, changes: Default::default(), runs: OnceLock::new(), inner: Mutex::new(Inner { saved, read_only, held: HashMap::new(), waiting: HashMap::new(), locks: 0, adds: false, checked: HashMap::new(), borrowed: HashMap::new(), changed_proposals: HashMap::new(), #[cfg(test)] skew: Duration::ZERO }) });
         {
             let mut g = providers.lock();
             // Written at once: a second start must still know that the default is lost.
@@ -793,8 +848,8 @@ impl Providers {
     fn material(&self, g: &Inner, p: &Provider) -> Result<(Destination, Option<ModelSecret>), Refused> {
         let vault = self.vault_state();
         let entry = match vault {
-            Vault::Unlocked => credstore::model_secret(&self.cfg.vault, &p.id).map_err(|_| Refused::Locked)?,
-            Vault::Locked => g.held.get(&p.id).cloned(),
+            Vault::Unlocked => credstore::model_secret(&self.cfg.vault, &p.id).map_err(|_| Refused::Locked)?.or_else(|| g.waiting.get(&p.id).cloned()),
+            Vault::Locked => g.held.get(&p.id).or_else(|| g.waiting.get(&p.id)).cloned(),
             Vault::Missing => None,
         };
         match entry {
@@ -802,6 +857,8 @@ impl Providers {
             Some(e) if !complete(&e) => Err(Refused::NeedsKey),
             Some(e) => Ok((e.destination.clone(), Some(e))),
             None if !needs_secret(p) => Ok((destination(p), None)),
+            // Its key was never written: no unlock brings it back.
+            None if vault == Vault::Locked && p.added_by.is_some() && !p.key_stored => Err(Refused::NeedsKey),
             None if vault == Vault::Locked => Err(Refused::Locked),
             None => Err(Refused::NeedsKey),
         }
@@ -838,6 +895,13 @@ impl Providers {
             by.remove("by");
             by.remove("changes");
         }
+        if let Some(by) = v.get_mut("addedBy").and_then(Value::as_object_mut) {
+            by.remove("owner");
+        }
+        if let Some(entry) = &p.suggested_secret {
+            let named = credstore::list_meta(&self.cfg.vault).ok().and_then(|all| all.into_iter().find(|m| &m.id == entry)).map(|m| m.label);
+            v["suggestedSecretName"] = json!(named);
+        }
         if state == "needs_key" && p.key_stored && self.entry(&p.id).is_none() {
             v["keyLost"] = json!(true);
         }
@@ -871,6 +935,7 @@ impl Providers {
         let claude = (self.cfg.claude)();
         let mut g = self.lock();
         self.prune(&mut g);
+        let adds = self.agents_add_now(&mut g);
         let account = claude["signedIn"] == true;
         // §7.9: `userSettings` means signed in only with the sign-in fields of the user's settings.
         let settings = !account && claude["userSettings"] == true;
@@ -885,6 +950,8 @@ impl Providers {
             "piDefaultModel": g.saved.pi_default_model,
             "defaultState": Self::default_state(&g),
             "rolesWithBuiltinModel": roles,
+            "agentsAdd": adds,
+            "agentsAddSeenAt": g.saved.agents_add_seen_at,
             "claude": sign_in,
             "providers": g.saved.providers.iter().map(|p| self.view_of(&g, p)).collect::<Vec<_>>(),
         });
@@ -935,6 +1002,21 @@ impl Providers {
         let found = super::provider_import::import(&(self.cfg.login)());
         self.audit("import", "", &[], "", false);
         found
+    }
+
+    /// A check sends the key, so it needs what `save` and `approve` need: the record, and for one that is reviewed the
+    /// place, are still what the operator was shown.
+    pub(super) fn as_shown(&self, req: &TestReq) -> Result<(), String> {
+        let Some(id) = &req.id else { return Ok(()) };
+        let old = self.find(&self.lock(), id)?.clone();
+        if req.shown.as_deref() != Some(rev(&old).as_str()) {
+            return Err(changed_since());
+        }
+        let reviewed = old.approval == Approval::Pending || req.place.is_some();
+        if reviewed && req.place.as_deref() != Some(self.place_of(&old.base_url)) {
+            return Err(changed_since());
+        }
+        Ok(())
     }
 
     /// `background.config.place`.
@@ -1113,6 +1195,12 @@ impl Providers {
         };
         if approve {
             new.approval = Approval::Approved;
+            new.suggested_secret = None;
+        }
+        // The operator has looked at it.
+        new.shared |= new.added_by.is_some();
+        if let Some(id) = &req.check_id {
+            new.last_test = g.checked.remove(id).and_then(|c| c.outcome_for(&new));
         }
         if let Some(edited) = &edited {
             new.key_stored = edited.now.is_some();
@@ -1145,6 +1233,9 @@ impl Providers {
         }
         if restarts {
             self.end_of(&g, End::Over, &new.id);
+        }
+        if g.waiting.get(&new.id).is_some_and(|w| w.destination != new_dest) || !new.enabled {
+            g.waiting.remove(&new.id);
         }
         // An edit forgets the held key; with the vault open it is held again as it is now.
         self.hold(&mut g, &new.id);
@@ -1216,6 +1307,7 @@ impl Providers {
         }
         self.end_of(&g, End::Over, id);
         g.held.remove(id);
+        g.waiting.remove(id);
         self.audit(action, id, &[], old.proposed_by.as_ref().map(|b| b.audit_session()).unwrap_or_default(), false);
         drop(g);
         if !users.is_empty() {
@@ -1237,6 +1329,7 @@ impl Providers {
         // Off counts even when the file cannot be written.
         if !on {
             g.held.remove(id);
+            g.waiting.remove(id);
             self.end_of(&g, End::SwitchedOff, id);
         }
         self.commit(&mut g, next)?;
@@ -1280,6 +1373,9 @@ impl Providers {
         let env = (self.cfg.login)();
         let mut g = self.lock();
         self.delete_left_keys(&mut g);
+        self.write_waiting(&mut g);
+        g.adds = credstore::agents_add(&self.cfg.vault).unwrap_or(g.adds);
+        self.handed.refresh(g.adds);
         let ids: Vec<String> = g.saved.providers.iter().map(|p| p.id.clone()).collect();
         for id in ids {
             self.hold(&mut g, &id);
@@ -1326,6 +1422,9 @@ impl Providers {
     pub fn operator_locked(&self) {
         let mut g = self.lock();
         g.held.clear();
+        g.waiting.clear();
+        g.locks += 1;
+        self.handed.forget_copies();
         self.cfg.proxy.end(End::Locked, |t| t.auth != Auth::None || !t.headers.is_empty());
         drop(g);
         self.done();
@@ -1335,6 +1434,9 @@ impl Providers {
     pub fn end_access(&self) {
         let mut g = self.lock();
         g.held.clear();
+        g.waiting.clear();
+        g.locks += 1;
+        self.handed.forget_copies();
         self.cfg.proxy.end(End::Locked, |_| true);
         drop(g);
         self.done();
@@ -1380,10 +1482,15 @@ impl Providers {
     }
 
     /// The grant of a test: of a saved provider, or of a draft under a temporary id. Nothing is saved.
-    pub(super) fn trial(&self, req: TestReq, need_models: bool) -> Result<Trial, String> {
+    /// `saving`: it is the check before a save, so a stored key goes wherever that save would take it.
+    pub(super) fn trial(&self, req: TestReq, need_models: bool, saving: bool) -> Result<Trial, String> {
         let shell = (self.cfg.shell)();
         let login = (self.cfg.login)();
         let old = req.id.as_deref().map(|id| self.find(&self.lock(), id).cloned()).transpose()?;
+        // `as_shown` looked before the name was resolved; the record may be another one by now.
+        if saving && old.as_ref().is_some_and(|o| req.shown.as_deref() != Some(rev(o).as_str())) {
+            return Err(changed_since());
+        }
         let is_draft = req.provider.is_some() || req.key.is_some() || req.key_from.is_some() || !req.headers.is_empty();
         let (temp, run) = (format!("muya-test-{:012x}", rand::rng().random::<u64>() & 0xffff_ffff_ffff), "provider-test");
         if !is_draft {
@@ -1409,9 +1516,17 @@ impl Providers {
         }
         let mut new = if need_models { patched(old.as_ref(), &patch)? } else { draft(old.as_ref(), &patch)? };
         let key_from = req.key_from.is_some();
+        let approving = req.place.is_some();
         let (key, headers) = typed_secrets(&self.cfg.vault, &new, req.key, req.key_from, req.headers)?;
         let typed = (new.auth == "none" || key.is_some()) && new.header_names.iter().all(|n| headers.contains_key(n));
-        // Decided before any name is looked up: a stored key is only ever used for exactly the destination it was saved for.
+        // Decided before any name is looked up: a stored key is only ever used for exactly the destination it was saved
+        // for, or, right before a save, for what that save lets it go to: the same server, not changed outside Muya.
+        let may_go = |e: &ModelSecret, old: &Provider| {
+            let unchanged = approving || e.destination == destination(old);
+            let has_all = (new.auth == "none" || key.is_some() || e.key.is_some()) && new.header_names.iter().all(|n| headers.contains_key(n) || e.headers.contains_key(n));
+            let same_server = origin(&new.base_url).is_some_and(|to| origin(&e.destination.base_url) == Some(to));
+            (e.destination == destination(&new) && complete(e)) || (saving && unchanged && has_all && same_server)
+        };
         let stored = |g: &Inner| -> Result<Option<ModelSecret>, String> {
             if typed {
                 return Ok(None);
@@ -1423,7 +1538,7 @@ impl Providers {
                 Vault::Locked => Some(g.held.get(&old.id).cloned().ok_or_else(vault_locked)?),
                 Vault::Missing => None,
             };
-            let entry = entry.filter(|e| e.destination == destination(&new) && complete(e)).ok_or_else(refused)?;
+            let entry = entry.filter(|e| may_go(e, old)).ok_or_else(refused)?;
             Ok(Some(entry))
         };
         stored(&self.lock())?;
@@ -1432,6 +1547,11 @@ impl Providers {
         // The copy of a Password Store entry is not used once the operator has locked it again.
         if key_from && self.vault_state() != Vault::Unlocked {
             return Err(vault_locked());
+        }
+        if let Some(old) = old.as_ref().filter(|_| saving) {
+            if self.find(&g, &old.id).map(rev) != Ok(rev(old)) {
+                return Err(changed_since());
+            }
         }
         let had = stored(&g)?;
         let borrows = had.is_some();
@@ -1525,6 +1645,7 @@ impl Providers {
         let mut hidden: Vec<String> = Vec::new();
         for p in &mut next.providers {
             let entry = if unlocked { self.entry(&p.id) } else { g.held.get(&p.id).cloned() };
+            let entry = entry.or_else(|| g.waiting.get(&p.id).cloned());
             let secrets: Vec<&Zeroizing<String>> = entry.iter().flat_map(|e| e.key.iter().chain(e.headers.values())).filter(|v| v.len() >= MIN_SECRET).collect();
             for (name, value) in env {
                 // A value that is a stored key goes under any name but the kept ones; only other names are recorded.
@@ -1547,10 +1668,14 @@ impl Providers {
         hidden
     }
 
-    /// The grant for one run. Made under the lock, so that a Lock of the operator cannot fall between key and grant.
-    pub fn grant(&self, provider: &str, model: &str, run: &str) -> Result<Grant, Refusal> {
+    /// The grant for one run of `owner`'s agent; empty = the operator started it. Made under the lock, so that a Lock of the
+    /// operator cannot fall between key and grant.
+    pub fn grant(&self, provider: &str, model: &str, run: &str, owner: &str) -> Result<Grant, Refusal> {
         let shell = (self.cfg.shell)();
         let g = self.lock();
+        if g.saved.providers.iter().any(|p| p.id == provider && !p.may_use(owner)) {
+            return Err(Refusal { state: Refused::OtherSession, text: OTHER_SESSION.into() });
+        }
         let target = self.target(&g, shell, provider, model)?;
         self.cfg.proxy.grant(target, run).map_err(|text| Refusal { state: Refused::Unavailable, text })
     }

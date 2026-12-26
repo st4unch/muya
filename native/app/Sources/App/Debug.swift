@@ -168,6 +168,12 @@ final class DebugServer {
             guard w.count == 2 else { return "error: window <w> <h>" }
             controller.window.setContentSize(NSSize(width: w[0], height: w[1]))
             return "ok"
+        case "window-fit":   // window-fit <x> <y> <w> <h>: as if this were the free part of the screen; answers the frame
+            let r = arg.split(separator: " ").compactMap { Double($0) }
+            guard r.count == 4 else { return "error: window-fit <x> <y> <w> <h>" }
+            controller.window.fitOntoScreen(NSRect(x: r[0], y: r[1], width: r[2], height: r[3]))
+            let f = controller.window.frame
+            return "\(Int(f.minX)) \(Int(f.minY)) \(Int(f.width)) \(Int(f.height))"
         case "metrics":
             var m = controller.terminal.renderer.metricsSnapshot()
             m["grid"] = "\(store.grid.cols)x\(store.grid.rows)"

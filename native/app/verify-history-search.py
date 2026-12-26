@@ -35,7 +35,7 @@ def data(home):
     long[101] = ("assistant", "The backup failed because the token expires after ten minutes. " + "I will refresh it before each upload. " * 5)
     long[640] = ("tool", "$ tail backup.log\n" + "line\n" * 30 + "backup failed: 401\n")
     claude("hist-best-0001", "Storage migration", "storage", 20 * 86400, long)
-    claude("hist-tool-0002", "Read the logs", "ops", 3600, [("user", "show me the logs"), ("tool", "backup failed\n" * 40), ("assistant", "Here they are.")])
+    claude("hist-tool-0002", "Read the logs", "ops", 3600, [("user", "show me the logs"), ("tool", "backup failed\n" * 40), ("assistant", "Here they are."), ("user", "[message from boss via Muya] is the gibbon fed?"), ("user", "the wombat key is " + "ghp_" + "Q7W8e9r0T1y2U3i4O5p6")])
     claude("hist-apart-0003", "Weekend work", "ops", 7200, [("user", "make a backup of the photos"), ("assistant", "One upload failed, the others are done.")])
     claude("hist-tr-0004", "Türkçe konuşma", "notlar", 9000, [("user", "yedekleme dün gece ÇALIŞTI mı?"), ("assistant", "Evet, gece çalıştı.")])
     for i in range(9):
@@ -63,7 +63,7 @@ def data(home):
     listed = json.dumps([{"id": "ses_histopen1", "title": "Auth clean-up", "updated": ms, "created": ms, "directory": f"{home}/work/auth"}])
     thread = json.dumps({"id": 2, "result": {"data": [{"id": CODEX, "name": "Endpoint review", "cwd": f"{home}/work/api", "createdAt": int(NOW - 5000), "status": {"type": "idle"}}]}})
     for name, body in {
-        "claude": 'case "$1" in agents) echo "[]";; --version) echo "2.1.300 (Claude Code)";; esac',
+        "claude": 'case "$1" in agents) cat "$HOME/registry" 2>/dev/null || echo "[]";; --version) echo "2.1.300 (Claude Code)";; esac',
         "codex": f"[ \"$2\" = --help ] && exit\nwhile read -r l; do case \"$l\" in *'\"id\":2'*) echo '{thread}'; exit;; esac; done",
         "opencode": f"case \"$*\" in *'session list'*) echo '{listed}';; esac",
     }.items():
@@ -138,6 +138,17 @@ def check(home, sock, broker, mcp, shots):
     ok("the list says that it is a result", "backup" in v and "past\t14" in v, v[:200])
     both("results")
 
+    # The filters of the page are part of the question: another one is another search.
+    dbg("sessions-filter agent=codex date=any group=off")
+    until("the agent filter leaves Codex's", rows, lambda r: r == [CODEX])
+    dbg("sessions-filter agent=all date=week group=off")
+    until("...and seven days leave out the old one", rows, lambda r: len(r) > 5 and "hist-best-0001" not in r)
+    dbg("sessions-filter agent=all date=any group=off")
+    until("...and without a filter all are back", rows, lambda r: len(r) == 14)
+    search("backup failed path=work/ops")
+    ok("a folder in the box is a filter too", sorted(rows()) == ["hist-apart-0003", "hist-tool-0002"], rows())
+    v = search("backup failed")
+
     dbg("sessions-select hist-best-0001"); dbg("sessions-focus list"); dbg("press space")
     p = until("the preview opens at a hit far from the end", lambda: dbg("sessions-preview"), lambda v: "hit=" in v and "/0" not in v and "highlights=0" not in v)
     t = dbg("transcript-view")
@@ -176,15 +187,51 @@ def check(home, sock, broker, mcp, shots):
 
     search("backup failed")
     best = rows()
-    ids, r = found({"query": "backup failed", "limit": 3})
-    ok("an agent gets the same order, cut to its limit", ids == best[:3] and r["more"] == 11, r)
-    ok("...filtered by agent", found({"query": "backup failed", "agent": "codex"})[0] == [CODEX])
-    ok("...by folder", sorted(found({"query": "backup failed", "folder": "work/ops"})[0]) == ["hist-apart-0003", "hist-tool-0002"])
-    ok("...by days", "hist-best-0001" not in found({"query": "backup failed", "days": 7, "limit": 50})[0])
-    s = found({"query": "token expires", "agent": "claude"})[1]["sessions"][0]
-    text = json.dumps(tool("read_history", {"session": s["session"], "message": s["passages"][0]["message"], "limit": 4}))
+    r = tool("search_history", {"query": "backup failed"})
+    ok("one that Muya does not know must say which folder", r.get("isError") is True and "all_folders" in r["content"][0]["text"], r)
+    everywhere = {"query": "backup failed", "all_folders": True, "tool_output": True}
+    ids, r = found({**everywhere, "limit": 3})
+    ok("an agent gets the same order, cut to its limit", ids == best[:3] and r["more"] == 11 and r["complete"] is True, r)
+    ids, r = found({**everywhere, "tool_output": False, "limit": 50})
+    ok("...without what only tools wrote, and it says so", len(ids) == 13 and "hist-tool-0002" not in ids and "tool_output" in json.dumps(r["notes"]), r["notes"])
+    ok("...filtered by agent", found({**everywhere, "agent": "codex"})[0] == [CODEX])
+    ok("...by folder", sorted(found({"query": "backup failed", "folder": "work/ops", "tool_output": True})[0]) == ["hist-apart-0003", "hist-tool-0002"])
+    ok("...by days", "hist-best-0001" not in found({**everywhere, "days": 7, "limit": 50})[0])
+    s = found({"query": "token expires", "agent": "claude", "all_folders": True})[1]["sessions"][0]
+    at = {"session": s["session"], "message": s["passages"][0]["message"], "limit": 4}
+    text = json.dumps(tool("read_history", {**at, "all_folders": True}))
     ok("...and reads around the passage", "nightly backup fail" in text and "token expires" in text and "step 102" in text, text[:400])
-    ok("an unknown session is an error", tool("read_history", {"session": "nope"}).get("isError") is True)
+    ok("an unknown session is an error", tool("read_history", {"session": "nope", "all_folders": True}).get("isError") is True)
+
+    # The same as a session that works in work/ops: this program is what the stand-in claude lists.
+    with open(f"{home}/registry", "w") as f:
+        json.dump([{"sessionId": "hist-apart-0003", "pid": os.getpid(), "kind": "interactive", "cwd": f"{home}/work/ops", "status": "idle"}], f)
+    ids, r = found({"query": "logs"})
+    ok("a session gets its own folder", ids == ["hist-tool-0002"] and r["scope"].endswith("/work/ops"), r)
+    ids, r = found({"query": "backup failed"})
+    ok("...not the others, nor tool output, nor itself", ids == [] and "all_folders" in json.dumps(r["notes"]), r)
+    r = tool("read_history", at)
+    ok("...and reads no other folder without saying so", r.get("isError") is True and "all_folders" in r["content"][0]["text"], r)
+    r = found({"query": "gibbon"})[1]
+    ok("a message of another session is not the person's", [p["who"] for p in r["sessions"][0]["passages"]] == ["session"], r)
+    r = found({"query": "wombat key"})[1]
+    ok("without the Password Store what looks like a key is masked", "[masked]" in json.dumps(r) and "Q7W8" not in json.dumps(r) and r["masking"] == "patterns", r)
+    ok("...and cannot be asked for", found({"query": "Q7W8e9r0"})[0] == [])
+    search("Q7W8e9r0")
+    ok("the operator's own search still finds it", rows() == ["hist-tool-0002"], rows())
+
+    # A database that cannot be read is no "nothing found".
+    db = f"{home}/.local/share/opencode/opencode.db"
+    os.rename(db, db + ".good")
+    open(db, "w").write("no database")
+    v = search("ibex")
+    ok("the page says that OpenCode could not be read, and keeps what it knew", "OpenCode's conversations could not be read" in v and rows() == ["ses_histopen1"], v[:300])
+    both("unreadable")
+    r = found({"query": "ibex", "all_folders": True})[1]
+    ok("...and so does the tool", r["unreadable"] == ["opencode"] and len(r["sessions"]) == 1, r)
+    os.replace(db + ".good", db)
+    v = search("ibex login")
+    ok("...until it can be read again", "could not be read" not in v and rows() == ["ses_histopen1"], v[:300])
     print(f"{len(fails)} failed")
     return 1 if fails else 0
 

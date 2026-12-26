@@ -23,7 +23,7 @@ enum SSHMethod {
     static let connect = "ssh.connect"
     static let cyberarkSearch = "cyberark.accounts.search"
     static let vaultList = "vault.list", vaultUnlock = "vault.unlock", vaultAdd = "vault.add", vaultUpdate = "vault.update", vaultReveal = "vault.reveal", vaultSave = "vault.save", vaultRemove = "vault.remove", vaultLock = "vault.lock", exportBackup = "vault.export_backup", exportCred = "vault.export_cred", exportMaster = "vault.export_master", importKey = "vault.import_key", importSecret = "vault.import_secret", touchIdEnable = "vault.touchid.enable", touchIdDisable = "vault.touchid.disable", vaultStatus = "vault.status", vaultInit = "vault.init"
-    static let vaultChangeMaster = "vault.change_password"
+    static let vaultChangeMaster = "vault.change_password", vaultPutBackSeen = "vault.put_back_seen"
 }
 
 @MainActor
@@ -99,6 +99,8 @@ final class SSHService {
         var initialized = true, unlocked = false, biometricAvailable = false
         /// Tells one password generation of the file from the next; whether the file has one from before the last change.
         var saltDigest: String?, earlierPassword = false, changing = false
+        /// Names of entries that an older copy of Muya had lost or set back, until `putBackSeen`.
+        var putBack: [String] = []
         /// What the daemon's own last change ended with, if the file still is the one it wrote. `nil`: the daemon does not tell.
         var lastChange: LastChange?
         enum LastChange: Equatable { case none, ended(ChangeMasterPassword.Outcome) }
@@ -112,6 +114,7 @@ final class SSHService {
             saltDigest = (o["saltDigest"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             earlierPassword = o["earlierPassword"] as? Bool ?? false
             changing = o["changing"] as? Bool ?? false
+            putBack = o["putBack"] as? [String] ?? []
             if let last = o["lastChange"] {
                 let mine = saltDigest != nil && (last as? [String: Any])?["saltDigest"] as? String == saltDigest
                 lastChange = mine ? .ended(ChangeMasterPassword.changed(last)) : LastChange.none
@@ -172,6 +175,10 @@ final class SSHService {
 
     func remove(id: String, _ done: @escaping @MainActor (Result<Void, RpcFailure>) -> Void) {
         rpc.call(SSHMethod.vaultRemove, ["id": id]) { r in done(r.map { _ in () }) }
+    }
+
+    func putBackSeen(_ names: [String], _ done: @escaping @MainActor (Result<Void, RpcFailure>) -> Void) {
+        rpc.call(SSHMethod.vaultPutBackSeen, ["names": names]) { r in done(r.map { _ in () }) }
     }
 
     /// Classic's Export backup: the sealed store file copied to `dest` (needs the master password to open).

@@ -59,7 +59,7 @@ final class ToolTestSheet: NSObject, NSTextFieldDelegate, NSTextViewDelegate {
         panel.onCancel = { [weak self] in self?.dismiss() }
         dialog = panel
         build(frame)
-        host.beginSheet(panel)
+        host.beginFittedSheet(panel)
         refreshPreview()
     }
 

@@ -8,6 +8,7 @@
 //! MUYA_TEST_PI="$D" MUYA_TEST_AI="$(cat "$D/port")" cargo test -p muya-core --test background_pi -- --ignored \
 //!   the_real_pi_asks the_real_pi_does the_real_pi_keeps the_real_pi_starts; kill $!
 //! ```
+//! With a new HOME, SHELL=/bin/sh, a PATH without `node` and MUYA_TEST_NODE they run on a Node.js in Muya's own folder.
 use muya_core::background::pi::{args, check_folder, Spec};
 use muya_core::background::pi_setup::{env_from, link, node_in, reason, PiHome, PiSetup};
 use muya_core::background::worker::Worker;
@@ -322,6 +323,14 @@ fn a_search_needs_the_program_that_starts_it_in_the_sandbox() {
     }
 }
 
+/// MUYA_TEST_NODE = an unpacked Node.js: a copy of it becomes Muya's own one, so with none in the PATH Pi runs on it.
+fn bring_node(home: &Path) {
+    let Ok(node) = std::env::var("MUYA_TEST_NODE") else { return };
+    let to = home.join("node-v99.0.0");
+    assert!(std::process::Command::new("/bin/cp").args(["-Rc", &node]).arg(&to).status().unwrap().success());
+    assert_eq!(PiHome::new(home).command().unwrap()[0], to.join("bin/node").to_string_lossy(), "another Node.js was found first");
+}
+
 /// The real Pi with a model server on this Mac: MUYA_TEST_PI = the folder of an installed Pi, MUYA_TEST_AI = the server's port.
 #[test]
 #[ignore = "needs an installed Pi and the test model server"]
@@ -337,6 +346,7 @@ fn the_real_pi_asks_and_remembers() {
     let models = json!({"providers": {"fake": {"baseUrl": format!("http://127.0.0.1:{port}/v1"), "api": "openai-completions", "apiKey": "x", "models": [{"id": "m1"}]}}});
     std::fs::write(home.join("agent/models.json"), models.to_string()).unwrap();
     std::os::unix::fs::symlink(&pi, home.join(format!("app-{}", muya_core::background::pi_setup::VERSION))).unwrap();
+    bring_node(&home);
     let mut spec = Spec::for_user(PiHome::new(&home), &Wanted { cwd: project.to_string_lossy().into_owned(), model: "fake/m1".into(), permission: Permission::Ask, ..Default::default() }).unwrap();
     spec.env.retain(|(k, _)| k != "HOME");
     spec.env.push(("HOME".into(), d.path().to_string_lossy().into_owned()));
@@ -444,6 +454,7 @@ fn boxed() -> Boxed {
     let models = json!({"providers": {"fake": {"baseUrl": format!("http://127.0.0.1:{port}/v1"), "api": "openai-completions", "apiKey": "x", "models": [{"id": "m1", "input": ["text", "image"]}]}}});
     std::fs::write(home.join("agent/models.json"), models.to_string()).unwrap();
     std::os::unix::fs::symlink(&pi, home.join(format!("app-{}", muya_core::background::pi_setup::VERSION))).unwrap();
+    bring_node(&home);
     let mut spec = Spec::for_user(PiHome::new(&home), &Wanted { cwd: project.to_string_lossy().into_owned(), model: "fake/m1".into(), permission: Permission::Auto, ..Default::default() }).unwrap();
     // A stand-in for `fd`, which few Macs have: it prints what is in the folder it is given last.
     script(&d.path().join("bin/fd"), "#!/bin/sh\nfor at; do :; done\nfor f in \"$at\"/*; do [ -f \"$f\" ] && echo \"$f:$(cat \"$f\")\"; done\nexit 0\n");

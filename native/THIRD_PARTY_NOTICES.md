@@ -358,7 +358,7 @@ Muya's own code is MIT. The Swift app uses system frameworks only (no Swift pack
 | zerovec | 0.11.9 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | zerovec-derive | 0.11.7 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | zmij | 1.0.23 | MIT | https://github.com/dtolnay/zmij |
-| libghostty-vt (Ghostty core) | pinned commit a887df4 | MIT | https://github.com/ghostty-org/ghostty |
+| libghostty-vt (Ghostty core) | pinned commit a887df4, with native/patches/ghostty-soft-wrap.patch | MIT | https://github.com/ghostty-org/ghostty |
 | Highway | vendored in Ghostty | Apache-2.0 OR BSD-3-Clause | https://github.com/google/highway |
 | simdutf | vendored in Ghostty | Apache-2.0 OR MIT | https://github.com/simdutf/simdutf |
 | Zig compiler_rt | linked by Ghostty build | MIT | https://github.com/ziglang/zig |

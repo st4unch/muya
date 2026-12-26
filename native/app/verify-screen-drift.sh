@@ -142,5 +142,42 @@ sleep 6
 dbg "select 1" >/dev/null; sleep 2
 same "6.3 output that arrived while detached, then re-attach"
 
+# 7: a full-screen program that draws only what changed (Claude's full-screen mode), while the window is covered and shown
+# again: each time the app starts from a new copy, taken wherever the output is, also in the middle of a colour. Reported on
+# 2026-12-26: "107;128m-152 1s)" on the screen and old rows that stayed.
+cat > "$DEV/paint.py" <<'PY'
+import os, random, shutil, sys, termios, time
+t = termios.tcgetattr(0); t[3] &= ~termios.ECHO; termios.tcsetattr(0, termios.TCSANOW, t)
+r = random.Random(7); size = shutil.get_terminal_size(); cols, rows = size.columns, size.lines
+def out(s):
+    b = s.encode()
+    while b:
+        n = r.randint(3, 40); os.write(1, b[:n]); b = b[n:]; time.sleep(0.004)
+out("\x1b[?1049h\x1b[2J")
+while sys.stdin.readline(): # a line: paint for a moment, so slowly that nothing is painted over
+    end = time.time() + 0.9
+    while time.time() < end:
+        y, x = r.randint(1, rows - 2), r.randint(1, cols - 20)
+        out("\x1b[%d;%dH\x1b[38;2;255;107;128m-%d\x1b[0m \u23bf\u00e7\u0131" % (y, x, r.randint(100, 999)))
+        if r.random() < .05: out("\x1b7\x1b[%d;%dH\x1b[1mbold\x1b[22m\x1b8saved" % (r.randint(1, rows - 2), x))
+        if r.random() < .03: out("\x1b[2;%dr\x1b[%d;1H\r\nscrolled\x1b[r" % (rows - 3, rows - 3))
+PY
+type_ "clear; python3 '$DEV/paint.py'
+"; sleep 1.5
+differ=0 pieces=0 painted=0
+for round in $(seq 12); do
+  type_ "
+"; sleep "0.$((round % 5 + 2))"
+  dbg "occlude on" >/dev/null; sleep 0.1; dbg "occlude off" >/dev/null; sleep 1.5
+  python3 "$WORK/muyad_rows.py" "$DEV/muyad.sock" "$SID" > "$WORK/m.txt" 2>/dev/null; dbg text > "$WORK/a.txt"
+  grep -q -- '-[0-9][0-9][0-9] ' "$WORK/a.txt" && painted=$((painted + 1))
+  python3 "$WORK/compare.py" "$WORK/m.txt" "$WORK/a.txt" > "$WORK/diff.txt" || { differ=$((differ + 1)); [ "$differ" = 1 ] && head -9 "$WORK/diff.txt"; }
+  grep -qE '[0-9]+;[0-9]+m|\[[0-9;]+[Hm]' "$WORK/a.txt" && pieces=$((pieces + 1))
+done
+[ "$painted" = 12 ] && ok "7.0 the program painted in every round" || bad "7.0 the program painted in $painted of 12 rounds"
+[ "$differ" = 0 ] && ok "7.1 a full-screen program that draws only changes, covered and shown in the middle: 12 rounds the same" || bad "7.1 the screens differ in $differ of 12 rounds"
+[ "$pieces" = 0 ] && ok "7.2 no piece of an escape sequence is on the screen" || bad "7.2 pieces of escape sequences on the screen in $pieces of 12 rounds"
+type_ $'\x03'
+
 [ "$fails" = 0 ] && { echo "verify-screen-drift: all checks passed"; exit 0; }
 echo "verify-screen-drift: $fails check(s) FAILED"; exit 1

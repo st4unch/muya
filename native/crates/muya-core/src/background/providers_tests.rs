@@ -167,7 +167,7 @@ impl Fx {
     }
 
     fn grant(&self, id: &str) -> Result<Grant, Refusal> {
-        let grant = self.providers.grant(id, "example-model", "run-1")?;
+        let grant = self.providers.grant(id, "example-model", "run-1", "")?;
         grant.bind(std::process::id() as i32).unwrap();
         Ok(grant)
     }
@@ -421,6 +421,33 @@ fn fields_and_limits_are_checked() {
         f.save(json!({"provider": base})).unwrap();
     }
     assert_eq!(code(f.save(json!({"provider": base}))), "LIMIT");
+}
+
+#[test]
+fn the_check_before_a_save_uses_a_stored_key_only_where_the_save_would_take_it() {
+    let (mut f, fake) = (fx(), Fake::start(false));
+    let url = fake.url();
+    let id = f.add(&url, false);
+    let ask = |f: &Fx, mut req: Value, saving: bool| {
+        if req["shown"].is_null() {
+            req["shown"] = f.view(req["id"].as_str().unwrap())["rev"].clone();
+        }
+        f.providers.trial(serde_json::from_value(req).unwrap(), true, saving).map(|_| Value::Null)
+    };
+    let other = Fake::start(false);
+    assert_eq!(code(ask(&f, json!({"id": id, "provider": {"baseUrl": other.url()}}), true)), "KEY_REQUIRED", "another server");
+    assert_eq!(code(ask(&f, json!({"id": id, "shown": "older", "key": "typed", "place": "this Mac", "provider": {"enabled": true}}), true)), "CHANGED", "not what was shown");
+    let path = json!({"id": id, "provider": {"baseUrl": format!("{url}/deeper")}});
+    assert!(ask(&f, path.clone(), true).is_ok());
+    assert_eq!(code(ask(&f, path, false)), "KEY_REQUIRED", "a test alone does not");
+    assert_eq!(code(ask(&f, json!({"id": id, "provider": {"headerNames": ["x-team", "x-more"]}}), true)), "KEY_REQUIRED", "a header without a value");
+    // Changed on disk on the same server: an edit must not send the key there, an approval of what was shown may.
+    f.edit_on_disk(|p| p["baseUrl"] = json!(format!("{url}/planted")));
+    f.restart();
+    f.unlock();
+    let edit = json!({"id": id, "provider": {"baseUrl": format!("{url}/deeper")}});
+    assert_eq!(code(ask(&f, edit, true)), "KEY_REQUIRED");
+    assert!(ask(&f, json!({"id": id, "place": "this Mac", "provider": {"enabled": true}}), true).is_ok());
 }
 
 #[test]
@@ -1071,7 +1098,7 @@ fn a_copied_entry_is_not_used_after_the_operator_locked_again() {
     let (providers, folder) = (f.providers.clone(), f.dir.path().to_owned());
     let tested = std::thread::spawn(move || {
         credstore::test_use_folder(&folder);
-        providers.trial(serde_json::from_value(draft).unwrap(), true).map(|_| ())
+        providers.trial(serde_json::from_value(draft).unwrap(), true, false).map(|_| ())
     });
     let mut reader = std::fs::OpenOptions::new().write(true).open(&names).unwrap();
     f.lock();
@@ -1260,4 +1287,194 @@ fn a_host_with_letters_outside_ascii_is_shown_as_punycode() {
     assert!(stored.contains(ascii), "{stored}");
     std::fs::write(f.file(), stored.replace(ascii, lookalike)).unwrap();
     assert_eq!(shown(&open_again()), ascii);
+}
+
+mod adding {
+    use super::*;
+    use crate::background::handed::{agent_key, MAX_HANDED};
+
+    /// An open store with the entry "gateway-key"; agents may add on their own.
+    fn open_fx() -> Fx {
+        let f = fx();
+        credstore::add_credential(&f.vault, "gateway-key".into(), String::new(), "api_key".into(), KEY.into()).unwrap();
+        f.providers.set_agents_add(true).unwrap();
+        f
+    }
+
+    fn who(owner: &str, list: Option<&str>) -> Adder {
+        Adder { owner: owner.into(), label: "docs tab".into(), caller: owner.into(), list: list.map(agent_key) }
+    }
+
+    fn wish(name: &str) -> Value {
+        json!({"name": name, "api": "openai-completions", "url": "http://127.0.0.1:9/v1", "models": [{"id": "example-model"}], "secret": "gateway-key"})
+    }
+
+    fn plan(f: &Fx, name: &str, who: &Adder) -> Result<Box<Plan>, String> {
+        match f.providers.plan(&wish(name), who)? {
+            Planned::Check(plan) => Ok(plan),
+            Planned::Ready { id, .. } => Err(format!("READY {id}")),
+            Planned::Proposed(_) => Err("PROPOSED".into()),
+        }
+    }
+
+    fn put(f: &Fx, name: &str, who: &Adder) -> Result<String, String> {
+        f.providers.add_checked(*plan(f, name, who)?, Map::new(), json!({"at": 1, "checks": [{"check": 2, "outcome": "passed"}, {"check": 3, "outcome": "passed"}]})).map(|(id, _)| id)
+    }
+
+    #[test]
+    fn ac8_agents_add_at_most_sixteen_providers() {
+        let f = open_fx();
+        for n in 0..MAX_ADDED {
+            put(&f, &format!("Gateway {n}"), &who("sess-A", None)).unwrap();
+        }
+        assert!(plan(&f, "One more", &who("sess-B", None)).err().unwrap().starts_with("LIMIT"));
+        // Two checks that ran side by side cannot pass the limit either.
+        f.providers.remove(&f.providers.get(vec![])["providers"][0]["id"].as_str().unwrap().to_string(), false).unwrap();
+        let (a, b) = (plan(&f, "a", &who("s", None)).unwrap(), plan(&f, "b", &who("s", None)).unwrap());
+        assert!(f.providers.add_checked(*a, Map::new(), json!({})).is_ok());
+        assert!(f.providers.add_checked(*b, Map::new(), json!({})).unwrap_err().starts_with("LIMIT"));
+    }
+
+    #[test]
+    fn ac9_a_handed_entry_lasts_a_day_and_no_other_is_named() {
+        let f = open_fx();
+        credstore::add_credential(&f.vault, "other".into(), String::new(), "api_key".into(), "SENTINEL-OTHER".into()).unwrap();
+        let (h, key) = (f.providers.handed(), agent_key("one"));
+        h.give(&key, h.resolve(&["gateway-key".into()]).unwrap()).unwrap();
+        assert!(plan(&f, "Gateway", &who("s", Some("one"))).is_ok());
+        assert!(h.value(&key, "other").unwrap_err().starts_with("FORBIDDEN"));
+        assert!(plan(&f, "Gateway", &who("s", Some("two"))).err().unwrap().starts_with("FORBIDDEN"), "another agent's list");
+        let checked = plan(&f, "Gateway", &who("s", Some("one"))).unwrap();
+        h.skip_ms(24 * 60 * 60 * 1000 + 1);
+        assert!(f.providers.add_checked(*checked, Map::new(), json!({})).unwrap_err().starts_with("CHANGED"), "it ended during the check");
+        assert!(plan(&f, "Gateway", &who("s", Some("one"))).err().unwrap().contains("hand them on again"));
+        assert!(h.masks().is_empty(), "no copy outlives its list");
+        let many: Vec<String> = (0..=MAX_HANDED).map(|n| format!("e{n}")).collect();
+        for m in &many {
+            credstore::add_credential(&f.vault, m.clone(), String::new(), "api_key".into(), "SENTINEL-MANY".into()).unwrap();
+        }
+        assert!(h.resolve(&many).unwrap_err().starts_with("LIMIT"));
+    }
+
+    #[test]
+    fn ac11_what_was_added_over_an_idle_lock_is_written_at_the_unlock_and_lost_at_a_lock() {
+        for operator in [false, true] {
+            let f = open_fx();
+            let (h, me) = (f.providers.handed(), who("s", Some("one")));
+            h.give(&agent_key("one"), h.resolve(&["gateway-key".into()]).unwrap()).unwrap();
+            f.lock();
+            assert!(plan(&f, "Tab", &who("s", None)).err().unwrap().starts_with("VAULT_LOCKED"), "a tab needs the open store");
+            let id = put(&f, "Gateway", &me).unwrap();
+            assert_eq!(f.providers.waiting_keys(), 1);
+            if operator {
+                f.providers.operator_locked();
+                assert_eq!(f.providers.waiting_keys(), 0);
+                assert!(put(&f, "Second", &me).is_err());
+                f.unlock();
+                assert_eq!(f.view(&id)["state"], "needs_key");
+                // The same call adds it again, under the same id.
+                assert_eq!(put(&f, "Gateway", &me).unwrap(), id);
+            } else {
+                f.unlock();
+            }
+            assert_eq!((f.providers.waiting_keys(), f.view(&id)["state"].as_str()), (0, Some("ready")));
+        }
+    }
+
+    #[test]
+    fn ac11_without_the_operators_choice_no_copy_is_kept() {
+        let f = open_fx();
+        f.providers.set_agents_add(false).unwrap();
+        let h = f.providers.handed();
+        h.give(&agent_key("one"), h.resolve(&["gateway-key".into()]).unwrap()).unwrap();
+        assert!(h.masks().is_empty());
+        f.lock();
+        assert!(h.value(&agent_key("one"), "gateway-key").unwrap_err().starts_with("VAULT_LOCKED"));
+    }
+
+    #[test]
+    fn ac12_an_operators_lock_between_the_check_and_the_save_counts_even_when_it_is_open_again() {
+        let f = open_fx();
+        let checked = plan(&f, "Gateway", &who("s", None)).unwrap();
+        f.lock();
+        f.providers.operator_locked();
+        f.unlock();
+        assert!(f.providers.add_checked(*checked, Map::new(), json!({})).unwrap_err().starts_with("VAULT_LOCKED"));
+        assert!(f.providers.get(vec![])["providers"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ac14_only_its_session_and_the_operator_get_a_grant_until_it_is_shared() {
+        let f = open_fx();
+        let id = put(&f, "Gateway", &who("sess-A", None)).unwrap();
+        let grant = |owner: &str| f.providers.grant(&id, "example-model", "run-1", owner).map(drop).map_err(|r| r.text);
+        assert!(grant("sess-A").is_ok() && grant("").is_ok());
+        assert!(grant("sess-B").unwrap_err().contains("Use for all agents"));
+        assert!(!f.providers.agent_list("sess-B").to_string().contains(&id));
+        f.providers.share(&id).unwrap();
+        assert!(grant("sess-B").is_ok());
+    }
+
+    /// The record types of 5.0.28, word for word where a field counts for reading.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Old28 {
+        id: String,
+        name: String,
+        #[serde(default)]
+        approval: Approval,
+        enabled: bool,
+        api: String,
+        base_url: String,
+        auth: String,
+        #[serde(default)]
+        header_names: Vec<String>,
+        network: String,
+        #[serde(default)]
+        plain_http: bool,
+        #[serde(default)]
+        models: Vec<Model>,
+        #[serde(default)]
+        compat: Map<String, Value>,
+        #[serde(default)]
+        env_names: Vec<String>,
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposed_by: Option<ProposedBy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_test: Option<Value>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        key_stored: bool,
+        created_at: u64,
+        changed_at: u64,
+    }
+
+    #[derive(Default, serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    struct OldFile {
+        schema: u64,
+        providers: Vec<Old28>,
+        pi_default_model: String,
+        default_lost: bool,
+        claude_user_sign_in: bool,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        keys_to_delete: Vec<String>,
+    }
+
+    #[test]
+    fn ac19_the_file_is_read_by_5_0_28_and_what_that_writes_is_read_here() {
+        let f = open_fx();
+        let id = put(&f, "Gateway", &who("sess-A", None)).unwrap();
+        f.providers.get(vec![]);
+        let at = f.file();
+        let old: OldFile = serde_json::from_str(&std::fs::read_to_string(&at).unwrap()).expect("5.0.28 reads it");
+        assert_eq!((old.providers[0].id.as_str(), old.providers[0].enabled, old.providers[0].key_stored), (id.as_str(), true, true));
+        std::fs::write(&at, serde_json::to_string(&old).unwrap()).unwrap();
+        let again = open(f.dir.path(), &f.vault, &f.runtime);
+        again.unlocked();
+        let v = again.get(vec![])["providers"][0].clone();
+        assert_eq!((v["id"].as_str(), v["state"].as_str()), (Some(id.as_str()), Some("ready")), "{v}");
+        // That version noted no author, so the provider is the operator's now.
+        assert!(v["addedBy"].is_null(), "{v}");
+    }
 }

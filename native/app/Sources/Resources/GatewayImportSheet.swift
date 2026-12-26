@@ -29,7 +29,7 @@ final class GatewayImportSheet {
         panel.isReleasedWhenClosed = false
         panel.onCancel = { [weak self] in self?.close() }
         self.panel = panel
-        host.beginSheet(panel)
+        host.beginFittedSheet(panel)
         status.stringValue = "Loading…"
         service.gateway("client_entries", [:]) { [weak self] reply in
             guard let self else { return }

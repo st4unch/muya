@@ -1,6 +1,7 @@
 """Checks of verify-agent-configuration.sh: the Configuration page through the app's debug socket. It owns the processes it starts."""
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -127,6 +128,11 @@ def listing():
     return {"path": "/v1/models", "body": json.dumps({"data": [{"id": MODEL, "context_window": 128000}]})}
 
 
+def checked(path="/v1"):
+    """What a server that works answers to the check before a save or an approval."""
+    return [dict(s, path=s["path"].replace("/v1", path)) for s in (listing(), said("ok"), called("report_ok", {"word": "ok"}), called("report_ok", {"word": "ok"}))]
+
+
 def passing():
     return [listing(), said("ok"), called("report_ok", {"word": "ok"}), called("report_ok", {"word": "ok"}, 1024),
             called("bash", {"command": "printf ok > muya-test.txt"}), said("done")]
@@ -171,9 +177,10 @@ case "$*" in *"auth status"*)
 esac
 while IFS= read -r line; do
   uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+  case "$line" in *PROVIDERCALLS*) SIDECAR --agent < "$HOME/calls" > "$HOME/agent-out" 2>/dev/null;; esac
   case "$line" in *'"type":"user"'*) echo '{"type":"user","isReplay":true,"uuid":"'$uuid'"}'; echo '{"type":"result","subtype":"success","is_error":false,"result":"from claude"}';; esac
 done
-''', 0o755)
+'''.replace("SIDECAR", f"'{NATIVE}/target/debug/muya-ssh-mcp'"), 0o755)
     write(HOME + "/bin/codex", "#!/bin/sh\nexit 1\n", 0o755)
     for at in ("/bin/opencode", "/.opencode/bin/opencode"):
         write(HOME + at, "#!/bin/sh\necho '[]'\n", 0o755)
@@ -235,8 +242,8 @@ def fill(name, url, key=KEY, model=MODEL):
 
 def main_checks():
     first = Fake("first", [listing(), listing(), {"path": "/v1/chat/completions", "status": 400, "body": '{"error":{"message":"Unsupported parameter: \'max_tokens\'."}}'}]
-                 + passing() + [said("FAKE-REPLY-1")])
-    other = Fake("other", [dict(listing(), then="hang", body="{"), stream_held()])
+                 + passing() + checked() + checked() + [said("FAKE-REPLY-1")] + checked("/v2"))
+    other = Fake("other", checked() + [dict(listing(), then="hang", body="{"), stream_held()])
 
     # Ready-made roles with built-in models, before there is any custom one.
     check(until(lambda: len(dbg("bg-roles").split("\n")) == 4), "the Agents view", dbg("bg-roles"))
@@ -244,7 +251,7 @@ def main_checks():
     dbg("cfg-view config")
     check(until(lambda: cfg()["claude"].startswith("Signed in|")), "Configuration shows the moved connection rows", cfg()["claude"])
     check("Claude plans work through Claude Code. Pi can use Claude only with an API key." in texts(), "AC-35: the sentence of the Claude block", texts())
-    check(cfg()["empty"].startswith("No model providers yet.") and cfg()["rows"] == [] and cfg()["defaults"] == ["ChatGPT default"], "the empty state", cfg())
+    check(until(lambda: cfg()["empty"].startswith("No model providers yet.")) and cfg()["rows"] == [] and cfg()["defaults"] == ["ChatGPT default"], "the empty state", cfg())
     check(cfg()["waiting"] == [] and cfg()["endEnabled"], "nothing waits; End all model access is there", cfg())
     audits("empty page")
     shots("empty")
@@ -341,8 +348,9 @@ def main_checks():
     check(unlock_with_master(), "the Password Store is made", cfg())
     dbg("cfg-form save")
     check(until(lambda: "form" not in cfg()) and until(lambda: row("Example proxy").get("state") == "ready"), "saved: the form is gone and the row is Ready", cfg())
-    check(len(first.of("request")) == requests, "AC-28: saving sends nothing", len(first.of("request")) - requests)
+    check(len(first.of("request")) == requests + 8, "each Save asked the server first, with four requests", len(first.of("request")) - requests)
     r = row("Example proxy")
+    check("Test passed, without a turn of Pi." in r["text"], "AC-21: what the check found is kept", r["text"])
     check(f"127.0.0.1:{first.port}" in r["text"] and "1 model" in r["text"], "the row shows host, format and number of models", r["text"])
 
     # AC-67, the dialog.
@@ -431,8 +439,10 @@ def main_checks():
     shots("locked")
     check(dbg("cfg-press edit Example proxy") == "ok" and until(lambda: "form" in cfg()), "a locked provider can still be edited", cfg())
     dbg("cfg-form name Renamed proxy")
+    requests = len(first.of("request"))
     dbg("cfg-form save")
     check(until(lambda: "form" not in cfg()) and until(lambda: row("Renamed proxy").get("state") == "locked"), "AC-31: a new name needs no key and no unlock", cfg())
+    check(len(first.of("request")) == requests, "AC-22: and asks the server nothing", len(first.of("request")) - requests)
     check(dbg("cfg-unlock") == "ok" and unlock_with_master() and until(lambda: cfg()["banner"] == "" and row("Renamed proxy").get("state") == "ready"), "Unlock brings them back", cfg())
 
     # AC-31: a new path keeps the key.
@@ -453,6 +463,23 @@ def main_checks():
     check(until(lambda: any(r["path"].startswith("/v2/") for r in first.of("request")[before:])), "the test asks the new path", first.of("request")[before:])
     check(first.of("request")[-1]["headers"].get("authorization") == "Bearer " + KEY, "AC-31: with the stored key")
 
+    # AC-21: a server that does not pass the check.
+    broken = Fake("broken", [{"path": "/v1/models", "status": 401, "body": "{}"}, {"path": "/v1/chat/completions", "status": 401, "body": "{}"}])
+    fill("Broken proxy", broken.url())
+    dbg("cfg-form save")
+    check(until(lambda: form().get("off") and form()["summary"].startswith("The server did not pass the check, so nothing was saved. The server refused the sign-in.")), "AC-21: a failed check says why and offers to save it switched off", form())
+    check(not row("Broken proxy") and form()["key"] == "set" and form()["save"] == "Save", "and nothing was stored", (row("Broken proxy"), form()))
+    check(form()["offInView"], "the button for it is in view without scrolling", form())
+    shots("form-check-failed")
+    audits("a failed check")
+    asked = len(broken.of("request"))
+    check(dbg("cfg-form off") == "ok" and until(lambda: row("Broken proxy").get("state") == "disabled") and "form" not in cfg(), "AC-21: Save switched off stores it off", cfg())
+    check(len(broken.of("request")) == asked, "without asking again", len(broken.of("request")) - asked)
+    dbg("cfg-press remove Broken proxy")
+    until(lambda: "ask" in cfg())
+    dbg("cfg-ask confirm")
+    check(until(lambda: not row("Broken proxy")), "it is removed again", cfg())
+
     # AC-29: switch off cuts a running stream; removal in use names the agents.
     dbg("cfg-view agents")
     dbg("bg-form open")
@@ -461,8 +488,9 @@ def main_checks():
     dbg(f"bg-form pi-model Second proxy · {MODEL}")
     for k, v in (("name", "Holder"), ("task", "hold on"), ("folder", HOME + "/project")):
         dbg(f"bg-form {k} {v}")
+    events = len(other.of("event"))   # those of the check at the approval
     dbg("bg-form start")
-    check(until(lambda: other.of("event"), 30), "an agent is in the middle of a stream", card("Holder") or dbg("bg-form error"))
+    check(until(lambda: len(other.of("event")) > events, 30), "an agent is in the middle of a stream", card("Holder") or dbg("bg-form error"))
     dbg("cfg-view config")
     check(dbg("cfg-press remove Second proxy") == "ok" and until(lambda: "ask" in cfg()), "Remove asks", cfg())
     dbg("cfg-ask confirm")
@@ -531,14 +559,25 @@ def outside_checks():
     check(until(lambda: "header values" in cfg().get("review", {}).get("error", "")), "the header values are asked for again", cfg().get("review"))
     dbg("cfg-review headers " + HEADER)
     dbg("cfg-review approve")
+    check(until(lambda: review().get("off")) and "nothing was saved" in review()["error"] and row("Renamed proxy")["state"] == "changed_outside", "AC-21: nothing listens there, so it is not approved", cfg().get("review"))
+    check(review()["offInView"], "the button for it is in view in a small window", review())
+    shots("narrow-review-check-failed")
+    audits("narrow review, failed check")
+    dbg("cfg-review off")
+    check(until(lambda: row("Renamed proxy").get("state") == "disabled"), "it can be approved switched off", row("Renamed proxy"))
+    dbg("cfg-press toggle Renamed proxy")
     check(until(lambda: row("Renamed proxy").get("state") == "ready"), "approved with key and header values, it is used again", cfg().get("review") or row("Renamed proxy"))
     dbg("window 1200 800")
 
     # Copy from Password Store: the daemon copies the value, the app never has it.
-    stored = Fake("stored", [listing()])
+    stored = Fake("stored", checked() + [listing()])
     dbg("cfg-secret Team-key " + STORED)
     fill("Stored proxy", stored.url(), key="")
-    until(lambda: dbg("cfg-form copy") == "ok" and until(lambda: "ask" in cfg(), 2))
+    # A locked store asks for the unlock and then shows the list, without a second click.
+    dbg("cfg-lock")
+    until(lambda: cfg()["unlock"])
+    dbg("cfg-form copy")
+    check(unlock_with_master() and until(lambda: "ask" in cfg()), "a locked store is unlocked first, then its entries are offered", form())
     shots("copy-from-store")
     dbg("cfg-ask confirm")
     check(until(lambda: form().get("key") == "from-store" and not form()["keyEnabled"]), "an entry of the Password Store is chosen; the key field stays empty", form())
@@ -571,7 +610,7 @@ def newer_checks():
 
 def idle_checks():
     """AC-68: an idle lock while an agent is in the middle of a stream."""
-    fake = Fake("idle", [stream_held(), said("unreached")])
+    fake = Fake("idle", checked() + [stream_held(), said("unreached")])
     dbg("cfg-view config")
     check(until(lambda: cfg()["unlock"]), "after a restart the Password Store is locked", cfg())
     dbg("cfg-unlock")
@@ -586,18 +625,19 @@ def idle_checks():
     dbg(f"bg-form pi-model Idle proxy · {MODEL}")
     for k, v in (("name", "Waiter"), ("task", "wait here"), ("folder", HOME + "/project")):
         dbg(f"bg-form {k} {v}")
+    events, closed = len(fake.of("event")), len(fake.of("close"))   # those of the check at the save
     dbg("bg-form start")
-    check(until(lambda: fake.of("event"), 30), "the agent is in the middle of a stream", card("Waiter") or dbg("bg-form error"))
+    check(until(lambda: len(fake.of("event")) > events, 30), "the agent is in the middle of a stream", card("Waiter") or dbg("bg-form error"))
     dbg("cfg-view config")
     check(until(lambda: cfg()["unlock"], 40), "the idle lock comes while the stream runs", cfg()["banner"])
-    check(fake.of("close") == [] and cfg()["endEnabled"], "AC-68: End all model access is enabled", fake.of("close"))
+    check(len(fake.of("close")) == closed and cfg()["endEnabled"], "AC-68: End all model access is enabled", fake.of("close"))
     dbg("cfg-end")
     until(lambda: "ask" in cfg())
     dbg("cfg-ask confirm")
-    check(until(lambda: fake.of("close"), 5), "AC-68: one click and its confirmation close the stream", fake.of("close"))
+    check(until(lambda: len(fake.of("close")) > closed, 5), "AC-68: one click and its confirmation close the stream", fake.of("close"))
     dbg("cfg-view agents")
     check(until(lambda: card("Waiter").get("state") != "Working"), "the turn ends", card("Waiter"))
-    dbg("bg-press Waiter fold")
+    dbg("bg-press Waiter open")
     dbg("bg-type Waiter again")
     dbg("bg-press Waiter send")
     asked = len(fake.of("request"))
@@ -663,8 +703,12 @@ def session_tab():
 
 
 def propose(n, arguments):
-    """The tool through the real MCP sidecar, run inside the tab."""
-    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "model_provider_propose", "arguments": arguments}}
+    return tool(n, "model_provider_propose", arguments)
+
+
+def tool(n, name, arguments):
+    """A tool through the real MCP sidecar, run inside the tab."""
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
     write(f"{WORK}/call{n}", json.dumps(call) + "\n")
     command = f"HOME='{HOME}' MUYA_SSH_BROKER_SOCK='{WORK}/b.sock' '{NATIVE}/target/debug/muya-ssh-mcp' < {WORK}/call{n} > {WORK}/said{n}.part 2>/dev/null; mv {WORK}/said{n}.part {WORK}/said{n}"
     write(f"{WORK}/run{n}.part", command + "\n")
@@ -683,6 +727,15 @@ def proposal(name, url, **more):
 def open_review(name):
     check(dbg("cfg-press waiting " + name) == "ok" and until(lambda: review().get("approve")), f"Review opens for {name}", cfg())
     return review()
+
+
+def accept_unreachable(name):
+    """Nothing answers at the made-up address: the review offers to store it switched off, and the row's switch turns it on."""
+    check(until(lambda: review().get("off"), 30) and "nothing was saved" in review()["error"] and row(name)["state"] != "ready", f"the check finds no server, so {name} is not approved", cfg().get("review"))
+    dbg("cfg-review off")
+    check(until(lambda: "review" not in cfg()) and until(lambda: row(name).get("state") == "disabled"), "Save switched off keeps it, off", cfg())
+    dbg("cfg-press toggle " + name)
+    check(until(lambda: row(name).get("state") == "ready"), "switched on it is ready", row(name))
 
 
 def import_checks():
@@ -772,7 +825,7 @@ auth = {{ command = "/bin/sh" }}
     check(until(lambda: review().get("error", "").startswith("Enter the key")) and row("Codex proxy")["state"] == "needs_key", "key guard: an imported draft is not approved without its key", cfg().get("review") or cfg())
     dbg("cfg-review key " + KEY)
     dbg("cfg-review approve")
-    check(until(lambda: "review" not in cfg()) and until(lambda: row("Codex proxy").get("state") == "ready"), "with the key it is ready", cfg())
+    accept_unreachable("Codex proxy")
     check({f: open(f"{HOME}/{f}", "rb").read() for f in CLIENT_FILES} == before, "AC-40: the client files are byte-identical")
     for name in ("Codex proxy", "Plain gateway"):
         dbg("cfg-press remove " + name)
@@ -868,10 +921,10 @@ def proposal_checks():
     shots("review-plain")
     dbg("cfg-review plain")
     dbg("cfg-review approve")
-    check(until(lambda: "review" not in cfg()) and until(lambda: row("Plain proxy").get("state") == "ready"), "ticked, it is approved", cfg())
+    accept_unreachable("Plain proxy")
 
     # AC-43: with current values and a key, a run works; it is kept usable while locked.
-    fake = Fake("proposed", [said("FAKE-REPLY-2")])
+    fake = Fake("proposed", checked() + [said("FAKE-REPLY-2")])
     resolve("127.0.0.1")
     propose(4, proposal("Local proxy", fake.url()))
     until(lambda: row("Local proxy").get("state") == "pending")
@@ -891,6 +944,120 @@ def proposal_checks():
     dbg("cfg-view config")
 
 
+def notices():
+    return dbg("notify-state")
+
+
+def adding_checks():
+    """docs/prd-autonomous-model-providers.md: an agent in a tab, one in the background and a crew add providers with an entry they name."""
+    dbg("cfg-secret gateway-key " + KEY)
+    dbg("cfg-scroll top")
+    check(cfg()["mode"] == "Ask me each time" and cfg()["modeEnabled"], "AC-23: agents ask first until the operator says otherwise", cfg())
+    # Ask me: the entry is chosen in advance, but not for this Mac.
+    resolve("10.0.0.5")
+    said_ = propose(10, proposal("Named proxy", f"https://{HOST}/v1", secret="gateway-key"))
+    check("pending" in said_ or "waits" in said_, "with the choice off it is a proposal", said_)
+    until(lambda: row("Named proxy").get("state") == "pending")
+    open_review("Named proxy")
+    check(until(lambda: review().get("key") == "from-store") and review()["suggested"] == "Key: entry “gateway-key”, chosen by the agent", "the review names the entry the agent chose, and it is chosen", review())
+    shots("review-suggested")
+    audits("review with the agent's entry")
+    dbg("cfg-review cancel")
+    local = Fake("local", checked())
+    propose(11, proposal("Near proxy", local.url(), secret="gateway-key"))
+    until(lambda: row("Near proxy").get("state") == "pending")
+    r = open_review("Near proxy")
+    check(r["key"] == "empty" and "gateway-key" in r["suggested"], "for this Mac it is named but not chosen", r)
+    check(local.of("request") == [], "nothing was sent before the approval", local.of("request"))
+    dbg("cfg-review cancel")
+    for name in ("Named proxy", "Near proxy"):
+        dbg("cfg-press remove " + name)
+        if until(lambda: "ask" in cfg(), 3):
+            dbg("cfg-ask confirm")
+        check(until(lambda: not row(name)), f"{name} is gone", cfg())
+
+    # On their own.
+    check(dbg("cfg-mode 1") == "ok" and until(lambda: cfg()["mode"] == "On their own"), "AC-23: the operator lets them", cfg())
+    dbg("cfg-view agents")
+    dbg("rail Control")
+    fake = Fake("added", checked() + [said("FAKE-REPLY-3")])
+    said_ = propose(12, proposal("Added proxy", fake.url(), secret="gateway-key"))
+    check("Ready" in said_ and '"isError":true' not in said_ and KEY not in said_, "AC-24: the call from the tab answers ready", said_)
+    dbg("rail Agents")
+    dbg("cfg-view config")
+    check(until(lambda: row("Added proxy").get("state") == "ready"), "it is in the list", cfg())
+    r = row("Added proxy")
+    check("Added by docs tab, only for that session" in r["text"] and "share" in r["buttons"], "AC-23: the row says by whom, and offers it to all", r)
+    check("docs tab added the model provider Added proxy (http://127.0.0.1:" in notices(), "the operator is told", notices())
+    check(until(lambda: cfg()["news"] == "Added by agents since you last looked: Added proxy."), "and the page says what is new", cfg()["news"])
+    shots("added")
+    audits("a provider an agent added")
+    dbg("window 760 600")
+    dbg("cfg-notify-click")
+    check(until(lambda: "Added proxy" in cfg()["rowsInView"]), "a click on the notice shows the row", cfg()["rowsInView"])
+    shots("narrow-added")
+    audits("narrow, a provider an agent added")
+    dbg("window 1200 800")
+
+    model = f"{r['id']}/{MODEL}"
+    said_ = tool(13, "start_background_agent", {"name": "Fourth", "task": "hello", "cwd": HOME + "/project", "engine": "pi", "model": model})
+    check('"isError":true' not in said_, "the session starts an agent with it", said_)
+    dbg("cfg-view agents")
+    check(until(lambda: card("Fourth").get("body") == "FAKE-REPLY-3", 40), "AC-24: and it ends with the server's text", card("Fourth"))
+    check(fake.of("request")[-1]["headers"].get("authorization") == "Bearer " + KEY, "with the entry's value, which nobody was shown", len(fake.of("request")))
+
+    # A failed attempt stores nothing and is told.
+    bad = Fake("bad", [{"path": "/v1/models", "status": 401, "body": "{}"}, {"path": "/v1/chat/completions", "status": 401, "body": "{}"}])
+    said_ = propose(15, proposal("Refused proxy", bad.url(), secret="gateway-key"))
+    check("Not added." in said_ and "refused the sign-in" in said_ and not row("Refused proxy"), "a server that refuses: not added, with the reason", said_)
+    check("docs tab tried to add the model provider Refused proxy" in notices(), "the operator is told of that too", notices())
+
+    # The operator's own words: "here is a key, add this".
+    pasted = Fake("pasted", checked())
+    said_ = tool(16, "add_secret", {"name": "pasted-key", "kind": "api_key", "value": KEY})
+    check('"isError":true' not in said_ and KEY not in said_, "AC-25: the session stores a key it was given", said_)
+    said_ = propose(17, proposal("Pasted proxy", pasted.url(), secret="pasted-key"))
+    check("Ready" in said_ and until(lambda: row("Pasted proxy").get("state") == "ready"), "AC-25: and adds a provider with it", said_)
+
+    # A crew: the member that may change something adds one with the entry the run was given.
+    crew = {"name": "Adders", "description": "Adds a provider", "members": [
+        {"id": "hand", "does": "Add it", "files": "change", "engine": "claude"}, {"id": "look", "does": "Look", "files": "read", "engine": "claude"}],
+        "steps": [{"id": "do", "title": "Do", "member": "hand", "task": "PROVIDERCALLS", "done": ["It is done"]}, {"id": "see", "title": "See", "member": "look", "task": "Look", "done": ["It was seen"], "after": ["do"]}]}
+    worked = Fake("worked", checked())
+    calls = [("model_provider_propose", proposal("Crew proxy", worked.url(), secret="gateway-key")), ("model_provider_propose", proposal("Other proxy", worked.url(), secret="pasted-key"))]
+    write(HOME + "/calls", "".join(json.dumps({"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": {"name": name, "arguments": a}}) + "\n" for i, (name, a) in enumerate(calls)))
+    said_ = tool(18, "save_crew", {"crew": crew})
+    check('"isError":true' not in said_, "a crew is saved", said_)
+    said_ = tool(19, "run_crew", {"name": "Adders", "goal": "add it", "cwd": HOME + "/project", "secrets": ["gateway-key"]})
+    check('"isError":true' not in said_, "and started with one entry", said_)
+    check(until(lambda: row("Crew proxy").get("state") == "ready", 60), "AC-25: its worker adds a provider", cfg())
+    with open(HOME + "/agent-out") as fh:
+        got = fh.read()
+    check("FORBIDDEN" in got and KEY not in got and not row("Other proxy"), "and cannot use an entry it was not given", got[:600])
+    dbg("cfg-view agents")
+    shots("crew-entries")
+    runs = json.loads(dbg("bg-crews"))["runs"]
+    check(any("gateway-key" in r["facts"].get("May use", "") for r in runs) or all(r["state"] in ("Done", "Stopped") for r in runs), "the run names the entries it was given while it works", runs)
+    # Its stand-in agents never give the answer a crew asks for, so the run waits for the user. Stop ends it.
+    at = next(i for i, r in enumerate(runs) if r["crew"] == "Adders")
+    check(until(lambda: json.loads(dbg("bg-crews"))["runs"][at]["state"] == "Needs you", 60) and dbg(f"bg-crew run {at} stop") == "ok", "the run is stopped", json.loads(dbg("bg-crews"))["runs"])
+    ended = lambda: next((r for r in json.loads(dbg("bg-crews"))["runs"] if r["crew"] == "Adders" and r["state"] in ("Done", "Stopped")), {})
+    check(until(lambda: ended().get("whyNot"), 60) and not ended()["again"], "a run limited to single entries has no Run again, and says why", ended() or json.loads(dbg("bg-crews"))["runs"])
+    dbg("cfg-view config")
+
+    # Released to all, then the permission is taken back.
+    check(dbg("cfg-press share Added proxy") == "ok" and until(lambda: "only for that session" not in row("Added proxy")["text"] and "share" not in row("Added proxy")["buttons"]), "AC-23: Use for all agents", row("Added proxy"))
+    dbg("cfg-scroll top")
+    check(dbg("cfg-mode 0") == "ok" and until(lambda: "ask" in cfg()), "taking it back offers to switch off what was added", cfg())
+    ask = cfg()["ask"]
+    check(ask["confirm"] == "Switch them off" and all(n in ask["message"] for n in ("Added proxy", "Pasted proxy", "Crew proxy")), "by name", ask)
+    shots("mode-off")
+    dbg("cfg-ask confirm")
+    check(until(lambda: all(row(n).get("state") == "disabled" for n in ("Added proxy", "Pasted proxy", "Crew proxy"))) and cfg()["mode"] == "Ask me each time", "and they are off", cfg())
+    dbg("cfg-mode 1")
+    check(until(lambda: cfg()["mode"] == "On their own"), "on again, for the restart", cfg())
+
+
 def keep_checks():
     """Keep usable while locked: the idle lock keeps that key (Lock drops it, so it is not used here)."""
     dbg("cfg-view config")
@@ -898,6 +1065,7 @@ def keep_checks():
     dbg("cfg-unlock")
     unlock_with_master()
     until(lambda: row("Local proxy").get("state") == "ready")
+    check(until(lambda: cfg()["mode"] == "On their own"), "AC-23: the choice survives a restart", cfg())
     dbg("cfg-press edit Local proxy")
     until(lambda: form().get("title") == "Edit provider")
     check(form()["keepEnabled"] and not form()["keep"], "the option is off", form())
@@ -947,10 +1115,12 @@ def agent_checks():
     prepare()
     write(HOME + "/Library/Application Support/MuyaNative/prefs.json", '{"autoApprove":true}')
     resolve("10.0.0.5")
-    env = {"MUYA_TEST_MODEL_DNS": WORK + "/dns.json"}
+    # Nothing answers at the made-up addresses: a check there ends after seconds.
+    env = {"MUYA_TEST_MODEL_DNS": WORK + "/dns.json", "MUYA_TEST_MODEL_LIMITS": "check_ms=4000"}
     running = stack(env)
     import_checks()
     proposal_checks()
+    adding_checks()
     check(all(p.poll() is None for p in running), "the app and the daemons are still up")
     stop(running)
     running = stack(dict(env, MUYA_VAULT_IDLE_SECS="10", MUYA_VAULT_IDLE_APP_ONLY="1"))
@@ -1018,8 +1188,14 @@ try:
     if os.path.exists(user):
         with open(user) as fh:
             print("DIAG settings.json:", json.dumps(json.load(fh))[:600])
-except AssertionError as e:
-    check(False, f"the run stopped: {e}")
+except (AssertionError, OSError) as e:
+    check(False, f"the run stopped: {e!r}")
+    for p in procs:
+        if p.poll() is not None and p.returncode != -signal.SIGTERM:
+            print(f"DIAG {os.path.basename(p.args[0])} ended with {p.returncode}")
+    for n in ("app", "muyad"):
+        with open(f"{WORK}/{n}.log", errors="replace") as fh:
+            print(f"DIAG {n}.log:", "".join(fh.readlines()[-15:]))
 finally:
     stop(procs)
 print(f"verify-agent-configuration: {fails} failure(s)", flush=True)

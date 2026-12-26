@@ -78,6 +78,8 @@ final class SessionModel {
     var openedBy: String?
     var statusLine: String?, elapsed: String?, kind: String?, progress: String?   // progress: the strip above the message box
     let replica: Replica
+    /// The size muyad was last asked for, and when; the replica takes it when the output for it begins.
+    var asked: (cols: Int, rows: Int, at: Double) = (0, 0, 0)
     // `Spawned` carries no uuid: a fresh spawn learns it later, from `sessions.registry` or `list` (Store.resolveUUIDs).
     var uuid: String?
     /// The leader's start time when first seen running: proves a buffered runtime key is this process's.
@@ -324,6 +326,7 @@ final class Store: @unchecked Sendable {
             let keepSelected = selected?.id, keepUUID = selected?.uuid
             sessions = []
             attached = []
+            sizes.forget()
             publishSnapshot()
             for info in list.sorted(by: { $0.id < $1.id }) { try adopt(info) }
             applySavedOrder()
@@ -554,18 +557,11 @@ final class Store: @unchecked Sendable {
             s.replica.write(isSnapshot ? repairSnapshotCursor(data) : data)
             if isSnapshot { s.replica.scrollToBottom() } // a fresh attach shows the live screen and follows it
             if isSnapshot { outputLock.lock(); if snapshotAt[id] == nil { snapshotAt[id] = Date() }; outputLock.unlock() }
-            // One main-queue hop per burst, not per frame: a stream arrives in thousands of frames.
-            outputLock.lock()
-            let hop = !outputNotified.contains(id)
-            outputNotified.insert(id)
-            outputLock.unlock()
-            if hop {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.outputLock.lock(); self.outputNotified.remove(id); self.outputLock.unlock()
-                    self.delegate?.store(self, outputFor: s)
-                }
-            }
+            notifyOutput(s)
+        case let .control(.resized(id, cols, rows)):
+            guard let s = sessionForOutput(id) else { return }
+            s.replica.resize(cols: Int(cols), rows: Int(rows))
+            notifyOutput(s)
         case let .control(.screen(id, state)):
             DispatchQueue.main.async { [weak self] in
                 guard let self, let s = self.sessions.first(where: { $0.id == id }), let sum = ScreenSummary(json: state), sum != s.screen else { return }
@@ -598,10 +594,23 @@ final class Store: @unchecked Sendable {
                 self.daemonEvent(name, payload)
                 if name == "refresh-changed" { self.refreshAsk() }
                 if name.hasPrefix("muya://gateway-") { self.notifier.gateway(name, payload: payload) }
-                if name == "muya://model-provider-proposed" { self.notifier.modelProvider(payload) }
+                if name.hasPrefix("muya://model-provider-") { self.notifier.modelProvider(name, payload: payload) }
                 NotificationCenter.default.post(name: Store.eventNotification, object: self, userInfo: ["name": name, "payload": payload])
             }
         default: break
+        }
+    }
+
+    /// One main-queue hop per burst, not per frame: a stream arrives in thousands of frames.
+    private func notifyOutput(_ s: SessionModel) {
+        outputLock.lock()
+        let hop = outputNotified.insert(s.id).inserted
+        outputLock.unlock()
+        guard hop else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.outputLock.lock(); self.outputNotified.remove(s.id); self.outputLock.unlock()
+            self.delegate?.store(self, outputFor: s)
         }
     }
 
@@ -632,13 +641,44 @@ final class Store: @unchecked Sendable {
 
     /// Sessions keep the size muyad has until a view shows them; then they take that view's grid.
     func ensureSize(_ s: SessionModel, cols: Int, rows: Int) {
-        guard !viewSizesHeld, GridPlan.isUsableTerminalSize(cols: cols, rows: rows), s.exited == nil, s.replica.cols != cols || s.replica.rows != rows else { return }
-        resize(s, cols: cols, rows: rows)
+        guard !viewSizesHeld, GridPlan.isUsableTerminalSize(cols: cols, rows: rows), s.exited == nil else { return }
+        // An answer that is not here after 2 s is not coming; someone else may have changed the size since.
+        let now = Self.uptime, waiting = now - s.asked.at < 2
+        sizes.want(s.id, cols: cols, rows: rows, current: waiting ? (s.asked.cols, s.asked.rows) : (s.replica.cols, s.replica.rows), now: now)
+        sendSettledSizes()
     }
 
-    func resize(_ s: SessionModel, cols: Int, rows: Int) {
-        s.replica.resize(cols: cols, rows: rows, cellW: cell.w, cellH: cell.h)
-        connection?.send(.resize(id: s.id, cols: UInt16(cols), rows: UInt16(rows)))
+    /// The terminals are covered (a page, the Files screen, an open file) or the window is being resized (SettledSizes).
+    func terminalsCovered(_ on: Bool) { sizes.cover(on, now: Self.uptime); sendSettledSizes() }
+    func panelsMoving(_ on: Bool) { sizes.move(on, now: Self.uptime); sendSettledSizes() }
+    var areTerminalsCovered: Bool { sizes.covered }
+
+    private static var uptime: Double { ProcessInfo.processInfo.systemUptime }
+    private var sizes = SettledSizes()
+    private var sizeTimer: Timer?
+
+    private func sendSettledSizes() {
+        sizeTimer?.invalidate()
+        guard let wait = sizes.delay(now: Self.uptime, buttonDown: NSEvent.pressedMouseButtons & 1 != 0) else { return }
+        if wait > 0 {
+            let t = Timer(timeInterval: wait, repeats: false) { [weak self] _ in self?.sendSettledSizes() }
+            RunLoop.main.add(t, forMode: .common)   // also while a divider is dragged
+            sizeTimer = t
+            return
+        }
+        for (id, size) in sizes.take() {
+            guard let s = sessions.first(where: { $0.id == id }), s.exited == nil else { continue }
+            resize(s, cols: size.cols, rows: size.rows)
+        }
+    }
+
+    private func resize(_ s: SessionModel, cols: Int, rows: Int) {
+        guard let conn = connection else { return }
+        s.asked = (cols, rows, Self.uptime)
+        s.replica.setCell(cell.w, cell.h)
+        // An older muyad does not say where the new size begins.
+        if conn.serverMinor < minorResized { s.replica.resize(cols: cols, rows: rows); delegate?.store(self, outputFor: s) }
+        conn.send(.resize(id: s.id, cols: UInt16(cols), rows: UInt16(rows)))
     }
 
     @discardableResult
@@ -856,7 +896,12 @@ final class Store: @unchecked Sendable {
 
     func rename(_ s: SessionModel, to name: String) {
         setName(s, name)
-        if uiMigrated, !ui.renamed.contains(s.uiKey) { ui.renamed.append(s.uiKey); saveUISoon() }
+        if uiMigrated {
+            if !ui.renamed.contains(s.uiKey) { ui.renamed.append(s.uiKey) }
+            ui.titleSeen[s.uiKey] = nil
+            saveUISoon()
+            followClaudeTitles(force: true)   // notes the name Claude has now, so that a later one is told from it
+        }
         delegate?.store(self, didUpdate: s)
     }
 

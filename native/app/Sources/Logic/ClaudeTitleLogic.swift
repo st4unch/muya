@@ -41,4 +41,17 @@ public enum ClaudeTitleLogic {
         if !t.isEmpty, !row.cwd.isEmpty, isAutoName(candidate, cwd: row.cwd) { return nil }
         return candidate
     }
+
+    public enum Marked: Equatable { case keep, note(String), follow(String) }
+
+    /// A tab that was renamed in Muya keeps that name until its conversation gets a newer one (`/rename`, the Sessions page):
+    /// the name given last counts. `seen` is what `.note` said before: the conversation and the name it had then. Only for a
+    /// `title` that was asked for successfully.
+    public static func afterMuyaRename(seen: String?, title: String?, row: AgentRow) -> Marked {
+        let t = String((title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+        let now = row.sessionId + " " + t   // a safe id has no space
+        guard let seen, seen.hasPrefix(row.sessionId + " ") else { return .note(now) }
+        if t.isEmpty || seen == now { return .keep }
+        return !row.cwd.isEmpty && isAutoName(t, cwd: row.cwd) ? .note(now) : .follow(t)
+    }
 }

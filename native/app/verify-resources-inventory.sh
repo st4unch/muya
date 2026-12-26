@@ -154,6 +154,14 @@ step_base() {
       bad=$(printf '%s\n' "$out" | tail -n +2 | awk -F'\t' '{ for (i = 1; i <= 4; i++) { split($i, kv, "="); if (kv[2] == "" || kv[2] == "-") { print $0; break } } }' | wc -l | tr -d ' ')
       eq "rows: every $t row has tool, kind, origin label and state label" "$bad" 0
     done
+    # The bar above the list is as high as its two rows in both views: it once took the whole page in Compare.
+    dbg "resources-open agents" >/dev/null
+    for view in list compare; do
+      dbg "inv-view $view" >/dev/null; sleep 0.4
+      h=$(dbg inv-heights); bar=$(printf '%s' "$h" | sed -n 's/^bar=\([0-9]*\).*/\1/p'); det=$(printf '%s' "$h" | sed -n 's/.*detail=\([0-9]*\).*/\1/p')
+      if [ "${bar:-999}" -le 90 ] && [ "${det:-0}" -ge 300 ]; then pass "Resources, $view: the content fills the page ($h)"; else fail "Resources, $view: the content has no room ($h)"; fi
+    done
+    dbg "inv-view list" >/dev/null
     if [ -n "${INV_SHOTS:-}" ]; then   # visual check only: dark and light shots of the list, a file detail, a fields detail and Compare
       mkdir -p "$INV_SHOTS"
       for mode in dark light; do

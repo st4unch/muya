@@ -44,7 +44,7 @@ final class PanelPrefs {
                 self.c.toggleInspector()
                 split.layoutSubtreeIfNeeded()
                 let w = PrefCodec.number(self.l.get(PrefKeys.inspectorWidth), min: PrefKeys.inspectorWidthRange.min, max: PrefKeys.inspectorWidthRange.max) ?? Double(ThemeMetric.inspectorWidth)
-                split.setPosition(max(split.bounds.width - CGFloat(w), 320), ofDividerAt: 0)
+                split.place(width: CGFloat(w))
                 self.c.panelLayoutLocked = was
             }
         }
@@ -65,6 +65,7 @@ final class PanelPrefs {
     private var auto = AutoHidden.none   // why the inspector is hidden without the operator having closed it
 
     private func windowResized() {
+        c.store.panelsMoving(true)
         resizeSettle?.invalidate()   // act once the resizing has stopped: the split view must have its final width
         resizeSettle = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: false) { [weak self] _ in MainActor.assumeIsolated { self?.settleResize() } }
     }
@@ -74,6 +75,8 @@ final class PanelPrefs {
         let narrow = narrowWindow
         defer { lastNarrow = narrow }
         syncInspector(crossed: lastNarrow.map { $0 != narrow } ?? false)
+        // After the inspector's second placement, a turn later (syncInspector).
+        DispatchQueue.main.async { [weak self] in DispatchQueue.main.async { self?.c.store.panelsMoving(false) } }
     }
 
     /// The inspector belongs to the Control view (today's Control screen): a page or the grid hides it and the way back shows it
@@ -95,7 +98,7 @@ final class PanelPrefs {
                 c.toggleInspector()
                 let w = PrefCodec.number(l.get(PrefKeys.inspectorWidth), min: PrefKeys.inspectorWidthRange.min, max: PrefKeys.inspectorWidthRange.max) ?? Double(ThemeMetric.inspectorWidth)
                 @MainActor func place() {
-                    split.layoutSubtreeIfNeeded(); split.setPosition(max(split.bounds.width - CGFloat(w), 320), ofDividerAt: 0)
+                    split.layoutSubtreeIfNeeded(); split.place(width: CGFloat(w))
                     // No saved agents width: the default of the window's size class (usePanelLayout: 296, 264 at <= 1360), not whatever the resize left
                     if Self.agentsWidth(l) == nil, !c.sidebarCollapsed, c.currentPage == nil, !c.gridMode {
                         c.rootSplit.setPosition(Self.agentsWidth(l, window: c.rootSplit.bounds.width), ofDividerAt: 0)
@@ -149,8 +152,8 @@ final class PanelPrefs {
         // The inspector's open / closed is saved where the operator toggles it (onInspectorChoice), never inferred from the layout: a narrow
         // window (< 1280 px), a page or the grid hide it without it being a choice (today's usePanelLayout).
         let inspectorIsOperatorChoice = !narrowWindow && c.currentPage == nil && resizeSettle?.isValid != true
-        if inspectorIsOperatorChoice, !c.inspector.isHidden, c.inspector.frame.width > 100 {
-            l.set(PrefKeys.inspectorWidth, PrefCodec.encode(number: min(max(c.inspector.frame.width, PrefKeys.inspectorWidthRange.min), PrefKeys.inspectorWidthRange.max)))
+        if inspectorIsOperatorChoice, !c.inspector.isHidden, let split = c.inspector.superview as? InspectorSplit {
+            l.set(PrefKeys.inspectorWidth, PrefCodec.encode(number: min(max(split.width, PrefKeys.inspectorWidthRange.min), PrefKeys.inspectorWidthRange.max)))
         }
     }
 

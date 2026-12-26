@@ -1,28 +1,17 @@
-// The ready-made agents on the Agents page (docs/prd-default-agents.md): Planner, Worker, Verifier, Recheck. One row each with Start and
+// The ready-made agents on the Agents page (docs/prd-default-agents.md): Planner, Worker, Verifier, Recheck. One card each with Start and
 // Edit, and the window that changes engine, models and instructions of one. The daemon owns the roles and counts their use.
 
 import AppKit
 
-final class BackgroundRoleRow: NSView {
+final class BackgroundRoleRow: AgentTile {
     let role: BackgroundRole
-    let start = ModalButton("Start"), edit = ModalButton("Edit")
-    private let line = ThemedText.plainHelper("")
-    func show(_ config: AgentConfig?) { line.stringValue = role.line { AgentConfigLogic.roleModel($0, config) }; line.toolTip = line.stringValue }
+    func show(_ config: AgentConfig?) { line.stringValue = role.line { AgentConfigLogic.roleModel($0, config) }; toolTip = role.description + "\n" + line.stringValue; setAccessibilityHelp(toolTip) }
     var text: String { "\(role.name)|\(line.stringValue)" }
 
-    init(_ r: BackgroundRole, onStart: @escaping () -> Void, onEdit: @escaping () -> Void) {
+    init(_ r: BackgroundRole, tint: Theme.Token, onStart: @escaping () -> Void, onEdit: @escaping () -> Void) {
         role = r
-        super.init(frame: .zero)
-        start.onClick = onStart; edit.onClick = onEdit
-        start.setAccessibilityLabel("Start \(r.name)"); edit.setAccessibilityLabel("Edit \(r.name)")
-        line.stringValue = r.line; line.textColor = Theme.dynamic(.textFaint)
-        let help = ThemedText.plainHelper(r.description)
-        for l in [help, line] { l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
-        let texts = BackgroundAskParts.fill([ThemedText.title(r.name), help, line], spacing: 3)
-        texts.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        for b in [edit, start] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
-        let row = Kit.hstack([texts, edit, start], spacing: 8); row.distribution = .fill
-        Kit.pin(row, in: self)
+        super.init(kind: .role, name: r.name, line: r.line, tint: tint, onStart: onStart, menu: [("Edit…", onEdit)])
+        toolTip = r.description + "\n" + r.line
     }
     required init?(coder: NSCoder) { fatalError() }
 }
@@ -96,7 +85,7 @@ final class BackgroundRoleForm: NSObject {
 
     func present(on window: NSWindow) {
         parent = window; scrim = ModalScrim(over: window) {}
-        window.beginSheet(panel) { _ in }
+        window.beginFittedSheet(panel)
     }
     func close() {
         scrim?.remove(); scrim = nil

@@ -334,6 +334,21 @@ pub fn record_model_provider(dir: &Path, action: &str, provider: &str, fields: &
     ok
 }
 
+/// An agent adding a model provider on its own (docs/prd-autonomous-model-providers.md §7.3): here the entry's name and the
+/// server are kept, so that the operator can tell which key went where. Never the value.
+pub fn record_model_provider_attempt(dir: &Path, action: &str, provider: &str, session: &str, entry: &str, server: &str) -> bool {
+    let now = Utc::now();
+    let row = serde_json::json!({
+        "v": 1, "ts": now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+        "session": session, "sessionVerified": !session.is_empty(),
+        "via": "model_provider", "tool": format!("model_provider.{action}"), "outcome": if action == "attempt_failed" { "failed" } else { "ok" },
+        "provider": provider, "entry": entry, "server": server,
+    });
+    let ok = append_at(dir, now, &row.to_string(), CAP_BYTES, &|_, len| len);
+    note_failure(!ok);
+    ok
+}
+
 pub(super) fn record_gateway_event(event: &str, fields: &Value) {
     let now = Utc::now();
     let mut record = fields.clone();

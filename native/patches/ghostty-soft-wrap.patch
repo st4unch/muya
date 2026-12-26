@@ -1,0 +1,114 @@
+diff --git a/src/terminal/PageList.zig b/src/terminal/PageList.zig
+index 79aa96f18..f596f96a5 100644
+--- a/src/terminal/PageList.zig
++++ b/src/terminal/PageList.zig
+@@ -4733,6 +4733,9 @@ fn eraseRows(
+                 0,
+                 chunk.node.cols(),
+             );
++            // Muya: the marks of the erased row are not those of the row
++            // that will be written here.
++            row.* = .{ .cells = row.cells, .dirty = row.dirty };
+         }
+ 
+         // Update any tracked pins to shift their y. If it was in the erased
+diff --git a/src/terminal/Screen.zig b/src/terminal/Screen.zig
+index 6c4db3237..3c8e8d7eb 100644
+--- a/src/terminal/Screen.zig
++++ b/src/terminal/Screen.zig
+@@ -1449,6 +1449,23 @@ pub fn cursorResetWrap(self: *Screen) void {
+     }
+ }
+ 
++/// Muya: the same for the row above, so that the cursor row no longer
++/// continues it.
++pub fn cursorResetWrapContinuation(self: *Screen) void {
++    if (!self.cursor.page_row.wrap_continuation) return;
++    self.cursor.page_row.wrap_continuation = false;
++
++    const prev = self.cursor.page_pin.up(1) orelse return;
++    const row = prev.rowAndCell().row;
++    row.wrap = false;
++
++    const cells = prev.cells(.all);
++    const last = prev.node.cols() - 1;
++    if (cells[last].wide == .spacer_head) {
++        self.clearCells(prev.node.page(), row, cells[last..][0..1]);
++    }
++}
++
+ /// Options for scrolling the viewport of the terminal grid. The reason
+ /// we have this in addition to PageList.Scroll is because we have additional
+ /// scroll behaviors that are not part of the PageList.Scroll enum.
+diff --git a/src/terminal/Terminal.zig b/src/terminal/Terminal.zig
+index 089201276..6ad28ef7b 100644
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -3095,9 +3095,15 @@ pub fn eraseLine(
+             break :left .{ 0, x + 1 };
+         },
+ 
+-        // Note that it seems like complete should reset the soft-wrap
+-        // state of the line but in xterm it does not.
+-        .complete => .{ 0, self.cols },
++        // Muya: xterm keeps the soft-wrap state here. Then a program that
++        // repaints itself after a resize leaves rows marked as wrapped into
++        // rows they have nothing to do with, and the next resize joins them.
++        // An erased line neither continues nor is continued (as in xterm.js).
++        .complete => complete: {
++            self.screens.active.cursorResetWrap();
++            self.screens.active.cursorResetWrapContinuation();
++            break :complete .{ 0, self.cols };
++        },
+ 
+         else => {
+             log.err("unimplemented erase line mode: {}", .{mode});
+@@ -14398,3 +14404,48 @@ test "Terminal: glyph APC stores session glossary entries" {
+     t.fullReset();
+     try testing.expect(!t.glyph_glossary.contains(0xE0A0));
+ }
++
++test "Terminal: eraseLine complete resets wrap on both sides" {
++    const alloc = testing.allocator;
++    var t = try init(alloc, .{ .rows = 5, .cols = 5 });
++    defer t.deinit(alloc);
++
++    for ("ABCDEABCDEABC") |c| try t.print(c);
++    t.setCursorPos(2, 1);
++    t.eraseLine(.complete, false);
++
++    for (0..3) |y| {
++        const list_cell = t.screens.active.pages.getCell(.{ .active = .{
++            .x = 0,
++            .y = @intCast(y),
++        } }).?;
++        try testing.expect(!list_cell.row.wrap);
++        try testing.expect(!list_cell.row.wrap_continuation);
++    }
++
++    t.setCursorPos(2, 1);
++    try t.print('X');
++    try t.resize(alloc, 10, 5);
++    const str = try t.plainString(alloc);
++    defer alloc.free(str);
++    try testing.expectEqualStrings("ABCDE\nX\nABC", str);
++}
++
++test "Terminal: rows reused after an erased scrollback do not wrap" {
++    const alloc = testing.allocator;
++    var t = try init(alloc, .{ .rows = 3, .cols = 5, .max_scrollback = 10_000 });
++    defer t.deinit(alloc);
++
++    for (0..40) |_| try t.print('A');
++    t.eraseDisplay(.complete, false);
++    t.eraseDisplay(.scrollback, false);
++    t.setCursorPos(1, 1);
++    for (0..8) |_| {
++        t.carriageReturn();
++        try t.linefeed();
++        try t.print('B');
++        const row = t.screens.active.cursor.page_row;
++        try testing.expect(!row.wrap);
++        try testing.expect(!row.wrap_continuation);
++    }
++}

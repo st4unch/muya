@@ -6,10 +6,10 @@
 #   MUYA_GW_RELEASE_CHECK=1    evidence step of docs/native/release.md: steps 0-11, SKIP for 12 and 13; builds no daemon and
 #                              starts the muyad + muya-ptyd that lie beside the sidecar; never reads native/target/base-bin
 #   MUYA_GW_HEADLESS=1         debug daemons and all broker flows, with no app launch or resource sampling
-# Local fixtures in native/target/base-bin:
-#   muyad and muya-ptyd: cargo debug builds from v5.0.15.
-#   muya-ssh-mcp: a debug build of the LAST RELEASE (cargo build --bin muya-ssh-mcp at its tag) for the keyword reply comparison:
-#                 a tool description changed in a release makes an older reference differ.
+# Local fixtures in native/target/base-bin, all plain debug builds of the LAST RELEASE (at its tag, without test-hooks):
+#   muyad and muya-ptyd (cargo build -p muyad -p muya-ptyd): step 13 finds memory this release adds. Measured against a much older release
+#                 the difference is mostly the code of the features since then, and a leak would not stand out.
+#   muya-ssh-mcp (cargo build -p muya-mcp --bin muya-ssh-mcp): the keyword reply comparison.
 # Stops only the pids it started. No kill-by-name.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."          # native/
@@ -25,10 +25,10 @@ bad() { echo "FAIL $1"; fails=$((fails + 1)); }
 BASE_DIR=${MUYA_GW_BASE_DIR:-$NATIVE/target/base-bin}
 require_debug_fixture() {
   local bin=$1 signature
-  [ -x "$bin" ] || { bad "missing $bin (build the v5.0.15 debug daemons)"; return 1; }
+  [ -x "$bin" ] || { bad "missing $bin (a debug build of the last release)"; return 1; }
   if signature=$(codesign -dv --verbose=2 "$bin" 2>&1); then
     [[ "$signature" == *"Signature=adhoc"* ]] || {
-      bad "$(basename "$bin") baseline is distribution-signed; build it in debug from v5.0.15"
+      bad "$(basename "$bin") baseline is distribution-signed; use a debug build of the last release"
       return 1
     }
   elif [[ "$signature" != *"code object is not signed at all"* ]]; then

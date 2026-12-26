@@ -63,11 +63,16 @@ public struct BackgroundAgent: Equatable, Sendable {
     public var replyIsCut: Bool { replyLength > lastReply.unicodeScalars.count }
     /// Whom a session's agent answers: the operator is not its reader.
     public var resultLine: String? { owner.isEmpty || lastReply.isEmpty || body.isEmpty ? nil : "The result is for \(ownerName.isEmpty ? "the session that started it" : ownerName)." }
-    /// The operator's own agent: the start of the reply, for the two lines of a folded card.
-    public var preview: String { owner.isEmpty ? body.split(whereSeparator: \.isNewline).prefix(4).joined(separator: "\n") : "" }
     public let role: String, note: String, touched: [String], tools: [String]
     /// The crew it works for; empty = none.
     public let crew: String
+    /// Names of the Password Store entries it was given.
+    public let secrets: [String]
+    /// It was given single entries, also when those have ended since.
+    public let limited: Bool
+    /// "auto", "bypass" or "ask"; empty from an older `muyad`.
+    public let permission: String
+    public let createdMs: Int64
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String, let name = json["name"] as? String, let state = State(rawValue: json["state"] as? String ?? "") else { return nil }
@@ -82,6 +87,8 @@ public struct BackgroundAgent: Equatable, Sendable {
         hasHistory = json["hasHistory"] as? Bool ?? false; projectRules = json["projectRules"] as? Bool ?? false
         role = json["role"] as? String ?? ""; note = json["note"] as? String ?? ""; touched = json["touched"] as? [String] ?? []; tools = json["tools"] as? [String] ?? []
         crew = (json["seat"] as? [String: Any])?["crew"] as? String ?? ""
+        secrets = json["secrets"] as? [String] ?? []; limited = json["limited"] as? Bool ?? !secrets.isEmpty
+        permission = json["permission"] as? String ?? ""; createdMs = (json["createdMs"] as? NSNumber)?.int64Value ?? changedMs
         let cwd = self.cwd
         asks = (json["asks"] as? [[String: Any]] ?? []).compactMap { BackgroundAsk(agentID: id, agentName: name, cwd: cwd, json: $0) }
     }
@@ -242,11 +249,15 @@ public enum BackgroundAgentsLogic {
 
     /// The Pi row under Connections: what it says, and the buttons that fit now, the main one last.
     public struct Pi: Equatable, Sendable {
-        public enum Action: String, Sendable { case install, signIn, signOut, cancel, openLink }
+        public enum Action: String, Sendable {
+            case install, installNode, updateNode, signIn, signOut, cancel, openLink
+            /// What the service is asked: its `install` does whatever is missing.
+            public var method: String { self == .installNode || self == .updateNode ? "install" : rawValue }
+        }
         public let row: Connection, problem: String?, actions: [Action], link: URL?
         public var isBusy: Bool { actions.contains(.cancel) }
         public static func title(_ a: Action) -> String {
-            switch a { case .install: return "Install Pi"; case .signIn: return "Sign in with ChatGPT"; case .signOut: return "Sign out"; case .cancel: return "Cancel"; case .openLink: return "Open the page" }
+            switch a { case .install: return "Install Pi"; case .installNode: return "Install Node.js"; case .updateNode: return "Update Node.js"; case .signIn: return "Sign in with ChatGPT"; case .signOut: return "Sign out"; case .cancel: return "Cancel"; case .openLink: return "Open the page" }
         }
     }
     public static func pi(_ reply: Any) -> Pi {
@@ -257,16 +268,26 @@ public enum BackgroundAgentsLogic {
             Pi(row: Connection(status: status, helper: helper, tone: tone), problem: (p["error"] as? String).flatMap { $0.isEmpty ? nil : $0 }, actions: actions, link: link)
         }
         let version = p["version"] as? String ?? ""
+        // What Install would download besides Pi: no Node.js was found, or Muya's own copy is an old one.
+        let download = p["nodeDownload"] as? [String: Any]
+        let node = download.map { "Node.js \($0["version"] as? String ?? "") (about \($0["mb"] as? Int ?? 0) MB)" }
         switch p["busy"] as? String {
-        case "installing": return row("Installing", "Downloading Pi. This can take a few minutes.", .unknown, [.cancel])
+        case "installing": return row("Installing", "Downloading \(p["fetchingNode"] as? Bool == true ? "Node.js" : "Pi"). This can take a few minutes.", .unknown, [.cancel])
         case "signingIn":
             let link = (p["link"] as? String).flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil }
             return row("Signing in", "Finish the sign-in in your browser. If no page opened, use the button.", .unknown, link == nil ? [.cancel] : [.cancel, .openLink], link: link)
         default: break
         }
-        if !installed { return row("Not installed", "Pi runs OpenAI models with your ChatGPT plan. Installing downloads Pi \(version) (about 170 MB) from npm into Muya's own folder.", .unknown, p["node"] as? Bool == false ? [] : [.install]) }
-        if p["signedIn"] as? Bool != true { return row("Not signed in", "Sign in once in your browser. The sign-in stays in Muya's own folder on this Mac. Codex keeps its own.", .bad, [.signIn]) }
-        return row("Signed in", "Uses OpenAI models with your ChatGPT plan, through Pi \(version).", .good, [.signOut])
+        if !installed {
+            let what = node.map { "Pi \(version) (about 170 MB) from npm and, because it needs Node.js and none was found that fits, \($0) from nodejs.org. Both go into Muya's own folder." } ?? "Pi \(version) (about 170 MB) from npm into Muya's own folder."
+            return row("Not installed", "Pi runs OpenAI models with your ChatGPT plan. Installing downloads \(what)", .unknown, [.install])
+        }
+        if p["node"] as? Bool == false {
+            return row("Node.js is missing", "The Node.js that Pi ran on is no longer on this Mac. Installing downloads \(node ?? "Node.js") from nodejs.org into Muya's own folder.", .bad, [.installNode])
+        }
+        let update = node.map { " A newer Node.js for Pi is ready: updating downloads \($0) from nodejs.org." } ?? "", more: [Pi.Action] = node == nil ? [] : [.updateNode]
+        if p["signedIn"] as? Bool != true { return row("Not signed in", "Sign in once in your browser. The sign-in stays in Muya's own folder on this Mac. Codex keeps its own." + update, .bad, more + [.signIn]) }
+        return row("Signed in", "Uses OpenAI models with your ChatGPT plan, through Pi \(version)." + update, .good, more + [.signOut])
     }
     /// The models the form offers for Pi; the ones of the ChatGPT plan come first.
     public static func piModels(_ reply: Any) -> [String] {

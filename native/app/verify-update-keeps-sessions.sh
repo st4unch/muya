@@ -14,6 +14,8 @@ APP=${MUYA_APP_BIN:-$PWD/build/MuyaNative.app/Contents/MacOS/MuyaNative}
 OLD_BIN=${MUYA_OLD_BIN_DIR:-}   # unset: the from-5.0.12 scenario builds the tag's daemons itself (native/target/old-bin-v5.0.12)
 RUN=${SCENARIOS:-main main-hidden main-late-app ptyd-only-swap updater-exit nopark nohandoff pause muyad-restart begin-wait-auto begin-wait-dialog rollback crash-after-exec from-5.0.12 idle-gate idle-timeout idle-abandon idle-both}
 [ -x "$BIN/muyad" ] && [ -x "$BIN/muya-ptyd" ] && [ -x "$APP" ] || { echo "build first: (cd native && cargo build -p muyad -p muya-ptyd --features test-hooks) && native/app/build.sh"; exit 1; }
+# The copy an update starts sizes nothing until every other copy with its bundle id has quit, or 20 s have passed.
+other=$(pgrep -f 'MacOS/MuyaNative$' | tr '\n' ' '); [ -z "$other" ] || { echo "FAIL another development copy of Muya is open (pid $other): close it first"; exit 1; }
 . "$PWD/lib-hooks-daemons.sh"; ensure_hooks_daemons "$BIN" "$NATIVE" || exit 1
 fails=0; ALLW=""; ORIG_HOME=$HOME
 ok() { echo "PASS $1"; }

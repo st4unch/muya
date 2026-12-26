@@ -35,9 +35,21 @@ extension Store {
                 guard let self else { return }
                 self.titlePoll.busy = false
                 // An older muyad has no such method: the row names alone still apply.
-                let titles = (try? r.get()) as? [String: String] ?? [:]
+                let asked = (try? r.get()) as? [String: String], titles = asked ?? [:]
                 for (s, row) in found where self.sessions.contains(where: { $0 === s }) && s.exited == nil {
-                    guard let name = ClaudeTitleLogic.adopt(current: s.name, title: titles[row.sessionId], row: row, userRenamed: self.ui.renamed.contains(s.uiKey)) else { continue }
+                    if self.ui.renamed.contains(s.uiKey) {
+                        guard asked != nil else { continue }
+                        switch ClaudeTitleLogic.afterMuyaRename(seen: self.ui.titleSeen[s.uiKey], title: titles[row.sessionId], row: row) {
+                        case .keep: break
+                        case let .note(now): self.ui.titleSeen[s.uiKey] = now; self.saveUISoon()
+                        case let .follow(name):
+                            self.ui.renamed.removeAll { $0 == s.uiKey }; self.ui.titleSeen[s.uiKey] = nil
+                            self.setName(s, name)
+                            self.delegate?.store(self, didUpdate: s)
+                        }
+                        continue
+                    }
+                    guard let name = ClaudeTitleLogic.adopt(current: s.name, title: titles[row.sessionId], row: row, userRenamed: false) else { continue }
                     self.setName(s, name)
                     self.delegate?.store(self, didUpdate: s)
                 }

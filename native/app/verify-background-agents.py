@@ -33,6 +33,10 @@ def card(name):
     return next((c for c in state()["cards"] if c["name"] == name), {})
 
 
+def runs():
+    return state()["runs"]
+
+
 def bar():
     return json.loads(dbg("bg-bar"))
 
@@ -88,13 +92,21 @@ dbg("bg-form cancel")
 start("Tester", "TASK-ASK")
 check(until(lambda: card("Tester").get("state") == "Needs permission" and not state()["form"]), "a started agent asks, the form is gone", card("Tester"))
 check(card("Tester")["asks"] == [{"tool": "Bash", "detail": "npm test -- --run"}], "the card shows the whole command", card("Tester"))
-check(set(card("Tester")["buttons"]) == {"stop", "close"}, "Stop and Close, no Remove", card("Tester"))
+check(set(card("Tester")["buttons"]) - {"send"} == {"stop", "close"}, "Stop and Close, no Remove", card("Tester"))
 check(bar()["hidden"], "the Control bar stays away from other pages", bar())
 start("Worker", "TASK-WORK")
 check(until(lambda: card("Worker").get("state") == "Working"), "a second agent works", card("Worker"))
 start("Signin", "TASK-OUT")
 check(until(lambda: card("Signin").get("state") == "Not signed in") and "not signed in" in card("Signin")["problem"], "a missing sign-in is named", card("Signin"))
-check([c["name"] for c in state()["cards"]] == ["Tester", "Signin", "Worker"], "the waiting agent is on top", state())
+check([r["name"] for r in runs()["rows"]] == ["Tester", "Signin", "Worker"] and runs()["running"] == 3 and runs()["calls"], "the waiting agent is on top, and the tab calls for it", runs())
+opened = lambda: [c["name"] for c in state()["cards"] if c["open"]]
+check(opened() == ["Signin"], "the agent the user started last is open", opened())
+dbg("bg-runs find haiku nothing"); check(runs()["rows"] == [] and runs()["empty"] == "No run matches" and not runs()["detailsHidden"] and opened() == ["Signin"], "a search without a match says so, beside the open details", runs())
+shots("no-match")
+dbg("bg-runs find task-work"); check([r["name"] for r in runs()["rows"]] == ["Worker"], "the search finds a run by its task", runs())
+dbg("bg-runs find")
+dbg("rail Control"); dbg("rail Agents")
+check(until(lambda: opened() == ["Tester"]), "when the page opens, the details of the agent that asks are open", opened())
 check(state()["summary"].lower().endswith("1 working · 1 needs permission · 1 not signed in"), "the header does not call a signed-out agent ready", state()["summary"])
 dbg("bg-type Worker half a mess")
 shots("agents")
@@ -105,22 +117,27 @@ shots("control")
 check(dbg("bg-bar-press allow") == "ok" and until(lambda: bar()["hidden"]), "Allow on Control, and the bar leaves", bar())
 dbg("rail Agents")
 check(until(lambda: card("Tester").get("state") == "Ready" and card("Tester")["body"].startswith("All 12 tests passed")), "the answer reached the agent", card("Tester"))
-check(card("Tester")["place"].startswith("started by you  ·  ") and card("Tester")["place"].endswith("12.5k tokens read (10.0k from cache), 420 written"), "the card says who started it and what it used", card("Tester")["place"])
-check(card("Tester")["task"] == "Task: TASK-ASK", "and the task", card("Tester")["task"])
+check(card("Tester")["facts"]["Started by"] == "You" and card("Tester")["usage"] == "12.9K: 12.5K read (10.0K from cache), 420 written", "the details say who started it and what it used", card("Tester"))
+check(card("Tester")["task"] == "TASK-ASK", "and the task", card("Tester")["task"])
 check(card("Worker")["draft"] == "half a mess", "a message being typed survives changes", card("Worker"))
 
-dbg("bg-press Tester fold"); dbg("bg-type Tester TASK-LONG-ASK")
+dbg("bg-type Tester TASK-LONG-ASK")
 check(dbg("bg-press Tester send") == "ok" and until(lambda: card("Tester").get("asks")) and card("Tester")["draft"] == "", "a message to a ready agent starts a turn", card("Tester"))
 dbg("rail Control")
 check(until(lambda: bar()["rows"]) and bar()["rows"][0]["buttons"] == ["deny", "review"], "a long request has no Allow in the bar", bar())
 dbg("bg-bar-press review")
 check("pages=agents" in dbg("screens"), "Review opens the Agents page", dbg("screens"))
+check([c["name"] for c in state()["cards"] if c["open"]] == ["Tester"], "at the request that was to be reviewed", [(c["name"], c["open"]) for c in state()["cards"]])
 check(dbg("bg-press Tester deny") == "ok" and until(lambda: card("Tester")["body"].startswith("I was not allowed")), "Deny on the page", card("Tester"))
 
 check(dbg("bg-press Worker stop") == "ok" and until(lambda: card("Worker")["state"] == "Ready"), "Stop ends the turn, the agent stays", card("Worker"))
 check("stop" not in card("Worker")["buttons"], "no Stop without a turn", card("Worker"))
-check(dbg("bg-press Worker close") == "ok" and until(lambda: card("Worker")["state"] == "Closed" and card("Worker")["buttons"] == ["remove"]), "Close, then only Remove", card("Worker"))
-dbg("bg-press Worker fold"); dbg("bg-type Worker go on")
+check(dbg("bg-press Worker close") == "ok" and until(lambda: card("Worker")["state"] == "Closed" and set(card("Worker")["buttons"]) - {"send"} == {"remove", "again"}), "Close, then Remove and Run again", card("Worker"))
+check("Worker" not in [r["name"] for r in runs()["rows"]] or runs()["tab"] == "history", "a closed agent leaves Running", runs())
+dbg("bg-runs tab history"); check([r["name"] for r in runs()["rows"]] == ["Worker"], "and is in History", runs())
+check(dbg("bg-press Worker again") == "ok" and dbg("bg-form see-task") == "TASK-WORK" and dbg("bg-form see").split("|")[1] == "Worker", "Run again fills in the form, nothing starts yet", dbg("bg-form see"))
+dbg("bg-form cancel")
+dbg("bg-type Worker go on")
 check(dbg("bg-press Worker send") == "ok" and until(lambda: card("Worker")["body"] == "resumed=yes"), "a message reopens it with its conversation", card("Worker"))
 dbg("bg-press Worker close")
 check(until(lambda: "remove" in card("Worker").get("buttons", [])) and dbg("bg-press Worker remove") == "ok" and until(lambda: not card("Worker")), "Remove takes it off the list", card("Worker"))
@@ -137,10 +154,36 @@ def touch(name):
     open(HOME + "/" + name, "w").close()
 
 
+def look_again():
+    dbg("rail Control"); dbg("rail Agents"); dbg("cfg-view config")
+
+
+# A Node.js in one of these is found whatever this script takes away.
+OTHER_NODE = any(os.path.exists(d + "/node") for d in ("/opt/homebrew/bin", "/usr/local/bin")) or glob.glob("/opt/homebrew/opt/node@*/bin/node") or glob.glob("/usr/local/n/versions/node/*")
+
+
+def without_node(steps):
+    if OTHER_NODE:
+        print("SKIP this Mac has a Node.js for all users: the row without one is not shown")
+        return
+    os.rename(HOME + "/bin/node", HOME + "/node-away")
+    look_again()
+    steps()
+    os.rename(HOME + "/node-away", HOME + "/bin/node")
+    look_again()
+
+
 dbg("cfg-view config")   # AC-36: the Connections rows moved under Configuration
 check(pi()[0] == "Not installed" and state()["piButtons"] == ["install"] and "170 MB" in pi()[1], "Pi: not installed, says what Install does", state()["pi"])
 check(state()["piWidth"] > 600, "Pi's text uses the width of the row", state()["piWidth"])
 check(not there("npm-args") and not there("codex-asked"), "nothing is downloaded and Codex is not asked before Pi is used")
+def no_node():
+    check(until(lambda: "from nodejs.org" in pi()[1]) and state()["piButtons"] == ["install"] and pi()[2] == "", "without Node.js the row says that Install brings it, and offers it", state()["pi"])
+    shots("pi-no-node")
+
+
+without_node(no_node)
+check(until(lambda: "nodejs.org" not in pi()[1]), "with Node.js nothing about it", state()["pi"])
 start("Early", "x", engine="pi")
 check(until(lambda: "not installed" in dbg("bg-form error")), "an agent on Pi needs Pi", dbg("bg-form error"))
 dbg("bg-form cancel")
@@ -160,6 +203,13 @@ dbg("bg-pi signIn"); until(lambda: pi()[0] == "Signing in")
 touch("browser-done")
 check(until(lambda: pi()[0] == "Signed in") and state()["piButtons"] == ["signOut"], "signed in", state()["pi"])
 check(until(lambda: state()["piUsage"].startswith("5-hour limit 97% used")) and state()["piUsage"].endswith("as Codex reports it"), "what is left of the ChatGPT plan", state()["piUsage"])
+def node_gone():
+    check(until(lambda: pi()[0] == "Node.js is missing") and state()["piButtons"] == ["installNode"], "an installed Pi whose Node.js disappeared offers a new one", state()["pi"])
+    shots("pi-node-gone")
+
+
+without_node(node_gone)
+check(until(lambda: pi()[0] == "Signed in"), "signed in as before once there is one", state()["pi"])
 dbg("cfg-view agents")
 dbg("bg-form open")
 check(dbg("bg-form low") == "", "no warning for a plan with room", dbg("bg-form low"))
@@ -203,6 +253,8 @@ args = lambda: open(HOME + "/claude-args").read()
 dbg("rail Agents")
 check(until(lambda: [r.split("|")[0] for r in roles()] == ["Planner", "Worker", "Verifier", "Recheck"]), "the four ready-made agents", roles())
 check(roles()[3] == "Recheck|Pi, else Claude · opus  ·  Not used yet", "each says what it runs on and its use", roles())
+check(dbg("bg-role Recheck start").startswith("error"), "they stand behind the switch, which shows the crews first")
+dbg("bg-runs kind agents"); time.sleep(0.3)
 shots("roles")
 check(dbg("bg-role Recheck start") == "ok" and see()[:4] == ["Recheck", "Recheck", "Automatic,Claude,Pi", ""] and see()[4] == "fixed", "Start fills the form; a reading role has no permission choice", see())
 shots("role-form")
@@ -225,23 +277,23 @@ check(t == "SSH servers,Password Store,MCP servers,+Skills,Sessions and terminal
 shots("tools-form")
 dbg("bg-form folder " + HOME + "/project"); dbg("bg-form start")
 check(until(lambda: card("Mine").get("state") == "Ready") and "Only_my_words" in args() and "haiku" in args() and "denyWrite" not in args(), "and is used", args())
-check("mcp-config" in args() and "--agent" in args() and "Muya tools: skills, schedules" in card("Mine")["place"], "with the picked tools, shown on the card", card("Mine"))
-check(until(lambda: card("Mine")["place"].endswith("420 written")) and not any(c["placeCut"] for c in state()["cards"]), "no part of a card's info line is cut away", [(c["name"], c["placeCut"], c["place"]) for c in state()["cards"]])
+check("mcp-config" in args() and "--agent" in args() and card("Mine")["facts"].get("Tools", "").lower() == "skills, schedules", "with the picked tools, shown in its details", card("Mine"))
+check(until(lambda: card("Mine")["usage"].endswith("420 written")) and dbg("bg-press Mine open") == "ok" and not any(c["factsCut"] for c in state()["cards"]), "no fact is cut away", card("Mine"))
 check(dbg("bg-role Worker edit") == "ok" and dbg("bg-role - reset") == "ok" and until(lambda: roles()[1] == "Worker|Claude · sonnet, else Pi  ·  Used 1 time"), "Back to default", roles())
 
 crews = lambda: json.loads(dbg("bg-crews"))
 crew_run = lambda n=0: (crews()["runs"] + [{}] * 9)[n]
 before = len(state()["cards"])
 check(until(lambda: [c["name"] for c in crews()["crews"]] == ["Developer", "Daily jobs", "Video"]), "Muya's own crews", crews())
-check(crews()["crews"][0]["line"] == "4 members  ·  Plan the work (pm) → Review the change (reviewer) → Test the result (qa)" and not crews()["crews"][0]["delete"], "with who does what in which order; they cannot be deleted", crews()["crews"][0])
-dbg("bg-crew see"); time.sleep(0.3)
+check(crews()["crews"][0]["line"] == "4 members  ·  Plan the work (pm) → Review the change (reviewer) → Test the result (qa)" and "Delete" not in " ".join(crews()["crews"][0]["menu"]), "with who does what in which order; they cannot be deleted", crews()["crews"][0])
+dbg("bg-runs kind crews"); time.sleep(0.3)
 shots("crews")
 check(dbg("bg-crew new") == "ok" and dbg("bg-crew go") == "ok" and until(lambda: dbg("bg-crew error") == "Describe what the crew should do."), "New crew needs a description", dbg("bg-crew error"))
 dbg("bg-crew text A crew that counts fruit and checks the number")
 shots("crew-new")
 dbg("bg-crew go")
 check(until(lambda: not crews()["form"] and crew_run().get("state") == "Done"), "the crew is written", crew_run())
-check(until(lambda: crews()["crews"][0]["name"] == "Counters") and crews()["crews"][0]["delete"], "and is in the list", crews()["crews"])
+check(until(lambda: crews()["crews"][0]["name"] == "Counters") and "Delete" in " ".join(crews()["crews"][0]["menu"]), "and is in the list", crews()["crews"])
 check(dbg("bg-crew row 0 start") == "ok" and dbg("bg-crew folder " + HOME + "/project") == "ok" and dbg("bg-crew go") == "ok" and dbg("bg-crew error") == "Describe the goal.", "Start asks for a goal", dbg("bg-crew error"))
 dbg("bg-crew text Count the fruit in the basket and write the number to total.txt")
 shots("crew-start")
@@ -254,12 +306,12 @@ r = crew_run()
 check(r["lines"] == ["? Count them|counter|Apples or pears?", "○ Check the number|judge|"] and r["ask"] == "Answer the question of “Count them”" and r["progress"] == "0 of 2 done", "it says who asks what", r)
 check(len(state()["cards"]) == before, "members have no cards of their own when they are done", state()["cards"])
 check(dbg("bg-crew run 0 send").startswith("error"), "no empty answer")
-dbg("bg-crew run 0 fold"); dbg("bg-crew run 0 fold"); time.sleep(0.3)
+dbg("bg-crew run 0 open"); time.sleep(0.3)
 shots("crew-question")
 dbg("bg-crew type 0 Apples"); check(dbg("bg-crew run 0 send") == "ok", "Answer")
 check(until(lambda: crew_run()["state"] == "Done"), "the answer lets it go on to the end", crew_run())
 check(crew_run()["lines"] == ["✓ Count them|counter|There are 42.", "✓ Check the number|judge|There are 42."] and crew_run()["ask"] == "", "with the results", crew_run())
-dbg("bg-crew run 0 fold"); time.sleep(0.3)
+dbg("bg-crew run 0 open"); time.sleep(0.3)
 shots("crew-done")
 check(dbg("bg-crew run 0 remove") == "ok" and until(lambda: len(crews()["runs"]) == 1), "Remove takes the run off the list", crews()["runs"])
 check(crews()["crews"][0]["line"].endswith("·  can use misc"), "a row says what a crew may use", crews()["crews"][0])
@@ -311,18 +363,22 @@ def session_start(name, task):
     with open(HOME + "/registry", "w") as f:
         json.dump([{"sessionId": "sess-docs", "pid": int(open(WORK + "/tab.pid").read()), "kind": "interactive", "cwd": HOME + "/project", "name": "docs tab", "status": "idle"}], f)
     with open(WORK + "/start.req", "w") as f:
-        f.write(json.dumps({"op": "start_background_agent", "name": name, "task": task, "cwd": HOME + "/project", "engine": "claude"}) + "\n")
+        f.write(json.dumps({"op": "start_background_agent", "name": name, "task": task, "cwd": HOME + "/project", "engine": "claude", "tools": ["skills", "ssh_run"]}) + "\n")
     dbg("type " + json.dumps(f"/usr/bin/nc -U -w 15 {WORK}/b.sock < {WORK}/start.req > {WORK}/start.out\n"))
     until(lambda: os.path.exists(WORK + "/start.out") and os.path.getsize(WORK + "/start.out") > 0, 20)
     dbg("rail Agents")
 
 
-def bounded(name, limit, label):
-    check(0 < card(name).get("height", 0) <= limit, f"{label}: the card of {name} is at most {limit} high", card(name).get("height"))
+def fits(label):
+    """The page is as high as the window; only the answer, the list and the details scroll."""
+    r = runs()
+    check(0 < r["height"] <= 800 and not any(c["factsCut"] for c in state()["cards"]), label + ": the list and the details stay inside the window", r)
 
 
 def narrow_and_back(shot):
     dbg("window 760 600")
+    r = runs()
+    check(r["listHidden"] != r["detailsHidden"], "on a narrow page the list or the details, not both", r)
     shots("narrow-" + shot)
     dbg("window 1200 800")
 
@@ -339,35 +395,40 @@ start("Report", "TASK-LONGREPLY")
 check(until(lambda: card("Report").get("state") == "Ready", 20), "the operator's agent answered", card("Report") or dbg("bg-form error"))
 session_start("Handed", "TASK-LONGREPLY")
 check(until(lambda: card("Handed").get("state") == "Ready", 20), "the session's agent answered", card("Handed") or open(WORK + "/start.out").read())
-for name in ("Report", "Handed"):
-    bounded(name, 200, "idle")
-shots("long-folded")
-narrow_and_back("long-folded")
+fits("idle")
+shots("long-list")
+narrow_and_back("long-list")
 for name in ("Report", "Handed"):
     dbg(f"bg-press {name} close")
     check(until(lambda: card(name).get("state") == "Closed"), f"{name} is closed", card(name))
-    bounded(name, 200, "closed")
-check("docs tab" in card("Handed")["place"] and card("Handed").get("result") == "The result is for docs tab." and card("Handed").get("preview") == "", "a session's agent says whom the result is for, and shows none of it", card("Handed"))
-check(card("Report").get("preview", "").startswith("# Report") and 0 < card("Report").get("previewHeight", 0) <= 40 and card("Report").get("result") == "", "the operator's agent shows its first two lines", card("Report"))
+check(card("Handed")["facts"]["Started by"] == "docs tab" and card("Handed").get("result") == "The result is for docs tab.", "a session's agent says whom the result is for", card("Handed"))
+check(dbg("bg-press Handed again") == "ok" and dbg("bg-form see-tools").startswith("skills,ssh_run|") and "also gets ssh_run" in dbg("bg-form see-tools"), "Run again keeps a single tool, and says so", dbg("bg-form see-tools"))
+shots("again-tools")
+dbg("bg-form role Worker")
+check(dbg("bg-form see-tools").startswith("skills|") and "ssh_run" not in dbg("bg-form see-tools"), "another role leaves it out", dbg("bg-form see-tools"))
+dbg("bg-form cancel")
+check(card("Report").get("result") == "", "the operator's agent has no such line", card("Report"))
 check(card("Report").get("held", 9999) <= 300 and card("Handed").get("held", 9999) <= 300, "the list carries no whole reply", [card(n).get("held") for n in ("Report", "Handed")])
 shots("long-closed")
 
-# Details: the whole reply in a box with its own scrolling; one card at a time.
-dbg("bg-press Report fold")
+# The details: the whole reply in a box with its own scrolling; one run at a time.
+dbg("bg-press Report open")
 check(until(lambda: card("Report").get("boxLength") == len(REPLY)), "Details fetches the whole reply", (card("Report").get("boxLength"), len(REPLY)))
 # 240 of text in a frame with a 1 pt border.
 check(0 < card("Report").get("boxHeight", 0) <= 242 and card("Report")["boxSelectable"], "in a selectable box at most 240 high", card("Report"))
-bounded("Report", 520, "opened")
+fits("opened")
 check(dbg("bg-copy Report") == str(len(REPLY)), "Copy takes the whole reply", dbg("bg-copy Report"))
-dbg("bg-scroll Report")
 shots("long-opened")
 narrow_and_back("long-opened")
-dbg("bg-press Handed fold")
-check(until(lambda: card("Handed").get("boxLength") == len(REPLY) and not card("Report").get("open")), "opening another card folds the first", [(c["name"], c.get("open")) for c in state()["cards"]])
-bounded("Handed", 520, "opened")
-bounded("Report", 200, "folded again")
-dbg("bg-scroll Handed")
+dbg("bg-press Handed open")
+check(until(lambda: card("Handed").get("boxLength") == len(REPLY) and not card("Report").get("open")), "opening another run closes the first", [(c["name"], c.get("open")) for c in state()["cards"]])
+fits("another opened")
 shots("long-opened-session")
-check([c.get("open") for c in state()["cards"]].count(True) == 1, "only one card is open", [(c["name"], c.get("open")) for c in state()["cards"]])
-dbg("bg-press Handed fold")
+check([c.get("open") for c in state()["cards"]].count(True) == 1, "only one run is open", [(c["name"], c.get("open")) for c in state()["cards"]])
+check(dbg("bg-press Handed shut") == "ok" and opened() == [] and not runs()["detailsHidden"] and runs()["rows"], "× closes the details, the list stays beside the place for them", runs())
+dbg("window 760 600")
+check(until(lambda: runs()["detailsHidden"] and not runs()["listHidden"]), "on a narrow page only the list is left", runs())
+dbg("bg-press Handed open")
+check(runs()["listHidden"] and dbg("bg-press Handed shut") == "ok" and not runs()["listHidden"] and runs()["detailsHidden"], "and × goes back to it", runs())
+dbg("window 1200 800")
 sys.exit(1 if fails else 0)

@@ -80,7 +80,7 @@ final class ToolEditorSheet: NSObject, NSTextFieldDelegate, NSTextViewDelegate {
         panel.onDefault = { [weak self] in if self?.confirmingReset == false { self?.submit() } }
         dialog = panel
         showForm()
-        host.beginSheet(panel)
+        host.beginFittedSheet(panel)
     }
 
     func close() {

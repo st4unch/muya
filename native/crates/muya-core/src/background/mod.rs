@@ -3,6 +3,7 @@
 pub mod claude;
 pub mod crew;
 pub mod crew_run;
+pub mod handed;
 pub(crate) mod lineage;
 pub mod manager;
 pub mod model_proxy;
@@ -12,6 +13,7 @@ pub(crate) mod notice_reply;
 pub mod pi;
 pub mod roles;
 pub mod sandbox;
+mod pi_node;
 pub mod pi_setup;
 pub mod provider_import;
 pub mod provider_test;
@@ -33,7 +35,7 @@ fn unseen(c: char) -> bool {
 }
 
 /// Text of an agent or an engine as it is stored and shown: one line, no control or format characters, cut.
-fn shown(text: &str, max: usize) -> String {
+pub(crate) fn shown(text: &str, max: usize) -> String {
     let visible: String = text.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control() && !unseen(*c)).collect();
     let line = visible.split_whitespace().collect::<Vec<_>>().join(" ");
     line.chars().take(max).collect::<String>().trim_end().to_string()

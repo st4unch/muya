@@ -183,6 +183,133 @@ fn what_an_older_muya_lost_from_the_file_is_put_back() {
     }
 }
 
+/// Saves the store as a Muya before 5.0.28 does: what it had in memory, in the fields it knows.
+fn older_saves(f: &Fx, old: &mut Unlocked) {
+    (old.data.takes_over, old.data.put_back) = (false, vec![]);
+    (old.data.other, old.data.model_providers, old.data.replaced) = Default::default();
+    seal_to_path(&f.path, &old.key, &old.kdf, &old.data).unwrap();
+}
+
+fn rotate(store: &CredStore, f: &Fx, id: &str, value: &str) {
+    update_credential_at(store, &f.path, id, value.into()).unwrap();
+}
+
+/// What both have, with the value the file has now.
+fn values(f: &Fx) -> [String; 4] {
+    let file = unlock_at(&f.path, OLD.as_bytes()).unwrap().data;
+    assert!(file == f.data() && file.takes_over);
+    let secret = |id: &str| file.credentials.iter().find(|c| c.id == id).unwrap().secret.to_string();
+    [secret("1"), secret("2"), file.gateway_oauth["x"].to_string(), file.gateway_oauth["y"].to_string()]
+}
+
+#[test]
+fn a_secret_that_was_replaced_is_not_set_back_by_an_older_muya() {
+    let edits: [(&str, fn(&Fx) -> Result<(), String>); 3] = [
+        ("a save", |f| f.add(&new_id())),
+        ("nothing to write", |f| { refresh(&f.store); Ok(()) }),
+        ("a lock", |f| { f.lock(); block(credstore_unlock(OLD.into(), &f.store)) }),
+    ];
+    for (what, edit) in edits {
+        let f = fx();
+        let mut old = unlock_at(&f.path, OLD.as_bytes()).unwrap();
+        rotate(&f.store, &f, "1", "second");
+        // Known also after the store was closed in between.
+        f.lock();
+        block(credstore_unlock(OLD.into(), &f.store)).unwrap();
+        rotate(&f.store, &f, "1", "third");
+        gateway_oauth_set(&f.store, "x", Some(Zeroizing::new("new token".into()))).unwrap();
+        // What was typed or received in the older copy itself is new, and stays.
+        old.data.credentials[1].secret = Zeroizing::new("typed there".into());
+        old.data.gateway_oauth.insert("y".into(), Zeroizing::new("signed in there".into()));
+        older_saves(&f, &mut old);
+        edit(&f).unwrap();
+        let kept = ["third", "typed there", "new token", "signed in there"];
+        assert_eq!(values(&f), kept, "{what}");
+        assert_eq!(put_back_labels(&f.store), ["one"], "{what}");
+        // The names stay until the operator has seen them, and the older copy may save again.
+        f.lock();
+        assert!(put_back_labels(&f.store).is_empty(), "nothing is told while the store is locked");
+        block(credstore_unlock(OLD.into(), &f.store)).unwrap();
+        assert_eq!(put_back_labels(&f.store), ["one"], "{what}");
+        put_back_seen(&f.store, &["one".into()]).unwrap();
+        assert!(put_back_labels(&f.store).is_empty() && unlock_at(&f.path, OLD.as_bytes()).unwrap().data.put_back.is_empty(), "{what}");
+        older_saves(&f, &mut old);
+        edit(&f).unwrap();
+        assert_eq!(values(&f), kept, "{what}");
+        assert_eq!(put_back_labels(&f.store)[0], "one", "{what}");
+    }
+}
+
+#[test]
+fn what_was_put_back_is_named_and_keys_of_providers_are_not() {
+    let f = fx();
+    let mut old = unlock_at(&f.path, OLD.as_bytes()).unwrap();
+    f.add("since then").unwrap();
+    old.data.credentials.remove(0);
+    older_saves(&f, &mut old);
+    refresh(&f.store);
+    assert_eq!(put_back_labels(&f.store), ["one", "since then"]);
+    assert_eq!((f.data().model_providers.len(), f.data().other.contains_key("newer_map")), (1, true));
+    // One that the operator then removes is no longer named, and no trace of its value stays.
+    rotate(&f.store, &f, "1", "second");
+    credstore_cred_remove("1".into(), &f.store).unwrap();
+    assert_eq!(put_back_labels(&f.store), ["since then"]);
+    assert!(f.data().replaced.is_empty());
+    // Only a provider's key was lost: nothing to tell.
+    put_back_seen(&f.store, &["another".into()]).unwrap();
+    assert_eq!(put_back_labels(&f.store), ["since then"], "only what was shown is settled");
+    put_back_seen(&f.store, &["since then".into()]).unwrap();
+    let mut old = unlock_at(&f.path, OLD.as_bytes()).unwrap();
+    older_saves(&f, &mut old);
+    refresh(&f.store);
+    assert!(put_back_labels(&f.store).is_empty() && f.data().model_providers.len() == 1);
+}
+
+/// The fields as Muya 5.0.28 reads and writes them.
+#[derive(Serialize, Deserialize)]
+struct Release5028 {
+    version: u32,
+    credentials: Vec<Credential>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    gateway_oauth: std::collections::HashMap<String, Zeroizing<String>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    model_providers: std::collections::BTreeMap<String, ModelSecret>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    takes_over: bool,
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
+}
+
+#[test]
+fn muya_5_0_28_reads_the_store_and_a_secret_it_replaced_is_kept_too() {
+    let f = fx();
+    let mut oldest = unlock_at(&f.path, OLD.as_bytes()).unwrap();
+    rotate(&f.store, &f, "1", "second");
+    let u = unlock_at(&f.path, OLD.as_bytes()).unwrap();
+    let text = serde_json::to_string(&u.data).unwrap();
+    assert!(text.contains("replaced") && !text.contains("s-one"), "digests, not values");
+    let mut release: Release5028 = serde_json::from_str(&text).unwrap();
+    assert!(release.credentials.len() == 2 && release.takes_over && release.other.contains_key("replaced"));
+    release.credentials[1].secret = Zeroizing::new("replaced by 5.0.28".into());
+    let data: StoreData = serde_json::from_str(&serde_json::to_string(&release).unwrap()).unwrap();
+    seal_to_path(&f.path, &u.key, &u.kdf, &data).unwrap();
+    refresh(&f.store);
+    assert_eq!(values(&f)[..2], ["second", "replaced by 5.0.28"]);
+    assert!(put_back_labels(&f.store).is_empty(), "nothing was lost");
+    older_saves(&f, &mut oldest);
+    refresh(&f.store);
+    assert_eq!(values(&f)[..2], ["second", "replaced by 5.0.28"]);
+    assert_eq!(put_back_labels(&f.store), ["one", "two"]);
+}
+
+#[test]
+fn a_lock_does_not_depend_on_the_file() {
+    let f = fx();
+    std::fs::write(&f.path, "damaged").unwrap();
+    f.lock();
+    assert!(!is_unlocked(&f.store) && f.bytes() == b"damaged");
+}
+
 #[test]
 fn a_file_that_our_key_does_not_open_is_not_replaced() {
     let f = fx();

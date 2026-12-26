@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds libghostty-vt once per pinned Ghostty commit, offline and in fixed, user-independent
+# Builds libghostty-vt once per pinned Ghostty commit and patch (native/patches), offline and in fixed, user-independent
 # paths, then prints the env cargo needs to link it (libghostty-vt-sys "pkg-config" feature).
 # Fixed paths make the library byte-identical across checkouts, cargo target dirs and
 # machines, and keep home directories out of the binary.
@@ -13,7 +13,12 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY G
 # Must match GHOSTTY_COMMIT in libghostty-vt-sys 0.2.2 build.rs (checked below).
 GHOSTTY_COMMIT=a887df42c56f6de86c0fe6da9c4eeca37931e083
 ZIG_VERSION=0.15.2
-ROOT=/Users/Shared/muya-build/ghostty-$GHOSTTY_COMMIT
+BASE=/Users/Shared/muya-build/ghostty-$GHOSTTY_COMMIT
+# Muya's change to the library. Its hash is part of the path, so checkouts with another patch (or none) keep their own
+# build. When a newer Ghostty no longer takes the patch, this script stops: see the reason in the patch, then port it.
+PATCH=$(cd "$(dirname "${BASH_SOURCE[0]}")/../patches" && pwd)/ghostty-soft-wrap.patch
+ROOT=$BASE-$(shasum -a 256 "$PATCH" | cut -c1-12)
+PACKAGES=$BASE/zig-pkg # pinned by build.zig.zon, the same for every patch
 # Same flags libghostty-vt-sys passes for a release build (build.rs `build_vendored`).
 ZIG_FLAGS=(-Demit-lib-vt=true -Doptimize=ReleaseFast -Dcpu=baseline -Demit-xcframework=false -Dapp-runtime=none)
 
@@ -34,31 +39,36 @@ fi
 # Concurrent runs (several cargo/build.sh at once) must never fetch or build into the same
 # directory at the same time: one run takes an exclusive mkdir-lock, the others wait and then
 # re-check, finding the finished build. A lock whose owner died is taken over.
-mkdir -p "$ROOT"
-LOCK="$ROOT.lock"
+mkdir -p "$ROOT" "$BASE"
+LOCK="$BASE.lock"
 . "$(dirname "${BASH_SOURCE[0]}")/mkdir-lock.sh"
 acquire_lock
+# The source must be the pinned commit plus the patch, nothing else.
+source_state() { git -C "$ROOT/src" status --porcelain && git -C "$ROOT/src" diff --no-ext-diff HEAD; }
+source_ok() { [ -f "$ROOT/source-state" ] && [ "$(source_state)" = "$(cat "$ROOT/source-state")" ]; }
 src_head=$(git -C "$ROOT/src" rev-parse HEAD 2>/dev/null || true)
-if [ "$src_head" != "$GHOSTTY_COMMIT" ]; then
+if [ "$src_head" != "$GHOSTTY_COMMIT" ] || [ ! -f "$ROOT/source-state" ]; then
   # A finished build must never be wiped because its source checkout could not be read.
   if [ -z "$src_head" ] && [ -f "$ROOT/install/SHA256SUMS" ] && [ -d "$ROOT/src" ]; then
     log "cannot read the HEAD of $ROOT/src but a finished build exists; not deleting it (check git / the environment)"; exit 1
   fi
   log "fetching Ghostty $GHOSTTY_COMMIT"
-  rm -rf "$ROOT/src" "$ROOT/zig-pkg" "$ROOT/install"
+  rm -rf "$ROOT/src" "$ROOT/install" "$ROOT/source-state"
   git clone --quiet --filter=blob:none --no-checkout https://github.com/ghostty-org/ghostty.git "$ROOT/src"
   git -C "$ROOT/src" -c advice.detachedHead=false checkout --quiet "$GHOSTTY_COMMIT"
+  git -C "$ROOT/src" apply "$PATCH" || { log "Ghostty $GHOSTTY_COMMIT does not take $PATCH"; exit 1; }
+  source_state > "$ROOT/source-state"
 fi
-[ -z "$(git -C "$ROOT/src" status --porcelain)" ] || { log "$ROOT/src has local changes"; exit 1; }
+source_ok || { log "$ROOT/src has local changes"; exit 1; }
 
-if [ ! -f "$ROOT/zig-pkg/.complete" ]; then
+if [ ! -f "$PACKAGES/.complete" ]; then
   # `zig build --fetch` skips lazy and transitive packages (ziglang/zig#20976); Ghostty's
   # packaging script fetches every URL in build.zig.zon.txt. build.zig.zon pins each
   # package's content hash, so a tampered download is rejected at build time.
   log "fetching Zig packages"
-  rm -rf "$ROOT/zig-pkg"
-  ZIG_GLOBAL_CACHE_DIR="$ROOT/zig-pkg" sh "$ROOT/src/nix/build-support/fetch-zig-cache.sh" >/dev/null
-  touch "$ROOT/zig-pkg/.complete"
+  rm -rf "$PACKAGES"
+  ZIG_GLOBAL_CACHE_DIR="$PACKAGES" sh "$ROOT/src/nix/build-support/fetch-zig-cache.sh" >/dev/null
+  touch "$PACKAGES/.complete"
 fi
 
 build() {
@@ -66,9 +76,9 @@ build() {
   log "building libghostty-vt ($ZIG_VERSION, ${ZIG_FLAGS[*]})"
   (cd "$ROOT/src" && zig build "${ZIG_FLAGS[@]}" --prefix "$ROOT/install" \
     --cache-dir "$ROOT/zig-cache" --global-cache-dir "$ROOT/zig-global" \
-    --system "$ROOT/zig-pkg/p" >&2)
+    --system "$PACKAGES/p" >&2)
   # zig build writes into the source tree only through the cache dirs; fail loudly if not.
-  [ -z "$(git -C "$ROOT/src" status --porcelain)" ] || { log "build modified $ROOT/src"; exit 1; }
+  source_ok || { log "build modified $ROOT/src"; exit 1; }
   # Zig names per-compilation cache dirs non-deterministically and records them in DWARF,
   # and Ghostty merges the archive with libtool (real mtime, uid). The linked library is
   # therefore repacked deterministically (-D) and stripped of debug info (-S; function

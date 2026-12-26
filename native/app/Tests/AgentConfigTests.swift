@@ -157,6 +157,8 @@ func runAgentConfigTests() {
         check(AgentConfigLogic.engineHint(claudeBad: false, pi: pi, config: none, roles: [], agents: []) == nil, "Pi unused: no hint")
         check(AgentConfigLogic.engineHint(claudeBad: true, pi: pi, config: none, roles: [], agents: []) == "Claude is not ready.", "Claude is the default engine")
         check(AgentConfigLogic.engineHint(claudeBad: true, pi: pi, config: config(), roles: [], agents: []) == "Pi is not installed.", "with a custom default Pi is needed, not Claude")
+        let noNode = BackgroundAgentsLogic.pi(["installed": true, "node": false, "signedIn": true, "version": "1"])
+        check(AgentConfigLogic.engineHint(claudeBad: false, pi: noNode, config: config(), roles: [], agents: []) == "Pi needs Node.js.", "a custom model needs Node.js too")
         let signedOut = BackgroundAgentsLogic.pi(["installed": true, "signedIn": false, "version": "1"])
         check(AgentConfigLogic.engineHint(claudeBad: false, pi: signedOut, config: config(), roles: [], agents: []) == nil, "a custom model needs no ChatGPT sign-in")
     }
@@ -198,5 +200,50 @@ func runAgentConfigTests() {
         check(!odd.contains("\n") && !odd.contains("\u{202E}") && odd.count < 260, odd)
         let plain = record(["baseUrl": "http://models.example.test/v1"])
         check(AgentConfigLogic.needsPlainTick(plain, place: "internal network") && !AgentConfigLogic.needsPlainTick(plain, place: "this Mac") && !AgentConfigLogic.needsPlainTick(p, place: "internet"), "the tick")
+    }
+}
+
+/// docs/prd-autonomous-model-providers.md §4 and §8.
+func runAgentsAddTests() {
+    test("agents that add: the example answer is read, and who may use what is said") {
+        let off = config()
+        check(!off.agentsAdd && off.newlyAdded.isEmpty && AgentConfigLogic.newlyAddedLine(off) == nil, "off, nothing new")
+        let mine = record(), added = record(["addedBy": ["session": "docs\ntab", "at": 200]])
+        check(mine.addedBy.isEmpty && !mine.onlyForItsSession && AgentConfigLogic.addedLine(mine) == nil, "the operator's own")
+        check(added.onlyForItsSession && AgentConfigLogic.addedLine(added) == "Added by docs tab, only for that session", AgentConfigLogic.addedLine(added) ?? "-")
+        let shared = record(["addedBy": ["session": "docs tab", "at": 200], "shared": true])
+        check(!shared.onlyForItsSession && AgentConfigLogic.addedLine(shared) == "Added by docs tab", "released")
+        var raw = object("get.json"), p = (raw["providers"] as! [[String: Any]])[0]
+        p["addedBy"] = ["session": "docs tab", "at": 200]; raw["providers"] = [p]; raw["agentsAdd"] = true; raw["agentsAddSeenAt"] = 100
+        let on = AgentConfig(reply: raw)!
+        check(on.agentsAdd && AgentConfigLogic.newlyAddedLine(on) == "Added by agents since you last looked: Example proxy.", "new")
+        raw["agentsAddSeenAt"] = 200
+        check(AgentConfigLogic.newlyAddedLine(AgentConfig(reply: raw)!) == nil, "seen")
+        check(AgentConfigLogic.offQuestion(on)?.ids == [p["id"] as! String] && AgentConfigLogic.offQuestion(off) == nil, "only what agents added is offered to be switched off")
+    }
+    test("agents that add: the review names the entry the agent chose") {
+        check(AgentConfigLogic.suggestedKeyLine(record()) == nil, "none")
+        check(AgentConfigLogic.suggestedKeyLine(record(["suggestedSecret": "e1", "suggestedSecretName": "gateway-key"])) == "Key: entry “gateway-key”, chosen by the agent", "named")
+        check(AgentConfigLogic.suggestedKeyLine(record(["suggestedSecret": "e1", "suggestedSecretName": NSNull()]))!.contains("Unlock"), "unknown while locked")
+    }
+    test("a save asks the server first only when that can say something") {
+        var d = ProviderDraft(record())
+        check(!d.needsCheck(record()), "nothing changed")
+        d.name = "Other name"; d.keepWhileLocked.toggle()
+        check(!d.needsCheck(record()), "AC-22: a name and the lock option ask nothing")
+        for change in [{ $0.baseUrl += "/x" }, { $0.key = "k" }, { $0.keyFrom = "e" }, { $0.models[0].context = "9" }, { $0.compat = [:] }, { $0.network = "direct" }, { $0.headers[0].value = "v" }] as [(inout ProviderDraft) -> Void] {
+            var one = ProviderDraft(record()); change(&one)
+            check(one.needsCheck(record()), "what a request depends on: \(one.patch(record()).keys)")
+            check(!one.needsCheck(record(["enabled": false, "state": "disabled"])), "not while it is switched off")
+        }
+        var new = ProviderDraft(); new.baseUrl = "https://models.example.test/v1"
+        check(!new.needsCheck(nil), "without a key it only waits for the review")
+        new.key = "k"; check(new.needsCheck(nil), "a new one"); new.key = ""; new.auth = "none"; check(new.needsCheck(nil), "or one that needs none")
+    }
+    test("the answer of a check shows the failed line, its reason and the setting to try") {
+        let c = ProviderCheck(reply: parsed(#"{"checkId":"c1","passed":false,"checks":[{"check":1,"outcome":"passed"},{"check":2,"outcome":"failed","text":"No."}],"suggestedCompat":{"field":"maxTokensField","value":"max_completion_tokens"}}"#))!
+        check(!c.passed && c.why == "The server did not pass the check, so nothing was saved. No." && c.run.done && c.run.lines[2]?.outcome == "failed", c.why)
+        check(c.run.suggestion?.field == "maxTokensField", "the setting")
+        check(ProviderCheck(reply: ["passed": true]) == nil, "not an answer")
     }
 }

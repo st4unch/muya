@@ -133,9 +133,18 @@ struct StoreData {
     // Keys of model providers (docs/prd-agent-model-providers.md §6). Like the map above, never listed or resolved.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     model_providers: std::collections::BTreeMap<String, ModelSecret>,
+    // Agents may add model providers on their own (docs/prd-autonomous-model-providers.md §6). Here, because agents can write the settings file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    agents_add: bool,
     // Set by every save of a Muya that first takes over what the file has. An older one drops it, and with it whatever it did not know of.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     takes_over: bool,
+    // Digests of the values an entry had before (`save::remember`): what an older Muya writes back is told by them from a new value.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    replaced: std::collections::BTreeMap<String, Vec<Zeroizing<String>>>,
+    // Ids of credentials that were put back after a save by an older Muya, until the operator has seen it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    put_back: Vec<String>,
     // Fields of a newer Muya, kept so that a write by this one does not drop them.
     #[serde(flatten)]
     other: serde_json::Map<String, serde_json::Value>,
@@ -775,6 +784,22 @@ pub fn credstore_cred_list(state: &CredStore) -> Result<Vec<CredMeta>, String> {
         .collect())
 }
 
+/// The names of the entries that were put back after an older copy of Muya had saved the store; none while it is locked.
+pub fn put_back_labels(store: &CredStore) -> Vec<String> {
+    let guard = store.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(data) = guard.as_ref().map(|u| &u.data) else { return Vec::new() };
+    data.credentials.iter().filter(|c| data.put_back.contains(&c.id)).map(|c| c.label.clone()).collect()
+}
+
+/// The operator has seen these names. One that was put back in the meantime is still to be told.
+pub fn put_back_seen(store: &CredStore, names: &[String]) -> Result<(), String> {
+    edit_store(store, &default_store_path()?, LOCKED_MSG, |data| {
+        let before = data.put_back.len();
+        data.put_back.retain(|id| !data.credentials.iter().any(|c| c.id == *id && names.contains(&c.label)));
+        Ok(if data.put_back.len() == before { Edit::Nothing(()) } else { Edit::Write(()) })
+    })
+}
+
 /// AC12 — non-secret metadata for the SSH broker's `list_secrets` op. Gated on an
 /// unlocked store (locked → clear error, never a metadata dump). Returns the same
 /// `CredMeta` the UI sees — never the secret. Used by `broker::handle_request`.
@@ -1023,6 +1048,18 @@ pub(crate) fn model_secret(store: &CredStore, id: &str) -> Result<Option<ModelSe
     Ok(vault.data.model_providers.get(id).cloned())
 }
 
+/// Whether agents may add model providers on their own.
+pub(crate) fn agents_add(store: &CredStore) -> Result<bool, String> {
+    let guard = store.0.lock().map_err(|_| "state poisoned")?;
+    Ok(guard.as_ref().ok_or(LOCKED_MSG)?.data.agents_add)
+}
+
+pub(crate) fn set_agents_add(store: &CredStore, on: bool) -> Result<(), String> {
+    edit_store(store, &default_store_path()?, LOCKED_MSG, |data| {
+        if std::mem::replace(&mut data.agents_add, on) == on { Ok(Edit::Nothing(())) } else { Ok(Edit::Write(())) }
+    })
+}
+
 /// Writes or removes one entry and gives back what was there, so that the caller can take the write back.
 pub(crate) fn model_secret_set(store: &CredStore, id: &str, value: Option<ModelSecret>) -> Result<Option<ModelSecret>, String> {
     edit_store(store, &default_store_path()?, LOCKED_MSG, |data| match value {
@@ -1219,6 +1256,8 @@ pub fn is_unlocked(store: &CredStore) -> bool {
 
 /// The body of the `credstore_lock` command (the shim adds the UI event).
 pub fn lock_store(state: &CredStore) -> Result<(), String> {
+    // What an older Muya lost from the file is only here. The store is locked whatever comes of it.
+    refresh(state);
     *state.0.lock().map_err(|_| "state poisoned")? = None; // zeroizes ONLY the derived key
     Ok(())
 }
