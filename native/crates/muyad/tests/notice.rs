@@ -1152,3 +1152,69 @@ fn the_operator_hears_once_of_a_notice_that_nobody_took() {
     t.do_it(json!({"show": null}));
     until("it stayed due", SOON, || t.submits().len() == 1);
 }
+
+/// The name of a tab reaches its Claude as `/rename`, by the same careful way to type.
+#[test]
+fn a_tab_that_is_renamed_gives_its_claude_the_name() {
+    let env = Env::new("name", &[]);
+    let t = env.tab("claude", "n", "--resume conv-n");
+    let name = |n: &str| env.rpc("sessions.name_claude", json!({"id": t.id, "name": n}));
+    name("  Ödeme servisi ");
+    assert_eq!(t.next("submit"), "/rename Ödeme servisi");
+    // Not while it works, asks something, or a draft stands there. The name that was given last is the one that arrives, once.
+    t.do_it(json!({"show": "claude/rebuilt-permission"}));
+    name("first");
+    t.quiet(1500);
+    name("second");
+    t.quiet(1500);
+    t.do_it(json!({"show": null, "busy": 2000}));
+    assert_eq!(t.next("submit"), "/rename second");
+    let mut app = env.app();
+    app.types(t.id, "half a sen");
+    name("third");
+    t.quiet(2500);
+    assert!(t.screen().contains("half a sen"), "{}", t.screen());
+    for _ in 0..10 {
+        app.key(t.id, "backspace");
+    }
+    assert_eq!(t.next("submit"), "/rename third");
+    t.quiet(1500);
+    // A name that was given in Claude meanwhile is the later one, and another conversation is not the one that was meant.
+    let file = env.home.join(".claude/projects/-w/conv-n.jsonl");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    t.do_it(json!({"show": "claude/rebuilt-permission"}));
+    name("too old");
+    std::thread::sleep(Duration::from_millis(1500));
+    std::fs::write(&file, "{\"type\":\"custom-title\",\"customTitle\":\"given in Claude\",\"sessionId\":\"conv-n\"}\n").unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    t.do_it(json!({"show": null}));
+    t.quiet(2500);
+    t.do_it(json!({"show": "claude/rebuilt-permission"}));
+    name("of the other one");
+    std::thread::sleep(Duration::from_millis(1500));
+    t.do_it(json!({"session": "conv-2"}));
+    std::thread::sleep(Duration::from_millis(1500));
+    t.do_it(json!({"show": null}));
+    t.quiet(2500);
+    assert_eq!(t.submits().len(), 3, "{:?}", t.submits());
+}
+
+#[test]
+fn a_name_that_is_none_and_a_tab_without_claude_get_no_rename() {
+    let env = Env::new("noname", &[]);
+    let t = env.tab("claude", "n", "");
+    let ask = |id: u64, n: &str| {
+        let mut a = env.app();
+        a.send(Control::Rpc { req: 7, method: "sessions.name_claude".into(), params: json!({"id": id, "name": n}).to_string() });
+        a.reply(|c| if let Control::RpcReply { req: 7, ok, result } = c { Some((*ok, result.clone())) } else { None })
+    };
+    for bad in ["", "  ", "two\nlines", "\u{1b}[31m", &"n".repeat(201)] {
+        assert!(!ask(t.id, bad).0, "{bad:?}");
+    }
+    assert!(!ask(999, "x").0);
+    t.do_it(json!({"exit": true}));
+    std::thread::sleep(Duration::from_millis(500));
+    let (ok, why) = ask(t.id, "x");
+    assert!(!ok && why.contains("no Claude"), "{why}");
+    assert!(t.submits().is_empty() && !t.screen().contains("/rename"), "{}", t.screen());
+}

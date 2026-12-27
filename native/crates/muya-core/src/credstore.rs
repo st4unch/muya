@@ -145,6 +145,9 @@ struct StoreData {
     // Ids of credentials that were put back after a save by an older Muya, until the operator has seen it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     put_back: Vec<String>,
+    // Ids of credentials that were removed: an older Muya still has them and writes them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed: Vec<String>,
     // Fields of a newer Muya, kept so that a write by this one does not drop them.
     #[serde(flatten)]
     other: serde_json::Map<String, serde_json::Value>,

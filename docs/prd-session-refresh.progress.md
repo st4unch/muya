@@ -24,3 +24,7 @@ status: done
 - The safe choice, "When idle", is the primary button. Codex and OpenCode do not say when they are idle, so only "Restart now" includes them, and the question says so.
 - Tried live now: a real Codex and a real OpenCode tab went on after their program was replaced, and remembered the conversation (`live_the_real_*_goes_on_after_an_update`).
   That trial found that OpenCode's answer "opencode v2.5.1" was not understood: in 5.0.27 its tabs are never marked.
+- 2026-12-26, bug: every Muya update marked every open tab, also when no tool was new (5.0.29 -> 5.0.30: eight tabs, both `tools-a3c8a1da`).
+  The mark compared the start of the tab with the time the tool server's file was put there. Now the installed copy keeps its date when
+  `--version` of the old and the new file name the same tools (`app_location::install_copy`), and the mark goes by that date. A file that
+  does not say what it has counts as changed. Tried with the published 5.0.27, 5.0.29 and 5.0.30 files in a throwaway home.

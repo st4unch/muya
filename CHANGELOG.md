@@ -4,6 +4,24 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.31] - 2026-12-27
+
+### Added
+
+- **A tab you rename in Muya gives its Claude session the same name.** Muya types Claude's own `/rename` into the tab once Claude is at rest,
+  its input box is empty and you are not typing there. Where another running session already has the name, Claude adds a word to it and the
+  tab keeps the name you chose. This is for Claude Code only, not Codex or OpenCode.
+
+### Fixed
+
+- **A terminal could fail to open while other programs opened terminals at the same moment,** with "No such file or directory" or "os error
+  -6". Muya now tries again, and reads the terminal's name in a way that does not fail then.
+- **After a Muya update open tabs were marked "Update" although Muya's tools had not changed.** An update that brings the same tools no longer
+  marks them.
+- **A deleted Password Store entry could come back** when an older Muya that was still running saved the store. Muya now notes which entries
+  you delete and leaves them out.
+- **This version recognises the terminal service of 5.0.29 and 5.0.30.** It needs this to keep your open terminals running through the update.
+
 ## [5.0.30] - 2026-12-26
 
 ### Changed

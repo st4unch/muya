@@ -481,6 +481,8 @@ fn sessions_inherit_no_ptyd_sockets_under_concurrent_load() {
 /// Concurrent spawns from several clients: every session must get its own tty. `ttyname` returns a
 /// pointer into one process-wide buffer, so two spawning threads could swap paths: a session then
 /// opened another session's tty, or a half-written path (spawn failed with ENXIO / ENOENT).
+/// tty(1) asks macOS for the name, and macOS cannot always answer while terminals open and close: it then says
+/// "not a tty" about a real one. So the session asks again; one without a terminal never gets a name and fails here.
 #[test]
 fn concurrent_spawns_each_get_their_own_tty() {
     let d = Ptyd::start();
@@ -491,7 +493,7 @@ fn concurrent_spawns_each_get_their_own_tty() {
             let sock = sock.clone();
             std::thread::spawn(move || {
                 let mut c = Conn::open(&sock, Role::Muyad);
-                let ids: Vec<u64> = (0..10).map(|_| c.spawn("tty; sleep 20", &[])).collect();
+                let ids: Vec<u64> = (0..10).map(|_| c.spawn("until tty; do sleep 0.05; done; sleep 20", &[])).collect();
                 ids.into_iter()
                     .map(|id| {
                         c.request(Control::Attach { id });

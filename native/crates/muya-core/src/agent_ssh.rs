@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use zeroize::Zeroizing;
 
 const BUFFER_CAP: usize = 512 * 1024;
@@ -274,14 +274,7 @@ pub fn open_with(
     is_psmp: bool,
     ready_timeout: Duration,
 ) -> Result<String, String> {
-    let pair = native_pty_system()
-        .openpty(PtySize {
-            rows: 40,
-            cols: 120,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|e| format!("openpty failed: {e}"))?;
+    let pair = crate::inject::open_pty(40, 120)?;
 
     let mut cmd = CommandBuilder::new(program);
     for a in args {
@@ -478,9 +471,7 @@ pub fn open_with(
 /// A session around `program` on a fresh PTY WITHOUT the shell-ready probe (no password, no echo handshake): the building
 /// block of the idle-reaper tests, which need a live child to reap but no remote shell. Returns the id and the child's pid.
 pub fn spawn_unprobed(store: &AgentSshStore, program: &str, args: &[String]) -> Result<(String, Option<u32>), String> {
-    let pair = native_pty_system()
-        .openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })
-        .map_err(|e| format!("openpty failed: {e}"))?;
+    let pair = crate::inject::open_pty(24, 80)?;
     let mut cmd = CommandBuilder::new(program);
     for a in args {
         cmd.arg(a);

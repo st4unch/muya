@@ -184,6 +184,8 @@ final class Store: @unchecked Sendable {
     let refresh = RefreshTracker()
     var claudeAgentRows: ((@escaping @MainActor ([AgentRow]) -> Void) -> Void)?
     /// The Claude `/rename` follow-up (ClaudeTitles.swift): when it last ran, and whether a run is still out.
+    /// By `uiKey`: the name a tab was given in Muya and that its Claude gets too, until Claude has answered.
+    var givenToClaude: [String: String] = [:]
     var titlePoll = (at: Date.distantPast, busy: false, misses: 0)
     /// Input typed while muyad restarts (RestartDialog.swift `holdOrSend`), main thread only.
     var inputHold = InputHold()
@@ -900,9 +902,19 @@ final class Store: @unchecked Sendable {
             if !ui.renamed.contains(s.uiKey) { ui.renamed.append(s.uiKey) }
             ui.titleSeen[s.uiKey] = nil
             saveUISoon()
+            nameClaude(s, name)
             followClaudeTitles(force: true)   // notes the name Claude has now, so that a later one is told from it
         }
         delegate?.store(self, didUpdate: s)
+    }
+
+    /// Its Claude gets the name too (`/rename`), as soon as it is at rest. An error means that there is no Claude to name.
+    private func nameClaude(_ s: SessionModel, _ name: String) {
+        guard !mockMode, s.exited == nil else { return }
+        givenToClaude[s.uiKey] = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        _ = call("sessions.name_claude", ["id": NSNumber(value: s.id), "name": name]) { [weak self] r in
+            if case .failure = r { self?.givenToClaude[s.uiKey] = nil }
+        }
     }
 
     func refreshDirectories() {

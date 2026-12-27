@@ -81,11 +81,14 @@ fn refresh(path: &Path, u: &mut Unlocked) -> Result<bool, String> {
         put_back(&mut u.data, had.clone());
     }
     remember(&had, &mut u.data);
+    leave_out_removed(&mut u.data, &had.removed);
     Ok(u.data != read)
 }
 
 /// How many earlier values of an entry are known: sign-ins get a new one every hour, and an older Muya may run for days.
 const REPLACED_KEPT: usize = 200;
+/// How many removed entries are known.
+const REMOVED_KEPT: usize = 1000;
 
 fn digest(parts: &[&str]) -> Zeroizing<String> {
     let mut hash = Sha256::new();
@@ -109,7 +112,7 @@ fn sign_in(name: &str) -> String {
     format!("sign-in:{name}")
 }
 
-/// Notes the values of `before` that `now` has no longer. Nothing stays about a credential that was removed.
+/// Notes the values of `before` that `now` has no longer. Of a credential that was removed only its id stays.
 fn remember(before: &StoreData, now: &mut StoreData) {
     let mut gone = Vec::new();
     for b in &before.credentials {
@@ -131,8 +134,31 @@ fn remember(before: &StoreData, now: &mut StoreData) {
         }
     }
     let there = |id: &str| now.credentials.iter().any(|c| c.id == id);
+    for b in &before.credentials {
+        if !there(&b.id) && !now.removed.contains(&b.id) {
+            now.removed.push(b.id.clone());
+        }
+    }
+    let drop = now.removed.len().saturating_sub(REMOVED_KEPT);
+    now.removed.drain(..drop);
     now.replaced.retain(|entry, _| entry.strip_prefix("credential:").is_none_or(there));
     now.put_back.retain(|id| there(id));
+}
+
+/// An id is made once, so an entry whose id was removed is one that an older Muya still had, whichever Muya wrote the file last.
+fn leave_out_removed(now: &mut StoreData, known: &[String]) {
+    for id in known {
+        if !now.removed.contains(id) {
+            now.removed.push(id.clone());
+        }
+    }
+    let before = now.credentials.len();
+    now.credentials.retain(|c| !now.removed.contains(&c.id));
+    let left_out = before - now.credentials.len();
+    if left_out > 0 {
+        now.put_back.retain(|id| !now.removed.contains(id));
+        crate::debuglog::log(&format!("[vault] an older Muya had written {left_out} removed entries again; they were left out"));
+    }
 }
 
 /// A Muya before 5.0.28 writes only what it knew when it was unlocked, so what is missing in its file was lost, not removed, and
@@ -155,6 +181,8 @@ fn put_back(file: &mut StoreData, had: StoreData) {
             file.put_back.push(id);
         }
     }
+    // A sign-in that was removed is known by its value: the same name can be signed in again.
+    file.gateway_oauth.retain(|name, f| had.gateway_oauth.contains_key(name) || !replaced(sign_in(name), digest(&[f])));
     for (name, token) in had.gateway_oauth {
         let lost = file.gateway_oauth.get(&name).is_none_or(|f| *f != token && replaced(sign_in(&name), digest(&[f])));
         if lost {

@@ -1,7 +1,7 @@
 //! Password/challenge prompt detection and the PTY runner that injects a secret at the prompt
 //! (moved from src-tauri pty.rs unchanged; used by ssh, askpass and agent_ssh).
 
-use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use portable_pty::{native_pty_system, CommandBuilder, PtyPair, PtySize};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -169,6 +169,19 @@ pub fn strip_injected_prompt(raw: &str) -> String {
     }
 }
 
+/// Opens a terminal pair. macOS can fail with its internal code -6 when separate programs open one at the same moment and
+/// the next try works, so every error is tried again: six tries take about 31 ms.
+pub(crate) fn open_pty(rows: u16, cols: u16) -> Result<PtyPair, String> {
+    let open = || native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+    for wait in [1, 2, 4, 8, 16] {
+        if let Ok(pair) = open() {
+            return Ok(pair);
+        }
+        std::thread::sleep(Duration::from_millis(wait));
+    }
+    open().map_err(|e| format!("openpty failed: {e}"))
+}
+
 /// Run `program args` in a real PTY, capturing output into a BOUNDED buffer while
 /// injecting `inject_secret` exactly once at the password prompt (AC8). ssh reads
 /// its password from a TTY, so a PTY — not `std::process::Command` — is required.
@@ -189,15 +202,7 @@ pub fn run_with_injection(
     timeout: Duration,
     is_psmp: bool,
 ) -> Result<CommandOutput, String> {
-    let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|e| format!("openpty failed: {e}"))?;
+    let pair = open_pty(24, 80)?;
 
     let mut cmd = CommandBuilder::new(program);
     for a in args {

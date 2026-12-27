@@ -269,6 +269,10 @@ func runFaz4eTests() {
         check(after(none, "first", r) == .follow("first"), "the first /rename after it wins")
         guard case .note = after(old, "theirs", other) else { return check(false, "another conversation in the tab is noted, not followed") }
         guard case .note = after(old, "api-3", r) else { return check(false, "an auto name is noted, not followed") }
+        func gave(_ title: String) -> ClaudeTitleLogic.Marked { ClaudeTitleLogic.afterMuyaRename(seen: old, title: title, row: r, given: "mine") }
+        check(gave("mine") == .follow("mine"), "Claude took the name of the tab")
+        guard case .note = gave("mine-quiet-bubble") else { return check(false, "the word Claude adds to a name in use does not reach the tab") }
+        check(gave("minecraft") == .follow("minecraft") && after(old, "mine-quiet-bubble", r) == .follow("mine-quiet-bubble"), "any other name does")
         var s = SessionUIState(); s.migrated = SessionUIState.marker
         let u = "11111111-2222-4333-8444-555555555555"
         s.rekey("7:9", to: u); s.renamed = [u]; s.titleSeen = ["7:9": old]; s.rekey("7:9", to: u)

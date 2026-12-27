@@ -39,11 +39,14 @@ extension Store {
                 for (s, row) in found where self.sessions.contains(where: { $0 === s }) && s.exited == nil {
                     if self.ui.renamed.contains(s.uiKey) {
                         guard asked != nil else { continue }
-                        switch ClaudeTitleLogic.afterMuyaRename(seen: self.ui.titleSeen[s.uiKey], title: titles[row.sessionId], row: row) {
+                        switch ClaudeTitleLogic.afterMuyaRename(seen: self.ui.titleSeen[s.uiKey], title: titles[row.sessionId], row: row, given: self.givenToClaude[s.uiKey]) {
                         case .keep: break
-                        case let .note(now): self.ui.titleSeen[s.uiKey] = now; self.saveUISoon()
+                        case let .note(now):
+                            // Claude's answer to the given name, or what it had before.
+                            if let had = self.ui.titleSeen[s.uiKey], had != now { self.givenToClaude[s.uiKey] = nil }
+                            self.ui.titleSeen[s.uiKey] = now; self.saveUISoon()
                         case let .follow(name):
-                            self.ui.renamed.removeAll { $0 == s.uiKey }; self.ui.titleSeen[s.uiKey] = nil
+                            self.ui.renamed.removeAll { $0 == s.uiKey }; self.ui.titleSeen[s.uiKey] = nil; self.givenToClaude[s.uiKey] = nil
                             self.setName(s, name)
                             self.delegate?.store(self, didUpdate: s)
                         }

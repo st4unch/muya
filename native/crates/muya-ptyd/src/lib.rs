@@ -369,18 +369,15 @@ impl Daemon {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        if unsafe {
-            libc::openpty(
-                &mut m,
-                &mut s,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut ws,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        // The name comes from openpty itself: asking for it later (ttyname_r) fails with ERANGE while other
+        // programs open and close terminals.
+        let mut tty_buf = [0 as libc::c_char; 128];
+        retry_open(|| {
+            let r = unsafe { libc::openpty(&mut m, &mut s, tty_buf.as_mut_ptr(), std::ptr::null_mut(), &mut ws) };
+            if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+        })
+        .map_err(|e| step("open a terminal", e))?;
+        let tty = unsafe { std::ffi::CStr::from_ptr(tty_buf.as_ptr()) }.to_owned();
         let (master, slave) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
         unsafe {
             libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
@@ -401,7 +398,7 @@ impl Daemon {
             Some(p) => p,
             None => std::env::current_exe()?,
         };
-        let pid = spawn_session(&helper, argv, cwd, &env, &slave)?;
+        let pid = spawn_session(&helper, argv, cwd, &env, &tty)?;
         drop(slave);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let session = Arc::new(Session {
@@ -1090,7 +1087,7 @@ unsafe extern "C" {
 /// leak into sessions — on macOS FD_CLOEXEC is set only after a descriptor is created (found by
 /// a muya-core test where a closed socket kept accepting). Signal dispositions are reset and the
 /// mask cleared (an ignored SIGPIPE would otherwise survive exec).
-fn spawn_session(helper: &std::path::Path, argv: &[String], cwd: &str, env: &[(String, String)], slave: &OwnedFd) -> io::Result<i32> {
+fn spawn_session(helper: &std::path::Path, argv: &[String], cwd: &str, env: &[(String, String)], tty: &std::ffi::CStr) -> io::Result<i32> {
     use std::ffi::CString;
     let cstr = |s: &str| CString::new(s).map_err(|_| io::Error::other("NUL in argument"));
     // The program is started through this same binary (`muya-ptyd --exec-with-ctty -- argv...`): on macOS the child
@@ -1103,11 +1100,6 @@ fn spawn_session(helper: &std::path::Path, argv: &[String], cwd: &str, env: &[(S
     for a in argv {
         argv_c.push(cstr(a)?);
     }
-    let mut tty_buf = [0 as libc::c_char; 256];
-    if unsafe { libc::ttyname_r(slave.as_raw_fd(), tty_buf.as_mut_ptr(), tty_buf.len()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let tty = unsafe { std::ffi::CStr::from_ptr(tty_buf.as_ptr()) }.to_owned();
     let env_c: Vec<CString> = env.iter().map(|(k, v)| cstr(&format!("{k}={v}"))).collect::<io::Result<_>>()?;
     let mut argv_p: Vec<*mut libc::c_char> = argv_c.iter().map(|c| c.as_ptr() as *mut _).collect();
     argv_p.push(std::ptr::null_mut());
@@ -1136,10 +1128,52 @@ fn spawn_session(helper: &std::path::Path, argv: &[String], cwd: &str, env: &[(S
         libc::posix_spawn_file_actions_destroy(&mut acts);
         libc::posix_spawnattr_destroy(&mut attr);
         if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc));
+            return Err(step("start the program", io::Error::from_raw_os_error(rc)));
         }
         Ok(pid)
     }
+}
+
+/// macOS can fail to open a terminal with its internal code -6 (ERECYCLE, "look it up again") when separate programs
+/// open one at the same moment; the next try works. Every error is tried again: six tries take about 31 ms.
+fn retry_open<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for wait in [1, 2, 4, 8, 16] {
+        if let Ok(t) = open() {
+            return Ok(t);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+    }
+    open()
+}
+
+#[cfg(test)]
+mod retry_open_tests {
+    use super::*;
+
+    #[test]
+    fn a_passing_fault_is_tried_again() {
+        let mut n = 0;
+        let r = retry_open(|| {
+            n += 1;
+            if n < 3 { Err(io::Error::from_raw_os_error(-6)) } else { Ok(n) }
+        });
+        assert_eq!(r.unwrap(), 3);
+    }
+
+    #[test]
+    fn a_lasting_fault_is_reported_after_six_tries() {
+        let mut n = 0;
+        let r = retry_open(|| -> io::Result<()> {
+            n += 1;
+            Err(io::Error::from_raw_os_error(libc::ENXIO))
+        });
+        assert_eq!((r.unwrap_err().raw_os_error(), n), (Some(libc::ENXIO), 6));
+    }
+}
+
+/// Says which step failed; the kind stays, so the caller still tells a bad request from a fault.
+fn step(what: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{what}: {e}"))
 }
 
 /// D21: observe the exit with WNOWAIT and reap only under the shared gate, so a thread killed by the exec never takes

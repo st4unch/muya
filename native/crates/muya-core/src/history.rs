@@ -433,16 +433,7 @@ pub fn rename_session(path: &str, name: &str) -> Result<String, String> {
 
 fn rename_session_checked(canon: PathBuf, name: &str) -> Result<String, String> {
     use std::io::Write;
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("the name is empty".into());
-    }
-    if name.chars().count() > MAX_NAME_CHARS {
-        return Err(format!("the name is longer than {MAX_NAME_CHARS} characters"));
-    }
-    if name.chars().any(char::is_control) {
-        return Err("the name has control characters".into());
-    }
+    let name = checked_name(name)?;
     let id = canon.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     if !safe_session_id(&id) {
         return Err("not a session transcript".into());
@@ -461,6 +452,21 @@ fn rename_session_checked(canon: PathBuf, name: &str) -> Result<String, String> 
     }
     f.write_all(line.as_bytes()).map_err(|e| format!("write transcript: {e}"))?;
     Ok(name.to_string())
+}
+
+/// `name` without the space around it, if a session can have it.
+pub fn checked_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("the name is empty".into());
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(format!("the name is longer than {MAX_NAME_CHARS} characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("the name has control characters".into());
+    }
+    Ok(name)
 }
 
 /// Every `<root>/<project>/<id>.jsonl`, newest first.

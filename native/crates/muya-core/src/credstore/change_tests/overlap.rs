@@ -265,6 +265,54 @@ fn what_was_put_back_is_named_and_keys_of_providers_are_not() {
     assert!(put_back_labels(&f.store).is_empty() && f.data().model_providers.len() == 1);
 }
 
+/// An older Muya still has what was removed since, and writes it again with every save.
+#[test]
+fn what_was_removed_does_not_come_back_with_a_save_of_an_older_muya() {
+    let edits: [(&str, fn(&Fx) -> Result<(), String>); 3] = [
+        ("a save", |f| f.add(&new_id())),
+        ("nothing to write", |f| { refresh(&f.store); Ok(()) }),
+        ("a lock", |f| { f.lock(); block(credstore_unlock(OLD.into(), &f.store)) }),
+    ];
+    for (what, edit) in edits {
+        let f = fx();
+        let mut old = unlock_at(&f.path, OLD.as_bytes()).unwrap();
+        credstore_cred_remove("1".into(), &f.store).unwrap();
+        gateway_oauth_set(&f.store, "x", None).unwrap();
+        // Known also after the store was closed in between.
+        f.lock();
+        block(credstore_unlock(OLD.into(), &f.store)).unwrap();
+        // Made in the older copy itself: that is new, and stays.
+        old.data.credentials.push(Credential { id: "9".into(), label: "made there".into(), ..old.data.credentials[1].clone() });
+        old.data.gateway_oauth.insert("z".into(), Zeroizing::new("signed in there".into()));
+        for _ in 0..2 {
+            older_saves(&f, &mut old);
+            edit(&f).unwrap();
+            let file = unlock_at(&f.path, OLD.as_bytes()).unwrap().data;
+            assert!(file == f.data() && file.takes_over, "{what}");
+            assert_eq!(f.labels(OLD)[..2], ["two", "made there"], "{what}");
+            assert!(!f.labels(OLD).contains(&"one".to_string()), "{what}");
+            assert_eq!((file.gateway_oauth.contains_key("x"), file.gateway_oauth["z"].as_str()), (false, "signed in there"), "{what}");
+            assert!(!put_back_labels(&f.store).contains(&"one".to_string()), "{what}");
+        }
+    }
+}
+
+/// 5.0.28 and 5.0.29 do not know which entries were removed, but keep the list. What they took from an older file goes again.
+#[test]
+fn what_another_release_took_from_an_older_file_goes_again() {
+    let f = fx();
+    let one = f.data().credentials[0].clone();
+    credstore_cred_remove("1".into(), &f.store).unwrap();
+    let u = unlock_at(&f.path, OLD.as_bytes()).unwrap();
+    let mut release: Release5028 = serde_json::from_str(&serde_json::to_string(&u.data).unwrap()).unwrap();
+    assert!(release.takes_over && release.other.contains_key("removed"));
+    release.credentials.push(one);
+    let data: StoreData = serde_json::from_str(&serde_json::to_string(&release).unwrap()).unwrap();
+    seal_to_path(&f.path, &u.key, &u.kdf, &data).unwrap();
+    refresh(&f.store);
+    assert_eq!(f.labels(OLD), ["two"]);
+}
+
 /// The fields as Muya 5.0.28 reads and writes them.
 #[derive(Serialize, Deserialize)]
 struct Release5028 {

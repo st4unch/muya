@@ -21,7 +21,7 @@ pub struct Update {
     /// Empty if not known.
     pub from: String,
     pub to: String,
-    /// Only Muya's own server in that session is old.
+    /// Only Muya's own server in that session is old, and its tools changed since.
     pub tools_only: bool,
 }
 
@@ -163,6 +163,12 @@ fn installed(program: &Path) -> Option<Version> {
     v
 }
 
+/// `p` is Muya's own tool server, and began before the tools it would have now: the date of the file, which an update with the same
+/// tools keeps (`app_location::install_copy`).
+fn old_server(p: &Proc) -> bool {
+    p.exe.file_name().is_some_and(|n| n == crate::app_location::MCP_BIN_NAME) && std::fs::metadata(&p.exe).is_ok_and(|m| m.mtime() > p.started)
+}
+
 /// `program`: the installation Muya would start now. An installation whose layout is not understood gives `None`.
 pub fn update(kind: &str, p: &Proc, program: &Path) -> Option<Update> {
     let to = installed(program)?;
@@ -181,8 +187,7 @@ pub fn update(kind: &str, p: &Proc, program: &Path) -> Option<Update> {
             return Some(Update { from: String::new(), to: text(to), tools_only: false });
         }
     }
-    let old_server = children(p.pid).into_iter().filter_map(proc).any(|c| c.exe.file_name().is_some_and(|n| n == crate::app_location::MCP_BIN_NAME) && changed(&c.exe).is_some_and(|t| t > c.started));
-    old_server.then(|| Update { from: String::new(), to: text(to), tools_only: true })
+    children(p.pid).into_iter().filter_map(proc).any(|c| old_server(&c)).then(|| Update { from: String::new(), to: text(to), tools_only: true })
 }
 
 /// The options of a running agent that its next start gets too, and the names of those it does not. Permissions, the conversation and the
@@ -314,6 +319,20 @@ mod tests {
         assert_eq!(update("codex", &running(&native, now + 100), &js), None, "started after the update");
         assert_eq!(update("codex", &running(&d.join("else/codex"), now - 100), &js), None, "another installation");
         assert_eq!(update("codex", &running(&native, 0), &d.join("gone")), None);
+    }
+
+    #[test]
+    fn a_tool_server_is_old_by_the_date_of_its_file_and_not_by_when_that_was_put_there() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join(crate::app_location::MCP_BIN_NAME);
+        program(&f, "x");
+        let now = changed(&f).unwrap();
+        assert!(old_server(&running(&f, now - 100)));
+        assert!(!old_server(&running(&f, now + 100)));
+        // Put there now with the date of the one before: the same tools.
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5000)).unwrap();
+        assert!(!old_server(&running(&f, now - 100)));
+        assert!(!old_server(&running(&d.path().join("other"), now - 100)));
     }
 
     #[test]

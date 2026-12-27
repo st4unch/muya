@@ -125,6 +125,18 @@ pub fn refresh_helper(beside: &Path, bin_dir: &Path) -> Result<PathBuf, String> 
     }
 }
 
+/// The date of the installed helper `old` if `new` has the same tools, by what `--version` says of both (`5.0.30+tools-a3c8a1da`).
+/// The copy that replaces it keeps that date, so its date says since when the tools are what they are: `cli_version` marks the
+/// tabs that began before it, and an update without new tools must not mark every tab.
+fn tools_since(old: &Path, new: &Path) -> Option<std::time::SystemTime> {
+    let tools = |p: &Path| {
+        let out = crate::opencode::output_capped(std::process::Command::new(p).arg("--version").env_clear(), crate::opencode::CLI_TIMEOUT).ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().split_once("+tools-").map(|v| v.1.to_string())
+    };
+    let since = std::fs::metadata(old).ok()?.modified().ok()?;
+    (tools(old)? == tools(new)?).then_some(since)
+}
+
 /// Copy `src` into `dir/name`, atomically and only when the content differs.
 ///
 /// The bytes are written into a fresh file rather than `fs::copy`'d: on macOS
@@ -160,6 +172,9 @@ pub fn install_copy(src: &Path, dir: &Path, name: &str) -> Result<PathBuf, Strin
     if let Err(e) = write() {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("write {}: {e}", tmp.display()));
+    }
+    if let Some(since) = tools_since(&dst, &tmp) {
+        let _ = std::fs::File::options().write(true).open(&tmp).and_then(|f| f.set_modified(since));
     }
     std::fs::rename(&tmp, &dst).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -356,6 +371,35 @@ mod tests {
         refresh_helper(&src, &bin).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"helper-v2");
         assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 1);
+    }
+
+    // The date of the installed copy says since when its tools are what they are: an update with the same tools keeps it, so that
+    // the open tabs are not marked (seen with 5.0.29 -> 5.0.30: eight tabs, no new tool).
+    #[test]
+    fn an_update_keeps_the_date_of_the_helper_only_when_its_tools_are_the_same() {
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().unwrap();
+        let src = fake_bundle(dir.path()).parent().unwrap().join(MCP_BIN_NAME);
+        let bin = dir.path().join("support/bin");
+        let version = |v: &str| std::fs::write(&src, format!("#!/bin/sh\necho 'muya-mcp {v}'\n")).unwrap();
+        version("5.0.29+tools-a3c8a1da");
+        let dst = refresh_helper(&src, &bin).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(5000);
+        let date = || std::fs::metadata(&dst).unwrap().modified().unwrap();
+        let age = || std::fs::File::options().write(true).open(&dst).unwrap().set_modified(old).unwrap();
+        age();
+        version("5.0.30+tools-a3c8a1da");
+        refresh_helper(&src, &bin).unwrap();
+        assert!(std::fs::read_to_string(&dst).unwrap().contains("5.0.30"), "replaced all the same");
+        assert_eq!(date(), old, "the same tools");
+        version("5.0.31+tools-00000001");
+        refresh_helper(&src, &bin).unwrap();
+        assert!(date() > old + Duration::from_secs(4000), "other tools");
+        // One that does not say what it has counts as changed.
+        age();
+        version("5.0.32");
+        refresh_helper(&src, &bin).unwrap();
+        assert!(date() > old + Duration::from_secs(4000), "not known");
     }
 
     // A copy made from a quarantined bundle must not inherit the quarantine flag.

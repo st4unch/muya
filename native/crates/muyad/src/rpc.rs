@@ -184,6 +184,13 @@ struct RenameParams {
     name: String,
 }
 
+/// `sessions.name_claude`: a terminal and the name its tab has now.
+#[derive(Deserialize)]
+struct NameClaudeParams {
+    id: u64,
+    name: String,
+}
+
 /// `sessions.archive` / `sessions.restore`: transcript paths (live ones for archive, archived ones for restore) and, for archive, the ids of running sessions.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -765,7 +772,7 @@ impl Rpc {
         }
         // Tab names are the app's: no agent needs other sessions' titles.
         // What was said is masked for agents, and only the tools search_history and read_history do that.
-        if matches!(method, "sessions.tail" | "sessions.send_command" | "sessions.titles" | "sessions.rename" | "sessions.search" | "sessions.around" | "sessions.history" | "sessions.export" | "sessions.transcript"
+        if matches!(method, "sessions.tail" | "sessions.send_command" | "sessions.titles" | "sessions.rename" | "sessions.name_claude" | "sessions.search" | "sessions.around" | "sessions.history" | "sessions.export" | "sessions.transcript"
             | "sessions.archive" | "sessions.archived" | "sessions.restore")
             && caller != crate::rpc_bridge::Caller::Operator {
             return Err(format!("BadRequest: {method} is app-only"));
@@ -1031,6 +1038,12 @@ impl Rpc {
                     let lines = m.screen_lines(p.id).ok_or("no such session")?;
                     Ok(json!({ "lines": crate::tail_lines(lines, p.lines.unwrap_or(20).clamp(1, 200)) }))
                 })
+            }
+            // The other way round: a tab that is renamed in Muya gives its Claude the name.
+            "sessions.name_claude" => {
+                let p: NameClaudeParams = parse(params)?;
+                self.muyad.upgrade().ok_or("this muyad serves no sessions")?.name_claude(p.id, &p.name)?;
+                Ok(json!({ "ok": true }))
             }
             // The app's tab names follow a Claude `/rename` (classic parity): the user-given title of each live session.
             "sessions.titles" => {

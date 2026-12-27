@@ -44,6 +44,10 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 # The version guard: a wrong number never reaches a build (a major step needs MUYA_VERSION_BUMP=major).
 if [ -x "$REPO/scripts/check-version.sh" ]; then (cd "$REPO" && bash scripts/check-version.sh) || die "fix the version first"; fi
 
+# Every published release must be in the ledger: after an update the file of the running muya-ptyd is gone, and the new muyad
+# then knows it only by this list. Missing in 5.0.29 and 5.0.30.
+bash "$HERE/check-ledger.sh" || die "add the missing muya-ptyd to the ledger first"
+
 say "Muya $VERSION (release flavour, id com.staunch.muya)"
 MUYA_PRODUCT_VERSION=$VERSION MUYA_FLAVOR=release bash "$HERE/bundle.sh"
 APP=$NATIVE/target-release/bundle/release/Muya.app
