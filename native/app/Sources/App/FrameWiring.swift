@@ -142,7 +142,6 @@ extension MainController {
         case .files: showFiles()
         case .sessions: showPage(sessionsPage)
         case .agents: showPage(backgroundPage)
-        case .queue: showPage(queuePage); queuePage.select(tab: .queue); refreshFrame()
         case .kanban: showPage(queuePage); queuePage.select(tab: .kanban); refreshFrame()   // the rail follows the tab, which is set after the page is shown
         case .mcp: showPage(mcpPage)
         case .resources: showPage(resourcesPage)   // not showResources(): that one toggles, a rail click on the active item must stay
@@ -158,10 +157,10 @@ extension MainController {
     func showFiles(restoreSelection: Bool = true) {
         filesMode = true
         showPage(nil)
-        if let host = viewer.superview, filesHome.superview == nil {
+        if let host = tileView.superview, filesHome.superview == nil {
             filesHome.translatesAutoresizingMaskIntoConstraints = false
-            host.addSubview(filesHome, positioned: .below, relativeTo: viewer)
             Kit.pin(filesHome, in: host)
+            host.addSubview(filesHome, positioned: .below, relativeTo: sessionsPage)
         }
         if restoreSelection, viewer.isHidden, let path = viewerPath {
             let url = URL(fileURLWithPath: path)
@@ -202,13 +201,14 @@ extension MainController {
         // service…") belongs to the terminal. While a page or the Files screen covers that area it is
         // just text lying under other text, waiting for a gap to show through, so it steps aside.
         banner.isHidden = page != nil || filesMode
-        store.terminalsCovered(page != nil || filesMode || !viewer.isHidden)
+        placeViewer()
+        store.terminalsCovered(page != nil || filesMode || (!viewer.isHidden && !documentBeside))
         if !store.areTerminalsCovered, !gridMode, terminal.lastGrid.cols > 0 { store.grid = terminal.lastGrid }
         MainActor.assumeIsolated { pendingBar.suppressed = page != nil || filesMode; backgroundBar.suppressed = page != nil || filesMode }   // the bar belongs to the Control page
         filesHome.isHidden = !ScreenRoute(page: page == nil ? nil : "page", filesMode: filesMode).filesEmptyStateVisible(fileOpen: !viewer.isHidden)
         filesHome.count = viewer.isHidden ? 0 : 1
         f.rail.active = page == nil ? (filesMode ? .files : .control) : page === sessionsPage ? .sessions : page === backgroundPage ? .agents : page === schedulesPage ? .schedules : page === sshPage ? .ssh
-            : page === queuePage ? (queuePage.tab == .kanban ? .kanban : .queue) : (page === resourcesPage ? .resources : page === mcpPage ? .mcp : nil)
+            : page === queuePage ? .kanban : (page === resourcesPage ? .resources : page === mcpPage ? .mcp : nil)
         // Pages (Sessions, Queue, SSH …) take the whole width in today's Muya: the agents panel is only beside the terminals.
         if let side = rootSplit.arrangedSubviews.first {
             let hide = sidebarCollapsed || currentPage != nil || gridMode   // the grid takes the width, like today's GridScreen

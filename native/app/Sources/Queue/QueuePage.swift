@@ -155,11 +155,13 @@ final class QueuePage: PageView, NSTableViewDataSource, NSTableViewDelegate {
         kanbanScroll.hasHorizontalScroller = true
         kanbanScroll.drawsBackground = false
         kanban.autoresizingMask = [.width]
+        kanban.onOpen = { [weak self] slug in self?.openCard(slug) }
         kanban.onMove = { [weak self] slug, col in self?.moveCard(slug, to: col) }
         let pane = NSView()
         kanbanScroll.translatesAutoresizingMaskIntoConstraints = false; pane.addSubview(kanbanScroll)
         kanbanNote.translatesAutoresizingMaskIntoConstraints = false; header.addSubview(kanbanNote)
         kanbanNote.alignment = .right
+        kanbanNote.maximumNumberOfLines = 1; kanbanNote.cell?.truncatesLastVisibleLine = true
         NSLayoutConstraint.activate([
             kanbanScroll.topAnchor.constraint(equalTo: pane.topAnchor), kanbanScroll.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
             kanbanScroll.trailingAnchor.constraint(equalTo: pane.trailingAnchor), kanbanScroll.bottomAnchor.constraint(equalTo: pane.bottomAnchor),
@@ -246,7 +248,7 @@ final class QueuePage: PageView, NSTableViewDataSource, NSTableViewDelegate {
         dag.set(commits: log, laneRows: DagLayout.layout(log))
         dagDetail.text = log.isEmpty ? "No commits." : "\(log.count) commits (newest first). ↑ ↓ ⇞ ⇟ ⌘↑ ⌘↓ to move."
         kanban.set(board: board, cwd: cwd)
-        kanbanNote.text = board.cards.isEmpty ? "" : "\(board.cards.count) cards  ·  ⌥← ⌥→ or drag to move  ·  changes go to a temporary copy only (INTERIM)"
+        kanbanNote.text = board.cards.isEmpty ? "" : "\(board.cards.count) cards  ·  click to open  ·  ⌥← ⌥→ or drag to move  ·  changes go to a temporary copy only (INTERIM)"
     }
 
     // MARK: Queue and tracked projects
@@ -410,6 +412,13 @@ final class QueuePage: PageView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     // MARK: Kanban
+
+    var onOpenDocument: ((String) -> Void)?
+
+    func openCard(_ slug: String) {
+        guard let path = source.document(slug: slug, cwd: cwd) else { kanbanNote.text = "The document of this card is gone"; return }
+        onOpenDocument?(path)
+    }
 
     func moveCard(_ slug: String, to column: KanbanColumn) {
         guard board.move(slug: slug, to: column) else { return }

@@ -812,6 +812,30 @@ fn a_plan_that_stays_used_up_ends_the_wait() {
     b.ends(&id, "done");
 }
 
+/// docs/prd-background-agent-notify.md AC-24
+#[test]
+fn a_question_that_nobody_answers_is_told_again_a_few_times() {
+    use muya_core::background::notice::{Change, OwnerTab};
+    let b = bench_with(json!({"a": [{"reply": {"status": "blocked", "question": "Which?"}}, {}]}), |d| crew_run::Config { remind: Duration::from_millis(300), ..quick(d) });
+    let tab = OwnerTab { tab: "t".into(), program: "claude".into(), pid: 5, started: 1, conversation: "c".into() };
+    let c = crew(json!([step("a", "hand", &[], &["a"])]));
+    b.crews.save(serde_json::from_value(c.clone()).unwrap()).unwrap();
+    let q = RunReq { name: c["name"].as_str().unwrap().into(), goal: "The goal".into(), cwd: b.cwd(), owner_tab: Some(tab), ..Default::default() };
+    let id = b.crews.run(A, q).unwrap()["id"].as_str().unwrap().to_string();
+    b.ends(&id, "needsYou");
+    let mut seen = vec![];
+    let end = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < end {
+        for n in b.crews.notices() {
+            seen.push(n.due.since_ms);
+            assert!(b.crews.change_notice(&n.id, n.due.since_ms, Change::Ended));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(seen.len(), 4, "the question and three reminders: {seen:?}");
+    assert!(seen.windows(2).all(|w| w[1] - w[0] >= 290), "{seen:?}");
+}
+
 #[test]
 fn the_mac_stays_awake_only_while_a_run_works() {
     let b = bench_with(json!({"a": [{"sleep": 0.5}, {"reply": {"status": "blocked", "question": "?"}}]}), |d| {

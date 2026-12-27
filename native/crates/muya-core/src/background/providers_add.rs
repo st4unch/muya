@@ -160,7 +160,7 @@ impl Providers {
         };
         let adds = self.adds(&mut self.lock());
         let Some(entry) = entry.clone().filter(|_| adds) else {
-            return self.propose_draft(draft, entry.map(|e| e.id), who).map(Planned::Proposed);
+            return self.propose_draft(draft, entry.map(|e| e.id), adds, who).map(Planned::Proposed);
         };
         if draft.header_names.as_ref().is_some_and(|h| !h.is_empty()) {
             return Err(fail("BAD_FIELD", "A server that needs extra headers can only be proposed: send it without `secret`, and the operator enters the values."));
@@ -169,7 +169,7 @@ impl Providers {
             return Err(fail("BAD_FIELD", "`auth` none sends no key, so `secret` has no use. Send it without `secret`."));
         }
         let with_models = draft.models.as_ref().is_some_and(|m| !m.is_empty());
-        let mut new = record(draft, &who.owner, &who.label, false)?;
+        let mut new = record(draft, &who.owner, &who.label)?;
         new.approval = Approval::Approved;
         new.proposed_by = None;
         new.added_by = Some(AddedBy { owner: who.owner.clone(), session: shown_name(&who.label), at: new.created_at });

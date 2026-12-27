@@ -41,7 +41,7 @@ for size in "1120 700" "1440 900" "1000 640"; do
   dbg "window $size" >/dev/null; sleep 0.6
   for theme in dark light; do
     dbg "appearance $theme" >/dev/null; sleep 0.6
-    for item in Control Files Sessions Queue Kanban Resources SSH Schedules; do
+    for item in Control Files Sessions Kanban Resources SSH Schedules; do
       dbg "rail $item" >/dev/null; sleep 0.5
       audit "$item ${size// /x} $theme"
     done

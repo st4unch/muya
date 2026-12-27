@@ -57,7 +57,7 @@ final class Dialogs {
     // MARK: Broadcast to all panels
 
     func broadcast(over host: NSWindow, panels: Int, send: @escaping (String) -> Void) {
-        let tv = NSTextView(frame: .zero)
+        let tv = DialogTextView(frame: .zero)
         tv.isRichText = false; tv.drawsBackground = false; tv.font = ThemeFont.sans(13); tv.textColor = Theme.dynamic(.text)
         tv.insertionPointColor = Theme.dynamic(.text); tv.textContainerInset = NSSize(width: 6, height: 6)
         tv.setAccessibilityLabel("Message to send to every panel")
@@ -141,7 +141,7 @@ final class Dialogs {
         var refresh: () -> Void = {}
         let receivers = candidates.filter(\.receives)
         draft.target = receivers.contains { $0.id == current } ? .this : .all
-        let tv = NSTextView(frame: .zero)
+        let tv = DialogTextView(frame: .zero)
         tv.isRichText = false; tv.drawsBackground = false; tv.font = ThemeFont.mono(13); tv.textColor = Theme.dynamic(.text)
         tv.insertionPointColor = Theme.dynamic(.text); tv.textContainerInset = NSSize(width: 6, height: 6)
         tv.isAutomaticQuoteSubstitutionEnabled = false; tv.isAutomaticDashSubstitutionEnabled = false; tv.isAutomaticTextReplacementEnabled = false
@@ -159,7 +159,7 @@ final class Dialogs {
         let commandBlock = Kit.vstack([box, chipRow], spacing: 10)
         box.widthAnchor.constraint(equalTo: commandBlock.widthAnchor).isActive = true
 
-        let seg = IconSegmented(options: CommandTarget.allCases.map(\.title)); seg.translatesAutoresizingMaskIntoConstraints = false
+        let seg = IconSegmented(options: CommandTarget.allCases.map(\.title)); seg.setAccessibilityLabel("Send to"); seg.translatesAutoresizingMaskIntoConstraints = false
         seg.selected = draft.target.rawValue; commandSegment = seg
         let summary = ThemedText.helper(""); summary.maximumNumberOfLines = 2; summary.preferredMaxLayoutWidth = 470
         // The pick list: one checkbox row per live agent session (hidden unless "Pick sessions" is chosen).

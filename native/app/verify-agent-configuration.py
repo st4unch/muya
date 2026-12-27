@@ -1,6 +1,7 @@
 """Checks of verify-agent-configuration.sh: the Configuration page through the app's debug socket. It owns the processes it starts."""
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -8,6 +9,8 @@ import sys
 import time
 
 NATIVE, WORK, SHOTS, NODEDIR = sys.argv[1:]
+# Other binaries than those of the last build, as in the other checks.
+BINS = os.environ.get("MUYA_BIN_DIR") or NATIVE + "/target/debug"
 HOME = WORK + "/home"
 STATE = HOME + "/Library/Application Support/Muya"
 MODEL = "example-model"
@@ -146,7 +149,7 @@ class Fake:
     def __init__(self, name, steps):
         script, port, self.log = f"{WORK}/{name}.json", f"{WORK}/{name}.port", f"{WORK}/{name}.log"
         write(script, json.dumps(steps))
-        procs.append(subprocess.Popen([NATIVE + "/target/debug/model-provider-fixture", "--script", script, "--port-file", port, "--log", self.log]))
+        procs.append(subprocess.Popen([BINS + "/model-provider-fixture", "--script", script, "--port-file", port, "--log", self.log]))
         assert until(lambda: os.path.exists(port)), "the fake provider did not start"
         self.port = open(port).read()
 
@@ -180,7 +183,7 @@ while IFS= read -r line; do
   case "$line" in *PROVIDERCALLS*) SIDECAR --agent < "$HOME/calls" > "$HOME/agent-out" 2>/dev/null;; esac
   case "$line" in *'"type":"user"'*) echo '{"type":"user","isReplay":true,"uuid":"'$uuid'"}'; echo '{"type":"result","subtype":"success","is_error":false,"result":"from claude"}';; esac
 done
-'''.replace("SIDECAR", f"'{NATIVE}/target/debug/muya-ssh-mcp'"), 0o755)
+'''.replace("SIDECAR", f"'{BINS}/muya-ssh-mcp'"), 0o755)
     write(HOME + "/bin/codex", "#!/bin/sh\nexit 1\n", 0o755)
     for at in ("/bin/opencode", "/.opencode/bin/opencode"):
         write(HOME + at, "#!/bin/sh\necho '[]'\n", 0o755)
@@ -204,10 +207,10 @@ def stack(more=None):
         if os.path.exists(f"{WORK}/{n}"):
             os.remove(f"{WORK}/{n}")
     base = {"HOME": HOME, "TMPDIR": WORK, "SHELL": "/bin/sh"}
-    ptyd = spawn("ptyd", [NATIVE + "/target/debug/muya-ptyd", "--socket", WORK + "/p.sock"], dict(base, PATH="/usr/bin:/bin", MUYA_PTYD_EXIT_WITH_PARENT="1"))
+    ptyd = spawn("ptyd", [BINS + "/muya-ptyd", "--socket", WORK + "/p.sock"], dict(base, PATH="/usr/bin:/bin", MUYA_PTYD_EXIT_WITH_PARENT="1"))
     assert until(lambda: os.path.exists(WORK + "/p.sock")), "ptyd"
     env = dict(base, PATH=f"{HOME}/bin:/usr/bin:/bin:{NODEDIR}", MUYA_SSH_BROKER_SOCK=WORK + "/b.sock", MUYA_TEST_NO_SCROLLBACK_KEY="1", MUYA_TEST_NO_INVENTORY="1", **(more or {}))
-    daemon = spawn("muyad", [NATIVE + "/target/debug/muyad", "--socket", WORK + "/m.sock", "--ptyd", WORK + "/p.sock", "--broker", "--state-dir", STATE], env)
+    daemon = spawn("muyad", [BINS + "/muyad", "--socket", WORK + "/m.sock", "--ptyd", WORK + "/p.sock", "--broker", "--state-dir", STATE], env)
     assert until(lambda: os.path.exists(WORK + "/m.sock")), "muyad"
     app = spawn("app", [NATIVE + "/app/build/MuyaNative.app/Contents/MacOS/MuyaNative"], {"HOME": HOME, "TMPDIR": WORK, "PATH": f"{HOME}/bin:/usr/bin:/bin", "MUYA_SOCKET": WORK + "/m.sock", "MUYA_DEBUG_SOCKET": APP})
     assert until(lambda: os.path.exists(APP)), "the app never bound its debug socket"
@@ -692,12 +695,13 @@ def session_tab():
     assert out.startswith("ok "), out
     dbg("select " + out.split()[1])
     time.sleep(1.0)
-    dbg("type " + json.dumps(f"echo $$ > {WORK}/tab.pid\n"))
-    assert until(lambda: os.path.getsize(WORK + "/tab.pid") > 1), "the tab's shell never answered"
-    pid = int(open(WORK + "/tab.pid").read())
+    dbg("type " + json.dumps(f"echo $$ > {HOME}/tab.pid\n"))
+    assert until(lambda: os.path.getsize(HOME + "/tab.pid") > 1), "the tab's shell never answered"
+    pid = int(open(HOME + "/tab.pid").read())
     write(HOME + "/registry", json.dumps([{"sessionId": "sess-docs", "pid": pid, "kind": "interactive", "cwd": HOME + "/project", "name": "docs tab", "status": "idle"}]))
-    # From here the shell runs what is put beside it, so nothing has to be typed while a sheet is open.
-    write(WORK + "/loop.sh", f'while [ -d {WORK} ]; do for f in {WORK}/run*.sh; do [ -f "$f" ] || continue; sh "$f"; rm -f "$f"; done; sleep 0.1; done\n')
+    # From here the shell runs what is put into its home, so nothing has to be typed while a sheet is open. The shell of a stack before
+    # this one can still be there, and has another home.
+    write(WORK + "/loop.sh", f'while [ -d {WORK} ]; do for f in {HOME}/run*.sh; do [ -f "$f" ] || continue; sh "$f"; rm -f "$f"; done; sleep 0.1; done\n')
     dbg("type " + json.dumps(f"sh {WORK}/loop.sh\n"))
     dbg("rail Agents")
 
@@ -710,9 +714,9 @@ def tool(n, name, arguments):
     """A tool through the real MCP sidecar, run inside the tab."""
     call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
     write(f"{WORK}/call{n}", json.dumps(call) + "\n")
-    command = f"HOME='{HOME}' MUYA_SSH_BROKER_SOCK='{WORK}/b.sock' '{NATIVE}/target/debug/muya-ssh-mcp' < {WORK}/call{n} > {WORK}/said{n}.part 2>/dev/null; mv {WORK}/said{n}.part {WORK}/said{n}"
-    write(f"{WORK}/run{n}.part", command + "\n")
-    os.rename(f"{WORK}/run{n}.part", f"{WORK}/run{n}.sh")
+    command = f"HOME='{HOME}' MUYA_SSH_BROKER_SOCK='{WORK}/b.sock' '{BINS}/muya-ssh-mcp' < {WORK}/call{n} > {WORK}/said{n}.part 2>/dev/null; mv {WORK}/said{n}.part {WORK}/said{n}"
+    write(f"{HOME}/run{n}.part", command + "\n")
+    os.rename(f"{HOME}/run{n}.part", f"{HOME}/run{n}.sh")
     if not until(lambda: os.path.exists(f"{WORK}/said{n}"), 30):
         check(False, "the tool answered in the tab", n)
         return ""
@@ -1110,6 +1114,72 @@ def lost_checks():
     dbg("cfg-review cancel")
 
 
+def answer_checks():
+    """What the two tools tell an agent on a Mac whose Pi has no sign-in: how to propose where the operator approves, and that Pi works with a ready provider."""
+    use_home("home3")
+    prepare()
+    # The stand-in Pi, asked for its own models: none.
+    cli = STATE + "/pi/app-1.11.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+    with open(cli) as fh:
+        text = fh.read()
+    old = '} else if (got.type === "abort") {'
+    assert text.count(old) == 1
+    write(cli, text.replace(old, '} else if (got.type === "get_available_models") {\n\t\t\tout({ type: "response", command: got.type, success: true, data: { models: [] } });\n\t\t' + old))
+    running = stack({"MUYA_TEST_MODEL_LIMITS": "list_failed_ms=300"})
+    dbg("cfg-view config")
+    made = dbg("rpc-json vault.init " + json.dumps({"master": MASTER}))
+    check(not made.startswith("error"), "a new Password Store is made", made)
+    dbg("cfg-secret gateway-key " + KEY)
+    session_tab()
+    dbg("cfg-view config")
+    # The answer is one line of text for the model; the Pi part is told by the words in it.
+    models = lambda n: tool(n, "background_agent_models", {"engine": "pi"})
+    nothing, note = "Pi has no sign-in or key yet.", "Pi has no sign-in of its own."
+    server = Fake("answers", checked() + [said("FAKE-REPLY-PI")])
+
+    check(until(lambda: cfg()["mode"] == "Ask me each time"), "agents ask first", cfg())
+    asked = {k: v for k, v in proposal("Answer proxy", server.url(), secret="gateway-key").items() if k != "models"}
+    said_ = propose(30, asked)
+    check('"isError":true' in said_ and "BAD_FIELD" in said_ and "The operator approves model providers here" in said_ and "name the ids to use in `models`" in said_, "ask mode without models: the refusal says what to do", said_)
+    check(not row("Answer proxy") and server.of("request") == [] and "gateway-key" not in said_, "nothing is stored and the server is not contacted", (cfg(), server.of("request")))
+    said_ = propose(31, proposal("Keyless proxy", server.url()))
+    check("(pending)" in said_ and "enter the key there" in said_, "pending without an entry: the operator enters the key", said_)
+    said_ = propose(32, proposal("Answer proxy", server.url(), secret="gateway-key"))
+    check("(pending)" in said_ and "confirm the Password Store entry you named there" in said_ and "enter the key" not in said_ and KEY not in said_, "pending with an entry: the operator confirms it", said_)
+    said_ = models(33)
+    check(nothing in said_ and note not in said_ and server.of("request") == [], "no provider is ready: Pi's own error stays", said_)
+    for name in ("Keyless proxy", "Answer proxy"):
+        dbg("cfg-press remove " + name)
+        if until(lambda: "ask" in cfg(), 3):
+            dbg("cfg-ask confirm")
+        check(until(lambda: not row(name)), f"{name} is gone", cfg())
+
+    check(dbg("cfg-mode 1") == "ok" and until(lambda: cfg()["mode"] == "On their own"), "the operator lets agents add providers", cfg())
+    chooser = Fake("chooser", [listing()])
+    said_ = propose(34, dict(asked, url=chooser.url()))
+    check(MODEL in said_ and '"isError":true' not in said_ and not row("Answer proxy"), "on their own without models: the server's list comes back", said_)
+    said_ = propose(35, proposal("Answer proxy", server.url(), secret="gateway-key"))
+    check("Ready" in said_ and until(lambda: row("Answer proxy").get("state") == "ready"), "and the provider becomes ready", said_)
+    said_ = models(36)
+    named = re.search(r"[A-Za-z0-9_-]+/" + re.escape(MODEL), said_)
+    check(note in said_ and nothing not in said_ and named is not None, "a ready provider: Pi is no error, the note says how to use it", said_)
+    said_ = tool(37, "start_background_agent", {"name": "pi-live", "task": "say hello", "cwd": HOME + "/project", "engine": "pi", "model": named.group(0) if named else ""})
+    check('"isError":true' not in said_, "an agent starts with exactly that model", said_)
+    count = iter(range(100, 1000))
+    check(until(lambda: "FAKE-REPLY-PI" in tool(next(count), "read_background_agents", {"target": "pi-live"}), 30), "and answers through it", dbg("bg-state"))
+    dbg("cfg-view config")
+    dbg("cfg-scroll top")
+    dbg("cfg-mode 0")
+    if until(lambda: "ask" in cfg()):
+        dbg("cfg-ask confirm")
+    check(until(lambda: row("Answer proxy").get("state") == "disabled"), "the operator switches it off", cfg())
+    said_ = models(38)
+    check(nothing in said_ and note not in said_, "switched off: the error is back at once", said_)
+    check(all(p.poll() is None for p in running), "the app and the daemons are still up")
+    stop(running)
+    use_home("home")
+
+
 def agent_checks():
     use_home("home2")
     prepare()
@@ -1162,15 +1232,17 @@ def page_checks():
 
 
 try:
-    agent_checks()
-    if os.environ.get("CFG_ONLY") != "agent":
+    answer_checks()
+    if os.environ.get("CFG_ONLY") != "answers":
+        agent_checks()
+    if not os.environ.get("CFG_ONLY"):
         page_checks()
     # No secret in anything the page reported or a process logged.
     logs = "".join(open(f"{WORK}/{n}.log", errors="replace").read() for n in ("app", "muyad", "ptyd"))
     told = ("".join(seen) + logs).encode()
     holding, files = [], 0
     secrets = [s.encode() for s in (KEY, HEADER, MASTER, STORED, IMPORTED)]
-    for top in (WORK + "/home", WORK + "/home2"):
+    for top in (WORK + "/home", WORK + "/home2", WORK + "/home3"):
         for root, _, names in os.walk(top):
             for n in names:
                 at = os.path.join(root, n)

@@ -756,8 +756,8 @@ final class PalettePanel: NSView, NSTextFieldDelegate, NSTableViewDataSource, NS
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
         switch sel {
-        case #selector(NSResponder.moveDown(_:)): move(1); return true
-        case #selector(NSResponder.moveUp(_:)): move(-1); return true
+        case #selector(NSResponder.moveDown(_:)), #selector(NSResponder.insertTab(_:)): move(1); return true
+        case #selector(NSResponder.moveUp(_:)), #selector(NSResponder.insertBacktab(_:)): move(-1); return true
         case #selector(NSResponder.insertNewline(_:)): runSelected(); return true
         case #selector(NSResponder.cancelOperation(_:)): dismiss(); return true
         default: return false
@@ -834,5 +834,6 @@ final class PalettePanel: NSView, NSTextFieldDelegate, NSTableViewDataSource, NS
         return cell
     }
 
+    func debugSelected() -> String { shown.indices.contains(table.selectedRow) ? shown[table.selectedRow].id : "none" }
     func debugState() -> String { shown.map { "\($0.id)\t\($0.group)\t\($0.title)\t\($0.subtitle)" }.joined(separator: "\n") }
 }

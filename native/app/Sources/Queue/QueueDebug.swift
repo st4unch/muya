@@ -54,6 +54,14 @@ extension DebugServer {
             guard w.count >= 1, let k = codes[w[0]], let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: w.count > 1 ? [.option] : [], timestamp: 0, windowNumber: c.window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(k)) else { return "error: kanban-key <left|right|up|down> [opt]" }
             q.kanban.keyDown(with: e)
             return "selected=\(q.kanban.selectedSlug ?? "-")"
+        case "kanban-click":   // kanban-click <slug>: a real press and release on the card
+            guard let f = q.kanban.cardFrame(arg) else { return "error: kanban-click <slug>" }
+            let at = q.kanban.convert(NSPoint(x: f.midX, y: f.midY), to: nil)
+            for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let e = NSEvent.mouseEvent(with: t, location: at, modifierFlags: [], timestamp: 0, windowNumber: q.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { return "error: no event" }
+                if t == .leftMouseDown { q.kanban.mouseDown(with: e) } else { q.kanban.mouseUp(with: e) }
+            }
+            return "viewer=\(c.viewerPath ?? "none")"
         case "kanban-drag":
             // kanban-drag <slug> <column>: real mouse events through the view, like a user dragging.
             guard w.count == 2, let col = KanbanColumn(rawValue: w[1]), let from = q.kanban.cardFrame(w[0]) else { return "error: kanban-drag <slug> <column>" }

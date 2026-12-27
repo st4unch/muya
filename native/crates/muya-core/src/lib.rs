@@ -4,6 +4,7 @@
 
 pub mod agent_files;
 pub mod agent_ops;
+pub mod agent_setup;
 pub mod agent_ssh;
 pub mod agents;
 pub mod app_location;

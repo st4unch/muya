@@ -61,7 +61,7 @@ func runSidebarTests() {
         check(RailTarget.allCases[RailTarget.allCases.count - 2] == .schedules, "Schedules before MCP")
         check(ScreenRoute.afterRail(.mcp).page == "mcp" && ScreenRoute.afterRail(.mcp).railActive() == .mcp, "MCP route")
     }
-    test("rail: every pairwise transition lands on exactly the target's screen (10 x 10)") {
+    test("rail: every pairwise transition lands on exactly the target's screen (9 x 9)") {
         let pages = ["sessions", "agents", "queue", "resources", "ssh", "schedules", "mcp"]
         for from in RailTarget.allCases { for to in RailTarget.allCases {
             _ = ScreenRoute.afterRail(from)
@@ -70,7 +70,7 @@ func runSidebarTests() {
             switch to {
             case .control: check(visiblePages.isEmpty && !r.filesScreenVisible && r.railActive() == .control, "\(from) -> Control")
             case .files: check(visiblePages.isEmpty && r.filesScreenVisible && r.railActive() == .files, "\(from) -> Files")
-            case .kanban: check(visiblePages == ["queue"] && !r.filesScreenVisible && r.railActive(queueTab: "kanban") == .kanban, "\(from) -> Kanban")
+            case .kanban: check(visiblePages == ["queue"] && !r.filesScreenVisible && r.railActive() == .kanban, "\(from) -> Kanban")
             default: check(visiblePages.count == 1 && !r.filesScreenVisible && r.railActive() == to, "\(from) -> \(to): \(visiblePages) \(r.railActive())")
             }
         } }
@@ -78,6 +78,16 @@ func runSidebarTests() {
 }
 
 func runFilesEmptyStateTests() {
+    test("rail: the push / merge queue has no item of its own; its page marks Kanban") {
+        check(!RailTarget.allCases.contains { $0.rawValue == "Queue" }, "no Queue item")
+        check(ScreenRoute(page: "queue", filesMode: false).railActive() == .kanban, "the page marks Kanban")
+    }
+    test("a document goes beside the content where both panes keep 320 pt, and over it otherwise") {
+        check(ViewerPlacement.decide(filesMode: false, width: 641) == .beside && ViewerPlacement.decide(filesMode: false, width: 640) == .cover, "the limit")
+        check(ViewerPlacement.decide(filesMode: true, width: 2000) == .cover, "the Files screen shows it in the middle")
+        check(ViewerPlacement.paneWidth(total: 1000, share: 0.5) == 500 && ViewerPlacement.paneWidth(total: 1000, share: 0.9) == 680, "the content keeps its minimum")
+        check(ViewerPlacement.paneWidth(total: 1000, share: 0.1) == 320, "the document keeps its minimum")
+    }
     test("the Files screen's \"No file open\" gives way to an open file, and comes back when it closes") {
         let files = ScreenRoute(page: nil, filesMode: true)
         check(files.filesEmptyStateVisible(fileOpen: false), "no file: the empty state is the screen")

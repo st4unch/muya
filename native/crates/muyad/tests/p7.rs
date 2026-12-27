@@ -360,7 +360,7 @@ fn p7_install_muya_plugin_uses_a_claude_that_knows_plugin() {
     let mut app = App::connect(&env.dir.join("m.sock"));
     // The CLI first on PATH is old (no `plugin`); the installer must skip it and use the other.
     let r = app.rpc("resources.install_muya_plugin", json!({})).unwrap();
-    assert_eq!(r, json!("muya-mcp plugin installed."));
+    assert!(r.as_str().unwrap().starts_with("muya-mcp plugin installed."), "{r}"); // the rest depends on a built helper
     let log = std::fs::read_to_string(env.home.join("plugin.log")).unwrap();
     assert_eq!(log.lines().collect::<Vec<_>>(), ["plugin marketplace add st4unch/muya", "plugin install muya-mcp@muya"]);
     // "already added" is success (idempotent end state).

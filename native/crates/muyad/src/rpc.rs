@@ -491,8 +491,16 @@ impl Rpc {
         let text = |k: &str| v[k].as_str().ok_or_else(|| format!("{k} missing"));
         let done = |()| Value::Null;
         let crews = self.crews.as_ref().ok_or("crews are not available here")?;
+        let muyad = self.muyad.upgrade();
+        // Why the session that started it was not told yet.
+        let message = |mut v: Value| {
+            if let Some(said) = muyad.as_ref().zip(v["id"].as_str()).and_then(|(m, id)| m.message_state(id)) {
+                v["message"] = json!(said);
+            }
+            v
+        };
         match method {
-            "background.crews" => Ok(json!({ "crews": crews.crews(), "runs": crews.runs(Operator) })),
+            "background.crews" => Ok(json!({ "crews": crews.crews(), "runs": crews.runs(Operator).into_iter().map(message).collect::<Vec<_>>() })),
             "background.crew.run" => crews.run(Operator, serde_json::from_value(v.clone()).map_err(|e| e.to_string())?),
             "background.crew.build" => crews.build(text("wish")?, v["change"].as_str().unwrap_or_default()),
             "background.crew.delete" => crews.delete(text("name")?).map(done),
@@ -508,8 +516,8 @@ impl Rpc {
                 Ok(Value::Null)
             }
             "background.pi.signOut" => pi.sign_out().map(done),
-            "background.list" => Ok(json!({ "agents": m.list(Operator).into_iter().map(brief_agent).collect::<Vec<_>>() })),
-            "background.get" => m.view(Operator, text("id")?),
+            "background.list" => Ok(json!({ "agents": m.list(Operator).into_iter().map(brief_agent).map(message).collect::<Vec<_>>() })),
+            "background.get" => m.view(Operator, text("id")?).map(message),
             "background.connections" => {
                 let switch = self.providers.as_ref().is_some_and(|p| p.claude_user_sign_in());
                 Ok(json!({ "claude": muya_core::background::claude::connection_with(switch) }))

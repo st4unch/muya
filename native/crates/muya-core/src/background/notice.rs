@@ -36,6 +36,8 @@ pub struct Due {
     pub since_ms: u64,
     /// The operator got a notification about it.
     pub told: bool,
+    /// When that was; 0 = never, or by an older version.
+    pub told_ms: u64,
     /// Muya began to type or push it, so it must not go that way again. Written before the first key.
     pub sent: bool,
     /// When it went out with the answer of a tool; 0 = never.
@@ -162,7 +164,7 @@ impl Change {
         match self {
             Self::Ended => *due = None,
             Self::Sent(yes) => d.sent = yes,
-            Self::Told => d.told = true,
+            Self::Told => (d.told, d.told_ms) = (true, super::manager::now_ms()),
             Self::Attached => d.attached_ms = super::manager::now_ms(),
         }
         true

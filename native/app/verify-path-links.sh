@@ -3,7 +3,8 @@
 # Terminal path links (classic's feature, in Muya Native) on a REAL daemon + app in a throwaway HOME (run-dev.sh): a shell prints
 # paths of a real file, a real directory and things that do not exist; the app must find the token under a cell, resolve it
 # (file / dir / none, relative against the shell's CURRENT directory, ~ against its home), underline it on hover, and open the
-# classic menu (header, then Open in Muya | Open Terminal Here, Reveal in Finder, Copy Path) on click and on right-click.
+# classic menu (header, then Open in Muya | Open Terminal Here, Reveal in Finder, Copy Path) on right-click. A plain click opens a file
+# beside the terminal, also while the program tracks the mouse (docs/prd-side-viewer.md); on a folder it opens the menu.
 #   MUYA_BIN_DIR=<dir with muya-ptyd + muyad> native/app/verify-path-links.sh
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -67,13 +68,34 @@ expect "hover: leaving the token clears it" "$(dbg term-link-state)" "none"
 dbg "mouse move 6 $R1" >/dev/null; sleep 0.6; dbg "wheel 1" >/dev/null; sleep 0.2
 expect "hover: scrolling clears it" "$(dbg term-link-state)" "none"; dbg "wheel -1" >/dev/null
 
-# click: mouse up on the link that the press started on opens the menu; a drag or a click elsewhere does not
+# click: mouse up on the link that the press started on opens the file (a folder: the menu); a drag or a click elsewhere does not
 dbg "term-link-capture on" >/dev/null
 click() { # col row: hover, press, release in the same cell; answers with the menu the release opened
   dbg "term-link-capture reset" >/dev/null
   dbg "mouse move $1 $2" >/dev/null; sleep 0.6; dbg "mouse down $1 $2" >/dev/null; dbg "mouse up $1 $2" >/dev/null; dbg "term-link-capture last"
 }
-expect "click on a file link opens its menu" "$(click 6 "$R1")" "📄 note.txt|-|Open in Muya|Reveal in Finder|Copy Path"
+expect "click on a file link opens no menu" "$(click 6 "$R1")" "none"; sleep 0.5
+r=$(dbg viewer-place); expect "click on a file link opens the file" "$r" "shown=true"; expect "… that file" "$r" "path=$D/note.txt"
+expect "… beside the terminal" "$r" "place=beside"; expect "… and the keyboard stays in the terminal" "$r" "focus=TerminalView"
+echo "     $r"
+h=$(dbg editor-diff-frames); [[ "$h" =~ pane=\(0\.0,\ 0\.0,\ [0-9.]+,\ ([0-9]+) ]] && [ "${BASH_REMATCH[1]}" -gt 200 ] && echo "ok   the text has the height of the pane (${BASH_REMATCH[1]})" || { echo "FAIL the text of the document is squeezed: $h"; fail=$((fail + 1)); }
+expect "the underline does not stay behind when the terminal gets narrower" "$(dbg term-link-state)" "none"
+python3 - "$r" <<'P' && echo "ok   the document is right of the terminal, both at least 320 wide" || { echo "FAIL panes: $r"; fail=$((fail + 1)); }
+import re, sys
+a, b, c, d = map(int, re.search(r"content=(\d+)-(\d+) viewer=(\d+)-(\d+)", sys.argv[1]).groups())
+sys.exit(0 if c >= b and b - a >= 320 and d - c >= 320 else 1)
+P
+if [ -n "${MUYA_SHOTS:-}" ]; then screencapture -x -o -l "$(dbg windowid)" "$MUYA_SHOTS/beside-terminal.png"; fi
+wide=$(dbg viewer-place); dbg viewer-close >/dev/null; sleep 0.5
+expect "closing it gives the terminal the room back" "$(dbg viewer-place)" "shown=false"
+python3 - "$wide" "$(dbg viewer-place)" <<'P' && echo "ok   the terminal is wide again" || { echo "FAIL the terminal kept the narrow width"; fail=$((fail + 1)); }
+import re, sys
+w = [(lambda m: int(m[2]) - int(m[1]))(re.search(r"content=(\d+)-(\d+)", s)) for s in sys.argv[1:]]
+sys.exit(0 if w[1] > w[0] + 300 else 1)
+P
+# The text was laid out for another width meanwhile: print it again, the rows are where they were.
+dbg 'type "clear; printf \"P1 %s\\nP2 %s\\nP3 %s/gone.txt\\nP4 ./note.txt\\nP9 just words\\n\" \"$D/note.txt\" \"$D/folder\" \"$D\"\n"' >/dev/null; sleep 1.2; screen=$(dbg text)
+R1=$(rowof P1); R2=$(rowof P2); R3=$(rowof P3); R9=$(rowof P9)
 expect "click on a dir link opens its menu" "$(click 6 "$R2")" "📁 folder|-|Open Terminal Here|Reveal in Finder|Copy Path"
 expect "click on a missing path opens no menu" "$(click 6 "$R3")" "none"
 expect "click on plain text opens no menu" "$(click 5 "$R9")" "none"
@@ -87,39 +109,70 @@ expect "the terminal menu itself is unchanged" "$(dbg term-menu)" "Copy    ⌘C|
 
 # actions
 r=$(dbg "term-link-run 5 $R1 Copy Path"); expect "Copy Path puts the resolved path on the clipboard" "$r" "clipboard=$D/note.txt "
-r=$(dbg "term-link-run 5 $R1 Open in Muya"); expect "Open in Muya opens the file in the viewer" "$r" "viewer=$D/note.txt"
+r=$(dbg "term-link-run 5 $R1 Open in Muya"); expect "Open in Muya opens the file in the viewer" "$r" "viewer=$D/note.txt"; dbg viewer-close >/dev/null; sleep 0.5
 before=$(dbg sessions | grep -c . || true)
 dbg "term-link-run 5 $R2 Open Terminal Here" >/dev/null; sleep 1.5
 dbg 'type "pwd\n"' >/dev/null; sleep 0.8
 expect "Open Terminal Here starts a session in that directory" "$(dbg text)" "$D/folder"
 [ "$(dbg sessions | grep -c . || true)" -gt "$before" ] && echo "ok   Open Terminal Here added a session" || { echo "FAIL Open Terminal Here added no session"; fail=$((fail + 1)); }
 
-# the program owning the mouse: no hover (the click is the program's), unless Shift is held
+# a program that tracks the mouse (Claude Code): the path is still a link; with Option held the mouse is the program's
 dbg 'type "printf \"\\033[?1000h\\033[?1006hQQ %s\\n\" '"$D"'/note.txt\n"' >/dev/null; sleep 1   # (the new session has no $D)
 rq=$(dbg text | awk 'index($0, "QQ ") == 1 { print NR - 1; exit }')
 dbg "mouse move 8 $rq" >/dev/null; sleep 0.6
-expect "mouse tracking on: no link hover" "$(dbg term-link-state)" "none"
+expect "mouse tracking on: the link is live" "$(dbg term-link-state)" "kind=file"
 dbg "mouse move 8 $rq shift" >/dev/null; sleep 0.6
 expect "mouse tracking on + Shift: the link works again" "$(dbg term-link-state)" "kind=file"
 dbg "mouse move 8 $rq cmd" >/dev/null; sleep 0.6
 expect "mouse tracking on + Cmd: the link works" "$(dbg term-link-state)" "kind=file"
-dbg "mouse move 8 $rq" >/dev/null; sleep 0.3
-expect "mouse tracking on, Cmd released: the link is gone" "$(dbg term-link-state)" "none"
+dbg "mouse move 8 $rq opt" >/dev/null; sleep 0.3
+expect "mouse tracking on + Option: no link" "$(dbg term-link-state)" "none"
 # clicks: a program that echoes what it receives shows which clicks reached it (mouse reports start with ESC [ <)
 dbg 'type "stty -icanon -echo; cat -v\n"' >/dev/null; sleep 1
 dbg "term-link-capture on" >/dev/null; dbg "term-link-capture reset" >/dev/null
-dbg "mouse move 8 $rq" >/dev/null; sleep 0.3; dbg "mouse down 8 $rq" >/dev/null; dbg "mouse up 8 $rq" >/dev/null; sleep 0.8
-expect "mouse tracking on: a plain click opens no menu" "$(dbg term-link-capture last)" "none"
-expect "mouse tracking on: a plain click reaches the program" "$(dbg text)" "^[[<0;"
+dbg "mouse move 8 $rq" >/dev/null; sleep 0.6; dbg "mouse down 8 $rq" >/dev/null; dbg "mouse up 8 $rq" >/dev/null; sleep 0.8
+expect "mouse tracking on: a plain click opens the file" "$(dbg viewer-place)" "path=$D/note.txt"
+expect_not "mouse tracking on: that click is not sent to the program" "$(dbg text)" "^[[<0;"
+dbg viewer-close >/dev/null; sleep 0.5; rq=$(dbg text | awk 'index($0, "QQ ") == 1 { print NR - 1; exit }')
+dbg "mouse move 8 $rq" >/dev/null; sleep 0.6; dbg "mouse down 8 $rq" >/dev/null; dbg "mouse drag 14 $rq" >/dev/null; dbg "mouse up 14 $rq" >/dev/null; sleep 0.8
+expect "mouse tracking on: a drag from the path reaches the program, press first" "$(dbg text)" "^[[<0;9;"
+expect "… and opens nothing" "$(dbg viewer-place)" "shown=false"
+dbg "mouse move 8 $rq opt" >/dev/null; sleep 0.3; dbg "mouse down 8 $rq opt" >/dev/null; dbg "mouse up 8 $rq opt" >/dev/null; sleep 0.8
+expect "mouse tracking on + Option: the click is the program's" "$(dbg text)" "^[[<8;9;"
+expect "… and opens nothing" "$(dbg viewer-place)" "shown=false"
 dbg 'type "\u0003"' >/dev/null; sleep 0.5
 dbg 'type "clear; printf \"\\033[?1000h\\033[?1006hQQ %s\\n\" '"$D"'/note.txt; stty -icanon -echo; cat -v\n"' >/dev/null; sleep 1.2
 rq=$(dbg text | awk 'index($0, "QQ ") == 1 { print NR - 1; exit }')
 dbg "term-link-capture reset" >/dev/null
 dbg "mouse move 8 $rq cmd" >/dev/null; sleep 0.6; dbg "mouse down 8 $rq cmd" >/dev/null; dbg "mouse up 8 $rq cmd" >/dev/null; sleep 0.8
-expect "mouse tracking on + Cmd: a click opens the link menu" "$(dbg term-link-capture last)" "📄 note.txt|-|Open in Muya|Reveal in Finder|Copy Path"
+expect "mouse tracking on + Cmd: a click opens the file" "$(dbg viewer-place)" "path=$D/note.txt"
 expect_not "mouse tracking on + Cmd: that click is not sent to the program" "$(dbg text)" "^[[<0;"
 dbg "term-link-capture off" >/dev/null
 dbg 'type "\u0003"' >/dev/null; sleep 0.3
 dbg 'type "stty sane; printf \"\\033[?1000l\\033[?1006l\"\n"' >/dev/null
+
+# a picture and a PDF open as what they are
+python3 - "$D" <<'P'
+import struct, sys, zlib
+d = sys.argv[1]
+def chunk(t, b): return struct.pack(">I", len(b)) + t + b + struct.pack(">I", zlib.crc32(t + b))
+rows = b"".join(b"\0" + bytes((x, y, 160)) * 1 if False else b"\0" + b"".join(bytes((x, y, 160)) for x in range(200)) for y in range(120))
+open(d + "/pic.png", "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 200, 120, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+objs = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>", b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>",
+        b"<</Length 44>>stream\nBT /F 24 Tf 40 100 Td (Muya PDF test) Tj ET  \nendstream", b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+out, off = b"%PDF-1.4\n", []
+for i, o in enumerate(objs): off.append(len(out)); out += b"%d 0 obj" % (i + 1) + o + b"endobj\n"
+x = len(out); out += b"xref\n0 6\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % o for o in off) + b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % x
+open(d + "/doc.pdf", "wb").write(out)
+P
+dbg viewer-close >/dev/null; dbg "new" >/dev/null; sleep 2
+dbg 'type "clear; printf \"I1 %s\\nI2 %s\\n\" '"$D"'/pic.png '"$D"'/doc.pdf\n"' >/dev/null; sleep 1.2
+for t in "I1 image PNG pic.png" "I2 pdf PDF doc.pdf"; do
+  set -- $t; screen=$(dbg text); row=$(rowof "$1")
+  dbg "mouse move 6 $row" >/dev/null; sleep 0.6; dbg "mouse down 6 $row" >/dev/null; dbg "mouse up 6 $row" >/dev/null; sleep 1
+  r=$(dbg viewer); expect "a click on $4 opens it as $2" "$r" "$2 "; echo "     $r"
+  if [ -n "${MUYA_SHOTS:-}" ]; then screencapture -x -o -l "$(dbg windowid)" "$MUYA_SHOTS/open-$2.png"; fi
+  dbg viewer-close >/dev/null; sleep 0.6
+done
 
 [ "$fail" = 0 ] && echo "verify-path-links: all passed" || { echo "verify-path-links: $fail failures"; exit 1; }

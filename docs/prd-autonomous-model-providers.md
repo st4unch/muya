@@ -138,7 +138,7 @@ An outside edit of `shared` or `owner` can only widen use to the operator's othe
 
 ### 7.1 `model_provider_propose`
 
-New argument `secret`: a label or its placeholder. For a background agent it is compared with its handed labels; no store is needed for that. For a tab agent the store must be open, in both modes; an exact label is looked for, and without one the answer is `LOOKS_LIKE_A_KEY` if the text has the form of a key, else `NOT_FOUND`. The text is stored or logged only after it matched. Every other text of the arguments passes the key-form filter as today. `models` becomes optional with `secret`. Required: `name`, `api`, `url`.
+New argument `secret`: a label or its placeholder. For a background agent it is compared with its handed labels; no store is needed for that. For a tab agent the store must be open, in both modes; an exact label is looked for, and without one the answer is `LOOKS_LIKE_A_KEY` if the text has the form of a key, else `NOT_FOUND`. The text is stored or logged only after it matched. Every other text of the arguments passes the key-form filter as today. `models` becomes optional with `secret` in mode `add`. Required: `name`, `api`, `url`.
 
 Answers `{ok:true, status, …}`; refusals `{ok:false, error:"CODE: sentence"}`.
 
@@ -154,7 +154,7 @@ Order, the first refusal wins, and nothing is contacted before step 11:
 1. caller (§7.2): `UNVERIFIED_CALLER`, `FORBIDDEN`
 2. key form in any text but `secret`: `LOOKS_LIKE_A_KEY`; unknown argument or wrong type: `BAD_FIELD`
 3. `secret` as above: `FORBIDDEN` (not handed), `VAULT_LOCKED` (no open store and no copy), `VAULT_MISSING`, `LOOKS_LIKE_A_KEY`, `NOT_FOUND`
-4. mode `ask`, or no `secret`: `propose` as today; without `models`: `BAD_FIELD`
+4. mode `ask`, or no `secret`: `propose` as today; without `models`: `BAD_FIELD`, which says to name them (§7.8); the server is not contacted for its list
 5. `headerNames` present: `BAD_FIELD`, "propose it without `secret`"
 6. same owner, name, destination and models as a provider an agent added: `ready` with that id if it is ready. If it needs a key, the call goes on and after passed checks gives it its key again
 7. name exists: `NAME_TAKEN`; more than 4 models, 16 providers added by agents, 64 in all, or attempts used up: `LIMIT`
@@ -166,7 +166,7 @@ Order, the first refusal wins, and nothing is contacted before step 11:
 
 **What an agent is told.** Fixed sentences of Muya, the check, the HTTP status. No text, number or name from the server, except model names that pass today's rule; the list is refused as a whole if a name contains the key, plain or in the encodings of `secret_refs::redact`. `lastTest` of such a provider holds the same.
 
-**`background_agent_models`** adds per provider `lastTest`: `passed` (checks 2 and 3 passed, 4 not failed), `failed` or `none`, and `addedByAgent`. It lists only what the caller may use. It stays refused to background agents.
+**`background_agent_models`** adds per provider `lastTest`: `passed` (checks 2 and 3 passed, 4 not failed), `failed` or `none`, and `addedByAgent`. It lists only what the caller may use. While Pi has no sign-in of its own, `pi` is `{models: [], default, note}` if one of the listed providers is `ready`, and the error of before if none is. It stays refused to background agents.
 
 ### 7.2 Who may
 
@@ -225,10 +225,12 @@ A background agent cannot use `search_history` or `read_history`, and `read_sess
 
 ### 7.8 Texts
 
-- `model_provider_propose`: "Add a model provider for Pi agents, or propose one. Name the Password Store entry with its key in `secret`; never send a key itself. Muya tests the server before it stores anything. Without `models` you get the server's list to choose from. The answer says whether it is ready, waits for the operator, or what failed. If the operator typed the key into this chat, store it with add_secret first, and tell them that it stays readable in this conversation's files, so a new key entered in the Password Store is safer."
+- `model_provider_propose`: "Add a model provider for Pi agents, or propose one. Name the Password Store entry with its key in `secret`; never send a key itself. What happens depends on the operator's setting. If agents may add providers on their own, Muya tests the server before it stores anything, and without `models` you get the server's list to choose from. If the operator approves each one, or you name no `secret`, it is stored as a proposal, nothing is contacted or tested before the operator approves, and `models` is needed. The answer says whether it is ready, waits for the operator, or what failed. If the operator typed the key into this chat, store it with add_secret first, and tell them that it stays readable in this conversation's files, so a new key entered in the Password Store is safer."
+- `models`: "The model ids to use, up to 4. Can be left out only with `secret` and where agents may add providers on their own: then you get the server's list."
 - `secret`: "Name of a Password Store entry. Never the key itself."
 - `secrets` (four tools): "Names of Password Store entries this agent may use, at most 16. It can name no other entry. Attached SSH servers and operations work only with these entries too."
-- Answers: `ready` "Ready. Start an agent with engine pi and one of these models: …" · `choose_models` "Nothing is stored yet. Call again with up to 4 of these models: …" · `failed` "Not added. The sentence of the failed check follows." · `pending` as today.
+- Answers: `ready` "Ready. Start an agent with engine pi and one of these models: …" · `choose_models` "Nothing is stored yet. Call again with up to 4 of these models: …" · `failed` "Not added. The sentence of the failed check follows." · `pending` "Proposed … (pending). The operator must approve it in Muya › Agents › Configuration and enter the key there", or "… and confirm the Password Store entry you named there" when the call named one; it says nothing else about the key.
+- Refused without `models` where the operator approves: "BAD_FIELD: "models" needs at least one model id. The operator approves model providers here, so Muya does not contact the server first and has no list to choose from: name the ids to use in `models`." Without `secret` where agents add on their own the reason is "Without `secret` this is only a proposal to the operator". The app's form keeps its own sentence.
 
 ## 8. Frontend
 

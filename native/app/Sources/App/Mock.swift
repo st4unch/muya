@@ -227,5 +227,6 @@ struct MockQueueSource: QueueSource {
     func queue(cwd: String) -> QueueSnapshot { inner.queue(cwd: cwd) }
     func commits(cwd: String, limit: Int) -> [CommitNode] { inner.commits(cwd: cwd, limit: limit) }
     func cards(cwd: String) -> [KanbanCard] { inner.cards(cwd: cwd) }
+    func document(slug: String, cwd: String) -> String? { inner.document(slug: slug, cwd: cwd) }
     func setStatus(slug: String, column: KanbanColumn, cwd: String) -> Bool { inner.setStatus(slug: slug, column: column, cwd: cwd) }
 }

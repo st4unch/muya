@@ -8,6 +8,18 @@ import AppKit
 extension NSView { var refusesFirstResponderSafe: Bool { (self as? NSControl)?.refusesFirstResponder ?? false } }
 
 extension DebugServer {
+    private func tabWindow(_ name: String) -> NSWindow? {
+        let c = controller
+        return switch name {
+        case "main": c.window
+        case "sheet": c.window.attachedSheet ?? c.sessionsPage.cleanup?.window
+        case "settings": c.settings.window
+        case "settings-sheet": c.settings.window.attachedSheet
+        case "dialog": MainActor.assumeIsolated { Dialogs.shared.current }
+        default: nil
+        }
+    }
+    nonisolated(unsafe) private static var menuTab: [String] = []
     func runFaz4(_ cmd: String, _ arg: String) -> String? {
         let c = controller
         let w = arg.split(separator: " ", maxSplits: 1).map(String.init)
@@ -339,6 +351,7 @@ extension DebugServer {
             case "settings": c.settings.window.isVisible ? c.settings.window : nil
             case "sheet": c.window.attachedSheet ?? c.sessionsPage.cleanup?.window   // the Clean up dialog is a borderless panel over the page now, not an attached sheet
             case "settings-sheet": c.settings.window.attachedSheet
+            case "dialog": MainActor.assumeIsolated { Dialogs.shared.current }
             default: nil
             }
             guard let w = target else { return "error: no such window (main|settings|sheet|settings-sheet)" }
@@ -357,8 +370,39 @@ extension DebugServer {
                 "left": (String(UnicodeScalar(0xF702)!), 123, []), "right": (String(UnicodeScalar(0xF703)!), 124, []), "space": (" ", 49, []),
             ]
             guard words.count > 1, let k = keys[words[1]] else { return "error: pressin <target> <tab|shift-tab|return|esc|down|up|left|right|space>" }
+            // First the key monitor, as in the real event loop (see p3-key).
+            if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: k.2, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+                                        context: nil, characters: k.0, charactersIgnoringModifiers: k.0, isARepeat: false, keyCode: k.1),
+               let sc = (NSApp.delegate as? AppDelegate)?.shortcuts, sc.handle(e) == nil { return "ok" }
             post(chars: k.0, keyCode: k.1, flags: k.2, in: w)
             return "ok"
+        case "tab-window": return "\(tabWindow(arg)?.windowNumber ?? 0)"
+        case "keyvalue": return (tabWindow(arg)?.firstResponder as? NSView).map { "\($0.accessibilityValue() ?? "none")" } ?? "none"
+        case "palette-selected": return c.palette.debugSelected()
+        case "menu-tab":
+            // menu-tab start: opens a menu of four entries and presses Tab, Tab, Shift-Tab in it, then closes it. menu-tab: the entries marked after each.
+            if arg != "start" { return Self.menuTab.joined(separator: " ") }
+            Self.menuTab = []
+            let menu = NSMenu(); for t in ["One", "Two", "Three", "Four"] { menu.addItem(withTitle: t, action: #selector(NSApplication.hide(_:)), keyEquivalent: "") }
+            DispatchQueue.main.async {
+                var keys: [NSEvent.ModifierFlags] = [[], [], .shift]
+                let t = Timer(timeInterval: 0.4, repeats: true) { t in
+                    if let m = menu.highlightedItem { Self.menuTab.append(m.title) }
+                    if keys.isEmpty { t.invalidate(); menu.cancelTracking(); return }
+                    if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: keys.removeFirst(), timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: c.window.windowNumber,
+                                                context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48) { NSApp.postEvent(e, atStart: false) }
+                }
+                RunLoop.main.add(t, forMode: .common)
+                menu.popUp(positioning: nil, at: NSPoint(x: 200, y: 200), in: c.window.contentView)
+            }
+            return "ok"
+        case "tab-stops":
+            // tab-stops <main|sheet|settings|settings-sheet|dialog>: what Tab goes over there, in order, one `Type<TAB>label` line each.
+            let w = tabWindow(arg)
+            guard let w, let root = KeyWalk.scope(w) else { return "none" }
+            return (["scope\t\(type(of: root))"] + KeyWalk.stops(root, current: w.firstResponder as? NSView).map { v in
+                "\(type(of: v))\t" + ((v.accessibilityLabel() ?? "").isEmpty ? ((v as? NSButton)?.title ?? (v as? NSTextField)?.placeholderString ?? "") : v.accessibilityLabel()!)
+            }).joined(separator: "\n")
         case "focus-key":
             // The first responder of the key window (a sheet, the Settings window, ...): what a real key press reaches.
             let w = NSApp.keyWindow ?? c.window

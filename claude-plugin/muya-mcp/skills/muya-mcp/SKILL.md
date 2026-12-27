@@ -274,7 +274,8 @@ Muya" or "use the model you are using for Muya's agents too". Check `background_
   - *On their own:* Muya checks the server with the key, up to 45 seconds. `ready` = it is added and tested; start an
     agent with one of the `models` it names. `choose_models` = you left `models` out: call again with ids from the list.
     `failed` = nothing is stored; `checks` says why. Correct that and call again, at most 10 times in 10 minutes.
-  - *Ask me each time:* `pending`. Tell the operator to approve it on that page. Muya contacts nothing until then.
+  - *Ask me each time:* `pending`. Tell the operator to approve it on that page. Muya contacts nothing until then, so
+    `models` is needed: there is no list to choose from.
 - What you added serves you, your background agents and your crews, until the operator presses "Use for all agents".
   You cannot edit, approve, enable or remove a provider.
 - `VAULT_LOCKED`: ask the operator to unlock the Password Store. Do not try again in a loop.
@@ -282,7 +283,8 @@ Muya" or "use the model you are using for Muya's agents too". Check `background_
   your proposals and 8 in all wait at once; one that is not reviewed is dropped after 7 days.
 - Under `providers`, `background_agent_models` gives the model names as `start_background_agent` takes them
   (`engine: "pi"`, `model`) and each provider's state: `ready` can be used; `pending` waits for approval; `disabled`, `needs_key`, `changed_outside` and
-  `locked` need the operator.
+  `locked` need the operator. `pi` with a `note` and no models of its own is no error: Pi has no sign-in, and the `ready`
+  models under `providers` work with `engine: "pi"`.
 - Both need a verified agent in a Muya tab. A background agent can add a provider only with an entry it was given
   (`secrets` of `start_background_agent` or `run_crew`).
 

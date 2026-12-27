@@ -151,9 +151,11 @@ pub fn call(
                 core_fs::install_opencode_mcp("muya-mcp".into(), path.to_string_lossy().into_owned(), vec![])
             })
             .map(|()| json!("Muya MCP server installed in opencode.")),
-        "resources.install_muya_plugin" => {
-            block_on(core_fs::install_muya_plugin()).map(Value::String)
-        }
+        "resources.install_muya_plugin" => std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| muya_core::app_location::stable_mcp_binary(&exe))
+            .and_then(|helper| block_on(core_fs::install_muya_in_claude(helper)))
+            .map(Value::String),
         _ => return None,
     };
     Some(r)

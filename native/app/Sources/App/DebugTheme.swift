@@ -82,7 +82,7 @@ extension DebugServer {
             if arg.isEmpty { return "shown=\(!c.composer.isHidden) placeholder=\(c.composer.text.placeholder) bar=\(!c.sessionBar.isHidden)" }
             c.window.makeFirstResponder(c.composer.text)
             c.composer.text.string = arg; c.composer.text.send(); return "ok"
-        case "rail":   // rail <Control|Files|Sessions|Queue|Kanban|Resources|SSH|Schedules>: what a click on the rail item does
+        case "rail":   // rail <Control|Files|Sessions|Agents|Kanban|Resources|SSH|Schedules>: what a click on the rail item does
             guard let item = RailItem(rawValue: arg) else { return "error: rail <item>" }
             controller.railSelected(item); return "ok \(controller.frameView.rail.active?.rawValue ?? "-")"
         case "dialog":   // dialog broadcast | rename <name> | confirm | text <t> | press | close | state

@@ -207,6 +207,85 @@ fn ac5_without_models_the_list_of_the_server_comes_back() {
     assert!(w.providers().is_empty());
 }
 
+/// The arguments without `models`, or with an empty list.
+fn unnamed(mut ask: Value) -> [Value; 2] {
+    ask["models"] = json!([]);
+    let empty = ask.clone();
+    ask.as_object_mut().unwrap().remove("models");
+    [ask, empty]
+}
+
+#[test]
+fn without_models_an_approved_only_mac_says_what_to_do_and_contacts_nothing() {
+    let w = ready(false);
+    let p = server(&w, "p", json!([models(&["one", "two"])]));
+    let tab = w.tab("sess-A", Some("a"));
+    let url = format!("http://{HOST}:{}/v1", p.port);
+    for ask in unnamed(wanted("Gateway", &url)).into_iter().chain(unnamed(draft("Gateway", &url))) {
+        let (text, failed) = tab.tool("model_provider_propose", ask);
+        assert!(failed && text.starts_with("BAD_FIELD: "), "{text}");
+        assert!(text.contains("operator approves") && text.contains("does not contact the server") && text.contains("`models`"), "{text}");
+        assert!(!text.contains("gateway-key"), "{text}");
+    }
+    // Another mistake is still named first, and a key in the address still gets its own answer.
+    let bad = unnamed(wanted("Gateway", "ftp://example.com"))[0].clone();
+    assert!(error_of(&tab.propose(bad)).contains("\"url\""));
+    assert!(p.log().is_empty() && w.lookups() == 0, "{:?}", p.log());
+    assert!(w.providers().is_empty() && w.proposed_events().is_empty());
+    assert!(w.audit().iter().all(|r| !r["tool"].as_str().unwrap_or_default().starts_with("model_provider.")), "{:?}", w.audit());
+
+    // The form of the app keeps its own sentence.
+    let e = w.d.config("save", json!({"provider": {"name": "Own", "api": "openai-completions", "baseUrl": "https://example.com/v1", "auth": "none", "models": []}})).unwrap_err();
+    assert_eq!(e, "BAD_FIELD: \"models\" needs at least one model.");
+}
+
+#[test]
+fn a_proposal_without_an_entry_and_models_says_so_where_agents_add_on_their_own() {
+    let w = ready(true);
+    let p = server(&w, "p", json!([models(&["one", "two"])]));
+    let tab = w.tab("sess-A", Some("a"));
+    for ask in unnamed(draft("Gateway", &at(&p))) {
+        let e = error_of(&tab.propose(ask));
+        assert!(e.starts_with("BAD_FIELD: ") && e.contains("Without `secret`") && e.contains("`models`"), "{e}");
+    }
+    assert!(p.log().is_empty() && w.providers().is_empty());
+}
+
+#[test]
+fn the_pending_answer_says_what_the_operator_does_about_the_key() {
+    let w = ready(false);
+    let tab = w.tab("sess-A", Some("a"));
+    let (text, failed) = tab.tool("model_provider_propose", with(wanted("Named", &remote()), json!({"secret": "{{muya-secret:gateway-key}}"})));
+    assert!(!failed && text.contains("(pending)") && text.contains("confirm the Password Store entry you named"), "{text}");
+    assert!(!text.contains("enter the key") && !text.contains("gateway-key") && !text.contains(KEY), "{text}");
+    for ask in [draft("Unnamed", &remote()), with(draft("Null", &remote()), json!({"secret": null}))] {
+        let (text, failed) = tab.tool("model_provider_propose", ask);
+        assert!(!failed && text.contains("(pending)") && text.contains("enter the key there") && !text.contains("entry you named"), "{text}");
+    }
+}
+
+/// Pi that has no model of its own.
+const NO_PI_MODELS: &str = r#"process.stdin.once("data", () => console.log(JSON.stringify({ type: "response", command: "get_available_models", success: true, data: { models: [] } })));
+process.stdin.on("end", () => process.exit(0));
+"#;
+
+#[test]
+fn a_provider_of_another_session_does_not_make_pi_usable_or_show() {
+    let w = ready(true);
+    std::fs::write(w.d.pi_folder().join("app-1.11.0").join(daemon::BUNDLE).join("cli.js"), NO_PI_MODELS).unwrap();
+    let p = server(&w, "p", works(1));
+    let (a, b) = (w.tab("sess-A", Some("a")), w.tab("sess-B", Some("b")));
+    let id = a.propose(wanted("Gateway", &at(&p)))["id"].as_str().unwrap().to_string();
+    let pi = |tab: &Tab| tab.op("background_agent_models", json!({"engine": "pi"}));
+    let own = pi(&a);
+    assert!(own["pi"]["note"].is_string() && own["providers"][0]["state"] == "ready", "{own}");
+    let other = pi(&b);
+    assert_eq!(other, json!({"ok": true, "pi": {"error": "Pi has no sign-in or key yet. Sign in on Muya's Agents page."}, "providers": []}));
+    // Released by the operator.
+    w.d.config("share", json!({"id": id})).unwrap();
+    assert!(pi(&b)["pi"]["note"].is_string());
+}
+
 #[test]
 fn ac6_what_is_refused_before_anything_is_contacted() {
     let w = ready(true);

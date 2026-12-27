@@ -5,7 +5,9 @@ import AppKit
 
 final class FlippedDocView: NSView { override var isFlipped: Bool { true } }
 
-final class OverlayPopover: NSView {
+final class OverlayPopover: NSView, KeyScope {
+    var walksKeys: Bool { true }
+    var keyLevel: Int { 1 }
     enum Edge { case belowTrailing, belowLeading, aboveTrailing }
     private let card = ThemedBox(.popover)
     private let content: NSView

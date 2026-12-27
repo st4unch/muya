@@ -278,10 +278,22 @@ fn pi_list(home: &PiHome, hidden: &[String], providers: u64) -> Result<Arc<Vec<V
     LIST.get(pi_state(home, hidden, providers), |a, b| a == b, keep, || PiSetup::new(home.clone(), || {}).models_without(hidden).map(Arc::new))
 }
 
-/// Pi's part: the names exactly as `model` takes them.
+/// Pi's part where Pi itself has no model. The operator's providers run with Pi too, so it is an error only while the
+/// caller can use none of them; `providers` is that caller's own list.
+pub(super) fn without_own_models(providers: &Value, default: Option<&str>) -> Value {
+    if !providers.as_array().is_some_and(|all| all.iter().any(|p| p["state"] == "ready")) {
+        return json!({"error": "Pi has no sign-in or key yet. Sign in on Muya's Agents page."});
+    }
+    json!({
+        "models": [],
+        "default": default.unwrap_or("none: name a `model`"),
+        "note": "Pi has no sign-in of its own. The models of the entries under `providers` with the state \"ready\" work: give one as `model` with engine pi.",
+    })
+}
+
+/// Pi's part: the names exactly as `model` takes them. No names: `without_own_models` says what that means.
 fn pi_part(home: &PiHome, hidden: &[String], providers: u64, default: &str) -> Value {
     let all = match pi_list(home, hidden, providers) {
-        Ok(all) if all.is_empty() => return json!({"error": "Pi has no sign-in or key yet. Sign in on Muya's Agents page."}),
         Ok(all) => all,
         Err(why) => return json!({ "error": shown(&why, 300) }),
     };

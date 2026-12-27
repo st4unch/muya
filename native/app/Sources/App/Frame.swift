@@ -23,7 +23,7 @@ class FillView: NSView {
 }
 
 /// 32x32 bordered icon button (header buttons).
-final class FrameIconButton: NSControl {
+final class FrameIconButton: WalkControl {
     var icon: ThemeIcon { didSet { if icon != oldValue { needsDisplay = true } } }
     var onClick: (() -> Void)?
     private var pressed = false
@@ -35,6 +35,7 @@ final class FrameIconButton: NSControl {
         toolTip = label; setAccessibilityLabel(label); setAccessibilityRole(.button)
     }
     required init?(coder: NSCoder) { fatalError() }
+    override var ringRadius: CGFloat { 8 }
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { NSSize(width: 32, height: 32) }
     override func draw(_ dirtyRect: NSRect) {
@@ -82,10 +83,10 @@ final class FrameText: NSView {
 // MARK: Rail
 
 enum RailItem: String, CaseIterable {
-    case control = "Control", files = "Files", sessions = "Sessions", agents = "Agents", queue = "Queue", kanban = "Kanban", resources = "Resources", ssh = "SSH", schedules = "Schedules", mcp = "MCP"
+    case control = "Control", files = "Files", sessions = "Sessions", agents = "Agents", kanban = "Kanban", resources = "Resources", ssh = "SSH", schedules = "Schedules", mcp = "MCP"
     var icon: ThemeIcon {
         switch self {
-        case .control: return .controlRail; case .files: return .filesRail; case .sessions: return .sessionsRail; case .agents: return .agentsRail; case .queue: return .queueRail
+        case .control: return .controlRail; case .files: return .filesRail; case .sessions: return .sessionsRail; case .agents: return .agentsRail;
         case .kanban: return .kanbanRail; case .resources: return .resourcesRail; case .ssh: return .sshRail; case .schedules: return .schedulesRail; case .mcp: return .mcpRail
         }
     }

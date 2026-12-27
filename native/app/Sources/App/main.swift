@@ -253,7 +253,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 V5Startup.relaunchThroughLaunchServicesIfNeeded() // classic's updater starts Muya 5 directly; muyad only accepts a LaunchServices start
-let app = NSApplication.shared
+let app = MuyaApplication.shared   // the first call decides the class
+(app as? MuyaApplication)?.watchMenus()
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.regular)

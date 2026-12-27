@@ -72,10 +72,14 @@ public enum AgentRunsLogic {
         if !a.tools.isEmpty { f.append(Fact("Tools", a.tools.joined(separator: ", "))) }
         if !a.secrets.isEmpty { f.append(Fact("May use", a.secrets.joined(separator: ", "))) }
         if a.projectRules { f.append(Fact("Rules", "This project's rules")) }
+        if !a.message.isEmpty { f.append(Fact("Message", a.message)) }
         return f
     }
     public static func facts(_ r: CrewRun) -> [Fact] {
-        [Fact("Started by", by(r.startedBy, named: r.owner.contains("-tab-"))), Fact("Folder", r.cwd)] + (r.secrets.isEmpty ? [] : [Fact("May use", r.secrets.joined(separator: ", "))])
+        var f = [Fact("Started by", by(r.startedBy, named: r.owner.contains("-tab-"))), Fact("Folder", r.cwd)]
+        if !r.secrets.isEmpty { f.append(Fact("May use", r.secrets.joined(separator: ", "))) }
+        if !r.message.isEmpty { f.append(Fact("Message", r.message)) }
+        return f
     }
 
     // MARK: Run again

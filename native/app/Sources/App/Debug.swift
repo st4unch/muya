@@ -337,6 +337,11 @@ extension DebugServer {
             let url = URL(fileURLWithPath: arg)
             c.openViewer(url, FileKind.detect(url)); return c.viewer.contentDescription
         case "viewer": return c.viewer.isHidden ? "hidden" : c.viewer.contentDescription
+        case "viewer-place":   // where the document is, next to what, and who has the keyboard
+            func x(_ v: NSView) -> (Int, Int) { let f = v.convert(v.bounds, to: nil); return (Int(f.minX), Int(f.maxX)) }
+            let shown: NSView = c.currentPage ?? c.tileView, a = x(shown), b = x(c.viewer)
+            let focus = c.window.firstResponder.map { "\(type(of: $0))" } ?? "none"
+            return "shown=\(!c.viewer.isHidden) place=\(c.viewerSplit.map { "\($0.placement)" } ?? "-") content=\(a.0)-\(a.1) viewer=\(b.0)-\(b.1) inspector=\(c.inspector.isHidden ? "hidden" : "shown") focus=\(focus) path=\(c.viewerPath ?? "none")"
         case "viewer-close": c.closeViewer(); return "ok"
         case "editor-bench": return c.viewer.currentSession?.debugBench(Int(arg) ?? 40) ?? "no editor"
         case "viewer-open-ms": return "\(c.viewer.lastOpenMs)"

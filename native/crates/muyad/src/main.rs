@@ -91,7 +91,10 @@ fn main() {
     // after every update, so refreshing here is "on launch and after an update". No-op outside a bundle (dev, tests).
     if let Ok(exe) = std::env::current_exe() {
         match muya_core::app_location::stable_mcp_binary(&exe) {
-            Ok(p) => eprintln!("muyad: MCP helper at {}", p.display()),
+            Ok(p) => {
+                eprintln!("muyad: MCP helper at {}", p.display());
+                muya_core::agent_setup::start(&exe, &p);
+            }
             Err(e) => eprintln!("muyad: MCP helper not refreshed: {e}"),
         }
     }

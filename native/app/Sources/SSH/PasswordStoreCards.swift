@@ -248,7 +248,7 @@ final class CredFormCard: CardBox, FitCard {
     private let titleLabel = Kit.label("", size: 14, color: Theme.dynamic(.text))
     private let labelField = NSTextField(), userField = NSTextField(), groupField = NSTextField(), descField = NSTextField()
     private let secureField = NSSecureTextField()
-    private let keyText = NSTextView()
+    private let keyText = DialogTextView()
     private let keyFrame = InputFrame(), keyScroll = NSScrollView()
     private let kindPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private var boxes: [String: FieldBox] = [:]

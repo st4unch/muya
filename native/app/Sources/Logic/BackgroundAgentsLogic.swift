@@ -73,6 +73,7 @@ public struct BackgroundAgent: Equatable, Sendable {
     /// "auto", "bypass" or "ask"; empty from an older `muyad`.
     public let permission: String
     public let createdMs: Int64
+    public let message: String
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String, let name = json["name"] as? String, let state = State(rawValue: json["state"] as? String ?? "") else { return nil }
@@ -81,7 +82,7 @@ public struct BackgroundAgent: Equatable, Sendable {
         lastReply = json["lastReply"] as? String ?? ""; error = json["error"] as? String
         replyLength = (json["replyLength"] as? NSNumber)?.intValue ?? lastReply.unicodeScalars.count
         unread = json["unread"] as? Int ?? 0; changedMs = (json["changedMs"] as? NSNumber)?.int64Value ?? 0
-        ownerName = json["ownerName"] as? String ?? ""; task = json["task"] as? String ?? ""
+        ownerName = json["ownerName"] as? String ?? ""; task = json["task"] as? String ?? ""; message = json["message"] as? String ?? ""
         let t = json["tokens"] as? [String: Any] ?? [:]
         read = t["read"] as? Int ?? 0; cached = t["cached"] as? Int ?? 0; written = t["written"] as? Int ?? 0
         hasHistory = json["hasHistory"] as? Bool ?? false; projectRules = json["projectRules"] as? Bool ?? false

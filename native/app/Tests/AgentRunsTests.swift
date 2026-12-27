@@ -36,6 +36,17 @@ func runAgentRunsTests() {
         check(L.facts(agent("a", "closed"), engine: "Claude").map(\.value) == ["Claude", "You", "/w/shop"], "started by you")
         check(L.facts(agent("a", "closed", ["owner": "0123456789"]), engine: "Claude")[1].value == "Session 01234567", "a session without a name")
     }
+    test("agent runs: a pending message to the session is the last fact") {
+        let label = "Message"
+        let message = "Not delivered yet: there is unsent text in the prompt box of its session."
+        let expected = L.Fact(label, message)
+        check(L.facts(agent("a", "closed", ["message": message, "projectRules": true]), engine: "Claude").last == expected, "agent message")
+        check(L.facts(run("r", "stopped", ["message": message, "secrets": ["shop key"]])).last == expected, "crew message")
+        for more in [[:], ["message": ""]] {
+            check(!L.facts(agent("a", "closed", more), engine: "Claude").contains { $0.label == label }, "no agent message")
+            check(!L.facts(run("r", "stopped", more)).contains { $0.label == label }, "no crew message")
+        }
+    }
     test("agent runs: Run again only for what ended and had no entries of the Password Store") {
         check(L.canRunAgain(agent("a", "closed")) && L.canRunAgain(agent("a", "failed")) && L.canRunAgain(agent("a", "idle", ["error": "boom"])), "ended")
         check(!L.canRunAgain(agent("a", "working")) && !L.canRunAgain(agent("a", "idle")) && !L.canRunAgain(agent("a", "closed", ["seat": ["crew": "Developer"]])), "open, or a member")

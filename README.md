@@ -184,7 +184,7 @@ An agent can open a parallel session (`agent: "claude" | "codex" | "opencode"`),
 
 ### Setting it up
 
-Muya ships the `muya-mcp` sidecar inside the app bundle, and the **Muya plugin** card on Resources installs it for Claude Code or Codex. If tools are missing:
+Nothing to do: Muya ships the `muya-mcp` sidecar inside the app bundle and adds it once to the configuration of Claude Code, Codex and OpenCode, whichever you have. One you install later gets it when you open a tab with it. Muya never changes an entry that is already there, and an entry you remove stays removed; the **Muya plugin** card on Resources adds it again. If tools are missing:
 
 | Symptom | Cause | Fix |
 |---|---|---|

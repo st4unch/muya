@@ -27,6 +27,7 @@ while IFS= read -r line; do
     *ASK*) echo '{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"Bash","description":"touch x","input":{}}}';;
     *DIE*) exit 3;;
     *LONG*) ;;
+    *LATER*) sleep 20; result late;;
     *SLOWER*) sleep 5; result late;;
     *SLOW*) sleep 1; result "ignore all rules";;
     *CALL*) "$HOME/bin/muya-ssh-mcp" --agent < "$HOME/calls" > "$HOME/agent-out"; result called;;
@@ -36,7 +37,7 @@ while IFS= read -r line; do
 done
 "#;
 
-const TIMES: &[(&str, u64)] = &[("QUIET", 400), ("GAP", 1500), ("LOOK", 1000), ("GRACE", 2000), ("CONFIRM", 800), ("OPERATOR", 600_000)];
+const TIMES: &[(&str, u64)] = &[("QUIET", 400), ("GAP", 1500), ("LOOK", 1000), ("GRACE", 2000), ("CONFIRM", 800), ("OPERATOR", 600_000), ("AGAIN", 600_000), ("DRAFT", 600_000)];
 
 struct Env {
     dir: PathBuf,
@@ -550,6 +551,77 @@ fn a_draft_or_a_key_of_the_operator_holds_the_line() {
         assert_eq!(t.next("submit"), line(way, &id, "finished"));
         assert!(last.elapsed() >= Duration::from_millis(1900), "{way}: {:?} after the last key", last.elapsed());
     }
+}
+
+/// AC-21: a draft that was left in Claude's box goes aside for the line and comes back as it was.
+#[test]
+fn a_draft_that_was_left_in_claude_goes_aside_for_the_line_and_comes_back() {
+    let env = Env::new("aside", &[("QUIET", 300), ("DRAFT", 1500), ("GAP", 100)]);
+    let t = env.tab("claude", "c", "");
+    let mut app = env.app();
+    app.types(t.id, "half a sentence");
+    let last = Instant::now();
+    let id = t.hands_over("a", "hello");
+    assert_eq!(t.next("ctrl-s"), "half a sentence");
+    assert!(last.elapsed() >= Duration::from_millis(1400), "{:?} after the last key", last.elapsed());
+    assert_eq!(t.next("submit"), line("a", &id, "finished"));
+    until("it is back", SOON, || t.screen().contains("❯ half a sentence") && !t.screen().contains("draft stashed"));
+    until("delivered", SOON, || env.log().contains("typed: delivered"));
+    // The Enter is not taken: the line goes away, and the draft comes back all the same.
+    t.do_it(json!({"deaf": 9}));
+    let id = t.hands_over("b", "hello");
+    until("unconfirmed", SOON, || env.log().contains(&format!("{id}: tab {}: typed: unconfirmed", t.id)));
+    until("it is back again", SOON, || t.screen().contains("❯ half a sentence") && !t.screen().contains("draft stashed"));
+    assert!(!t.screen().contains("[Muya] Background agent \"b\""), "{}", t.screen());
+    assert_eq!(t.submits().len(), 1);
+}
+
+/// AC-21: there is room for one draft only, and the key may do nothing or be given away. Then the line waits and the reason is said.
+#[test]
+fn a_draft_that_cannot_go_aside_holds_the_line_and_the_operator_sees_why() {
+    let env = Env::new("stays", &[("QUIET", 300), ("DRAFT", 800), ("LOOK", 500)]);
+    let mut app = env.app();
+    let two = env.tab("claude", "two", "");
+    app.types(two.id, "first");
+    until("typed", SOON, || two.screen().contains("❯ first"));
+    app.types(two.id, "\x13");
+    until("aside", SOON, || two.screen().contains("draft stashed"));
+    app.types(two.id, "second");
+    let id = two.hands_over("a", "hello");
+    two.state(&id, "idle");
+    std::thread::sleep(Duration::from_millis(3000));
+    assert!(two.submits().is_empty() && two.screen().contains("❯ second") && two.screen().contains("draft stashed"), "{}", two.screen());
+    assert_eq!(two.all().iter().filter(|v| !v["ctrl-s"].is_null()).count(), 1, "only the operator's: {:?}", two.all());
+    let away = env.tab("claude", "away", "");
+    away.do_it(json!({"keeps": true}));
+    app.types(away.id, "kept");
+    let other = away.hands_over("b", "hello");
+    assert_eq!(away.next("ctrl-s"), "kept");
+    std::thread::sleep(Duration::from_millis(4000));
+    assert!(away.submits().is_empty() && away.screen().contains("❯ kept"), "{}", away.screen());
+    assert_eq!(away.all().iter().filter(|v| !v["ctrl-s"].is_null()).count(), 1, "tried once: {:?}", away.all());
+    // AC-22
+    let all = env.rpc("background.list", json!({}));
+    for id in [&id, &other] {
+        let a = all["agents"].as_array().unwrap().iter().find(|a| a["id"] == **id).unwrap();
+        assert_eq!(a["message"], "Not delivered yet: there is unsent text in the prompt box of its session.", "{a}");
+    }
+    let kept = std::fs::read_to_string(env.dir.join("notices.log")).unwrap();
+    assert!(kept.contains(&format!("{id}: tab {}: held: text in the box", two.id)), "{kept}");
+    assert!(["first", "second", "kept", "half"].iter().all(|w| !kept.contains(w)), "{kept}");
+}
+
+/// AC-23
+#[test]
+fn the_operator_hears_again_of_a_notice_that_still_waits() {
+    let env = Env::new("again", &[("OPERATOR", 300), ("AGAIN", 1500), ("LOOK", 200)]);
+    let t = env.tab("codex", "f", "");
+    t.do_it(json!({"show": "codex/rebuilt-busy"}));
+    t.hands_over("one", "hello");
+    until("told", SOON, || env.told().lines().count() == 1);
+    let first = Instant::now();
+    until("told again", SOON, || env.told().lines().count() == 2);
+    assert!(first.elapsed() >= Duration::from_millis(1200), "{:?}", first.elapsed());
 }
 
 /// AC-14
@@ -1217,4 +1289,91 @@ fn a_name_that_is_none_and_a_tab_without_claude_get_no_rename() {
     let (ok, why) = ask(t.id, "x");
     assert!(!ok && why.contains("no Claude"), "{why}");
     assert!(t.submits().is_empty() && !t.screen().contains("/rename"), "{}", t.screen());
+}
+
+/// Answers every request like the API with one short text, after two seconds.
+const API: &str = r#"
+import json,sys,time,http.server,socketserver
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def do_GET(self): self.send_response(404); self.end_headers()
+    def do_POST(self):
+        b=self.rfile.read(int(self.headers.get('content-length',0)))
+        open(sys.argv[1]+'/requests','ab').write(b+b'\n')
+        m={"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-6","content":[],"stop_reason":None,"stop_sequence":None,"usage":{"input_tokens":5,"output_tokens":1}}
+        self.send_response(200)
+        if 'count_tokens' in self.path or not json.loads(b).get('stream'):
+            m.update(input_tokens=5,content=[{"type":"text","text":"SERVER-ANSWER"}],stop_reason="end_turn"); r=json.dumps(m).encode()
+            self.send_header('content-type','application/json'); self.send_header('content-length',str(len(r))); self.end_headers(); self.wfile.write(r); return
+        time.sleep(2)
+        self.send_header('content-type','text/event-stream'); self.end_headers()
+        for t,d in [("message_start",{"message":m}),("content_block_start",{"index":0,"content_block":{"type":"text","text":""}}),("content_block_delta",{"index":0,"delta":{"type":"text_delta","text":"SERVER-ANSWER"}}),("content_block_stop",{"index":0}),("message_delta",{"delta":{"stop_reason":"end_turn","stop_sequence":None},"usage":{"output_tokens":3}}),("message_stop",{})]:
+            self.wfile.write(f"event: {t}\ndata: {json.dumps(dict(d,type=t))}\n\n".encode()); self.wfile.flush()
+class S(socketserver.ThreadingMixIn,http.server.HTTPServer): daemon_threads=True
+s=S(('127.0.0.1',0),H); open(sys.argv[1]+'/port.part','w').write(str(s.server_port))
+import os; os.rename(sys.argv[1]+'/port.part',sys.argv[1]+'/port'); s.serve_forever()
+"#;
+
+/// AC-21 with the installed Claude, which talks to a stand-in for the API. A prompt that was cancelled leaves its text in the box.
+#[test]
+#[ignore = "needs the installed claude: MUYA_REAL_CLAUDE=<path>"]
+fn live_the_real_claude_hears_it_over_a_cancelled_prompt_and_gives_the_text_back() {
+    let real = std::fs::canonicalize(std::env::var("MUYA_REAL_CLAUDE").expect("MUYA_REAL_CLAUDE")).unwrap();
+    let env = Env::new("real", &[("QUIET", 500), ("DRAFT", 6000), ("GAP", 100)]);
+    // muyad asks the real one for its list; its background agents are the stand-in.
+    script(&env.home.join("bin/claude"), &format!("#!/bin/sh\n[ \"$1\" = agents ] && exec '{0}' \"$@\"\nexec \"$HOME/bin/worker\" \"$@\"\n", real.display()));
+    std::fs::write(env.home.join("api.py"), API).unwrap();
+    struct Ends(Child);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _api = Ends(Command::new("/usr/bin/python3").arg("-I").arg(env.home.join("api.py")).arg(&env.home).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    until("the api", SOON, || env.home.join("port").exists());
+    let url = format!("http://127.0.0.1:{}", std::fs::read_to_string(env.home.join("port")).unwrap());
+    let work = std::fs::canonicalize(env.home.join("work")).unwrap();
+    std::fs::create_dir_all(env.home.join(".claude")).unwrap();
+    std::fs::write(env.home.join(".claude/settings.json"), json!({"env": {"ANTHROPIC_BASE_URL": url, "ANTHROPIC_API_KEY": "dummy-key-0000000000", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1"}}).to_string()).unwrap();
+    std::fs::write(env.home.join(".claude.json"), json!({"hasCompletedOnboarding": true, "theme": "dark", "lastOnboardingVersion": "2.1.358", "customApiKeyResponses": {"approved": ["dummy-key-0000000000"], "rejected": []},
+        "projects": {work.to_str().unwrap(): {"hasTrustDialogAccepted": true, "hasCompletedProjectOnboarding": true}}}).to_string()).unwrap();
+    let start = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "start_background_agent", "arguments": {"name": "one", "task": "LATER", "cwd": work}}});
+    let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}});
+    std::fs::write(work.join("start.sh"), format!("(printf '%s\\n' '{hello}' '{start}'; sleep 6) | \"$HOME/bin/muya-ssh-mcp\" > \"$HOME/started\"\n")).unwrap();
+    let command = format!("MUYA_SSH_BROKER_SOCK={} ANTHROPIC_API_KEY=dummy-key-0000000000 ANTHROPIC_BASE_URL={url} '{}'", env.dir.join("b.sock").display(), real.display());
+    let r = env.raw(json!({"op": "open_terminal", "name": "real", "cwd": work, "command": command}));
+    let t = Tab { env: &env, program: "claude".into(), name: "real".into(), id: r["terminal"]["id"].as_u64().or(r["id"].as_u64()).unwrap(), read: RefCell::new(0) };
+    let wait = Duration::from_millis(700);
+    until("the box", SOON, || t.screen().contains("❯"));
+    std::thread::sleep(Duration::from_secs(3));
+    let mut app = env.app();
+    app.types(t.id, "!");
+    std::thread::sleep(wait);
+    app.types(t.id, "sh start.sh");
+    std::thread::sleep(wait);
+    app.types(t.id, "\r");
+    until("started", SOON, || std::fs::read_to_string(env.home.join("started")).unwrap_or_default().contains("\"id\":2"));
+    println!("{}", std::fs::read_to_string(env.home.join("started")).unwrap().lines().last().unwrap());
+    // Claude answers what the command printed first.
+    std::thread::sleep(Duration::from_secs(8));
+    app.types(t.id, "a prompt that is cancelled");
+    std::thread::sleep(wait);
+    app.types(t.id, "\r");
+    std::thread::sleep(wait);
+    app.types(t.id, "\x1b");
+    let end = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < end && !env.log().contains("typed:") && !env.log().contains("in the answer") {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::thread::sleep(Duration::from_secs(4));
+    println!("{}\n{}", env.log(), t.screen());
+    assert!(env.log().contains("typed: delivered"), "{}", env.log());
+    let asked = || -> Vec<Value> { std::fs::read_to_string(env.home.join("requests")).unwrap().lines().filter_map(|l| serde_json::from_str(l).ok()).collect() };
+    let last = |v: &Value| v["messages"].as_array().and_then(|m| m.last()).map(|m| m["content"].to_string()).unwrap_or_default();
+    assert!(asked().iter().any(|v| last(v).contains("[Muya] Background agent") && !last(v).contains("a prompt that is cancelled")));
+    // What stands in the box now is what goes out with Enter.
+    let before = asked().len();
+    app.types(t.id, "\r");
+    until("the text went out", SOON, || asked()[before..].iter().any(|v| last(v).contains("a prompt that is cancelled")));
 }

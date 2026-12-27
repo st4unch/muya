@@ -102,7 +102,9 @@ public final class ThemedButton: NSControl {
     }
     public override var isFlipped: Bool { true }
     /// Shows the focus ring when Tab reaches it.
-    public var keyboard = false
+    /// On where a page asks for it, and in every dialog, card and page Tab walks (KeyWalk).
+    public var keyboard: Bool { get { asked || KeyWalk.covers(self) } set { asked = newValue } }
+    private var asked = false
     /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
     public override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
     public override var acceptsFirstResponder: Bool { !keyboard || (isEnabled && !Theme.clicking) }
@@ -173,7 +175,9 @@ public final class ThemedSegmented: NSControl {
     public var drawIcon: ((Int, CGContext, NSColor) -> Void)? { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
     private var iconRoom: CGFloat { drawIcon == nil ? 0 : 21 }
     /// Tab reaches it, the arrows change it and it shows the focus ring (off: a mouse control, as on the older pages).
-    public var keyboard = false
+    /// On where a page asks for it, and in every dialog, card and page Tab walks (KeyWalk).
+    public var keyboard: Bool { get { asked || KeyWalk.covers(self) } set { asked = newValue } }
+    private var asked = false
     /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
     public override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
     public override var acceptsFirstResponder: Bool { keyboard && isEnabled && !Theme.clicking }
@@ -240,7 +244,9 @@ public final class ThemedSwitch: NSControl {
     public override var isFlipped: Bool { true }
     public override var intrinsicContentSize: NSSize { NSSize(width: 32, height: 18) }
     /// Tab reaches it, Space turns it and it shows the focus ring.
-    public var keyboard = false
+    /// On where a page asks for it, and in every dialog, card and page Tab walks (KeyWalk).
+    public var keyboard: Bool { get { asked || KeyWalk.covers(self) } set { asked = newValue } }
+    private var asked = false
     /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
     public override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
     public override var acceptsFirstResponder: Bool { keyboard && isEnabled && !Theme.clicking }

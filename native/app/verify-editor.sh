@@ -122,6 +122,7 @@ dbg "editor-toggle wrap" >/dev/null; dbg "editor-toggle map" >/dev/null; sleep 0
 dbg "appearance light" >/dev/null; sleep 0.5; shot wrap-map-light; dbg "appearance dark" >/dev/null
 r=$(dbg "editor-state"); expect "wrap + map on" "$r" "wrap=true map=true"
 dbg "editor-toggle wrap" >/dev/null; dbg "editor-toggle map" >/dev/null
+dbg "rail Files" >/dev/null   # the whole width: beside the terminal the diff is the one-column one
 dbg "viewer-open $W/tracked.txt" >/dev/null; sleep 0.4
 dbg 'editor-type CHANGED\n' >/dev/null; dbg "editor-toggle diff" >/dev/null; sleep 1.2
 r=$(dbg editor-state); expect "diff mode" "$r" "inDiff=true"; expect "side-by-side like Monaco's diff editor" "$r" "sideBySide=true"

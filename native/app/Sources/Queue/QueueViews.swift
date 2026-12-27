@@ -331,6 +331,12 @@ final class DagView: NSView {
 
 // MARK: Kanban board
 
+/// An accessibility element of a drawn button: VoiceOver's press does what a click does.
+final class PressableElement: NSAccessibilityElement {
+    var onPress: (() -> Void)?
+    override func accessibilityPerformPress() -> Bool { onPress?(); return onPress != nil }
+}
+
 final class KanbanView: NSView {
     static let headerHeight: CGFloat = 44, cardHeight: CGFloat = 64, gap: CGFloat = 8, pad: CGFloat = 16, columnWidth: CGFloat = 288, edge: CGFloat = 17
     /// Width of the four fixed-width columns plus the gutters; a narrower window scrolls sideways (today's board does too).
@@ -338,6 +344,8 @@ final class KanbanView: NSView {
     private(set) var board = KanbanBoard(cards: [])
     private(set) var selectedSlug: String?
     var onMove: ((String, KanbanColumn) -> Void)?
+    /// A click on a card, or Return with one selected.
+    var onOpen: ((String) -> Void)?
     private var cwd = ""
     private var dragSlug: String?, dragStart = NSPoint.zero, dragPoint = NSPoint.zero, dragging = false
     private var dropColumn: KanbanColumn?
@@ -461,7 +469,9 @@ final class KanbanView: NSView {
     override func mouseUp(with event: NSEvent) {
         defer { dragging = false; dragSlug = nil; dropColumn = nil; needsDisplay = true }
         // The last drag position, not the up event's: autoscrolling a wide board moves the view under a fixed window point.
-        guard dragging, let s = dragSlug, let col = column(at: dragPoint) else { return }
+        guard let s = dragSlug else { return }
+        guard dragging else { if event.clickCount == 1 { onOpen?(s) }; return }
+        guard let col = column(at: dragPoint) else { return }
         onMove?(s, col)
     }
 
@@ -490,6 +500,7 @@ final class KanbanView: NSView {
         switch event.keyCode {
         case 123 where opt: moveSelectedCard(step: -1)
         case 124 where opt: moveSelectedCard(step: 1)
+        case 36, 76: if let s = selectedSlug { onOpen?(s) }
         case 123: moveSelection(dx: -1, dy: 0)
         case 124: moveSelection(dx: 1, dy: 0)
         case 125: moveSelection(dx: 0, dy: 1)
@@ -508,7 +519,8 @@ final class KanbanView: NSView {
 
     override func accessibilityChildren() -> [Any]? {
         board.cards.map { c in
-            let el = NSAccessibilityElement()
+            let el = PressableElement()
+            el.onPress = { [weak self] in self?.onOpen?(c.slug) }
             el.setAccessibilityParent(self)
             el.setAccessibilityRole(.button)
             el.setAccessibilityLabel("\(c.title), \(c.column.title)")
@@ -526,7 +538,7 @@ final class KanbanView: NSView {
 // MARK: Queue page lists (QUEUE and TRACKED PROJECTS)
 
 /// Today's small indigo action button of the Queue page (mono 11px, radius 5).
-final class IndigoButton: NSControl {
+final class IndigoButton: WalkControl {
     var title: String { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
     let plus: Bool
     var onClick: (() -> Void)?
@@ -537,8 +549,9 @@ final class IndigoButton: NSControl {
         setAccessibilityRole(.button); setAccessibilityLabel(title)
     }
     required init?(coder: NSCoder) { fatalError() }
+    override func press() { onClick?() }
+    override var ringRadius: CGFloat { 5 }
     override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { true }
     private var attrs: [NSAttributedString.Key: Any] { var a = QT.attrs(11, .bold, color: .text, mono: true); a[.foregroundColor] = NSColor.white; return a }
     override var intrinsicContentSize: NSSize { NSSize(width: QT.width(title, attrs) + 22 + (plus ? 16 : 0), height: 26) }
     override func draw(_ dirtyRect: NSRect) {
@@ -561,7 +574,6 @@ final class IndigoButton: NSControl {
         pressed = false; needsDisplay = true
         if fire { onClick?() }
     }
-    override func keyDown(with event: NSEvent) { if event.keyCode == 36 || event.keyCode == 49, isEnabled { onClick?() } else { super.keyDown(with: event) } }
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 

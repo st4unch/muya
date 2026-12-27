@@ -5,7 +5,7 @@
 import Foundation
 
 public enum RailTarget: String, CaseIterable, Sendable {
-    case control = "Control", files = "Files", sessions = "Sessions", agents = "Agents", queue = "Queue", kanban = "Kanban", resources = "Resources", ssh = "SSH", schedules = "Schedules", mcp = "MCP"
+    case control = "Control", files = "Files", sessions = "Sessions", agents = "Agents", kanban = "Kanban", resources = "Resources", ssh = "SSH", schedules = "Schedules", mcp = "MCP"
 }
 
 public struct ScreenRoute: Equatable, Sendable {
@@ -20,7 +20,7 @@ public struct ScreenRoute: Equatable, Sendable {
         switch item {
         case .control: return ScreenRoute(page: nil, filesMode: false)
         case .files: return ScreenRoute(page: nil, filesMode: true)
-        case .kanban: return ScreenRoute(page: "queue", filesMode: false)   // Queue and Kanban are two tabs of one page
+        case .kanban: return ScreenRoute(page: "queue", filesMode: false)   // Queue, Branches and Kanban are tabs of one page
         default: return ScreenRoute(page: item.rawValue.lowercased(), filesMode: false)
         }
     }
@@ -33,12 +33,26 @@ public struct ScreenRoute: Equatable, Sendable {
     public func filesEmptyStateVisible(fileOpen: Bool) -> Bool { filesScreenVisible && !fileOpen }
     public func pageVisible(_ name: String) -> Bool { page == name }
     /// The rail highlight.
-    public func railActive(queueTab: String = "queue") -> RailTarget {
+    public func railActive() -> RailTarget {
         guard let page else { return filesMode ? .files : .control }
         switch page {
-        case "queue": return queueTab == "kanban" ? .kanban : .queue
+        case "queue": return .kanban
         case "mcp": return .mcp
         default: return RailTarget(rawValue: page.prefix(1).uppercased() + page.dropFirst()) ?? (page == "ssh" ? .ssh : .control)
         }
     }
+}
+
+/// Where an open document goes: over the content (the Files screen, or no room for two panes) or beside it, on the right.
+public enum ViewerPlacement: Equatable, Sendable {
+    case cover, beside
+    /// Neither pane gets narrower than this.
+    public static let minPane = 320.0
+    /// Below this window width the inspector makes room for a document beside the terminal.
+    public static let inspectorWindow = 1700.0
+
+    /// `width`: what the content and the document share.
+    public static func decide(filesMode: Bool, width: Double) -> ViewerPlacement { filesMode || width < minPane * 2 + 1 ? .cover : .beside }
+    /// The document's width for the share the user chose, so that both panes keep their minimum.
+    public static func paneWidth(total: Double, share: Double) -> Double { min(max(total * share, minPane), max(total - minPane, minPane)) }
 }

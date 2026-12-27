@@ -517,6 +517,62 @@ fn an_engine_that_cannot_answer_says_why_and_hides_nothing_else() {
     assert!(all["pi"]["error"].as_str().unwrap().contains("no sign-in or key") && all["claude"]["models"].is_array(), "{all}");
 }
 
+/// Pi's part and the states of the providers beside it.
+fn pi_and_states(tab: &Tab) -> (Value, Vec<String>) {
+    let all = list(tab, json!({"engine": "pi"}));
+    (all["pi"].clone(), all["providers"].as_array().unwrap().iter().map(|p| p["state"].as_str().unwrap().to_string()).collect())
+}
+
+fn no_sign_in(pi: &Value) -> bool {
+    pi["error"].as_str().is_some_and(|e| e.contains("no sign-in or key")) && pi.get("models").is_none() && pi.get("note").is_none()
+}
+
+#[test]
+fn pi_without_a_sign_in_is_no_error_while_a_provider_is_ready() {
+    // As shipped: Pi's list is kept for a while, the answer must follow the provider all the same.
+    let w = listing_limited("");
+    pi_has(&w, json!([]));
+    let tab = w.tab("sess-A", Some("a"));
+    assert!(no_sign_in(&pi_and_states(&tab).0), "no provider at all");
+
+    let own = w.d.provider("Operator proxy", "https://operator.example.test/v1", json!({"auth": "none"}), json!({}));
+    let usable = |step: &str| {
+        let (pi, states) = pi_and_states(&tab);
+        assert_eq!(states, ["ready"], "{step}");
+        assert!(pi.get("error").is_none() && pi["models"] == json!([]), "{step}: {pi}");
+        let note = pi["note"].as_str().unwrap();
+        assert!(note.contains("no sign-in of its own") && note.contains("`providers`") && note.contains("`model`") && note.contains("engine pi"), "{note}");
+        assert!(!pi["default"].as_str().unwrap().contains("ChatGPT"), "leaving `model` out would not work: {pi}");
+    };
+    usable("ready");
+    let (said, failed) = tab.tool("background_agent_models", json!({}));
+    assert!(!failed && said.contains("no sign-in of its own") && said.contains(&format!("{own}/{MODEL}")), "{said}");
+
+    w.d.config("enable", json!({"id": own, "on": false})).unwrap();
+    let (pi, states) = pi_and_states(&tab);
+    assert!(no_sign_in(&pi) && states == ["disabled"], "{pi} {states:?}");
+    w.d.config("enable", json!({"id": own, "on": true})).unwrap();
+    usable("on again");
+
+    // A default the operator chose stays named.
+    w.d.config("setDefault", json!({"model": format!("{own}/{MODEL}")})).unwrap();
+    assert!(pi_and_states(&tab).0["default"].as_str().unwrap().contains("the operator's choice"));
+
+    // Without Pi nothing runs, whatever the providers are.
+    std::fs::remove_dir_all(w.d.pi_folder().join("app-1.11.0")).unwrap();
+    let (pi, states) = pi_and_states(&tab);
+    assert!(pi["error"].is_string() && !no_sign_in(&pi) && states == ["ready"], "{pi}");
+}
+
+#[test]
+fn a_provider_that_waits_leaves_pi_without_a_sign_in_an_error() {
+    let w = listing();
+    pi_has(&w, json!([]));
+    let tab = w.tab("sess-A", Some("a"));
+    id_of(&tab.propose(draft("Example proxy", &remote())));
+    assert!(no_sign_in(&pi_and_states(&tab).0));
+}
+
 #[test]
 fn calls_at_the_same_time_share_one_look() {
     let w = listing();
@@ -558,11 +614,11 @@ fn callers_share_the_looks_and_a_good_or_failed_one_is_kept() {
     list(&tab, json!({}));
     assert_eq!(starts(&w), (1, 1, 3), "after a provider changed, and only once");
 
-    // An empty Pi list counts as a failure and is kept for a while too.
+    // An empty Pi list counts as a failure and is kept for a while too. A provider is ready, so the answer is no error.
     pi_has(&w, json!([]));
     std::fs::write(agent.join("auth.json"), "{}").unwrap();
     for _ in 0..3 {
-        assert!(list(&tab, json!({"engine": "pi"}))["pi"]["error"].is_string());
+        assert!(list(&tab, json!({"engine": "pi"}))["pi"]["note"].is_string());
     }
     assert_eq!(starts(&w), (1, 1, 4));
 }

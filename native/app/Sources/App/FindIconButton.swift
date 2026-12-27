@@ -3,7 +3,7 @@
 
 import AppKit
 
-final class FindIconButton: NSControl {
+final class FindIconButton: WalkControl {
     let glyph: GlyphIcon
     var onClick: (() -> Void)?
     var glyphSize: CGFloat = 12
@@ -18,6 +18,7 @@ final class FindIconButton: NSControl {
         toolTip = tip; setAccessibilityRole(.button); setAccessibilityLabel(label)
     }
     required init?(coder: NSCoder) { fatalError() }
+    override var ringRadius: CGFloat { 6 }
     override var isFlipped: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }

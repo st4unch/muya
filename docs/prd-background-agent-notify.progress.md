@@ -28,3 +28,10 @@ started: 2026-12-24
 
 ## Review for 5.0.28 (2026-12-25)
 - A question that was answered before its owner heard of it is no longer told; the next question of the same turn is.
+
+## A notice that waited for hours (5.0.32, 2026-12-27)
+- A crew run stopped in the night and its session heard of it about 12 hours later. The log of the installed `muyad` went nowhere, so the reason of that
+  night is not proven. The likely one was reproduced with Claude 2.1.358: Esc on a running prompt puts its text back into the box, and a box with text held the line.
+- Built: AC-21 to AC-24. Tests: `notice.rs` 32 (3 new), `crews.rs` 43 (1 new), and with the installed Claude and a stand-in for the API
+  `live_the_real_claude_hears_it_over_a_cancelled_prompt_and_gives_the_text_back`.
+- Limit: Codex and OpenCode still hold the line while a draft stands in their box.

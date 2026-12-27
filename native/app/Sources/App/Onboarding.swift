@@ -13,7 +13,9 @@ import ServiceManagement
 
 /// A full-window scrim with a centered card. Swallows mouse and keys so nothing behind it can be used; Return and Esc
 /// call `onReturn` / `onEscape`.
-class ModalOverlay: NSView {
+class ModalOverlay: NSView, KeyScope {
+    var walksKeys: Bool { true }
+    var keyLevel: Int { 2 }
     let card = ThemedBox(.popover)
     var onEscape: (() -> Void)?
     var onReturn: (() -> Void)?

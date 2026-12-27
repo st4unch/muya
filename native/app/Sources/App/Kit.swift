@@ -12,7 +12,7 @@ extension NSControl {
 
 /// A multi-line field in a dialog: Tab and Shift-Tab leave it for the next / previous control (an NSTextView inserts
 /// a tab character instead, which traps the keyboard inside the field).
-final class DialogTextView: NSTextView {
+final class DialogTextView: NSTextView, TabLeaves {
     override func insertTab(_ sender: Any?) { window?.selectNextKeyView(sender) }
     override func insertBacktab(_ sender: Any?) { window?.selectPreviousKeyView(sender) }
 }
@@ -127,7 +127,11 @@ extension Token {
 }
 
 /// A full-size page over the terminal area: a title bar (title, optional status, Close) and content.
-class PageView: NSView {
+class PageView: NSView, KeyScope {
+    /// The page takes the keyboard when it opens, so Tab walks it and not the terminal behind it.
+    var walksKeys: Bool { true }
+    var keyLevel: Int { 0 }
+    override var acceptsFirstResponder: Bool { true }
     let titleLabel = Kit.label("", size: 15, bold: true)
     let accessory = NSStackView()
     let titleBar = NSStackView()

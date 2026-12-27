@@ -12,7 +12,7 @@ private final class PanelRoot: NSView {
 }
 
 /// A bordered, clickable path (an auto-detected vault).
-private final class PathRow: NSControl {
+private final class PathRow: WalkControl {
     let path: String
     var onClick: (() -> Void)?
     private var hover = false
@@ -23,6 +23,7 @@ private final class PathRow: NSControl {
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
     required init?(coder: NSCoder) { fatalError() }
+    override func press() { onClick?() }
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 30) }
     override func draw(_ dirtyRect: NSRect) {

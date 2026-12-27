@@ -79,7 +79,7 @@ for d in glob.glob(os.path.dirname(APP) + "/muya-status-*"):
 dbg("rail Control"); dbg("rail Agents")
 check(until(lambda: state()["claudeUsage"].startswith("5-hour limit 40% used, resets ") and "Weekly limit 10% used" in state()["claudeUsage"]), "what is left of the Claude plan", state()["claudeUsage"])
 rows = [r.rsplit(" ", 2) for r in dbg("bg-rail").splitlines()]
-check(len(rows) == 11 and all(int(a[2]) <= int(b[1]) for a, b in zip(rows, rows[1:])), "the rail's items and Settings do not overlap", rows)
+check(len(rows) == 10 and all(int(a[2]) <= int(b[1]) for a, b in zip(rows, rows[1:])), "the rail's items and Settings do not overlap", rows)
 shots("empty")
 
 start("", "x")
@@ -395,6 +395,9 @@ start("Report", "TASK-LONGREPLY")
 check(until(lambda: card("Report").get("state") == "Ready", 20), "the operator's agent answered", card("Report") or dbg("bg-form error"))
 session_start("Handed", "TASK-LONGREPLY")
 check(until(lambda: card("Handed").get("state") == "Ready", 20), "the session's agent answered", card("Handed") or open(WORK + "/start.out").read())
+# Only a shell runs in that tab, so nothing can tell a session there (docs/prd-background-agent-notify.md AC-22).
+dbg("bg-press Handed open")
+check(until(lambda: card("Handed")["facts"].get("Message", "").startswith("Not delivered yet: "), 40) and "Message" not in card("Report")["facts"], "the details say why its session was not told", card("Handed")["facts"])
 fits("idle")
 shots("long-list")
 narrow_and_back("long-list")

@@ -254,6 +254,9 @@ func runQueueTests() {
         _ = git(repo, ["checkout", "-q", "main"])
 
         let cards = src.cards(cwd: repo)
+        check(src.document(slug: "alpha", cwd: repo)?.hasSuffix("/docs/prd-alpha.md") == true, "a card opens its PRD")
+        check(src.document(slug: "beta", cwd: repo)?.hasSuffix("/docs/prd-beta.progress.md") == true, "without a PRD: the progress file")
+        check(src.document(slug: "gone", cwd: repo) == nil, "nothing there: nothing to open")
         check(cards.map(\.slug) == ["alpha", "beta"] && cards[0].title == "Alpha feature" && cards[0].column == .active && cards[1].column == .done, "cards: \(cards)")
         let before = (try? String(contentsOfFile: repo + "/docs/prd-alpha.progress.md", encoding: .utf8)) ?? ""
         check(src.setStatus(slug: "alpha", column: .review, cwd: repo), "setStatus ok")

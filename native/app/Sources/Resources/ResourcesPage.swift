@@ -302,7 +302,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     }
 
     /// The MCP page takes the keyboard when it opens, so Tab walks the page and not the terminal behind it.
-    override var acceptsFirstResponder: Bool { scope == .mcp }
+    override var walksKeys: Bool { scope != .mcp }   // the MCP page keeps the order of its own (keyboardWalk)
     override func keyDown(with event: NSEvent) {
         guard scope == .mcp, event.keyCode == 48 else { return super.keyDown(with: event) }
         // A Tab that the focused control does not take comes up to here: go on from that control, not from the page.
@@ -619,7 +619,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private func pluginCard() -> NSView {
         let card = ThemedBox(.card)
         let title = NSTextField(labelWithString: "Muya plugin (muya-mcp)"); title.font = .systemFont(ofSize: 12, weight: .semibold); title.textColor = Theme.dynamic(.text)
-        let body = NSTextField(wrappingLabelWithString: "Muya's own agent skill — teaches Claude how to use Muya's SSH/session tools."); body.font = .systemFont(ofSize: 11); body.textColor = Theme.dynamic(.textMuted)
+        let body = NSTextField(wrappingLabelWithString: "Muya connects its tools to Claude, Codex and opencode by itself. Install puts them back if you removed them; for Claude it also adds the guide (needs git)."); body.font = .systemFont(ofSize: 11); body.textColor = Theme.dynamic(.textMuted)
         let b = ThemedButton(pluginInstalling ? "Loading…" : "Install", style: .ghost); b.onClick = { [weak self] in self?.installPlugin() }; b.isEnabled = !pluginInstalling
         b.setAccessibilityLabel("Install the Muya plugin")
         let codex = ThemedButton("Install in Codex", style: .ghost)

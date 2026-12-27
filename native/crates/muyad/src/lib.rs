@@ -849,6 +849,7 @@ impl Muyad {
     /// [`Muyad::spawn_as`] with stored output shown above the new program (P2.5 restore).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_with(self: &Arc<Self>, uuid: Option<String>, argv: Vec<String>, cwd: String, env: Vec<(String, String)>, cols: u16, rows: u16, preload: Option<Vec<u8>>) -> io::Result<(u64, i32)> {
+        muya_core::agent_setup::before_tab(&argv);
         let (argv, mut env) = session_command(argv, env);
         // Per-terminal zsh history (term_history) and the Claude status-line capture file, as the Tauri
         // app's pty.rs sets them up. Both are optional: a failure leaves the terminal as it was.

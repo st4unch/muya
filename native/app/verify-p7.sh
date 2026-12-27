@@ -31,7 +31,7 @@ chmod +x "$H/.local/bin/claude"
 printf 'export PATH="$HOME/.local/bin:$PATH"\n' > "$H/.zprofile"
 cat > "$H/.local/bin/claude" <<'F'
 #!/bin/sh
-case "$1" in --version) echo "claude 0.0";; agents) echo '[]';; plugin) [ "$2" = "--help" ] && exit 0; echo "$@" >> "$HOME/plugin.log";; *) for last; do :; done; printf '%s' "$last" > "$HOME/create.log";; esac   # the request is the last argument (a permission-mode flag may come first)
+case "$1" in --version) echo "999.0.0 (Claude Code)";; agents) echo '[]';; plugin) [ "$2" = "--help" ] && exit 0; echo "$@" >> "$HOME/plugin.log";; *) for last; do :; done; printf '%s' "$last" > "$HOME/create.log";; esac   # the request is the last argument (a permission-mode flag may come first)
 F
 FAILS=0
 dbg() { printf '%s\n' "$1" | nc -U -w 20 "$DEV/app-debug.sock"; }

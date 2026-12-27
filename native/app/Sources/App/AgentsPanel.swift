@@ -560,7 +560,7 @@ final class AgentsDocView: NSView {
 
 /// Today's filter strip (AgentList.tsx): a --bg-segment track, 3 px padding, one 28 px tab per filter that grows with its label
 /// (flex-grow 1), 12 px text, the active tab on --bg-segment-active. Same accessibility as a segmented control.
-final class FilterTabs: NSControl {
+final class FilterTabs: WalkControl {
     var options: [String] { didSet { needsDisplay = true } }
     var selected = 0 { didSet { needsDisplay = true } }
     var onChange: ((Int) -> Void)?
@@ -570,6 +570,8 @@ final class FilterTabs: NSControl {
         setAccessibilityElement(true); setAccessibilityRole(.radioGroup); setAccessibilityLabel("Filter")
     }
     required init?(coder: NSCoder) { fatalError() }
+    override func step(_ d: Int) -> Bool { if options.indices.contains(selected + d) { selected += d; onChange?(selected) }; return true }
+    override func press() {}
     override var isFlipped: Bool { true }
     override func accessibilityValue() -> Any? { options.indices.contains(selected) ? options[selected] : nil }
     private func font(_ active: Bool) -> NSFont { ThemeFont.sans(12, active ? .medium : .regular) }

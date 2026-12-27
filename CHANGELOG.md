@@ -4,6 +4,27 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.32] - 2026-12-27
+
+### Added
+
+- **Documents open beside the terminal and the board with one click.** This now also works for images and PDF files.
+- **A card on the board opens its plan.** Queue has no place of its own in the menu any more; it belongs to the Kanban page.
+- **Muya registers its tools with Claude Code, Codex and OpenCode by itself,** also with one that you install later.
+- **Tab and Shift-Tab work everywhere:** in dialogs, on pages and in open menus. A ring shows where you are.
+
+### Fixed
+
+- **The word that a crew or a background agent stopped could wait for hours** when unsent text was left in the prompt box of the session that
+  started it. In Claude Code, Muya now waits until you have not typed for two minutes, puts the text aside with Claude's own Ctrl+S, sends the
+  message, and your text comes back as it was. In Codex and OpenCode the message still waits for an empty box.
+- **A question of a crew no longer goes quiet.** If nobody answers, its session is told again, up to three times, an hour apart. You are
+  reminded every two hours while a message cannot be delivered, and the details of a run on the Agents page say why.
+- **An agent that adds a model provider gets the right directions.** Where you approve providers, it is told to name the models, because Muya
+  does not contact the server first. When it named a Password Store entry, it is told that you only confirm that entry.
+- **The list of models no longer says that Pi cannot be used** while one of your own model providers is ready.
+- **This version recognises the terminal service of 5.0.31.** It needs this to keep your open terminals running through the update.
+
 ## [5.0.31] - 2026-12-27
 
 ### Added

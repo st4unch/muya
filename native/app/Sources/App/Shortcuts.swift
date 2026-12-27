@@ -40,6 +40,7 @@ final class ShortcutRouter: NSObject {
 
     /// Returns nil when the key was used.
     func handle(_ e: NSEvent) -> NSEvent? {
+        if KeyWalk.handle(e) == nil { return nil }   // Tab in a dialog, card or page
         guard e.window === controller.window else { return e }
         let k = TerminalView.chord(e)
         let fr = controller.window.firstResponder
@@ -54,7 +55,7 @@ final class ShortcutRouter: NSObject {
         if k.chars == "s", !k.shift, !k.alt, !k.ctrl {
             let c = controller
             let path = c.viewerPath
-            if AppShortcuts.commandSSaves(editorVisible: !c.viewer.isHidden && c.currentPage == nil, dirty: path.map { c.viewer.isDirty($0) } ?? false) { c.saveFile(); return nil }
+            if AppShortcuts.commandSSaves(editorVisible: !c.viewer.isHidden && (c.currentPage == nil || c.currentPage === c.queuePage), dirty: path.map { c.viewer.isDirty($0) } ?? false) { c.saveFile(); return nil }
         }
         if let a = AppShortcuts.action(k), perform(a) { return nil }
         // ⌘ keys a terminal owns: take them before the menu does (⌘C copy / ⌘A select-all would win otherwise).

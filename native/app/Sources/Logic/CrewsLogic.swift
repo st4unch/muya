@@ -47,12 +47,14 @@ public struct CrewRun: Equatable, Sendable {
     public let secrets: [String]
     /// It was given single entries, also when those have ended since.
     public let limited: Bool
+    /// Why its session has not been told of the end or the question yet; empty = nothing waits.
+    public let message: String
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String, let state = State(rawValue: json["state"] as? String ?? "") else { return nil }
         self.id = id; self.state = state; secrets = json["secrets"] as? [String] ?? []; limited = json["limited"] as? Bool ?? !secrets.isEmpty
         func s(_ k: String) -> String { json[k] as? String ?? "" }
-        crew = s("crew"); goal = s("goal"); cwd = s("cwd"); owner = s("owner"); note = s("note")
+        crew = s("crew"); goal = s("goal"); cwd = s("cwd"); owner = s("owner"); note = s("note"); message = s("message")
         items = (json["items"] as? [[String: Any]] ?? []).compactMap(CrewItem.init(json:))
         createdMs = (json["createdMs"] as? NSNumber)?.int64Value ?? 0; endedMs = (json["endedMs"] as? NSNumber)?.int64Value ?? 0
         let t = json["tokens"] as? [String: Any] ?? [:]

@@ -125,7 +125,7 @@ enum ModalLayout {
 final class ModalDocView: NSView { override var isFlipped: Bool { true } }
 
 /// ThemedSegmented with an optional icon in front of each label (Settings > Theme: monitor / sun / moon).
-final class IconSegmented: NSControl {
+final class IconSegmented: WalkControl {
     var options: [String]
     var icons: [ThemeIcon?]
     var selected = 1 { didSet { needsDisplay = true } }
@@ -136,6 +136,9 @@ final class IconSegmented: NSControl {
         setAccessibilityElement(true); setAccessibilityRole(.radioGroup)
     }
     required init?(coder: NSCoder) { fatalError() }
+    override func step(_ d: Int) -> Bool { if options.indices.contains(selected + d) { selected += d; onChange?(selected); sendAction(action, to: target) }; return true }
+    override func press() {}
+    override var ringRadius: CGFloat { 9 }
     override func accessibilityValue() -> Any? { options.indices.contains(selected) ? options[selected] : nil }
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 36) }
@@ -334,7 +337,9 @@ final class ModalButton: NSControl {
     required init?(coder: NSCoder) { fatalError() }
     override var isFlipped: Bool { true }
     /// Shows the focus ring when Tab reaches it.
-    var keyboard = false
+    /// On where a page asks for it, and in every dialog, card and page Tab walks (KeyWalk).
+    var keyboard: Bool { get { asked || KeyWalk.covers(self) } set { asked = newValue } }
+    private var asked = false
     /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
     override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
     override var acceptsFirstResponder: Bool { isEnabled && !(keyboard && Theme.clicking) }
@@ -520,7 +525,7 @@ final class EditorPanel: NSPanel {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.keyCode == 36 || event.keyCode == 76 {
             let inPrompt = firstResponder is NSTextView && !event.modifierFlags.contains(.command)
-            let onButton = firstResponder is ModalButton
+            let onButton = firstResponder is ModalButton || firstResponder is ThemedButton || firstResponder is WalkControl || firstResponder is NSButton
             if !inPrompt && !onButton { onSubmit?(); return true }
             if event.modifierFlags.contains(.command) { onSubmit?(); return true }
         }
@@ -530,7 +535,7 @@ final class EditorPanel: NSPanel {
 
 
 /// Page tabs like today's SSH page: 14px labels, the active one bold with a 2px underline, a rule under all of them.
-final class UnderlineTabs: NSControl {
+final class UnderlineTabs: WalkControl {
     var titles: [String] { didSet { needsDisplay = true } }
     var selected = 0 { didSet { needsDisplay = true } }
     var onChange: ((Int) -> Void)?
@@ -542,6 +547,8 @@ final class UnderlineTabs: NSControl {
         setAccessibilityElement(true); setAccessibilityRole(.radioGroup)
     }
     required init?(coder: NSCoder) { fatalError() }
+    override func step(_ d: Int) -> Bool { if titles.indices.contains(selected + d) { selected += d; onChange?(selected); sendAction(action, to: target) }; return true }
+    override func press() {}
     override func accessibilityValue() -> Any? { titles.indices.contains(selected) ? titles[selected] : nil }
     override var isFlipped: Bool { true }
     private func widths(_ i: Int) -> (x: CGFloat, w: CGFloat) {

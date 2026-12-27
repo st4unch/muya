@@ -13,7 +13,9 @@ public final class ThemedCheckbox: NSControl {
     public var isOn: Bool { didSet { needsDisplay = true } }
     public var onChange: ((Bool) -> Void)?
     /// Tab reaches it, Space turns it and it shows the focus ring.
-    public var keyboard = false
+    /// On where a page asks for it, and in every dialog, card and page Tab walks (KeyWalk).
+    public var keyboard: Bool { get { asked || KeyWalk.covers(self) } set { asked = newValue } }
+    private var asked = false
     /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
     public override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
     public override var acceptsFirstResponder: Bool { keyboard && isEnabled && !Theme.clicking }
@@ -67,7 +69,9 @@ public final class ThemedSelect: NSControl {
     required init?(coder: NSCoder) { fatalError() }
     public override var isFlipped: Bool { true }
     /// Space, Return and the down arrow open it and it shows the focus ring.
-    public var keyboard = false
+    /// On where a page asks for it, and in every dialog, card and page Tab walks (KeyWalk).
+    public var keyboard: Bool { get { asked || KeyWalk.covers(self) } set { asked = newValue } }
+    private var asked = false
     /// Tab stops here whether or not macOS' own "Keyboard navigation" setting is on.
     public override var canBecomeKeyView: Bool { keyboard ? acceptsFirstResponder && !isHiddenOrHasHiddenAncestor : super.canBecomeKeyView }
     public override var acceptsFirstResponder: Bool { !keyboard || (isEnabled && !Theme.clicking) }

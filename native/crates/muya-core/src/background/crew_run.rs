@@ -30,6 +30,8 @@ const RESULT: usize = 3000;
 const RESULTS: usize = 160_000;
 /// How often an agent may give a run that got stuck new tries, before a person has to look.
 const MAX_AGAIN: u32 = 3;
+/// So often a question is told again; each time wakes a model.
+const MAX_REMIND: u32 = 3;
 const NO_PLACE: &str = "All places for background agents are taken. It goes on when one is free.";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +116,9 @@ pub struct Run {
     pub owner_tab: Option<OwnerTab>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice_due: Option<Due>,
+    /// When its owner was last to hear of the question that is open, and how often again since.
+    asked_ms: u64,
+    reminded: u32,
     /// It was given Password Store entries; the list itself is in memory only (`handed`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub limited: bool,
@@ -152,13 +157,15 @@ pub struct Config {
     pub longest: Duration,
     /// What `limits.minutes` counts.
     pub minute: Duration,
+    /// A question that nobody answers is told to the owner again after this long.
+    pub remind: Duration,
     /// Started while a run works, so that the Mac does not go to sleep over it.
     pub awake: Option<PathBuf>,
 }
 
 impl Config {
     pub fn standard(dir: &Path) -> Self {
-        Self { dir: dir.into(), every: Duration::from_millis(500), again: Duration::from_secs(120), longest: Duration::from_secs(24 * 3600), minute: Duration::from_secs(60), awake: Some("/usr/bin/caffeinate".into()) }
+        Self { dir: dir.into(), every: Duration::from_millis(500), again: Duration::from_secs(120), longest: Duration::from_secs(24 * 3600), minute: Duration::from_secs(60), remind: Duration::from_secs(3600), awake: Some("/usr/bin/caffeinate".into()) }
     }
 }
 
@@ -500,7 +507,7 @@ impl Crews {
     /// Until the next look. Without an active run nothing happens until one starts; the long timeout only lets this end with its owner.
     fn pause(&self) {
         let g = self.lock();
-        let t = if g.runs.iter().any(|r| r.state.is_active()) { self.cfg.every } else { Duration::from_secs(60) };
+        let t = if g.runs.iter().any(|r| r.state.is_active()) { self.cfg.every } else { self.cfg.remind.min(Duration::from_secs(60)) };
         let _ = self.wake.wait_timeout(g, t);
     }
 
@@ -531,7 +538,7 @@ impl Crews {
             }
         }
         let (ended, left) = self.settle();
-        if moved || ended {
+        if moved | ended | self.remind() {
             let _ = self.save_runs(&self.lock());
             (self.changed)();
             self.bell.ring();
@@ -573,7 +580,24 @@ impl Crews {
         if r.owner_tab.is_some() {
             let reason = if r.state == RunState::Done { Reason::Finished } else { Reason::Waiting };
             r.notice_due = Some(Due::new(reason, r.notice_due.as_ref()));
+            (r.asked_ms, r.reminded) = (now_ms(), 0);
         }
+    }
+
+    /// A question that its owner heard and nobody answered since is due again. Runs of older versions have no time and stay quiet.
+    fn remind(&self) -> bool {
+        let (now, every) = (now_ms(), self.cfg.remind.as_millis() as u64);
+        let mut any = false;
+        for r in self.lock().runs.iter_mut().filter(|r| r.state == RunState::NeedsYou && r.owner_tab.is_some() && r.asked_ms > 0 && r.reminded < MAX_REMIND) {
+            // While it could not be told, the time does not run.
+            if r.notice_due.is_some() {
+                r.asked_ms = now;
+            } else if now.saturating_sub(r.asked_ms) >= every {
+                r.notice_due = Some(Due::new(Reason::Waiting, None));
+                (r.asked_ms, r.reminded, any) = (now, r.reminded + 1, true);
+            }
+        }
+        any
     }
 
     /// As in [`Manager::on_notice`].
@@ -1279,7 +1303,7 @@ fn view(r: &Run) -> Value {
     let o = v.as_object_mut().expect("a run is an object");
     o.insert("crew".into(), json!(r.crew.name));
     o.insert("limits".into(), json!(r.crew.limits));
-    for k in ["ownerTab", "noticeDue"] {
+    for k in ["ownerTab", "noticeDue", "askedMs", "reminded"] {
         o.remove(k);
     }
     for i in o["items"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {

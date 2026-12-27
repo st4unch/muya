@@ -55,6 +55,10 @@ Terms used below
 - [ ] AC-17: Nothing is typed while the tab is being restarted by the session refresh, or while input is held for a handoff.
 - [ ] AC-18: With a notice held, `muyad` starts no process for it: a test counts 0 starts over 100 screen changes and 3 fallback looks. Two exceptions: right before typing into a Claude tab, one `claude agents` call confirms the session id; and the one notification of AC-20.
 - [ ] AC-20: A notice that is due for more than 10 minutes raises one notification to the operator through the existing notifier (native/crates/muyad/src/prompt_watch.rs:27), with the cleaned name of the agent and of the owner tab. It stays due. The 10 minutes count from the stored time, also across a restart of `muyad`; the notification comes once per notice.
+- [ ] AC-21 (5.0.32): In a Claude tab, a draft that got no key for 2 minutes does not hold the line. Muya puts it aside with Claude's own Ctrl+S, only when Claude shows no other draft aside, and goes on only when it sees the box empty and "draft stashed" above it. The draft is in the box again after the line, also when the line was not taken. After a key of the operator nothing more is pressed. If the box does not empty, that Claude is not asked again. Not when `keybindings.json` names Ctrl+S or `chat:stash`. Text, pasted text and images come back whole.
+- [ ] AC-22 (5.0.32): While a notice waits, the operator's views of the agent or run carry `message`, one fixed sentence with the reason. The same reasons are in `notices.log` in the state folder, with ids and without any name or text.
+- [ ] AC-23 (5.0.32): The operator hears again of a notice every 2 hours while it stays due, within the limit of AC-20 per hour.
+- [ ] AC-24 (5.0.32): A question of a crew run that its owner heard and nobody answered is due again after an hour, at most 3 times.
 - [ ] AC-19: The texts of `start_background_agent`, `read_background_agents` and the skills name `notify`, say that a message comes, and say not to poll.
 
 Exact texts: `[Muya] Background agent "<name>" (<id>) finished. Read it with read_background_agents.` with `failed`, `needs the operator` or `was interrupted by a restart of Muya` in the place of `finished`; `[Muya] Crew run <id> of "<crew>" is done. Read it with read_crew_run.` or `… needs an answer. …`; merged: `[Muya] "<a>", "<b>" and <n> more have stopped or need attention. Read them with read_background_agents or read_crew_run.`
@@ -92,6 +96,8 @@ Exact texts: `[Muya] Background agent "<name>" (<id>) finished. Read it with rea
 | D8 | Rejected: a blocking tool call until the end | Exists as `waitSeconds`; the clients limit the time of a call | drafter |
 | D9 | Rejected for now: hooks of Claude and Codex | They run on tool use or at the end of a turn, so they do not wake an idle session; Muya's hook needs the operator's consent. The tool answer gives the same for a busy one | drafter |
 | D10 | Rejected for now: app-server of Codex, server of opencode | Muya starts both so that each stays in its own tab (5.0.27), and does not use a shared server even where an older Codex offers no `--no-daemon`: whether it can add to an open conversation is not shown, and Muya would depend on a second protocol per program | drafter |
+| D11 (5.0.32) | Claude's own Ctrl+S puts a draft aside | It keeps pasted text and images and brings all back after the next prompt by itself (seen with 2.1.358). Rejected: remove and retype (loses pastes), add the line to the draft (mixes with the operator's words), type anyway (sends the draft). Codex and OpenCode have no such key that was seen to work, so there the line waits and AC-22 and AC-23 apply | main session |
+| D12 (5.0.32) | An agent may still give a stuck run new tries 3 times only | It is the one brake on a run that nobody watches; the operator has none and the refusal says so | main session |
 
 ## 7. 10-Year Operation (short but not empty)
 
@@ -108,7 +114,7 @@ Exact texts: `[Muya] Background agent "<name>" (<id>) finished. Read it with rea
 | # | Assumption | Why it's the most defensible choice | What would falsify it | Risk |
 |---|---|---|---|---|
 | AS1 | A channel push that is accepted reaches Claude | 5.0.27 relies on it; there is no acknowledgement | An owner with a live channel that never hears | One lost notice, logged with its way; `read_background_agents` still works |
-| AS2 | A draft left for hours may hold the line for hours | Mixing with a draft is the worse error, and AC-11 still delivers | The operator reports late notices | Late notice |
+| AS2 | A draft left for hours may hold the line for hours | Mixing with a draft is the worse error, and AC-11 still delivers | The operator reports late notices | Late notice. Falsified on 2026-12-27: one waited about 12 hours; see AC-21 to AC-24 |
 | AS3 | Between the last check and Enter (about 0.2 s) a dialog can still appear | It cannot be closed from outside. The text goes in as a paste, and Enter is sent only if the box is then seen with this line (compared as in AC-14) | A dialog answered by a notice | One wrong answer; the text holds no lone `y` or `1` |
 | AS4 | After `/clear` a Claude tab holds another session, which gets no typed line for agents of the old one | It does not know the task. Whether Claude reports a new id after `/clear`, and what the channel and the tool answer then do, is measured by a test for all three ways and written down | Operators expect it | The end shows on the Agents page only |
 | AS5 | A resumed Claude keeps its session id | The refresh of 5.0.27 relies on it | A resume with a new id | The notice waits; the Agents page shows the end |

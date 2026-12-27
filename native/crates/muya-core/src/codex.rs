@@ -26,36 +26,48 @@ fn command(bin: &str) -> Command {
     cmd
 }
 
+/// The `codex` Muya starts. While there is none the search is repeated after [`MISS_TTL`]: it may be installed while Muya runs.
 pub fn usable() -> Option<&'static str> {
-    static BIN: OnceLock<Option<String>> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let mut candidates = std::env::var_os("PATH")
-            .as_deref()
-            .into_iter()
-            .flat_map(std::env::split_paths)
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join("codex"))
-            .filter(|candidate| candidate.is_file())
-            .filter_map(|candidate| candidate.into_os_string().into_string().ok())
-            .collect::<Vec<_>>();
-        candidates.extend(crate::agents::bin_via_login_shell("codex"));
-        if let Some(home) = std::env::var_os("HOME") {
-            candidates.push(
-                std::path::Path::new(&home)
-                    .join(".local/bin/codex")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+    static FOUND: Mutex<Lookup> = Mutex::new(Lookup { found: None, missed: None });
+    FOUND.lock().unwrap_or_else(|e| e.into_inner()).get(MISS_TTL, find_usable)
+}
+
+const MISS_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+struct Lookup {
+    found: Option<&'static str>,
+    missed: Option<std::time::Instant>,
+}
+
+impl Lookup {
+    fn get(&mut self, ttl: std::time::Duration, find: impl FnOnce() -> Option<String>) -> Option<&'static str> {
+        if self.found.is_none() && self.missed.is_none_or(|at| at.elapsed() >= ttl) {
+            self.found = find().map(|s| &*s.leak()); // at most once
+            self.missed = Some(std::time::Instant::now());
         }
-        candidates.extend(
-            ["codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex"].map(str::to_string),
-        );
-        candidates.into_iter().find(|bin| {
-            crate::opencode::output_capped(command(bin).args(["app-server", "--help"]), crate::opencode::CLI_TIMEOUT)
-                .is_ok_and(|out| out.status.success())
-        })
+        self.found
+    }
+}
+
+fn find_usable() -> Option<String> {
+    let mut candidates = std::env::var_os("PATH")
+        .as_deref()
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join("codex"))
+        .filter(|candidate| candidate.is_file())
+        .filter_map(|candidate| candidate.into_os_string().into_string().ok())
+        .collect::<Vec<_>>();
+    candidates.extend(crate::agents::bin_via_login_shell("codex"));
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(std::path::Path::new(&home).join(".local/bin/codex").to_string_lossy().into_owned());
+    }
+    candidates.extend(["codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex"].map(str::to_string));
+    candidates.into_iter().find(|bin| {
+        crate::opencode::output_capped(command(bin).args(["app-server", "--help"]), crate::opencode::CLI_TIMEOUT)
+            .is_ok_and(|out| out.status.success())
     })
-    .as_deref()
 }
 
 /// Can the installed Codex run its terminal UI without the shared background server (`--no-daemon`)? Newer versions otherwise
@@ -574,6 +586,16 @@ pub fn terminal(leader: i32) -> Option<Terminal> {
 #[cfg(test)]
 mod thread_tests {
     use super::*;
+
+    #[test]
+    fn a_codex_installed_later_is_found_and_then_kept() {
+        let mut l = Lookup { found: None, missed: None };
+        let hour = std::time::Duration::from_secs(3600);
+        assert_eq!(l.get(hour, || None), None);
+        assert_eq!(l.get(hour, || panic!("asked again too soon")), None);
+        assert_eq!(l.get(std::time::Duration::ZERO, || Some("/x/codex".into())), Some("/x/codex"));
+        assert_eq!(l.get(std::time::Duration::ZERO, || panic!("asked again after it was found")), Some("/x/codex"));
+    }
 
     /// A UUIDv7 made at `ms`; `n` keeps ids of one millisecond apart.
     fn id_at(ms: u64, n: u64) -> String {

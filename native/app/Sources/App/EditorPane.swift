@@ -502,6 +502,7 @@ final class EditorSession: NSObject, NSTextStorageDelegate, NSTextViewDelegate, 
             bar.topAnchor.constraint(equalTo: container.topAnchor), bar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             bar.trailingAnchor.constraint(equalTo: container.trailingAnchor), bar.heightAnchor.constraint(equalToConstant: 30),
             sep.topAnchor.constraint(equalTo: bar.bottomAnchor), sep.leadingAnchor.constraint(equalTo: container.leadingAnchor), sep.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            sep.heightAnchor.constraint(equalToConstant: 1),   // a separator without a size yet takes itself for a vertical one and then all the height
             scroll.topAnchor.constraint(equalTo: sep.bottomAnchor), scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor), scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             scroll.trailingAnchor.constraint(equalTo: minimap.leadingAnchor),
             minimap.topAnchor.constraint(equalTo: sep.bottomAnchor), minimap.bottomAnchor.constraint(equalTo: container.bottomAnchor), minimap.trailingAnchor.constraint(equalTo: container.trailingAnchor), minimapWidth,

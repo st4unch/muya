@@ -109,7 +109,7 @@ final class TileGrid: NSView {
 }
 
 /// "Running 2": an icon, a word, a count, and a line under the chosen one.
-final class RunTab: NSControl {
+final class RunTab: WalkControl {
     let title: String, icon: GlyphIcon
     var count = 0 { didSet { if count != oldValue { invalidateIntrinsicContentSize(); needsDisplay = true; speak() } } }
     /// Someone behind this tab waits for an answer.
@@ -127,7 +127,6 @@ final class RunTab: NSControl {
     required init?(coder: NSCoder) { fatalError() }
     private func speak() { setAccessibilityLabel("\(title), \(count)" + (calls ? ", needs you" : "")); setAccessibilityValue(isOn ? 1 : 0) }
     override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { true }
     private let font14 = ThemeFont.sans(13, .semibold), badge = ThemeFont.sans(11, .semibold)
     private func width(_ s: String, _ f: NSFont) -> CGFloat { ceil((s as NSString).size(withAttributes: [.font: f]).width) }
     private var badgeWidth: CGFloat { max(20, width("\(count)", badge) + 12) }
@@ -145,15 +144,14 @@ final class RunTab: NSControl {
         if isOn { Theme.dynamic(.accent).setFill(); NSRect(x: 0, y: bounds.height - 2, width: bounds.width, height: 2).fill() }
     }
     override func mouseDown(with event: NSEvent) { onClick?() }
-    override func keyDown(with event: NSEvent) { if event.keyCode == 36 || event.keyCode == 49 { onClick?() } else { super.keyDown(with: event) } }
     override func accessibilityPerformPress() -> Bool { onClick?(); return true }
-    override var focusRingMaskBounds: NSRect { bounds }
     override func drawFocusRingMask() { NSBezierPath(roundedRect: bounds.insetBy(dx: 0, dy: 3), xRadius: 6, yRadius: 6).fill() }
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
 /// One run in the list.
-final class AgentRunRow: NSControl {
+final class AgentRunRow: NSControl, KeyListRow {
+    var isKeyChoice: Bool { isOn }
     static let height: CGFloat = 60
     private(set) var item: AgentRunsLogic.Item
     var isOn = false { didSet { if isOn != oldValue { needsDisplay = true; setAccessibilitySelected(isOn) } } }
@@ -215,7 +213,7 @@ final class AgentRunRow: NSControl {
     }
     override func accessibilityPerformPress() -> Bool { onPick?(); return true }
     override var focusRingMaskBounds: NSRect { bounds }
-    override func drawFocusRingMask() { bounds.insetBy(dx: 2, dy: 2).fill() }
+    override func drawFocusRingMask() { NSBezierPath(roundedRect: bounds.insetBy(dx: 3, dy: 3), xRadius: 7, yRadius: 7).fill() }
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
@@ -293,7 +291,8 @@ final class FactsView: NSView {
         facts = f
         stack.arrangedSubviews.forEach { stack.removeArrangedSubview($0); $0.removeFromSuperview() }
         values = f.map { x in
-            let l = NSTextField(labelWithString: x.label), v = BackgroundAskParts.text(x.value, ThemeFont.sans(12), .text)
+            let l = NSTextField(labelWithString: x.label)
+            let v = BackgroundAskParts.text(x.value, ThemeFont.sans(12), .text)
             l.font = ThemeFont.sans(12); l.textColor = Theme.dynamic(.textMuted); l.widthAnchor.constraint(equalToConstant: 76).isActive = true
             v.isSelectable = true; v.toolTip = x.value
             if x.label == "Folder" { v.lineBreakMode = .byCharWrapping }   // a path has no spaces to break at

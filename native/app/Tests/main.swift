@@ -221,12 +221,13 @@ test("mouse routing: reporting while the program tracks the mouse, Shift overrid
     check(MouseRoute.decide(programTracksMouse: true, shift: true) == .select, "shift -> select")
     check(MouseRoute.decide(programTracksMouse: false, shift: false) == .select, "no tracking -> select")
     check(MouseRoute.decide(programTracksMouse: false, shift: true) == .select, "no tracking + shift -> select")
-    check(MouseRoute.decide(programTracksMouse: true, shift: false, cmdOnLink: true) == .select, "tracking + cmd on a link -> select (link click)")
-    check(MouseRoute.decide(programTracksMouse: true, shift: false, cmdOnLink: false) == .report, "tracking + cmd off a link -> program")
-    check(MouseRoute.linksActive(programTracksMouse: true, shift: false, cmd: true), "tracking + cmd -> links")
-    check(!MouseRoute.linksActive(programTracksMouse: true, shift: false, cmd: false), "tracking, no modifier -> program, no links")
-    check(MouseRoute.linksActive(programTracksMouse: true, shift: true, cmd: false), "tracking + shift -> links")
-    check(MouseRoute.linksActive(programTracksMouse: false, shift: false, cmd: false), "not tracking -> links")
+    check(MouseRoute.decide(programTracksMouse: true, shift: false, cmd: true, onLink: true) == .select, "tracking + cmd on a link -> select (link click)")
+    check(MouseRoute.decide(programTracksMouse: true, shift: false, onLink: true) == .hold, "tracking, plain press on a link -> held")
+    check(MouseRoute.decide(programTracksMouse: false, shift: false, onLink: true) == .select, "no tracking, press on a link -> select")
+    check(MouseRoute.decide(programTracksMouse: true, shift: false, cmd: true) == .report, "tracking + cmd off a link -> program")
+    check(MouseRoute.linksActive(programTracksMouse: true, option: false), "tracking -> links")
+    check(!MouseRoute.linksActive(programTracksMouse: true, option: true), "tracking + option -> the program, no links")
+    check(MouseRoute.linksActive(programTracksMouse: false, option: true), "not tracking -> links")
 }
 
 test("scroll accumulator keeps the fraction between events") {
@@ -505,6 +506,7 @@ runToolPolicyTests()
 runTerminalGroupTests()
 runNotesSyncTests()
 runRefreshTests()
+runKeyWalkTests()
 
 print("\(ran) tests, \(failures) failures")
 exit(failures == 0 ? 0 : 1)

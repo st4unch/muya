@@ -25,6 +25,10 @@ struct Me {
     soon: Option<Instant>,
     /// Begins to work for so long with the next paste, as if a prompt that was queued had its turn.
     works: Option<u64>,
+    /// What Claude's Ctrl+S put aside. It comes back with the next Enter, or with Ctrl+S in an empty box.
+    aside: Option<String>,
+    /// Ctrl+S does nothing, as in a Claude where that key was given away.
+    keeps: bool,
 }
 
 fn fixture(name: &str) -> String {
@@ -56,6 +60,7 @@ impl Me {
                     let line = format!("\x1b[38;2;136;136;136m{}", "─".repeat(100));
                     rows.resize(n, String::new());
                     rows[n - 1] += "\x1b[7m \x1b[0m";
+                    o += &at(27 - n, &format!("{:>98}", if self.aside.is_some() { "◐ medium · /effort · draft stashed" } else { "◐ medium · /effort" }));
                     o += &at(28 - n, &line);
                     for (i, r) in rows.iter().enumerate() {
                         o += &at(29 - n + i, &format!("{}{r}", if i == 0 { "❯ " } else { "  " }));
@@ -102,6 +107,7 @@ impl Me {
         }
         let text = std::mem::take(&mut self.text);
         say(&self.log, json!({"submit": text, "busy": self.busy.is_some()}));
+        self.text = self.aside.take().unwrap_or_default();
         self.busy = Some(Instant::now() + Duration::from_millis(300));
     }
 
@@ -134,6 +140,15 @@ impl Me {
                     self.text.pop();
                 }
                 '\x03' => self.text.clear(),
+                '\x13' if self.program == "claude" => {
+                    say(&self.log, json!({"ctrl-s": self.text}));
+                    if self.keeps {
+                    } else if self.text.is_empty() {
+                        self.text = self.aside.take().unwrap_or_default();
+                    } else {
+                        self.aside = Some(std::mem::take(&mut self.text));
+                    }
+                }
                 '\x1b' => return String::new(),
                 // Codex and Claude take a suggestion or complete a name with it.
                 '\t' => self.text += "tabbed",
@@ -220,7 +235,7 @@ fn main() {
         return println!("[]");
     }
     let name = tab.unwrap();
-    let mut me = Me { program, log: dir.join(format!("{name}.log")), text: String::new(), shows: std::env::var("STAND_IN_SHOWS").ok(), busy: None, deaf: 0, note: String::new(), ambush: None, soon: None, works: None };
+    let mut me = Me { program, log: dir.join(format!("{name}.log")), text: String::new(), shows: std::env::var("STAND_IN_SHOWS").ok(), busy: None, deaf: 0, note: String::new(), ambush: None, soon: None, works: None, aside: None, keeps: false };
     let (cmd, listed) = (dir.join(format!("{name}.cmd")), dir.join(format!("{name}.claude")));
     // What Claude 2.1.358 keeps about itself. An older one does not, and finds the file of a dead process that had its pid.
     let own = home.join(format!(".claude/sessions/{}.json", std::process::id()));
@@ -294,6 +309,7 @@ fn main() {
                     me.ambush = Some(s.into());
                 }
                 me.works = v["works"].as_u64().or(me.works);
+                me.keeps = v["keeps"].as_bool().unwrap_or(me.keeps);
                 me.deaf = v["deaf"].as_u64().unwrap_or(me.deaf);
                 if let Some(s) = v["session"].as_str() {
                     list(s);

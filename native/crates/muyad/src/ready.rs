@@ -62,6 +62,8 @@ pub struct Look {
     pub busy: bool,
     /// Something is open that takes keys.
     pub asks: bool,
+    /// Claude keeps a draft that was put aside. It has room for one.
+    pub aside: bool,
 }
 
 impl Look {
@@ -112,10 +114,11 @@ fn typed(rows: &[&[Cell]]) -> String {
 fn claude(s: &Screen) -> Look {
     let lines = s.lines();
     let seen = muya_core::screen::parse_claude_screen(&lines);
-    let mut out = Look { text: None, busy: seen.busy == Some(true) || seen.activity.is_some(), asks: seen.permission.is_some() };
+    let mut out = Look { text: None, busy: seen.busy == Some(true) || seen.activity.is_some(), asks: seen.permission.is_some(), aside: false };
     let rule = |l: &String| l.starts_with(&"─".repeat(10));
     let Some(end) = lines.iter().rposition(rule) else { return out };
     let Some(start) = lines[..end].iter().rposition(rule) else { return out };
+    out.aside = start > 0 && lines[start - 1].contains("draft stashed");
     // A line of status that the operator chose can stand in the place of "esc to interrupt".
     out.busy |= lines[..start].iter().rev().take(12).any(|l| l.starts_with(['·', '✢', '✳', '✶', '✻', '✽', '*']) && l.contains('…'));
     let below = lines[end + 1..].join("\n").to_lowercase();
@@ -135,7 +138,7 @@ fn claude(s: &Screen) -> Look {
 fn codex(s: &Screen) -> Look {
     let lines = s.lines();
     let all = lines.join("\n").to_lowercase();
-    let mut out = Look { text: None, busy: lines.iter().any(|l| l.contains("esc to interrupt")), asks: false };
+    let mut out = Look { text: None, busy: lines.iter().any(|l| l.contains("esc to interrupt")), asks: false, aside: false };
     let Some(top) = s.rows.iter().rposition(|r| r.first().is_some_and(|c| c.text == "›" && c.bold)) else { return out };
     let end = top + lines[top..].iter().position(|l| l.trim().is_empty()).unwrap_or(lines.len() - top);
     let below: Vec<&String> = lines[end..].iter().filter(|l| !l.trim().is_empty()).collect();
@@ -158,7 +161,7 @@ fn opencode(s: &Screen) -> Look {
     let lines = s.lines();
     let seen = muya_core::opencode::parse_screen(&lines);
     let lost = ["Reconnecting to the server automatically.", "Your session will resume automatically."];
-    let mut out = Look { text: None, busy: seen.busy, asks: seen.permission.is_some() || lines.iter().any(|l| lost.iter().any(|w| l.contains(w))) };
+    let mut out = Look { text: None, busy: seen.busy, asks: seen.permission.is_some() || lines.iter().any(|l| lost.iter().any(|w| l.contains(w))), aside: false };
     let Some((cx, cy)) = s.cursor.map(|(x, y)| (usize::from(x), usize::from(y))) else { return out };
     let cell = |x: usize, y: usize| s.rows.get(y).and_then(|r| r.get(x)).map_or("", |c| c.text.as_str());
     let blank = |x: usize, y: usize| cell(x, y).trim().is_empty();

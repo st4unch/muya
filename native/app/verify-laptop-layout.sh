@@ -38,7 +38,7 @@ sheet() { # <name> <command that opens it> <command that closes it>
 
 for size in "1512 900" "1352 800" "1147 700"; do
   dbg "window $size" >/dev/null; sleep 0.8
-  for item in Control Files Sessions Queue Kanban Resources MCP SSH Schedules Agents; do page "$item" "rail $item"; done
+  for item in Control Files Sessions Kanban Resources MCP SSH Schedules Agents; do page "$item" "rail $item"; done
   page "Agents configuration" "cfg-view config"; dbg "cfg-view agents" >/dev/null
   dbg "rail Resources" >/dev/null; sleep 0.3
   for tab in skills agents hooks marketplace; do page "Resources $tab" "resources-tab $tab"; done

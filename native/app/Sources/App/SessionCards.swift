@@ -5,7 +5,7 @@
 import AppKit
 
 /// 22 px card button of today's Sessions page: mono 11, radius 5, optional 12 px icon (.md = download, Attach/Open = plug, Stop = square).
-final class CardButton: NSControl {
+final class CardButton: WalkControl {
     var title: String { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
     var style: ThemedButton.Style = .ghost { didSet { needsDisplay = true } }
     var indigo = false { didSet { needsDisplay = true } }
@@ -19,8 +19,9 @@ final class CardButton: NSControl {
         setAccessibilityRole(.button); setAccessibilityLabel(title)
     }
     required init?(coder: NSCoder) { fatalError() }
+    override func press() { onClick?() }
+    override var ringRadius: CGFloat { 5 }
     override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { true }
     private static let labelFontCached = ThemeFont.mono(11, .semibold)
     private var labelFont: NSFont { Self.labelFontCached }
     private static func ap(_ dark: NSColor, _ light: NSColor) -> NSColor { NSColor(name: nil) { a in a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light } }
@@ -51,7 +52,6 @@ final class CardButton: NSControl {
         pressed = false; needsDisplay = true
         if fire { onClick?() }
     }
-    override func keyDown(with event: NSEvent) { if event.keyCode == 36 || event.keyCode == 49 { onClick?() } else { super.keyDown(with: event) } }
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
@@ -292,7 +292,7 @@ final class SessionsDocView: NSView { override var isFlipped: Bool { true } }
 
 
 /// The two tabs of today's Sessions page: an icon + label each, the active one on a soft pill with an indigo icon.
-final class SessionTabs: NSControl {
+final class SessionTabs: WalkControl {
     var titles: [String]
     var selected = 0 { didSet { needsDisplay = true } }
     var onChange: ((Int) -> Void)?
@@ -305,6 +305,8 @@ final class SessionTabs: NSControl {
         setAccessibilityElement(true); setAccessibilityRole(.radioGroup); setAccessibilityLabel("Sessions view")
     }
     required init?(coder: NSCoder) { fatalError() }
+    override func step(_ d: Int) -> Bool { if titles.indices.contains(selected + d) { selected += d; onChange?(selected) }; return true }
+    override func press() {}
     override var isFlipped: Bool { true }
     override func accessibilityValue() -> Any? { titles.indices.contains(selected) ? titles[selected] : nil }
     private func frame(_ i: Int) -> NSRect {

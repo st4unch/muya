@@ -2,7 +2,7 @@
 # muya-verify: gui
 # docs/prd-agent-model-providers.md: the Configuration page of the real dev app (AC-25, 28, 29, 31, 32, 33, 35, 37, 38, 41, 43, 67, 68) against a throwaway
 # stack (own HOME, own sockets), the fake model provider on loopback, the stand-in Pi and a stand-in `claude`.
-# CFG_ONLY=agent runs only the import and the proposals. The page's real buttons
+# CFG_ONLY=answers runs only what the two tools tell an agent, CFG_ONLY=agent that, the import and the proposals. The page's real buttons
 # are pressed through the app's debug socket. Screenshots in dark and light (CFG_SHOTS). Stops only the pids it started.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."          # native/

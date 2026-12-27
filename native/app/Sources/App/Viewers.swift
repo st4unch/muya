@@ -100,7 +100,7 @@ final class ViewerPane: NSView {
             closeButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             closeButton.widthAnchor.constraint(equalToConstant: 20),
             separator.topAnchor.constraint(equalTo: header.bottomAnchor), separator.leadingAnchor.constraint(equalTo: leadingAnchor),
-            separator.trailingAnchor.constraint(equalTo: trailingAnchor),
+            separator.trailingAnchor.constraint(equalTo: trailingAnchor), separator.heightAnchor.constraint(equalToConstant: 1),
         ])
         nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     }
@@ -115,6 +115,9 @@ final class ViewerPane: NSView {
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 
     @objc private func close() { onClose?() }
+
+    /// A text file takes the keyboard when it opens (the Files screen); not when it opens beside a terminal.
+    var takesFocus = true
 
     /// Bumped by every `show`: a slow read that finishes after the user opened another file is dropped.
     private var loadGeneration = 0
@@ -139,7 +142,7 @@ final class ViewerPane: NSView {
         if let s = sessions[url.path], kind == .text || (kind == .markdown && markdownEditing.contains(url.path)) {
             install(s.container, note: s.note, name: url.lastPathComponent)
             s.reconcile(); s.refreshChrome()
-            DispatchQueue.main.async { s.focus() }
+            if takesFocus { DispatchQueue.main.async { s.focus() } }
             return
         }
         install(loadingView(), note: "Loading…", name: url.lastPathComponent)
@@ -311,7 +314,7 @@ final class ViewerPane: NSView {
             if p.size >= LargeFile.largeBytes { note += " · large file (\(ByteCountFormatter.string(fromByteCount: Int64(p.size), countStyle: .file))): highlighting, map and diff are off" }
             if doc.features.readOnly == .truncated { note += " · first \(ByteCountFormatter.string(fromByteCount: Int64(LargeFile.headBytes), countStyle: .file)) only, read-only" }
             s.note = note
-            DispatchQueue.main.async { s.focus() }
+            if takesFocus { DispatchQueue.main.async { s.focus() } }
             return (s.container, note)
         case .unreadable, nil: return message("This file could not be read.")
         }

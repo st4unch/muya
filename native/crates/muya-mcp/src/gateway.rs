@@ -316,7 +316,7 @@ fn rank_tools(entries: &[CatalogEntry], index: &Index, query: &str, limit: usize
     let mut hits: Vec<&CatalogEntry> = ranked.iter().take(limit).map(|hit| &entries[hit.index]).collect();
     let mut mode = setting.as_ref().map(|_| "keyword");
     SEARCH_AUDIT.set(None);
-    if let Some(setting) = setting.filter(|s| s.mode == SearchMode::Always || weak_hits(&ranked)) {
+    if setting.is_some_and(|s| s.mode == SearchMode::Always || weak_hits(&ranked)) {
         if let Ok(stream) = UnixStream::connect(super::app_socket_path()) {
             let reply = broker_rerank(stream, &query);
             let candidates = model_candidates(entries, &ranked);

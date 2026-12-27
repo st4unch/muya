@@ -163,8 +163,8 @@ pub(super) fn looks_like_key(text: &str) -> bool {
     holds_key(text)
 }
 
-/// The record a draft stands for. Nothing is looked up: the address is resolved when the operator asks for it.
-pub(super) fn record(d: Draft, session: &str, label: &str, need_models: bool) -> Result<Provider, String> {
+/// The record a draft stands for, maybe still without models. Nothing is looked up: the address is resolved when the operator asks for it.
+pub(super) fn record(d: Draft, session: &str, label: &str) -> Result<Provider, String> {
     let header_names = d.header_names.unwrap_or_default();
     if header_names.iter().any(|n| !header_allowed(&n.trim().to_ascii_lowercase(), "x")) {
         return Err(bad("headerNames", "holds names of headers that may be sent, without their values."));
@@ -180,7 +180,7 @@ pub(super) fn record(d: Draft, session: &str, label: &str, need_models: bool) ->
         source: Some("agent".into()),
         ..Default::default()
     };
-    let mut p = if need_models { patched(None, &patch) } else { draft(None, &patch) }.map_err(|e| e.replace("\"baseUrl\"", "\"url\""))?;
+    let mut p = draft(None, &patch).map_err(|e| e.replace("\"baseUrl\"", "\"url\""))?;
     let url = Url::parse(&p.base_url).map_err(|_| bad("url", "is not a web address."))?;
     if url.query_pairs().any(|(name, value)| credential_param(&name) || holds_key(&value)) {
         return Err(NEVER.into());
@@ -214,10 +214,16 @@ impl Providers {
         }
     }
 
-    pub(super) fn propose_draft(&self, d: Draft, entry: Option<String>, who: &Adder) -> Result<Proposed, String> {
+    /// `adds`: agents may add providers on their own here, so naming an entry would have been a check at once.
+    pub(super) fn propose_draft(&self, d: Draft, entry: Option<String>, adds: bool, who: &Adder) -> Result<Proposed, String> {
         // An agent the operator started has no session: it is told apart by itself.
         let session: &str = if who.owner.is_empty() { &who.caller } else { &who.owner };
-        let mut new = record(d, session, &who.label, true)?;
+        let mut new = record(d, session, &who.label)?;
+        // Before the operator approved it no server is contacted, not even for its list of models.
+        if new.models.is_empty() {
+            let why = if adds { "Without `secret` this is only a proposal to the operator" } else { "The operator approves model providers here" };
+            return Err(bad("models", format_args!("needs at least one model id. {why}, so Muya does not contact the server first and has no list to choose from: name the ids to use in `models`.")));
+        }
         new.suggested_secret = entry;
         let mut g = self.lock();
         self.prune(&mut g);

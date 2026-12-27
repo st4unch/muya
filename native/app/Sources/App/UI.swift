@@ -293,6 +293,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     let files = FileTreePanel()
     let sideSplit = NSSplitView()
     let viewer = ViewerPane()
+    private(set) var viewerSplit: ViewerSplit?
     let sessionsPage: SessionsPage
     let schedulesPage: SchedulesPage
     let backgroundPage: BackgroundAgentsPage
@@ -367,6 +368,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         tileView = TileContainer(store: store, first: Tile(store: store))
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 700), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         super.init()
+        KeyWalk.main = window
         store.delegate = self
         statusStrip.onRestart = { [weak self] in self?.installUpdate() }
         NotificationCenter.default.addObserver(forName: UpdateCenter.changed, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.refreshFrame() } }
@@ -416,6 +418,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
         SettingsController.applyAppearance(store.prefs.string("appearance"))
         queuePage.cwdProvider = { [weak self] in self?.store.selected?.cwd }
+        queuePage.onOpenDocument = { [weak self] path in self?.openDocument(path) }
         queuePage.pathsProvider = { [weak self] in self?.store.sessions.map(\.cwd) ?? [] }
         for page in [sessionsPage, backgroundPage, schedulesPage, queuePage, sshPage, resourcesPage, mcpPage] as [PageView] { page.onClose = { [weak self] in self?.showPage(nil) } }
         sessionsPage.onResume = { [weak self] _ in self?.showPage(nil) }
@@ -469,6 +472,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     func openViewer(_ url: URL, _ kind: FileKind, revealInList: Bool = true) {
         let path = url.path
+        viewer.takesFocus = filesMode   // beside the terminal or the board the keyboard stays where it is
         if !openFilePaths.contains(path) { openFilePaths.append(path) }
         if viewerPath != path || viewer.isHidden { viewer.show(url, kind: kind) }
         viewerPath = path
@@ -481,11 +485,18 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
     }
 
+    /// A click on a document (a path in a terminal, a Kanban card). Regular files only: reading a FIFO or a device would block.
+    func openDocument(_ path: String) {
+        guard FileProbe.isRegular(path) else { NSSound.beep(); return }
+        let url = URL(fileURLWithPath: path)
+        openViewer(url, FileKind.detect(url))
+    }
+
     func hideViewer() {
         guard !viewer.isHidden else { return }
         viewer.isHidden = true
         refreshFrame()
-        window.makeFirstResponder(terminal)
+        restoreFocus()
     }
 
     func closeViewer() {
@@ -698,6 +709,8 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
             hideViewer()
             page.isHidden = false
             page.didShow()
+            // A page that focused nothing of its own takes the keyboard itself, so nothing is typed into the terminal behind it.
+            if page.walksKeys, (window.firstResponder as? NSView)?.isDescendant(of: page) != true { window.makeFirstResponder(page) }
         } else {
             restoreFocus()
         }
@@ -940,12 +953,12 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         main.addSubview(banner)
         viewer.translatesAutoresizingMaskIntoConstraints = false
         viewer.isHidden = true
-        main.addSubview(viewer)
         for v in [sessionsPage, backgroundPage, schedulesPage, queuePage, sshPage, resourcesPage, mcpPage] as [PageView] {
             v.isHidden = true
             Kit.pin(v, in: main)
         }
         slashPopover.translatesAutoresizingMaskIntoConstraints = false
+        main.addSubview(viewer)   // over the pages: with no room beside the Kanban board a document covers it
         main.addSubview(slashPopover)
         Kit.pin(slashPopover, in: main)
         wireSlash()
@@ -963,7 +976,9 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
             viewer.leadingAnchor.constraint(equalTo: main.leadingAnchor), viewer.trailingAnchor.constraint(equalTo: main.trailingAnchor),
         ])
         split.addArrangedSubview(side)
-        split.addArrangedSubview(InspectorSplit(content: main, inspector: inspector))
+        let documents = ViewerSplit(content: main, viewer: viewer)
+        viewerSplit = documents
+        split.addArrangedSubview(InspectorSplit(content: documents, inspector: inspector))
         split.setHoldingPriority(.init(260), forSubviewAt: 0)
         split.setPosition(250, ofDividerAt: 0)
         return split
@@ -1041,7 +1056,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     private func wireTile(_ t: Tile) {
         t.terminal.onGrid = { [weak self] view, cols, rows in self?.gridChanged(view, cols, rows) }
-        t.terminal.onOpenFile = { [weak self] url in self?.openViewer(url, FileKind.detect(url)) }
+        t.terminal.onOpenFile = { [weak self] url in self?.openDocument(url.path) }
         t.terminal.onTerminalHere = { [weak self] dir in
             guard let self else { return }
             self.hideViewer()

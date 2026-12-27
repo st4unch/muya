@@ -35,7 +35,7 @@ final class TerminalView: MTKView, NSTextInputClient {
     private var keyboardObserver: NSObjectProtocol?
     private var scroll = ScrollAccumulator()
     private(set) var lastGrid = (cols: 0, rows: 0)
-    private enum Drag { case none, report, select }
+    private enum Drag { case none, report, select, hold }
     private var drag = Drag.none
     private var lastReported = (col: -1, row: -1)
     private var autoscroll: Timer?
@@ -165,6 +165,7 @@ final class TerminalView: MTKView, NSTextInputClient {
         store.cell = (renderer.atlas.cellW, renderer.atlas.cellH)
         guard g.cols != lastGrid.cols || g.rows != lastGrid.rows else { return }
         lastGrid = (g.cols, g.rows)
+        clearLink()   // the rows are laid out anew: the path is somewhere else now
         renderer.setGrid(cols: g.cols, rows: g.rows)
         onGrid?(self, g.cols, g.rows)
         requestDraw()
@@ -436,8 +437,8 @@ final class TerminalView: MTKView, NSTextInputClient {
         pressCell = (c, r)
         pressedLink = nil
         if event.clickCount == 1, linksActive(event), let hit = linkHit, hit.contains(c, r) { pressedLink = hit }
-        let cmdOnLink = event.modifierFlags.contains(.command) && pressedLink != nil   // ⌘-click on a path: ours, not the program's
-        switch MouseRoute.decide(programTracksMouse: s.replica.mouseTracking, shift: event.modifierFlags.contains(.shift), cmdOnLink: cmdOnLink) {
+        switch MouseRoute.decide(programTracksMouse: s.replica.mouseTracking, shift: event.modifierFlags.contains(.shift), cmd: event.modifierFlags.contains(.command), onLink: pressedLink != nil) {
+        case .hold: drag = .hold
         case .report:
             drag = .report
             s.replica.clearSelection() // any click that goes to the program also drops the old selection
@@ -452,9 +453,20 @@ final class TerminalView: MTKView, NSTextInputClient {
         }
     }
 
+    /// The held press was not a click on the path: the program gets it now, and the rest of the gesture.
+    private func releaseHold(_ s: SessionModel, _ mods: UInt16) {
+        pressedLink = nil
+        drag = .report
+        s.replica.clearSelection(); requestDraw()
+        lastReported = pressCell
+        store.sendMouse(session: s, col: pressCell.0, row: pressCell.1, button: "left", action: "press", mods: mods)
+    }
+
     override func mouseDragged(with event: NSEvent) {
         guard let s = session else { return }
+        if drag == .hold, cell(at: event) != pressCell { releaseHold(s, Self.mods(event.modifierFlags)) }
         switch drag {
+        case .hold: break
         case .report:
             let (c, r) = cell(at: event)
             guard (c, r) != lastReported else { return }
@@ -475,14 +487,17 @@ final class TerminalView: MTKView, NSTextInputClient {
         defer { drag = .none; autoscroll?.invalidate(); autoscroll = nil; pressedLink = nil }
         guard let s = session else { return }
         let (c, r) = cell(at: event)
-        if let hit = pressedLink, drag == .select, hit.contains(c, r) {   // press and release on the same link, no drag: its menu
-            s.replica.selectionRelease(col: c, row: r); requestDraw()
+        if let hit = pressedLink, drag == .select || drag == .hold, hit.contains(c, r) {   // press and release on the same link, no drag
+            if drag == .select { s.replica.selectionRelease(col: c, row: r); requestDraw() }
+            if hit.kind == .file { onOpenFile?(URL(fileURLWithPath: hit.path)); return }
             let menu = pathMenu(for: hit)
             lastPathMenu = menu.items.map { $0.isSeparatorItem ? "-" : $0.title }
             if !Self.captureMenus { menu.popUp(positioning: nil, at: convert(event.locationInWindow, from: nil), in: self) }
             return
         }
+        if drag == .hold { releaseHold(s, Self.mods(event.modifierFlags)) }
         switch drag {
+        case .hold: break
         case .report: store.sendMouse(session: s, col: c, row: r, button: "left", action: "release", mods: Self.mods(event.modifierFlags))
         case .select: s.replica.selectionRelease(col: c, row: r); requestDraw()
         case .none: break
@@ -522,15 +537,15 @@ final class TerminalView: MTKView, NSTextInputClient {
         }
     }
 
-    // MARK: Path links (classic's terminal path links: hover a path that exists, click or right-click for its menu)
+    // MARK: Path links (hover a path that exists; a click opens a file, a right-click shows the menu, a folder always shows it)
 
-    /// False while the program owns the mouse (and Shift is not held): the click is the program's.
+    /// False only while the program tracks the mouse and Option is held: then the click is the program's.
     private func linksActive(_ event: NSEvent) -> Bool {
         guard let s = session else { return false }
-        return MouseRoute.linksActive(programTracksMouse: s.replica.mouseTracking, shift: event.modifierFlags.contains(.shift), cmd: event.modifierFlags.contains(.command))
+        return MouseRoute.linksActive(programTracksMouse: s.replica.mouseTracking, option: event.modifierFlags.contains(.option))
     }
 
-    /// Pressing or releasing ⌘ / Shift while the pointer rests on a path: show or clear the underline without a move.
+    /// Pressing or releasing Option while the pointer rests on a path: show or clear the underline without a move.
     override func flagsChanged(with event: NSEvent) {
         super.flagsChanged(with: event)
         guard let w = window, session != nil else { return }

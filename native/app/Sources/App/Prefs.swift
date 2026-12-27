@@ -59,7 +59,8 @@ final class PanelPrefs {
     }
 
     /// The inspector's breakpoint (usePanelLayout `narrow`): the window is below 1280 px.
-    private var narrowWindow: Bool { (c.window.contentView?.bounds.width ?? c.window.frame.width) < 1280 }
+    /// A document beside the terminal needs the room too, so the breakpoint is higher while one is open.
+    private var narrowWindow: Bool { (c.window.contentView?.bounds.width ?? c.window.frame.width) < (c.documentBeside ? ViewerPlacement.inspectorWindow : 1280) }
     private var lastNarrow: Bool?
     private enum AutoHidden { case none, page, narrow }
     private var auto = AutoHidden.none   // why the inspector is hidden without the operator having closed it
@@ -71,7 +72,11 @@ final class PanelPrefs {
     }
     private var resizeSettle: Timer?
 
+    /// A document opened or closed beside the terminal: the inspector goes or comes back (`narrowWindow`).
+    func windowSizeClassChanged() { DispatchQueue.main.async { [weak self] in self?.settleResize() } }
+
     private func settleResize() {
+        c.placeViewer()
         let narrow = narrowWindow
         defer { lastNarrow = narrow }
         syncInspector(crossed: lastNarrow.map { $0 != narrow } ?? false)

@@ -29,7 +29,7 @@ final class StepperRow: NSView {
 }
 
 /// A collapsible section heading of the popover: chevron + label (the same 11 px / 600 label style), a button for accessibility.
-final class SectionHeader: NSControl {
+final class SectionHeader: WalkControl {
     let title: String
     var open: Bool { didSet { needsDisplay = true } }
     var onToggle: (() -> Void)?
@@ -43,6 +43,7 @@ final class SectionHeader: NSControl {
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
     required init?(coder: NSCoder) { fatalError() }
+    override var ringRadius: CGFloat { 6 }
     override var isFlipped: Bool { true }
     override func isAccessibilityExpanded() -> Bool { open }
     override func accessibilityValue() -> Any? { open ? "expanded" : "collapsed" }
@@ -64,7 +65,7 @@ final class SectionHeader: NSControl {
 }
 
 /// One terminal font family of the FONTS list: tick + name (30 px, like a scheme row).
-final class FontRow: NSControl {
+final class FontRow: WalkControl, KeyListRow {
     let name: String
     var on: Bool { didSet { needsDisplay = true } }
     var onPick: ((String) -> Void)?
@@ -78,6 +79,8 @@ final class FontRow: NSControl {
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
     required init?(coder: NSCoder) { fatalError() }
+    var isKeyChoice: Bool { on }
+    override var ringRadius: CGFloat { 6 }
     override var isFlipped: Bool { true }
     override func accessibilityValue() -> Any? { on ? 1 : 0 }
     override func accessibilityPerformPress() -> Bool { onPick?(name); return true }
@@ -214,7 +217,7 @@ enum AppearancePopover {
 }
 
 /// One colour scheme of the popover: tick, a swatch drawn from the scheme's own palette (background, "A", six colour dots) and its name.
-final class SchemeRow: NSControl {
+final class SchemeRow: WalkControl, KeyListRow {
     let id: String, label: String
     var on: Bool { didSet { needsDisplay = true } }
     var onPick: ((String) -> Void)?
@@ -228,6 +231,8 @@ final class SchemeRow: NSControl {
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
     required init?(coder: NSCoder) { fatalError() }
+    var isKeyChoice: Bool { on }
+    override var ringRadius: CGFloat { 6 }
     override var isFlipped: Bool { true }
     override func accessibilityValue() -> Any? { on ? 1 : 0 }
     override func accessibilityPerformPress() -> Bool { onPick?(id); return true }
@@ -266,7 +271,7 @@ private final class FieldHeadingView: NSView {
 }
 
 /// One status field: check mark, label on the left, live value right-aligned (classic StatusPicker row: 28 px, 13 px label, 12 px muted value).
-private final class FieldRowView: NSControl {
+private final class FieldRowView: WalkControl, KeyListRow {
     let id: String, label: String, value: String?
     var on: Bool { didSet { needsDisplay = true } }
     var onPick: ((String) -> Void)?
@@ -278,6 +283,8 @@ private final class FieldRowView: NSControl {
         setAccessibilityRole(.checkBox); setAccessibilityLabel(label)
     }
     required init?(coder: NSCoder) { fatalError() }
+    var isKeyChoice: Bool { on }
+    override var ringRadius: CGFloat { 6 }
     override var isFlipped: Bool { true }
     override func accessibilityValue() -> Any? { on ? 1 : 0 }
     override func accessibilityPerformPress() -> Bool { onPick?(id); return true }

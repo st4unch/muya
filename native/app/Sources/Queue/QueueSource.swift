@@ -47,6 +47,8 @@ protocol QueueSource {
     func queue(cwd: String) -> QueueSnapshot
     func commits(cwd: String, limit: Int) -> [CommitNode]
     func cards(cwd: String) -> [KanbanCard]
+    /// The file a click on a card opens: the PRD, else its progress file; nil when neither is there any more.
+    func document(slug: String, cwd: String) -> String?
     /// INTERIM: persists to a copy, never to the original file.
     func setStatus(slug: String, column: KanbanColumn, cwd: String) -> Bool
 }
@@ -234,6 +236,11 @@ final class LocalQueueSource: QueueSource {
             out.append(KanbanCard(slug: slug, title: title, status: KanbanFile.status(of: shown), file: n))
         }
         return out
+    }
+
+    func document(slug: String, cwd: String) -> String? {
+        let docs = (root(of: cwd) ?? cwd) + "/docs"
+        return ["\(docs)/prd-\(slug).md", "\(docs)/prd-\(slug).progress.md"].first { FileManager.default.fileExists(atPath: $0) }
     }
 
     func copyPath(cwd: String, file: String) -> String {

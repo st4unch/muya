@@ -73,7 +73,15 @@ dbg "queue-page kanban" >/dev/null; sleep 1
 S=$(dbg queue-state); has "$S" "Draft=2 In Progress=3 Review=2 Done=1"; ok $? "8 cards in 4 columns ($(echo "$S" | grep '^kanban'))"
 dbg "kanban-select export-csv" >/dev/null; sleep 0.5; shot "$W" kanban-dark
 dbg "appearance light" >/dev/null; sleep 1; shot "$W" kanban-light
+dbg "kanban-click export-csv" >/dev/null; sleep 1
+R=$(dbg viewer-place); echo "  $R"; has "$R" "shown=true place=beside"; ok $? "a click on a card opens its document beside the board"
+has "$R" "/docs/prd-export-csv"; ok $? "… the document of that card"
+has "$R" "focus=KanbanView"; ok $? "… and the keyboard stays on the board"
+shot "$W" kanban-document
+dbg "rail Control" >/dev/null; sleep 0.5; has "$(dbg viewer-place)" "shown=false"; ok $? "leaving the page closes the pane"
+dbg "queue-page kanban" >/dev/null; sleep 1
 dbg "kanban-drag billing done" >/dev/null; sleep 1.5
+has "$(dbg viewer-place)" "shown=false"; ok $? "dragging a card opens nothing"
 has "$(dbg queue-state)" "Draft=1 In Progress=3 Review=2 Done=2"; ok $? "dragging billing to Done moves it"
 dbg "kanban-select audit-log" >/dev/null
 dbg "kanban-key right opt" >/dev/null; sleep 1

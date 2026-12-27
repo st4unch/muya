@@ -819,7 +819,7 @@ fn handle_local_tool(name: &str, args: Value) -> Result<Value, (i64, String)> {
                 all.as_object_mut().map(|a| a.remove("ok"));
                 Ok(tool_ok(text_output::data(&all), Some(all)))
             } else {
-                Ok(provider_answer(&resp))
+                Ok(provider_answer(&resp, !args["secret"].is_null()))
             }
         }
         "list_crews" | "save_crew" | "run_crew" | "read_crew_run" | "continue_crew_run" | "stop_crew_run" => {
@@ -1708,8 +1708,9 @@ fn handle_method(method: &str, params: &Value) -> Result<Value, (i64, String)> {
     }
 }
 
-/// What `model_provider_propose` came to. Server names and reasons stand in it as data.
-fn provider_answer(resp: &Value) -> Value {
+/// What `model_provider_propose` came to. Server names and reasons stand in it as data. `named`: the call named an entry
+/// of the Password Store; the answer says no more about the key than that.
+fn provider_answer(resp: &Value, named: bool) -> Value {
     let id = resp["id"].as_str().unwrap_or_default();
     let names = |v: &Value| v.as_array().into_iter().flatten().filter_map(|m| m.as_str().or(m["id"].as_str())).collect::<Vec<_>>().join(", ");
     let mut data = resp.clone();
@@ -1721,10 +1722,10 @@ fn provider_answer(resp: &Value) -> Value {
             let why: Vec<&str> = resp["checks"].as_array().into_iter().flatten().filter(|c| c["outcome"] == "failed").filter_map(|c| c["text"].as_str()).collect();
             tool_ok(format!("Not added. {}", why.join(" ")), Some(data))
         }
-        _ => tool_ok(
-            format!("Proposed model provider '{id}' (pending). The operator must approve it in Muya › Agents › Configuration and enter the key there; until then it cannot be used."),
-            Some(data),
-        ),
+        _ => {
+            let key = if named { "confirm the Password Store entry you named" } else { "enter the key" };
+            tool_ok(format!("Proposed model provider '{id}' (pending). The operator must approve it in Muya › Agents › Configuration and {key} there; until then it cannot be used."), Some(data))
+        }
     }
 }
 

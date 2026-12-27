@@ -24,7 +24,7 @@ for size in "1120 732" "1440 900"; do
   dbg "window $size" >/dev/null
   for theme in dark light; do
     dbg "appearance $theme" >/dev/null; sleep 1
-    dbg "grid off" >/dev/null; for item in Control Files Sessions Queue Kanban Resources SSH Schedules; do dbg "rail $item" >/dev/null; sleep 0.6; check "$item $theme $size"; done
+    dbg "grid off" >/dev/null; for item in Control Files Sessions Kanban Resources SSH Schedules; do dbg "rail $item" >/dev/null; sleep 0.6; check "$item $theme $size"; done
     dbg "rail Control" >/dev/null; dbg "grid on" >/dev/null; sleep 1; check "grid $theme $size"; dbg "grid off" >/dev/null
   done
 done

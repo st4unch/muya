@@ -53,15 +53,20 @@ enum GridLayout {
 
 enum MouseRoute: Equatable {
     case report, select
+    /// The press is on an existing path while the program tracks the mouse: nobody gets it yet. Released on the same cell it opens
+    /// the path; moved, it was a drag for the program, which then receives the press as well.
+    case hold
 
-    /// While the program in the PTY tracks the mouse, clicks go to it; Shift keeps selection local, and so does Command
-    /// on a path link (`cmdOnLink`: Command is held and the pointer is on an existing path).
-    static func decide(programTracksMouse: Bool, shift: Bool, cmdOnLink: Bool = false) -> MouseRoute {
-        programTracksMouse && !shift && !cmdOnLink ? .report : .select
+    /// While the program in the PTY tracks the mouse, clicks go to it; Shift keeps selection local. `onLink`: the press is on an
+    /// existing path (never true with Option held, see `linksActive`); Command there is ours from the start.
+    static func decide(programTracksMouse: Bool, shift: Bool, cmd: Bool = false, onLink: Bool = false) -> MouseRoute {
+        guard programTracksMouse, !shift else { return .select }
+        return !onLink ? .report : cmd ? .select : .hold
     }
 
-    /// Path links (hover underline, click menu) are live unless the program owns the mouse; Shift or Command bring them back.
-    static func linksActive(programTracksMouse: Bool, shift: Bool, cmd: Bool) -> Bool { !programTracksMouse || shift || cmd }
+    /// Path links (hover underline, click) are live, also in a program that tracks the mouse (Claude Code does). There Option hands
+    /// the click to the program.
+    static func linksActive(programTracksMouse: Bool, option: Bool) -> Bool { !programTracksMouse || !option }
 }
 
 /// Turns wheel / trackpad deltas into whole lines, keeping the fraction for the next event.

@@ -4,6 +4,7 @@
 //! own broker socket has no path here, so `agent_ops.upsert` stays operator-only).
 
 use crate::Muyad;
+use muya_core::agent_setup::{before_start, Client};
 use muya_core::{agent_files, agent_ops, agents, metrics};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -115,7 +116,11 @@ pub fn call(
             let wt = muya_core::fs::create_worktree(top, branch.to_string())?;
             Ok(json!(std::path::Path::new(&wt).join(rel).to_string_lossy()))
         }),
-        "agents.codex_bin" => Some(Ok(json!(muya_core::codex::usable()))),
+        "agents.codex_bin" => {
+            let bin = muya_core::codex::usable();
+            before_start(Client::Codex, bin.is_some());
+            Some(Ok(json!(bin)))
+        }
         // Whether that Codex lists `--no-daemon`: the app then starts its TUI with it.
         "agents.codex_no_daemon" => Some(Ok(json!(muya_core::codex::no_daemon()))),
         "agents.codex_transcript" => from(&|v| {
@@ -124,13 +129,19 @@ pub fn call(
         }),
         "agents.codex_list" => Some(to_value(&muya_core::codex::list_sessions())),
         "agents.channels_supported" => Some(Ok(json!(agents::claude_channels_supported()))),
-        "agents.bins" => Some(Ok(json!({
-            "claude": agents::claude_usable(),
-            "opencode": muya_core::opencode::opencode_usable(),
-            "codex": muya_core::codex::usable(),
+        "agents.bins" => Some(Ok({
+            let (claude, opencode, codex) = (agents::claude_usable(), muya_core::opencode::opencode_usable(), muya_core::codex::usable());
+            for (c, installed) in [(Client::Claude, claude.is_some()), (Client::Opencode, opencode.is_some()), (Client::Codex, codex.is_some())] {
+                before_start(c, installed);
+            }
+            json!({
+            "claude": claude,
+            "opencode": opencode,
+            "codex": codex,
             // Whether that opencode lists `--standalone` (capability probe): the app then starts its TUI with it.
             "opencodeStandalone": muya_core::opencode::opencode_standalone(),
-        }))),
+            })
+        })),
         "agents.stop" => from(&|v| {
             let p: StopParams =
                 serde_json::from_value(v).map_err(|e| format!("bad parameters: {e}"))?;

@@ -507,7 +507,8 @@ impl Manager {
     pub fn agent_models(&self, engine: &str, owner: &str) -> Value {
         let providers = self.cfg.providers.as_ref();
         let hidden = providers.map(|p| p.hidden_env()).unwrap_or_default();
-        let pi_default = match self.default_model() {
+        let default = self.default_model();
+        let pi_default = match &default {
             DefaultModel::Custom(name) => format!("{name}, the operator's choice"),
             DefaultModel::ChatGpt => "Pi's own ChatGPT model: leave `model` out".into(),
             DefaultModel::Lost => "none: the operator has to choose a default model".into(),
@@ -516,6 +517,11 @@ impl Manager {
         // The operator's providers run with Pi.
         if let Some(providers) = providers.filter(|_| engine != "claude") {
             all["providers"] = providers.agent_list(owner)["providers"].take();
+        }
+        // From the list just read, so that the two parts never contradict each other.
+        if all["pi"]["models"].as_array().is_some_and(Vec::is_empty) {
+            let chosen = (!matches!(default, DefaultModel::ChatGpt)).then_some(pi_default.as_str());
+            all["pi"] = super::models::without_own_models(&all["providers"], chosen);
         }
         all
     }

@@ -1161,13 +1161,24 @@ fn read_opencode_mcps() -> Vec<ClaudeMcp> {
     parse_opencode_mcps(&content)
 }
 
+/// The servers of an opencode configuration: opencode 2 writes them under `mcp.servers`, older ones directly under `mcp`, and
+/// it reads both. An old server that is itself called "servers" has a `type`.
+pub(crate) fn opencode_servers(root: &serde_json::Value) -> &serde_json::Value {
+    let mcp = &root["mcp"];
+    if opencode_nested(mcp) { &mcp["servers"] } else { mcp }
+}
+
+fn opencode_nested(mcp: &serde_json::Value) -> bool {
+    mcp["servers"].is_object() && mcp["servers"]["type"].as_str().is_none()
+}
+
 /// Pure parse half of `read_opencode_mcps`, so the shape can be tested against a
 /// real opencode config without reading the operator's actual file.
 fn parse_opencode_mcps(content: &str) -> Vec<ClaudeMcp> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(content) else {
         return Vec::new();
     };
-    let Some(servers) = val["mcp"].as_object() else {
+    let Some(servers) = opencode_servers(&val).as_object() else {
         return Vec::new();
     };
     let mut sorted: Vec<_> = servers.iter().collect();
@@ -1187,7 +1198,7 @@ fn parse_opencode_mcps(content: &str) -> Vec<ClaudeMcp> {
             };
             let mut description = cfg["description"].as_str().unwrap_or("").to_string();
             // A disabled server still exists; hiding it would make it un-debuggable.
-            if cfg["enabled"] == serde_json::Value::Bool(false) {
+            if cfg["enabled"] == false || cfg["disabled"] == true {
                 description = if description.is_empty() {
                     "disabled".to_string()
                 } else {
@@ -1578,7 +1589,7 @@ pub fn install_opencode_mcp(
     install_opencode_mcp_at(&opencode_config_path()?, name, command, args)
 }
 
-fn install_opencode_mcp_at(
+pub(crate) fn install_opencode_mcp_at(
     cfg_path: &Path,
     name: String,
     command: String,
@@ -1602,19 +1613,20 @@ fn install_opencode_mcp_at(
     let obj = root
         .as_object_mut()
         .ok_or("opencode.json is not a JSON object")?;
-    let servers = obj
-        .entry("mcp")
-        .or_insert_with(|| serde_json::json!({}))
+    let mcp = obj.entry("mcp").or_insert_with(|| serde_json::json!({}));
+    let nested = opencode_nested(mcp);
+    let servers = if nested { &mut mcp["servers"] } else { mcp }
         .as_object_mut()
         .ok_or("opencode.json 'mcp' is not an object")?;
 
     // command + args in ONE array — opencode has no separate `args` field.
     let mut argv: Vec<serde_json::Value> = vec![serde_json::json!(command)];
     argv.extend(args.iter().map(|a| serde_json::json!(a)));
-    servers.insert(
-        name,
-        serde_json::json!({ "type": "local", "command": argv, "enabled": true }),
-    );
+    let mut server = serde_json::json!({ "type": "local", "command": argv });
+    if !nested {
+        server["enabled"] = true.into();
+    }
+    servers.insert(name, server);
 
     // Create the directory: unlike ~/.claude.json, this config lives in a nested
     // path that need not exist yet on a machine where opencode has never run.
@@ -1643,17 +1655,8 @@ fn is_idempotent_success(exit_success: bool, stdout: &str, stderr: &str) -> bool
 /// Run a single `claude plugin ...` subcommand and treat "already added/installed"
 /// as success — the whole point of `install_muya_plugin` is idempotent end-state,
 /// not "did this exact invocation do fresh work".
-fn run_claude_plugin_cmd(args: &[&str]) -> Result<String, String> {
-    // MUST use the resolver, not a bare "claude": a macOS GUI app launched from
-    // Finder/Dock inherits a minimal PATH (/usr/bin:/bin:/usr/sbin:/sbin) that does
-    // NOT include ~/.local/bin or Homebrew, so `Command::new("claude")` fails with
-    // "No such file or directory" for every operator whose claude lives there —
-    // exactly what this button did on first release (v0.2.40).
-    // Capability, not path: an older `claude` may answer `--version` but not know `plugin`.
-    let bin = crate::agents::claude_bin_supporting(&["plugin", "--help"]).ok_or_else(|| {
-        "no claude CLI with plugin support found — update Claude Code".to_string()
-    })?;
-    let out = Command::new(&bin)
+fn run_claude_plugin_cmd(bin: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(bin)
         .args(args)
         .output()
         .map_err(|e| format!("claude CLI not runnable at '{bin}': {e}"))?;
@@ -1665,7 +1668,31 @@ fn run_claude_plugin_cmd(args: &[&str]) -> Result<String, String> {
     Err(if stderr.is_empty() { stdout } else { stderr })
 }
 
-/// One-click install of Muya's own Claude Code plugin (`muya-mcp` — teaches Claude
+/// The *Install* button for Claude Code: names Muya's helper in Claude's configuration (the tools), then installs the plugin
+/// (their guide). The plugin comes from GitHub and needs git, which a new Mac does not have; the tools work without it.
+pub async fn install_muya_in_claude(helper: std::path::PathBuf) -> Result<String, String> {
+    // MUST use the resolver, not a bare "claude": a macOS GUI app launched from Finder/Dock inherits a minimal PATH without
+    // ~/.local/bin or Homebrew. Capability, not path: an older `claude` may answer `--version` but not know `plugin`.
+    let bin = tokio::task::spawn_blocking(|| crate::agents::claude_bin_supporting(&["plugin", "--help"]))
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("no claude CLI with plugin support found — update Claude Code")?;
+    let connected = helper.is_file();
+    if connected {
+        install_mcp(crate::agent_setup::ENTRY.into(), helper.to_string_lossy().into_owned(), vec![])?;
+    }
+    claude_install_report(connected, install_muya_plugin(bin).await)
+}
+
+fn claude_install_report(connected: bool, plugin: Result<String, String>) -> Result<String, String> {
+    match (connected, plugin) {
+        (true, Ok(m)) => Ok(format!("{m} Muya's tools are connected to Claude.")),
+        (true, Err(e)) => Ok(format!("Muya's tools are connected to Claude. Their guide (the plugin) could not be installed: {e}")),
+        (false, r) => r,
+    }
+}
+
+/// Install of Muya's own Claude Code plugin (`muya-mcp` — teaches Claude
 /// how to use Muya's SSH/session MCP tools). Equivalent to the operator typing:
 ///   claude plugin marketplace add st4unch/muya
 ///   claude plugin install muya-mcp@muya
@@ -1673,10 +1700,10 @@ fn run_claude_plugin_cmd(args: &[&str]) -> Result<String, String> {
 /// (never the tokio worker pool — see muya-agent skill §3 / lessons L16, L31) with a
 /// wall-clock timeout so a hung/prompting `claude` process can't leave the Marketplace
 /// panel's Install button spinning forever.
-pub async fn install_muya_plugin() -> Result<String, String> {
-    let work = tokio::task::spawn_blocking(|| -> Result<String, String> {
-        run_claude_plugin_cmd(&["plugin", "marketplace", "add", "st4unch/muya"])?;
-        run_claude_plugin_cmd(&["plugin", "install", "muya-mcp@muya"])?;
+async fn install_muya_plugin(bin: String) -> Result<String, String> {
+    let work = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        run_claude_plugin_cmd(&bin, &["plugin", "marketplace", "add", "st4unch/muya"])?;
+        run_claude_plugin_cmd(&bin, &["plugin", "install", "muya-mcp@muya"])?;
         Ok("muya-mcp plugin installed.".to_string())
     });
 
@@ -1928,6 +1955,23 @@ mod tests {
         assert!(parse_opencode_mcps("").is_empty());
         assert!(parse_opencode_mcps("{ not json").is_empty());
         assert!(parse_opencode_mcps(r#"{"other":1}"#).is_empty());
+    }
+
+    #[test]
+    fn opencode_2_keeps_its_servers_one_level_deeper() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("opencode.json");
+        std::fs::write(&f, r#"{"mcp":{"servers":{"mine":{"type":"local","command":["/bin/cat"],"disabled":true}}}}"#).unwrap();
+        install_opencode_mcp_at(&f, "muya-mcp".into(), "/opt/x/muya-ssh-mcp".into(), vec![]).unwrap();
+        let text = std::fs::read_to_string(&f).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["mcp"].as_object().unwrap().len(), 1, "{text}");
+        assert_eq!(v["mcp"]["servers"]["muya-mcp"], serde_json::json!({"type":"local","command":["/opt/x/muya-ssh-mcp"]}));
+        assert_eq!(v["mcp"]["servers"]["mine"]["disabled"], true);
+        let seen = parse_opencode_mcps(&text);
+        assert_eq!(seen.iter().map(|m| (m.name.as_str(), m.description.as_str())).collect::<Vec<_>>(), [("mine", "disabled"), ("muya-mcp", "")]);
+        // An old configuration may have a server of that name.
+        assert_eq!(parse_opencode_mcps(r#"{"mcp":{"servers":{"type":"local","command":["/bin/cat"]}}}"#)[0].name, "servers");
     }
 
     // ----- install_opencode_mcp: opencode's different config shape -----
@@ -2543,6 +2587,13 @@ mod path_kind_tests {
         if std::env::var("HOME").is_ok() {
             assert_eq!(resolve_path_kind("~".into(), None).kind, "dir");
         }
+    }
+
+    #[test]
+    fn a_mac_without_git_still_gets_the_tools() {
+        let m = claude_install_report(true, Err("git not found".into())).unwrap();
+        assert!(m.starts_with("Muya's tools are connected to Claude.") && m.ends_with("git not found"), "{m}");
+        assert_eq!(claude_install_report(false, Err("git not found".into())), Err("git not found".into()));
     }
 
     // ----- install_muya_plugin: idempotency decision -----

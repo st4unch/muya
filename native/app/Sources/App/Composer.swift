@@ -124,7 +124,9 @@ final class Composer: FillView {
         let a: [NSAttributedString.Key: Any] = [.font: ThemeFont.sans(12), .foregroundColor: Theme.dynamic(.textMuted)]
         let h = ("↩ send  ·  ⇧↩ newline  ·  ↑ history" as NSString)
         let w = h.size(withAttributes: a)
-        h.draw(at: NSPoint(x: b.maxX - 12 - 32 - 12 - w.width, y: b.maxY - 10 - 16 - w.height / 2), withAttributes: a)
+        let x = b.maxX - 12 - 32 - 12 - w.width
+        guard x >= slashButton.frame.maxX + 8 else { return }   // no room beside the chips (a document is open next to the terminal)
+        h.draw(at: NSPoint(x: x, y: b.maxY - 10 - 16 - w.height / 2), withAttributes: a)
     }
     private func chooseFiles() {
         let p = NSOpenPanel(); p.allowsMultipleSelection = true; p.canChooseDirectories = true
