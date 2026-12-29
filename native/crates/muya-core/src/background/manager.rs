@@ -3,12 +3,17 @@
 //!
 //! Lock order: the manager's lock, then a worker's. A worker's `Notify` runs with neither held.
 
+mod tool_requests;
+pub(crate) use tool_requests::ToolCall;
+
+use tool_requests::{Pending, Restart};
 use super::notice::{Change, Due, Kind, Notice, OwnerTab, Reason};
 use super::notice::drop_answered;
 use super::pi::{ModelAccess, RunGrant};
 use super::handed::{agent_key, run_key};
 use super::providers::{DefaultModel, Providers, Runs};
 use super::roles::{self, Files, Ready, Roles};
+use super::waits::{self, Held, Waits};
 use super::worker::{Engine, Worker};
 use super::{Permission, Snapshot, State, Tokens};
 use crate::fsutil::{atomic_write, new_id};
@@ -50,6 +55,11 @@ pub struct Seat {
     pub owner: Option<String>,
     /// The run was given Password Store entries.
     pub limited: bool,
+    /// Whether this member was explicitly started with no groups, before defaults were resolved.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_tools: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_defaults: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +83,19 @@ pub struct Record {
     /// Muya's tools attached to it.
     #[serde(default)]
     pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "tool_requests::zero")]
+    tool_asks: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    refused_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    requested_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_tools: bool,
+    /// Those of `tools` that nobody chose for this agent: they came from the operator's defaults.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_default: Vec<String>,
     /// It was started with `secrets`: it can name only entries on its list, and none once that has ended. The list itself
     /// is in memory only (`handed`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -130,8 +153,8 @@ pub struct StartReq {
     /// Only Muya itself gives one.
     #[serde(skip)]
     pub seat: Option<Seat>,
-    /// Muya's tools to attach (`tools::check`).
-    pub tools: Vec<String>,
+    /// None inherits the operator's defaults; an empty list attaches nothing.
+    pub tools: Option<Vec<String>>,
     /// Names of Password Store entries it may use (`handed`).
     pub secrets: Vec<String>,
     /// Tell the owner when it stops; not given = yes.
@@ -261,6 +284,15 @@ struct Running {
     idle_since: Option<Instant>,
     /// This turn's question was announced already.
     asked: bool,
+    ask_since: Option<u64>,
+    /// Counts the turns that ended or were stopped: a held call belongs to one of them.
+    turn: u64,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// The permissions this engine started with, even while an approval is being saved.
+    given: Vec<String>,
+    /// Why Muya ended it; it wins over what the engine says.
+    failed: Option<&'static str>,
+    restart_error: Option<String>,
 }
 
 /// How many programs of agents can run at a time.
@@ -295,6 +327,8 @@ struct Inner {
     /// Since when programs of agents exist; also from an earlier daemon.
     origin: Option<super::lineage::Origin>,
     children: Vec<Child>,
+    tool_requests: HashMap<String, Pending>,
+    restarts: HashMap<String, Restart>,
 }
 
 pub struct Manager {
@@ -307,6 +341,7 @@ pub struct Manager {
     answers: super::notice::Answers,
     bell: super::notice::Bell,
     tester: std::sync::OnceLock<Arc<super::provider_test::Tester>>,
+    waits: Waits,
 }
 
 pub fn now_ms() -> u64 {
@@ -351,11 +386,12 @@ impl Manager {
             cfg,
             me: me.clone(),
             changed: Box::new(changed),
-            inner: Mutex::new(Inner { records, running: HashMap::new(), origin, children: vec![] }),
+            inner: Mutex::new(Inner { records, origin, ..Default::default() }),
             awaited: Default::default(),
             answers: Default::default(),
             bell: Default::default(),
             tester: Default::default(),
+            waits: Default::default(),
         });
         let _ = m.save(&m.lock());
         if let Some(providers) = &m.cfg.providers {
@@ -399,14 +435,28 @@ impl Manager {
             let Some(run) = g.running.get_mut(id) else { return };
             let snap = run.worker.snapshot();
             let asked = run.asked;
+            run.ask_since = (!snap.asks.is_empty()).then(|| run.ask_since.unwrap_or_else(now_ms));
             run.asked = snap.state == State::Waiting || (asked && snap.state == State::Working);
             run.idle_since = (snap.state == State::Idle).then(|| run.idle_since.unwrap_or_else(Instant::now));
             let over = matches!(snap.state, State::Closed | State::Failed);
-            let spent = run.spent;
+            let (spent, failed, restart_error) = (run.spent, run.failed, run.restart_error.clone());
+            if over || snap.state == State::Idle {
+                // Its turn is over, so nobody is there to take the result of a call that still waits.
+                run.turn += 1;
+                self.waits.cancel(id);
+                g.tool_requests.remove(id);
+            }
+            let restarting = g.restarts.contains_key(id);
             let ended = if over { g.running.remove(id) } else { None };
             if let Some(r) = g.records.iter_mut().find(|r| r.id == id) {
                 let (had, was) = (r.tokens, r.state);
                 apply(r, &snap, spent);
+                if let Some(why) = failed {
+                    (r.state, r.error) = (State::Failed, Some(why.into()));
+                }
+                if let Some(error) = restart_error {
+                    (r.state, r.error) = (State::Closed, Some(error));
+                }
                 if let Some(hint) = &hint {
                     r.error = r.error.take().map(|e| format!("{e} {hint}"));
                 }
@@ -416,6 +466,10 @@ impl Manager {
                 if !r.role.is_empty() {
                     let more = Tokens { read: r.tokens.read.saturating_sub(had.read), cached: r.tokens.cached.saturating_sub(had.cached), written: r.tokens.written.saturating_sub(had.written) };
                     counted = Some((r.role.clone(), more, r.state == State::Failed && was != State::Failed));
+                }
+                if restarting && matches!(snap.state, State::Idle | State::Closed) {
+                    // A daemon interruption in the gap is still an interrupted turn.
+                    r.state = State::Working;
                 }
                 if over {
                     r.pid = None;
@@ -427,12 +481,12 @@ impl Manager {
                     State::Waiting if !asked => Some(Reason::Waiting),
                     _ => None,
                 };
-                if let Some(reason) = reason.filter(|_| worked && r.notify && !r.halted && r.seat.is_none()) {
+                if let Some(reason) = reason.filter(|_| (!restarting || snap.state == State::Failed) && worked && r.notify && !r.halted && r.seat.is_none()) {
                     // Saved with the state: whoever delivers it finds it after a restart too.
                     r.notice_due = Some(Due::new(reason, r.notice_due.as_ref()));
                     due = true;
                 }
-                unsaid = r.state == State::Working && drop_answered(&mut r.notice_due);
+                unsaid = !restarting && r.state == State::Working && drop_answered(&mut r.notice_due);
             }
             if let Some(run) = g.running.get_mut(id).filter(|_| unsaid) {
                 run.asked = false;
@@ -453,7 +507,8 @@ impl Manager {
     fn close_idle(&self) {
         let mut g = self.lock();
         let idle = self.cfg.idle_after;
-        for r in g.running.values_mut().filter(|r| r.idle_since.is_some_and(|t| t.elapsed() >= idle)) {
+        let g = &mut *g;
+        for (_, r) in g.running.iter_mut().filter(|(id, r)| !g.restarts.contains_key(*id) && r.idle_since.is_some_and(|t| t.elapsed() >= idle)) {
             r.close();
         }
     }
@@ -551,7 +606,8 @@ impl Manager {
         super::lineage::Origin::note(&mut g.origin, worker.pid(), &origin_file(&self.cfg.file));
         apply(r, &worker.snapshot(), spent);
         let access = ready.grant.clone().map(Access);
-        g.running.insert(id.into(), Running { access, before: None, spent, worker, idle_since: None, asked: false });
+        self.waits.begin(id);
+        g.running.insert(id.into(), Running { access, before: None, spent, worker, idle_since: None, asked: false, ask_since: None, turn: 0, calls: Default::default(), given: r.tools.clone(), failed: None, restart_error: None });
         Ok(())
     }
 
@@ -584,9 +640,11 @@ impl Manager {
         let (model, note) = (chosen.model.as_str(), chosen.note);
         let files = role.map(|r| r.files).or(q.seat.as_ref().map(|s| s.files)).unwrap_or_default();
         let permission = if files == Files::Read { Permission::Auto } else { permission };
-        let tools = super::tools::check(&q.tools, files)?;
+        let defaults = q.tools.is_none().then(|| self.cfg.providers.as_ref().and_then(|p| p.default_tools())).flatten();
         // A member that must not change anything gets no entry of its run.
         let limited = !q.secrets.is_empty() || (files != Files::Read && q.seat.as_ref().is_some_and(|s| s.limited));
+        let attached = super::tools::resolve(q.tools.as_deref(), defaults.as_deref(), !q.secrets.is_empty() || q.seat.as_ref().is_some_and(|s| s.limited), files)?;
+        let tools = attached.tools.clone();
         let entries = self.may_hand(who, &q.secrets, files)?;
         if limited {
             super::tools::beside_list(&tools)?;
@@ -611,8 +669,8 @@ impl Manager {
         let cwd = std::fs::canonicalize(q.cwd.trim()).ok().filter(|p| p.is_dir()).ok_or("That folder does not exist.")?;
         let cwd = cwd.to_string_lossy().into_owned();
         let id = new_id();
-        let wanted = Wanted { engine: engine.into(), cwd: cwd.clone(), model: model.into(), project_rules: q.project_rules, permission, files, tools: !tools.is_empty() || limited, owner: self.works_for(who, q.seat.as_ref()), ..Default::default() };
-        let ready = self.prepare(&id, self.with_role(role, q.seat.as_ref(), wanted))?;
+        let wanted = Wanted { engine: engine.into(), cwd: cwd.clone(), model: model.into(), project_rules: q.project_rules, permission, files, tools: true, owner: self.works_for(who, q.seat.as_ref()), ..Default::default() };
+        let ready = self.prepare(&id, self.with_role(role, q.seat.as_ref(), &tools, wanted))?;
         // Before its process can ask for anything.
         let handing = Handing(self, id.clone());
         if !entries.is_empty() {
@@ -630,6 +688,7 @@ impl Manager {
                 return Err(format!("An agent named \"{name}\" is already running. Send it a message, or use another name."));
             }
             let now = now_ms();
+            let (tool_asks, refused_groups) = tool_requests::asked_before(&g.records, q.seat.as_ref(), role.map_or("", |r| r.id));
             g.records.push(Record {
                 id: id.clone(),
                 name: name.into(),
@@ -641,7 +700,13 @@ impl Manager {
                 role: role.map(|r| r.id.to_string()).unwrap_or_default(),
                 files,
                 seat: q.seat.clone(),
+                by_default: if defaults.is_some() { tools.clone() } else { vec![] },
                 tools,
+                used_servers: vec![],
+                tool_asks,
+                refused_groups,
+                requested_groups: vec![],
+                no_tools: q.seat.as_ref().map_or_else(|| q.tools.as_ref().is_some_and(Vec::is_empty), |s| s.no_tools),
                 limited,
                 note,
                 touched: vec![],
@@ -670,7 +735,7 @@ impl Manager {
                 let old = |crew: bool| g.records.iter().position(|r| !g.running.contains_key(&r.id) && (!crew || r.seat.is_some()));
                 // Those of crews first: their results are in the run.
                 let Some(i) = old(true).or_else(|| old(false)) else { break };
-                g.records.remove(i);
+                self.waits.begin(&g.records.remove(i).id);
             }
             // The pid must be on disk before the worker does anything, or a crash could orphan it.
             if let Err(e) = self.save(&g) {
@@ -690,7 +755,9 @@ impl Manager {
             return Err(e);
         }
         std::mem::forget(handing);
-        self.view(who, &id)
+        let mut view = self.view(who, &id)?;
+        view["attached"] = json!(attached);
+        Ok(view)
     }
 
     fn handed(&self) -> Result<&super::handed::Handed, String> {
@@ -733,8 +800,10 @@ impl Manager {
             let mut g = self.lock();
             let r = g.records.iter().find(|r| r.id == id).ok_or("That agent no longer exists.")?;
             let had_none = !r.limited;
+            // An agent with a list of entries has only tools that somebody chose for it.
+            let kept: Vec<String> = r.tools.iter().filter(|t| !r.by_default.contains(t)).cloned().collect();
             if had_none {
-                super::tools::beside_list(&r.tools)?;
+                super::tools::beside_list(&kept)?;
                 if g.running.get(&id).is_some_and(|r| !r.worker.is_ending() && r.worker.snapshot().state != State::Idle) {
                     return Err("It is still working. Wait until it is idle, or stop it, and hand it the entries then.".into());
                 }
@@ -745,7 +814,7 @@ impl Manager {
                 if let Some(run) = g.running.get_mut(&id).filter(|r| !r.worker.is_ending()) {
                     run.close();
                 }
-                g.records.iter_mut().filter(|r| r.id == id).for_each(|r| r.limited = true);
+                g.records.iter_mut().filter(|r| r.id == id).for_each(|r| (r.limited, r.tools, r.by_default) = (true, kept.clone(), vec![]));
                 self.save(&g)?;
             }
         }
@@ -754,7 +823,7 @@ impl Manager {
         Ok(())
     }
 
-    fn with_role(&self, role: Option<&roles::Role>, seat: Option<&Seat>, mut w: Wanted) -> Wanted {
+    fn with_role(&self, role: Option<&roles::Role>, seat: Option<&Seat>, tools: &[String], mut w: Wanted) -> Wanted {
         if let Some(r) = role {
             w.role_text = self.roles.text(r);
             w.thinking = if r.strong { "high" } else { "medium" }.into();
@@ -762,6 +831,8 @@ impl Manager {
         if let Some(s) = seat {
             w.role_text = format!("{}\n\n{}", w.role_text, s.text).trim().into();
         }
+        let how = super::tools::guide(tools, w.files);
+        w.role_text = format!("{}\n\n{how}", w.role_text).trim().into();
         w
     }
 
@@ -772,14 +843,20 @@ impl Manager {
             let mut g = self.lock();
             let id = self.find(&g, who, target)?;
             let r = g.records.iter().find(|r| r.id == id).ok_or("That agent no longer exists.")?;
+            if g.restarts.contains_key(&id) {
+                return Err("The agent is restarting with new tools.".into());
+            }
             let mut all = r.tools.clone();
             all.extend(tools.iter().cloned());
             let all = super::tools::check(&all, r.files)?;
             if r.limited {
                 super::tools::beside_list(&all)?;
             }
+            let named = super::tools::check(tools, r.files)?;
+            let chosen = |r: &mut Record| r.by_default.retain(|t| !named.contains(t));
             if all == r.tools {
-                return Ok(());
+                g.records.iter_mut().filter(|r| r.id == id).for_each(chosen);
+                return self.save(&g);
             }
             if let Some(run) = g.running.get_mut(&id).filter(|r| !r.worker.is_ending()) {
                 if run.worker.snapshot().state != State::Idle {
@@ -787,7 +864,7 @@ impl Manager {
                 }
                 run.close();
             }
-            g.records.iter_mut().filter(|r| r.id == id).for_each(|r| r.tools = all.clone());
+            g.records.iter_mut().filter(|r| r.id == id).for_each(|r| { r.tools = all.clone(); chosen(r) });
             self.save(&g)?;
             id
         };
@@ -826,7 +903,24 @@ impl Manager {
             }
         };
         let Some(r) = g.records.iter().find(|r| r.id == *id) else { return Some(nobody()) };
-        Some(super::tools::Guest { id: id.clone(), pid: run.worker.pid(), cwd: r.cwd.clone(), files: r.files, given: r.tools.clone(), name: r.name.clone(), owner: owner_of(r), list: r.limited.then(|| list_of(r)) })
+        Some(super::tools::Guest { id: id.clone(), pid: run.worker.pid(), cwd: r.cwd.clone(), files: r.files, given: run.given.clone(), name: r.name.clone(), owner: owner_of(r), list: r.limited.then(|| list_of(r)) })
+    }
+
+    /// Called by the broker, never from an agent's audit report.
+    pub(crate) fn used_server(&self, id: &str, server: &str) {
+        if id.is_empty() {
+            return;
+        }
+        {
+            let mut g = self.lock();
+            let Some(r) = g.records.iter_mut().find(|r| r.id == id) else { return };
+            if r.used_servers.len() >= 16 || r.used_servers.iter().any(|s| s == server) {
+                return;
+            }
+            r.used_servers.push(server.into());
+            let _ = self.save(&g);
+        }
+        (self.changed)();
     }
 
     /// Starts a program for the caller `pid`. One of an agent stays that agent's: what it asks for is held to the same
@@ -900,6 +994,10 @@ impl Manager {
 
     /// Delivers `text`; an agent that is not running is reopened with its conversation first.
     pub fn send(&self, who: Who, target: &str, text: &str) -> Result<(), String> {
+        self.send_inner(who, target, text, None)
+    }
+
+    fn send_inner(&self, who: Who, target: &str, text: &str, ticket: Option<&str>) -> Result<(), String> {
         let end = Instant::now() + Duration::from_secs(10);
         if text.trim().is_empty() {
             return Err("The message is empty.".into());
@@ -922,13 +1020,22 @@ impl Manager {
                 let mut guard = self.lock();
                 let g = &mut *guard;
                 let id = self.find(g, who, target)?;
+                if g.restarts.get(&id).map(|r| r.id.as_str()) != ticket {
+                    return Err("The restart was stopped or the agent is still restarting.".into());
+                }
                 if !g.running.contains_key(&id) {
                     if let Some(s) = &ready {
                         if std::mem::replace(&mut opened, true) {
                             let why = g.records.iter().find(|r| r.id == id).and_then(|r| r.error.clone());
                             return Err(why.unwrap_or_else(|| "The agent closed again right away.".into()));
                         }
+                        if ticket.is_some() && !g.records.iter().any(|r| r.id == id && r.has_history) {
+                            return Err("The engine did not save the conversation; Muya did not start a new one.".into());
+                        }
                         self.launch(g, &id, s)?;
+                        if ticket.is_some() {
+                            self.save(g)?;
+                        }
                     }
                 }
                 if let Some(r) = g.running.get_mut(&id) {
@@ -948,6 +1055,10 @@ impl Manager {
                             r.worker.forget_reply();
                         }
                         r.worker.send(text)?;
+                        if ticket.is_some() {
+                            g.restarts.remove(&id);
+                        }
+                        self.waits.begin(&id);
                         if let Some(rec) = g.records.iter_mut().find(|r| r.id == id) {
                             // Before the lock goes: an answer that comes at once must still count as the end of a turn.
                             rec.state = State::Working;
@@ -961,8 +1072,8 @@ impl Manager {
                     Some(_) => None,
                     None => {
                         let r = g.records.iter().find(|r| r.id == id).ok_or("That agent no longer exists.")?;
-                        let w = Wanted { engine: r.engine.clone(), cwd: r.cwd.clone(), model: r.model.clone(), project_rules: r.project_rules, permission: r.permission, files: r.files, tools: !r.tools.is_empty() || r.limited, owner: owner_of(r), ..Default::default() };
-                        Some((id.clone(), self.with_role(roles::find(&r.role).ok(), r.seat.as_ref(), w)))
+                        let w = Wanted { engine: r.engine.clone(), cwd: r.cwd.clone(), model: r.model.clone(), project_rules: r.project_rules, permission: r.permission, files: r.files, tools: true, owner: owner_of(r), ..Default::default() };
+                        Some((id.clone(), self.with_role(roles::find(&r.role).ok(), r.seat.as_ref(), &r.tools, w)))
                     }
                 }
             };
@@ -982,25 +1093,111 @@ impl Manager {
         let id = {
             let mut g = self.lock();
             let id = self.find(&g, who, target)?;
-            if close {
+            let restarting = g.restarts.remove(&id).is_some();
+            if close || restarting {
                 g.running.get_mut(&id).into_iter().for_each(Running::close);
             }
+            // Cancel the question under the same lock as its approval, even if the worker already went idle.
+            let asked_for_tools = g.tool_requests.remove(&id).is_some();
+            // Under the same lock as `send_held`, so that a held call is either sent before the stop or never.
+            self.waits.cancel(&id);
             match g.running.get(&id) {
-                Some(_) if close => {}
-                None if close => {}
+                _ if close || restarting => {},
                 Some(r) if r.worker.snapshot().state != State::Idle => r.worker.stop()?,
+                _ if asked_for_tools => {},
                 _ => return Err("The agent is not working right now.".into()),
             }
+            if let Some(r) = g.running.get_mut(&id) {
+                r.turn += 1;
+            }
+            let no_worker = !g.running.contains_key(&id);
             if let Some(r) = g.records.iter_mut().find(|r| r.id == id) {
                 r.halted = true;
+                if restarting && no_worker {
+                    r.state = State::Closed;
+                }
             }
+            let _ = self.save(&g);
             id
         };
         if close {
             let _ = self.handed().map(|h| h.end(&agent_key(&id)));
         }
         self.sync(&id);
+        (self.changed)();
         Ok(())
+    }
+
+    /// A call of `id` waits for the store; None when nobody is there to take its result. `before`: the turn and the wait of
+    /// a call that was repeated and refused again.
+    pub(crate) fn hold(&self, id: &str, before: Option<(u64, &Held)>) -> Option<(u64, Held)> {
+        let out = {
+            let g = self.lock();
+            // A process that outlived the turn has nobody who reads its answer.
+            let turn = g.running.get(id).filter(|r| !r.worker.is_ending() && r.failed.is_none() && r.worker.snapshot().state != State::Idle)?.turn;
+            let halted = g.records.iter().find(|r| r.id == id)?.halted;
+            if halted || before.is_some_and(|(t, _)| t != turn) {
+                return None;
+            }
+            (turn, self.waits.hold(id, before.map(|(_, h)| h))?)
+        };
+        (self.changed)();
+        Some(out)
+    }
+
+    /// The one repeat of a held call, if its turn still goes on.
+    pub(crate) fn send_held(&self, id: &str, turn: u64, held: &Held) -> bool {
+        let sent = {
+            let g = self.lock();
+            g.running.get(id).is_some_and(|r| !r.worker.is_ending() && r.turn == turn) && held.send()
+        };
+        (self.changed)();
+        sent
+    }
+
+    /// The store stayed locked for too long: the agent ends as failed with that reason.
+    pub(crate) fn give_up_store(&self, id: &str) {
+        {
+            let mut g = self.lock();
+            let Some(run) = g.running.get_mut(id) else { return };
+            run.failed = Some(waits::STAYED_LOCKED);
+            self.waits.give_up(id, waits::STAYED_LOCKED);
+            run.close();
+        }
+        self.sync(id);
+    }
+
+    /// Something changed in a wait that no worker reports.
+    pub(crate) fn wait_ended(&self) {
+        (self.changed)();
+    }
+
+    /// Whether the operator is to be told now; the number of agents that wait.
+    pub(crate) fn tell_waiting(&self) -> Option<usize> {
+        self.waits.tell().then(|| self.waits.store_count())
+    }
+
+    /// The store was unlocked: the next wait is told again.
+    pub fn store_unlocked(&self) {
+        self.waits.unlocked();
+    }
+
+    /// The agents with a call that waits.
+    pub fn waiting(&self) -> std::collections::HashSet<String> {
+        let g = self.lock();
+        let mut waiting = self.waits.agents();
+        waiting.extend(g.restarts.keys().cloned());
+        waiting
+    }
+
+    /// Why a wait expired, if the agent has not been given anything new to do since.
+    pub(super) fn wait_expired(&self, id: &str) -> Option<&'static str> {
+        self.waits.gave_up(id)
+    }
+
+    /// Tests shorten the 50 minutes.
+    pub fn set_store_wait(&self, limit: Duration) {
+        self.waits.set_limit(limit);
     }
 
     /// The operator's answer to a permission question. There is no way here for an agent.
@@ -1018,6 +1215,7 @@ impl Manager {
                 return Err("Close the agent first.".into());
             }
             g.records.retain(|r| r.id != id);
+            self.waits.begin(id);
             self.save(&g)?;
         }
         let _ = self.handed().map(|h| h.end(&agent_key(id)));
@@ -1036,7 +1234,7 @@ impl Manager {
         (self.changed)();
     }
 
-    fn view_of(&self, g: &Inner, r: &Record) -> Value {
+    fn view_of(&self, g: &Inner, r: &Record, who: Who) -> Value {
         let mut v = serde_json::to_value(r).unwrap_or_default();
         if let Some(o) = v.as_object_mut() {
             for k in ["pid", "notify", "noticeDue", "ownerTab"] {
@@ -1052,6 +1250,30 @@ impl Manager {
                 o.insert("unread".into(), json!(s.unread));
                 o.insert("keySource".into(), json!(s.key_source));
             }
+            if matches!(who, Who::Operator) {
+                if !r.requested_groups.is_empty() {
+                    o.insert("shownTools".into(), json!(r.shown_tools()));
+                }
+                if let Some(p) = g.tool_requests.get(&r.id).filter(|p| p.open()) {
+                    o.insert("toolRequest".into(), json!(p.card));
+                }
+            }
+            // Laid over what the engine says, so that no event of the engine clears it.
+            if r.state != State::Failed {
+                if g.restarts.contains_key(&r.id) {
+                    o.insert("state".into(), json!("restarting"));
+                } else if let Some(w) = self.waits.shown(&r.id) {
+                    o.insert("state".into(), json!(State::Waiting));
+                    let run = g.running.get(&r.id);
+                    let engine = run.map_or(0, |r| r.worker.snapshot().asks.len());
+                    let kind = if w.tools { "tools" } else { "store" };
+                    let (kind, since) = match run.and_then(|r| r.ask_since).filter(|_| engine > 0) {
+                        Some(ms) if ms <= w.since_ms => ("engine", ms),
+                        _ => (kind, w.since_ms),
+                    };
+                    o.insert("waitsFor".into(), json!({"kind": kind, "sinceMs": since, "more": w.more + engine}));
+                }
+            }
         }
         v
     }
@@ -1059,13 +1281,13 @@ impl Manager {
     pub fn view(&self, who: Who, target: &str) -> Result<Value, String> {
         let g = self.lock();
         let id = self.find(&g, who, target)?;
-        g.records.iter().find(|r| r.id == id).map(|r| self.view_of(&g, r)).ok_or_else(|| "That agent no longer exists.".into())
+        g.records.iter().find(|r| r.id == id).map(|r| self.view_of(&g, r, who)).ok_or_else(|| "That agent no longer exists.".into())
     }
 
     /// Newest first.
     pub fn list(&self, who: Who) -> Vec<Value> {
         let g = self.lock();
-        g.records.iter().rev().filter(|r| matches!(who, Who::Operator) || matches!(who, Who::Agent(s) if s == r.owner)).map(|r| self.view_of(&g, r)).collect()
+        g.records.iter().rev().filter(|r| matches!(who, Who::Operator) || matches!(who, Who::Agent(s) if s == r.owner)).map(|r| self.view_of(&g, r, who)).collect()
     }
 
     /// `ring` is called when a notice became due or can be delivered again, possibly with a lock held: it must not call back.
@@ -1145,7 +1367,8 @@ impl Manager {
                     let mut q: StartReq = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
                     q.owner_tab = tab.clone();
                     let notify = q.notify != Some(false) && tab.is_some();
-                    let mut out = json!({"agent": self.start(who, q)?, "notify": notify});
+                    let agent = self.start(who, q)?;
+                    let mut out = json!({"attached": agent["attached"], "agent": agent, "notify": notify});
                     if notify && tab.as_ref().is_some_and(OwnerTab::outside) {
                         out["way"] = json!("channel");
                     }
@@ -1164,7 +1387,7 @@ impl Manager {
                     loop {
                         let a = self.view(who, target)?;
                         // A permission question ends the wait too: only the operator can move it on.
-                        let stopped = !matches!(a["state"].as_str(), Some("starting" | "working"));
+                        let stopped = !matches!(a["state"].as_str(), Some("starting" | "working" | "restarting"));
                         if stopped || Instant::now() >= end {
                             if let Some(since) = self.due_for(&id, tab.as_ref()).filter(|_| stopped) {
                                 self.answers.begin(&id, since);
@@ -1334,6 +1557,87 @@ fn end_leftover(pid: i32, session_id: &str) {
 mod seat_tests {
     use super::*;
 
+    fn request_record() -> Record {
+        serde_json::from_value(json!({
+            "id": "one", "name": "Planner", "engine": "claude", "model": "", "cwd": "/example",
+            "projectRules": false, "owner": "", "sessionId": "conversation", "hasHistory": true,
+            "createdMs": 0, "changedMs": 0, "state": "working", "lastReply": ""
+        })).unwrap()
+    }
+
+    #[test]
+    fn reach6_refusal_is_final_and_only_three_requests_are_allowed() {
+        let mut r = request_record();
+        for group in ["all", "bridge", "ssh_run", "misc"] {
+            assert!(r.check_request(group).is_err(), "{group}");
+        }
+        r.refused_groups.push("ssh".into());
+        assert!(r.check_request("ssh").is_err());
+        r.tool_asks = 2;
+        assert!(r.check_request("mcp").is_ok());
+        r.tool_asks = 3;
+        assert!(r.check_request("mcp").is_err());
+    }
+
+    #[test]
+    fn reach6_requests_keep_the_handed_list_guard() {
+        let mut r = request_record();
+        r.limited = true;
+        for group in ["secrets", "sessions", "schedules"] {
+            assert!(r.check_request(group).is_err(), "{group}");
+        }
+        assert!(r.check_request("mcp").is_ok());
+    }
+
+    #[test]
+    fn reach6_only_chosen_safe_defaults_skip_the_question() {
+        let mut r = request_record();
+        let defaults = ["mcp", "ssh"].map(String::from);
+        assert!(r.default_request(&defaults, "mcp"));
+        assert!(!r.default_request(&defaults, "ssh") && !r.default_request(&defaults, "skills"));
+        r.seat = Some(Seat { tool_defaults: Some(vec!["skills".into()]), ..Default::default() });
+        assert!(!r.default_request(&defaults, "mcp") && r.default_request(&defaults, "skills"));
+        r.seat = None;
+        r.no_tools = true;
+        assert!(!r.default_request(&defaults, "mcp"));
+        r.no_tools = false;
+        r.limited = true;
+        assert!(!r.default_request(&defaults, "mcp"));
+    }
+
+    #[test]
+    fn reach6_people_see_the_name_of_an_attached_group() {
+        let mut r = request_record();
+        r.tools = vec!["mcp".into()];
+        r.grant_request("schedules", false);
+        assert!(r.tools.iter().any(|t| t == "schedules_list"), "the exact names are saved");
+        assert_eq!(r.shown_tools(), ["mcp", "schedules"]);
+    }
+
+    #[test]
+    fn reach6_a_new_try_of_a_member_has_no_new_requests() {
+        let mut r = request_record();
+        let seat = Seat { run: "run".into(), text: "Build it".into(), ..Default::default() };
+        r.seat = Some(seat.clone());
+        (r.tool_asks, r.refused_groups) = (2, vec!["ssh".into()]);
+        let before = |s: &Seat| tool_requests::asked_before(std::slice::from_ref(&r), Some(s), "");
+        assert_eq!(before(&seat), (2, vec!["ssh".into()]));
+        assert_eq!(before(&Seat { run: "other".into(), ..seat.clone() }), (0, vec![]));
+        assert_eq!(before(&Seat { text: "Check it".into(), ..seat }), (0, vec![]));
+    }
+
+    #[test]
+    fn reach6_request_grants_no_server_changing_tool() {
+        let mut r = request_record();
+        r.grant_request("ssh", false);
+        let given = r.tools;
+        let guest = super::super::tools::Guest { id: r.id, pid: 2, cwd: r.cwd, files: r.files, given, name: r.name, owner: r.owner, list: None };
+        for tool in ["add_server", "update_server", "remove_server", "gw.mcp_add", "gw.mcp_update", "gw.mcp_remove"] {
+            assert!(guest.allows(tool, || true).is_err(), "{tool}");
+        }
+        assert!(guest.allows("run", || true).is_ok());
+    }
+
     #[test]
     fn a_running_program_of_an_agent_is_never_forgotten() {
         let me = std::process::id() as i32;
@@ -1346,6 +1650,28 @@ mod seat_tests {
         assert!(all.len() == 1 && all[0].agent == "a");
         all.extend((1..MAX_CHILDREN).map(|_| running()));
         assert!(room_for_child(&mut all).is_err() && all.len() == MAX_CHILDREN);
+    }
+
+    #[test]
+    fn reach3_server_use_is_unique_bounded_and_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::standard(dir.path());
+        std::fs::write(&cfg.file, json!([{
+            "id": "one", "name": "test", "engine": "claude", "model": "", "cwd": dir.path(),
+            "projectRules": false, "owner": "", "sessionId": "", "hasHistory": false,
+            "createdMs": 0, "changedMs": 0, "state": "closed", "lastReply": ""
+        }]).to_string()).unwrap();
+        let m = Manager::open(cfg, || {});
+        assert!(m.view(Who::Operator, "one").unwrap().get("usedServers").is_none());
+        for n in 0..20 {
+            let name = format!("example-{n}");
+            m.used_server("one", &name);
+            m.used_server("one", &name);
+        }
+        drop(m);
+        let m = Manager::open(Config::standard(dir.path()), || {});
+        let expected = (0..16).map(|n| format!("example-{n}")).collect::<Vec<_>>();
+        assert_eq!(m.list(Who::Operator)[0]["usedServers"], json!(expected));
     }
 
     #[test]

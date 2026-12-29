@@ -35,18 +35,33 @@ fi
 SWIFTC=(swiftc -swift-version 5 -target arm64-apple-macos14.0 -file-prefix-map "$HERE=/src" -warnings-as-errors ${HOOKS[@]+"${HOOKS[@]}"})
 CLIENT=(Sources/Client/*.swift Sources/Logic/*.swift Sources/Inspector/InspectorLogic.swift Sources/Inspector/InspectorSource.swift Sources/Queue/QueueLogic.swift Sources/Queue/QueueSource.swift Sources/SSH/SSHLogic.swift Sources/SSH/SSHService.swift Sources/SSH/ChangeMasterPassword.swift Sources/Bridge/BridgeLogic.swift Sources/Bridge/BridgeService.swift Sources/Resources/ResourcesLogic.swift Sources/Resources/GatewayCardLogic.swift Sources/Resources/McpPageLogic.swift Sources/Resources/ToolPolicyLogic.swift Sources/Resources/ResourcesService.swift Sources/Resources/SlashBuiltins.swift Sources/Vault/VaultLogic.swift Sources/NotesSync/NotesSyncLogic.swift)
 
+LABS_APP=${MUYA_LABS_DIR:-../labs}/app
+FEATURE_APP=()
+FEATURE_TESTS=()
+if [ -d "$LABS_APP/Sources" ]; then
+  CLIENT+=("$LABS_APP/Sources/LabsLogic.swift")
+  for source in "$LABS_APP"/Sources/*.swift; do
+    [ "${source##*/}" = LabsLogic.swift ] || FEATURE_APP+=("$source")
+  done
+  FEATURE_TESTS=("$LABS_APP"/Tests/*.swift)
+else
+  CLIENT+=(Sources/Absent/LabsLogic.swift)
+  FEATURE_APP=(Sources/Absent/Labs.swift)
+  FEATURE_TESTS=(Sources/Absent/Tests.swift)
+fi
+
 mkdir -p "$OUT"
 
 if [ "${1:-}" = "test" ]; then
   # Tests link libghostty-vt too: selection and scrollback are checked against a real terminal.
   "${SWIFTC[@]}" -Onone -I CGhostty -Xcc -I"$GHOSTTY/include" -L "$GHOSTTY/lib" \
-    "${CLIENT[@]}" Sources/App/Replica.swift Sources/App/CustomGlyphs.swift Sources/App/Theme.swift Sources/Theme/*.swift Tests/*.swift -o "$OUT/ClientTests"
+    "${CLIENT[@]}" Sources/App/Replica.swift Sources/App/CustomGlyphs.swift Sources/App/Theme.swift Sources/Theme/*.swift Tests/*.swift "${FEATURE_TESTS[@]}" -o "$OUT/ClientTests"
   exec "$OUT/ClientTests" "${@:2}"
 fi
 
 BIN=$OUT/MuyaNative
 "${SWIFTC[@]}" -O -I CGhostty -Xcc -I"$GHOSTTY/include" -L "$GHOSTTY/lib" \
-  "${CLIENT[@]}" Sources/Inspector/InspectorPane.swift Sources/Queue/QueuePage.swift Sources/Queue/QueueViews.swift Sources/Queue/QueueDebug.swift Sources/SSH/SSHForm.swift Sources/SSH/ChangeMasterPasswordSheet.swift Sources/SSH/PasswordStoreCards.swift Sources/SSH/ServerCards.swift Sources/SSH/SSHPage.swift Sources/SSH/SSHDaemon.swift Sources/Vault/VaultPanel.swift Sources/Vault/DebugP12.swift Sources/NotesSync/NotesSyncPanel.swift Sources/NotesSync/DebugNotesSync.swift Sources/Resources/ResourcesModel.swift Sources/Resources/ResourcesPage.swift Sources/Resources/GatewayManager.swift Sources/Resources/McpParts.swift Sources/Resources/McpTable.swift Sources/Resources/McpInventoryView.swift Sources/Resources/McpActivityView.swift Sources/Resources/McpGatewayView.swift Sources/Resources/McpServersView.swift Sources/Resources/McpInspectorView.swift Sources/Resources/McpTabViews.swift Sources/Resources/ServerToolsView.swift Sources/Resources/ToolViews.swift Sources/Resources/ToolEditorSheet.swift Sources/Resources/ToolTestSheet.swift Sources/Resources/DebugMcpLayout.swift Sources/Resources/PendingApprovalsView.swift Sources/Resources/GatewayAuditSheet.swift Sources/Resources/McpDialog.swift Sources/Resources/McpServerEditor.swift Sources/Resources/McpImportSheet.swift Sources/Resources/GatewayHooksSheet.swift Sources/Resources/SlashPopover.swift Sources/Resources/ResourcesWiring.swift Sources/Resources/DebugP7.swift Sources/Resources/DebugInventory.swift Sources/Theme/*.swift Sources/App/*.swift -o "$BIN"
+  "${CLIENT[@]}" Sources/Inspector/InspectorPane.swift Sources/Queue/QueuePage.swift Sources/Queue/QueueViews.swift Sources/Queue/QueueDebug.swift Sources/SSH/SSHForm.swift Sources/SSH/ChangeMasterPasswordSheet.swift Sources/SSH/PasswordStoreCards.swift Sources/SSH/ServerCards.swift Sources/SSH/SSHPage.swift Sources/SSH/SSHDaemon.swift Sources/Vault/VaultPanel.swift Sources/Vault/DebugP12.swift Sources/NotesSync/NotesSyncPanel.swift Sources/NotesSync/DebugNotesSync.swift Sources/Resources/ResourcesModel.swift Sources/Resources/ResourcesPage.swift Sources/Resources/GatewayManager.swift Sources/Resources/McpParts.swift Sources/Resources/McpTable.swift Sources/Resources/McpInventoryView.swift Sources/Resources/McpActivityView.swift Sources/Resources/McpGatewayView.swift Sources/Resources/McpServersView.swift Sources/Resources/McpInspectorView.swift Sources/Resources/McpTabViews.swift Sources/Resources/McpRulesView.swift Sources/Resources/ServerToolsView.swift Sources/Resources/InnerRulesView.swift Sources/Resources/ToolViews.swift Sources/Resources/ToolEditorSheet.swift Sources/Resources/ToolTestSheet.swift Sources/Resources/DebugMcpLayout.swift Sources/Resources/PendingApprovalsView.swift Sources/Resources/GatewayAuditSheet.swift Sources/Resources/McpDialog.swift Sources/Resources/McpServerEditor.swift Sources/Resources/McpImportSheet.swift Sources/Resources/GatewayHooksSheet.swift Sources/Resources/SlashPopover.swift Sources/Resources/ResourcesWiring.swift Sources/Resources/DebugP7.swift Sources/Resources/DebugInventory.swift Sources/Theme/*.swift Sources/App/*.swift "${FEATURE_APP[@]}" -o "$BIN"
 
 APP=$OUT/MuyaNative.app
 rm -rf "$APP"

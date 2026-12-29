@@ -100,7 +100,8 @@ pub fn resolve_local_scp_path(
 }
 
 /// Paths a download must never overwrite: executable-config locations that run later.
-fn protected_download_target(p: &Path) -> Option<&'static str> {
+/// Pass the path relative to the receiving folder.
+pub fn protected_download_target(p: &Path) -> Option<&'static str> {
     use std::path::Component;
     let comps: Vec<String> = p
         .components()

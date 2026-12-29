@@ -6,7 +6,7 @@
 #
 # Order (every nested code before the thing that contains it; each executable keeps the identifier
 # the peer gate in muya-peer expects):
-#   1 muya-ptyd  2 muyad  3 muyactl  4 muya-ssh-mcp (sidecar)  5 [Sparkle helpers: none yet]  6 MuyaNotifier.app  7 the app
+#   1 muya-ptyd  2 muyad  3 muyactl  4 muya-ssh-mcp (sidecar), optional parts  5 [Sparkle helpers: none yet]  6 MuyaNotifier.app  7 the app
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 APP=${1:-$HERE/../target-release/bundle/release/Muya.app}
@@ -27,6 +27,9 @@ case "$APP_ID" in com.staunch.muya.e2e|com.staunch.muya.e2e.*) NS=com.staunch.mu
 "${sign[@]}" --identifier $NS.muyad   --entitlements "$HERE/bundle/daemon.entitlements" "$M/muyad"
 "${sign[@]}" --identifier $NS.muyactl --entitlements "$HERE/bundle/daemon.entitlements" "$M/muyactl"
 "${sign[@]}" --identifier $NS.mcp     --entitlements "$HERE/bundle/daemon.entitlements" "$M/muya-ssh-mcp"
+if [ -f "$HERE/../labs/Cargo.toml" ]; then
+  bash "$HERE/../labs/scripts/sign-parts.sh" sign "$APP" "$NS" "$HERE/bundle/daemon.entitlements" "${sign[@]}"
+fi
 # Sparkle (Faz 5): sign Sparkle.framework's XPC services / Autoupdate / Updater.app here, deepest first.
 for nested in $(find "$APP/Contents/Frameworks" -name '*.xpc' -o -name 'Autoupdate' -o -name 'Updater.app' 2>/dev/null); do
   "${sign[@]}" "$nested"
@@ -39,5 +42,6 @@ done
 codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 | tail -2 >&2
 for f in "$M"/*; do printf '%s %s\n' "$(basename "$f")" "$(codesign -dvv "$f" 2>&1 | sed -n 's/^Identifier=//p')"; done >&2
 codesign -dv --verbose=4 "$APP" 2>&1 | grep -E "flags|Signature|TeamIdentifier" >&2 || true
+if [ -f "$HERE/../labs/Cargo.toml" ]; then bash "$HERE/../labs/scripts/sign-parts.sh" check "$APP"; fi
 log "spctl assessment (ad-hoc is expected to be rejected):"
 spctl -a -vv "$APP" 2>&1 | sed 's/^/sign:   /' >&2 || true

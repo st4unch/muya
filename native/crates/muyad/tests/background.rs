@@ -87,6 +87,8 @@ fn start(tag: &str, sessions: &str) -> Env {
     wait_for("ptyd", || p.exists());
     script(&env.home.join("bin/claude"), &FAKE.replace("SESSIONS", sessions).replace("SIDECAR", Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name("muya-ssh-mcp").to_str().unwrap()));
     script(&env.home.join("bin/opencode"), "#!/bin/sh\necho '[]'\n");
+    std::fs::create_dir_all(env.home.join(".opencode/bin")).unwrap();
+    script(&env.home.join(".opencode/bin/opencode"), "#!/bin/sh\necho '[]'\n");
     run_muyad(&mut env);
     env
 }
@@ -322,6 +324,63 @@ fn from_inside(env: &Env) -> (Vec<String>, Vec<Value>, Vec<Value>) {
     (names, own, plain)
 }
 
+/// docs/prd-agent-reach.md phase 6: asked from inside, answered by the operator, and the agent goes on by itself.
+#[test]
+fn reach6_an_agent_asks_for_tools_and_goes_on_by_itself() {
+    let env = verified("ask-tools");
+    let ask = |group: &str| {
+        let list = json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"});
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "request_tools", "arguments": {"group": group, "reason": "To see what runs tonight."}}});
+        std::fs::write(env.home.join("calls"), format!("{list}\n{call}\n")).unwrap();
+    };
+    let shown = |id: &str| agents(&env).into_iter().find(|a| a["id"] == id).unwrap();
+    let card = |id: &str| {
+        wait_for("the request", || shown(id)["toolRequest"].is_object());
+        shown(id)["toolRequest"].clone()
+    };
+    let answer = |how: &str, c: &Value, hash: &str| rpc(&env, how, json!({"id": c["agentId"], "group": c["group"], "requestId": c["id"], "hash": hash}));
+
+    ask("schedules");
+    let (t, err) = tool(&env, "start_background_agent", json!({"name": "asks", "task": "MCP", "cwd": env.dir, "tools": []}));
+    assert!(!err, "{t}");
+    let id = agents(&env)[0]["id"].as_str().unwrap().to_string();
+    let c = card(&id);
+    assert_eq!((&c["group"], &c["reason"]), (&json!("schedules"), &json!("To see what runs tonight.")));
+    assert_eq!((&shown(&id)["state"], &shown(&id)["waitsFor"]["kind"]), (&json!("waiting"), &json!("tools")));
+    // The session that started it sees that it waits, and nothing it could answer with.
+    let (t, _) = tool(&env, "read_background_agents", json!({"target": "asks"}));
+    assert!(t.contains("waiting") && !t.contains("toolRequest") && !t.contains(c["hash"].as_str().unwrap()), "{t}");
+    assert!(answer("background.tools_approve", &c, "00").is_err(), "another card than the one shown");
+    answer("background.tools_approve", &c, c["hash"].as_str().unwrap()).unwrap();
+    // Nobody sends it anything: Muya opens it again with the same conversation.
+    wait_for("the agent goes on", || shown(&id)["state"] == "idle" && shown(&id)["lastReply"] == "resumed=yes");
+    assert!(shown(&id)["tools"].as_array().unwrap().iter().any(|t| t == "schedules_list"), "{}", shown(&id));
+    let (_, own, plain) = from_inside(&env);
+    assert!(own[0]["result"]["isError"] != true, "{own:?}");
+    assert!(plain[0]["result"]["isError"] == true, "a session has no such tool: {plain:?}");
+    assert!(answer("background.tools_approve", &c, c["hash"].as_str().unwrap()).is_err(), "an answer counts once");
+
+    // Refused: it is told, keeps what it has, and is not asked for again.
+    ask("ssh");
+    let (t, err) = tool(&env, "send_to_background_agent", json!({"target": "asks", "text": "MCP"}));
+    assert!(!err, "{t}");
+    let c = card(&id);
+    answer("background.tools_reject", &c, c["hash"].as_str().unwrap()).unwrap();
+    wait_for("the refusal", || shown(&id)["state"] == "idle");
+    assert!(from_inside(&env).1[0]["result"]["isError"] == true);
+    assert!(!shown(&id)["tools"].to_string().contains("ssh"));
+    tool(&env, "send_to_background_agent", json!({"target": "asks", "text": "MCP"}));
+    wait_for("the second refusal", || shown(&id)["state"] == "idle" && from_inside(&env).1[0].to_string().contains("already refused"));
+
+    // Stop while it waits: the question goes, and a late answer changes nothing.
+    ask("operations");
+    tool(&env, "send_to_background_agent", json!({"target": "asks", "text": "MCP"}));
+    let c = card(&id);
+    rpc(&env, "background.stop", json!({"id": id})).unwrap();
+    wait_for("the question goes", || shown(&id)["toolRequest"].is_null());
+    assert!(answer("background.tools_approve", &c, c["hash"].as_str().unwrap()).is_err());
+}
+
 #[test]
 fn an_agent_uses_only_the_muya_tools_attached_to_it() {
     let env = verified("tools");
@@ -340,12 +399,12 @@ fn an_agent_uses_only_the_muya_tools_attached_to_it() {
     let refused = |v: &Value| v["result"]["isError"] == true && v["result"]["content"][0]["text"].as_str().unwrap().contains("is not attached");
     calls(&[("list_terminals", json!({})), ("schedules_list", json!({})), ("start_background_agent", json!({"name": "x", "task": "x", "cwd": "/tmp"}))]);
 
-    // Without any: the engine is not even told about the server, and going around its list does not help.
+    // Without any: the engine is told only how to ask for more, and going around its list does not help.
     let (t, err) = begin("one", json!({}));
     assert!(!err, "{t}");
-    assert!(done("one").contains("mcp=none"));
+    assert!(!done("one").contains("mcp=none"));
     let (names, own, plain) = from_inside(&env);
-    assert!(names.is_empty() && own.iter().all(refused), "{names:?} {own:?}");
+    assert!(names == ["request_tools"] && own.iter().all(refused), "{names:?} {own:?}");
     assert!(refused(&plain[0]) && refused(&plain[1]), "{plain:?}");
 
     // Attached later: it is opened again with its conversation.
@@ -354,7 +413,7 @@ fn an_agent_uses_only_the_muya_tools_attached_to_it() {
     let t = done("one");
     assert!(t.contains("resumed=yes mcp=muya") && t.contains(r#""tools":["schedules"]"#), "{t}");
     let (names, own, plain) = from_inside(&env);
-    assert_eq!(names.len(), 7, "{names:?}");
+    assert_eq!(names.len(), 8, "its seven and request_tools: {names:?}");
     for v in [&own, &plain] {
         assert!(refused(&v[0]) && v[1]["result"]["isError"] != true, "{v:?}");
     }
@@ -370,7 +429,7 @@ fn an_agent_uses_only_the_muya_tools_attached_to_it() {
     let (t, err) = begin("three", json!({"tools": ["sessions", "secrets"], "role": "planner"}));
     assert!(!err, "{t}");
     done("three");
-    assert_eq!(from_inside(&env).0, ["list_sessions", "read_session", "list_secrets", "list_terminals"]);
+    assert_eq!(from_inside(&env).0, ["list_sessions", "read_session", "list_secrets", "list_terminals", "request_tools"]);
     for (tools, why) in [(json!(["open_terminal"]), "must not change"), (json!(["start_background_agent"]), "cannot be attached"), (json!(["run_crew"]), "cannot be attached"), (json!(["everything"]), "ssh, secrets, mcp, skills")] {
         let (t, err) = begin("four", json!({"tools": tools, "role": "planner"}));
         assert!(err && t.contains(why), "{t}");
@@ -982,4 +1041,104 @@ fn send_and_stop_say_that_the_target_is_missing() {
         let (t, err) = tool(&env, name, args);
         assert!(err && t.starts_with("`target` is missing"), "{name}: {t}");
     }
+}
+
+#[test]
+fn reach3_defaults_are_opt_in_and_explicit_empty_wins() {
+    let mut env = verified("reach-defaults");
+    let config = || json!({});
+    assert!(rpc(&env, "background.config.get", config()).unwrap()["defaultTools"].is_null());
+    let start = |name: &str| json!({"name": name, "task": "hello", "cwd": env.dir});
+    let none = rpc(&env, "background.start", start("before")).unwrap();
+    assert_eq!(none["attached"]["tools"], json!([]));
+    rpc(&env, "background.config.defaultTools", json!({"tools": ["ssh", "all", "mcp", "mcp"]})).unwrap();
+    assert_eq!(rpc(&env, "background.config.get", config()).unwrap()["defaultTools"], json!(["mcp"]));
+    let yes = rpc(&env, "background.start", start("after")).unwrap();
+    assert_eq!(yes["attached"]["tools"], json!(["mcp"]));
+    assert_eq!(yes["attached"]["byDefault"], true);
+    let mut args = start("explicit");
+    args["tools"] = json!([]);
+    let no = rpc(&env, "background.start", args).unwrap();
+    assert_eq!(no["attached"]["tools"], json!([]));
+    assert_eq!(no["attached"]["byDefault"], false);
+    // Tools that nobody chose do not stay beside a list of entries; chosen ones do.
+    let kept = |id: &Value| rpc(&env, "background.get", json!({"id": id})).unwrap()["byDefault"].clone();
+    assert_eq!(kept(&yes["id"]), json!(["mcp"]));
+    let mut args = start("chosen");
+    args["tools"] = json!(["mcp"]);
+    let chosen = rpc(&env, "background.start", args).unwrap();
+    assert!(kept(&chosen["id"]).is_null());
+    rpc(&env, "background.close", json!({"id": chosen["id"]})).unwrap();
+    for (method, name) in [("start_background_agent", "direct"), ("muya_agent", "via-agent")] {
+        let (text, failed) = tool(&env, method, start(name));
+        assert!(!failed && text.contains("mcp"), "{text}");
+        assert_eq!(agents(&env).iter().find(|a| a["name"] == name).unwrap()["tools"], json!(["mcp"]));
+    }
+    let crew = json!({"name": "Daily jobs", "goal": "Check the result", "cwd": env.dir, "only": ["check"]});
+    let run = rpc(&env, "background.crew.run", crew.clone()).unwrap();
+    assert_eq!(run["attached"]["checker"]["tools"], json!(["mcp"]));
+    let id = run["id"].as_str().unwrap();
+    rpc(&env, "background.config.defaultTools", json!({"tools": []})).unwrap();
+    wait_for("crew member with snapshotted MCP group", || agents(&env).iter().any(|a| a["seat"]["run"] == id && a["tools"] == json!(["mcp"])));
+    let mut crew = crew;
+    crew["tools"] = json!([]);
+    let run = rpc(&env, "background.crew.run", crew).unwrap();
+    assert_eq!(run["attached"]["checker"]["tools"], json!([]));
+    let mut daemon = env.kids.pop().unwrap();
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    for sock in ["b.sock", "m.sock"] {
+        let _ = std::fs::remove_file(env.dir.join(sock));
+    }
+    run_muyad(&mut env);
+    assert_eq!(rpc(&env, "background.config.get", config()).unwrap()["defaultTools"], json!([]));
+}
+
+#[test]
+fn reach3_only_a_dispatched_read_is_recorded_for_a_planner() {
+    let env = verified("reach-gateway");
+    let server = env.home.join("bin/example-gateway");
+    script(&server, r#"#!/usr/bin/python3 -I
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req['method'] == 'initialize':
+        result = {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'fixture', 'version': '1'}}
+    elif req['method'] == 'tools/list':
+        result = {'tools': [
+            {'name': 'search_tools', 'annotations': {'readOnlyHint': True}, 'inputSchema': {'type': 'object', 'required': ['query'], 'properties': {'query': {'type': 'string'}}}},
+            {'name': 'run_tool', 'annotations': {'readOnlyHint': True}, 'inputSchema': {'type': 'object', 'properties': {'id': {'type': 'string'}, 'arguments': {'type': 'object'}}}},
+            {'name': 'write', 'inputSchema': {'type': 'object'}}]}
+    elif req['method'] == 'tools/call':
+        result = {'content': [{'type': 'text', 'text': 'dispatched-' + req['params']['name']}]}
+    else:
+        continue
+    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': result}), flush=True)
+"#);
+    let definition = json!({"name": "example", "kind": "stdio", "command": server, "sandbox": {"enabled": false, "paths": []}});
+    let preview = rpc(&env, "gateway.server_preview", json!({"definition": definition})).unwrap();
+    rpc(&env, "gateway.server_save", json!({"definition": definition, "consentHash": preview["definitionHash"]})).unwrap();
+    rpc(&env, "gateway.server_enabled", json!({"name": "example", "enabled": true})).unwrap();
+    wait_for("its tools", || rpc(&env, "gateway.servers", json!({})).unwrap()["servers"].as_array().unwrap().iter().any(|s| s["toolCount"].as_u64() > Some(0)));
+    rpc(&env, "background.config.defaultTools", json!({"tools": ["mcp"]})).unwrap();
+    let agent = rpc(&env, "background.start", json!({"name": "reader", "role": "planner", "task": "hello", "cwd": env.dir})).unwrap();
+    let view = || rpc(&env, "background.get", json!({"id": agent["id"]})).unwrap();
+    assert!(view()["usedServers"].is_null());
+    let call = |name: &str, arguments: Value| {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run_tool", "arguments": {"id": format!("example.{name}"), "arguments": arguments}}});
+        std::fs::write(env.home.join("calls"), format!("{request}\n")).unwrap();
+        let _ = std::fs::remove_file(env.home.join("plain-out"));
+        rpc(&env, "background.send", json!({"id": agent["id"], "text": "MCP"})).unwrap();
+        wait_for("gateway reply", || view()["state"] == "idle" && env.home.join("plain-out").exists());
+        std::fs::read_to_string(env.home.join("plain-out")).unwrap()
+    };
+    for name in ["write", "run_tool"] {
+        let reply = call(name, json!({}));
+        assert!(!reply.contains(&format!("dispatched-{name}")) && reply.contains("not change"), "{reply}");
+        assert!(view()["usedServers"].is_null());
+    }
+    let reply = call("search_tools", json!({"query": "read a ticket"}));
+    assert!(reply.contains("dispatched-search_tools"), "{reply}");
+    assert_eq!(view()["usedServers"], json!(["example"]));
+    assert_eq!(agents(&env).iter().find(|a| a["id"] == agent["id"]).unwrap()["usedServers"], json!(["example"]));
 }

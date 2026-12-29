@@ -22,6 +22,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 NATIVE=$(cd "$HERE/.." && pwd)
 REPO=$(cd "$NATIVE/.." && pwd)
 TARGET=$NATIVE/target-release
+PARTS=$NATIVE/labs/scripts/bundle-parts.sh
 log() { echo "bundle: $*" >&2; }
 
 FLAVOR=${MUYA_FLAVOR:-release}
@@ -42,7 +43,8 @@ if [ -n "${MUYA_E2E_ID:-}" ]; then
   OUT=$RELEASE_TARGET/bundle/$FLAVOR$HOOKS
   # One cargo run per package with a plain --features: muyad and muya-ptyd have a self dev-dependency, so `muyad/e2e`
   # names that dependency's feature and is silently dropped (the e2e daemons were once built without it).
-  RUST_BUILDS=("muyad e2e${HOOKS:+,test-hooks}" "muya-ptyd e2e${HOOKS:+,test-hooks}" "muyactl e2e")
+  DAEMON_FEATURES=(--features "e2e${HOOKS:+,test-hooks}")
+  RUST_BUILDS=("muya-ptyd e2e${HOOKS:+,test-hooks}" "muyactl e2e")
   APP_BUILD_ENV=(MUYA_E2E=1 ${HOOKS:+MUYA_E2E_HOOKS=1})
   APP_BUILD_DIR=build-e2e$HOOKS
   # The state root: launchd does not expand `~`, so the absolute path goes into the generated plists (never committed).
@@ -63,6 +65,7 @@ if [ -n "${MUYA_E2E_ID:-}" ]; then
   done
 else
   OUT=$TARGET/bundle/$FLAVOR
+  DAEMON_FEATURES=()
   RUST_BUILDS=()
   RELEASE_TARGET=$TARGET
 fi
@@ -81,12 +84,13 @@ export MUYA_PRODUCT_VERSION="$VERSION"
 export CARGO_INCREMENTAL=0
 export RUSTFLAGS="--remap-path-prefix=$REPO=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$RELEASE_TARGET=/target"
 if [ ${#RUST_BUILDS[@]} -eq 0 ]; then
-  (cd "$NATIVE" && cargo build --release --locked --target-dir "$RELEASE_TARGET" -p muya-ptyd -p muyad -p muyactl)
+  (cd "$NATIVE" && cargo build --release --locked --target-dir "$RELEASE_TARGET" -p muya-ptyd -p muyactl)
 else
   for b in "${RUST_BUILDS[@]}"; do
     (cd "$NATIVE" && cargo build --release --locked --target-dir "$RELEASE_TARGET" -p "${b% *}" --features "${b#* }")
   done
 fi
+bash "$HERE/build-product.sh" daemon --release --target-dir "$RELEASE_TARGET" ${DAEMON_FEATURES[@]+"${DAEMON_FEATURES[@]}"}
 
 APP_BIN=$NATIVE/app/$APP_BUILD_DIR/MuyaNative.app/Contents/MacOS/MuyaNative
 # ALWAYS build the Swift app. This was once "only if the binary is missing", and 5.0.7 shipped 5.0.6's app
@@ -103,17 +107,17 @@ fi
 NEWER=$(find "$NATIVE/app/Sources" "$NATIVE/app/CGhostty" "$NATIVE/app/build.sh" -newer "$APP_BIN" -type f 2>/dev/null | head -3)
 [ -z "$NEWER" ] || { log "the app binary is older than the sources (stale build, see L105):
 $NEWER"; exit 1; }
+if [ -f "$NATIVE/labs/Cargo.toml" ]; then bash "$PARTS" fresh "$APP_BIN"; fi
 HEAD_EPOCH=$(git -C "$REPO" log -1 --format=%ct 2>/dev/null || echo 0)
 BIN_EPOCH=$(stat -f %m "$APP_BIN")
 [ "$BIN_EPOCH" -ge "$HEAD_EPOCH" ] || { log "the app binary ($(date -r "$BIN_EPOCH" '+%F %T')) is older than HEAD ($(date -r "$HEAD_EPOCH" '+%F %T')): stale build (L105)"; exit 1; }
-# The sidecar is the native crate native/crates/muya-mcp (its own target dir; the version comes from the repo-root
-# package.json through its build.rs). Built alone with -p, never as part of a --workspace build.
+# The sidecar is built alone in its own target dir. Its version comes from the repo-root package.json.
 SIDECAR_TARGET=$TARGET/sidecar; SIDECAR_FEATURES=()
 # D17: the e2e sidecar carries the real-home guard, so it is its own build (never the shipping one).
 [ -z "${MUYA_E2E_ID:-}" ] || { SIDECAR_TARGET=$RELEASE_TARGET/sidecar; SIDECAR_FEATURES=(--features e2e-sidecar); }
 if [ -z "${MUYA_SIDECAR:-}" ]; then
-  (cd "$NATIVE" && RUSTFLAGS="--remap-path-prefix=$REPO=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$SIDECAR_TARGET=/target" \
-    cargo build --release --locked -p muya-mcp --bin muya-ssh-mcp --target-dir "$SIDECAR_TARGET" ${SIDECAR_FEATURES[@]+"${SIDECAR_FEATURES[@]}"})
+  RUSTFLAGS="--remap-path-prefix=$REPO=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$SIDECAR_TARGET=/target" \
+    bash "$HERE/build-product.sh" sidecar --release --target-dir "$SIDECAR_TARGET" ${SIDECAR_FEATURES[@]+"${SIDECAR_FEATURES[@]}"}
 fi
 SIDECAR=${MUYA_SIDECAR:-$SIDECAR_TARGET/release/muya-ssh-mcp}
 [ -x "$SIDECAR" ] || { log "sidecar not found: $SIDECAR"; exit 1; }
@@ -131,6 +135,12 @@ LAUNCHER_FLAGS=()
 clang -arch arm64 -mmacosx-version-min=11.0 -O2 -Wall -Werror ${LAUNCHER_FLAGS[@]+"${LAUNCHER_FLAGS[@]}"} -I "$NATIVE/launcher" -o "$APP/Contents/MacOS/muya" "$NATIVE/launcher/launcher.c"
 cp "$RELEASE_TARGET/release/muya-ptyd" "$RELEASE_TARGET/release/muyad" "$RELEASE_TARGET/release/muyactl" "$APP/Contents/MacOS/"
 cp "$SIDECAR" "$APP/Contents/MacOS/muya-ssh-mcp"
+if [ -f "$NATIVE/labs/Cargo.toml" ]; then
+  bash "$PARTS" install "$APP" "$RELEASE_TARGET"
+  SNAPSHOT=$(bash "$PARTS" snapshot)
+else
+  SNAPSHOT=$(cat "$NATIVE/crates/muya-core/tests/snapshots/tools-list.json")
+fi
 # Self-check of the copied sidecar (an outdated MUYA_SIDECAR is invisible in the finished package): under a throwaway
 # HOME with no broker its --version must carry the package.json version, and its tools/list line must be the snapshot.
 PKG_VERSION=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "$REPO/package.json" | head -1)
@@ -140,7 +150,7 @@ SC_LIST=$(printf '%s\n%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","para
   | HOME="$SC_HOME" "$APP/Contents/MacOS/muya-ssh-mcp" 2>/dev/null | sed -n 2p || true)
 rm -rf "$SC_HOME"
 case "$SC_VERSION" in "muya-mcp $PKG_VERSION+tools-"*) ;; *) log "stale sidecar: --version is '$SC_VERSION', expected 'muya-mcp $PKG_VERSION+tools-<hash>' (rebuild it, or unset MUYA_SIDECAR)"; exit 1 ;; esac
-[ "$SC_LIST" = "$(cat "$NATIVE/crates/muya-core/tests/snapshots/tools-list.json")" ] || { log "stale sidecar: its tools/list line differs from crates/muya-core/tests/snapshots/tools-list.json"; exit 1; }
+[ "$SC_LIST" = "$SNAPSHOT" ] || { log "stale sidecar: its tools/list line differs from the snapshot"; exit 1; }
 # Only the two Native services. Classic's scheduler agent (com.staunch.muya.scheduler) is NOT shipped: its program
 # (Contents/MacOS/muya) does not exist here, and the app boots a leftover job out at first launch.
 for p in "$HERE"/bundle/LaunchAgents/*.plist; do
@@ -188,7 +198,9 @@ for r in MenuBarIcon.png Fonts; do
   [ -e "$APP_RES/$r" ] || { log "the app build has no Resources/$r, so it would ship without it"; exit 1; }
   cp -R "$APP_RES/$r" "$APP/Contents/Resources/"
 done
-[ -f "$NATIVE/THIRD_PARTY_NOTICES.md" ] && cp "$NATIVE/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/"
+# Made from the code of this very build; the file in the repository can be older.
+python3 -I "$HERE/licences.py" notices > "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
+python3 -I "$HERE/licences.py" check >&2 || { log "a dependency has no known licence"; exit 1; }
 chmod 755 "$APP"/Contents/MacOS/*
 plutil -lint "$APP/Contents/Info.plist" "$APP"/Contents/Library/LaunchAgents/*.plist >&2
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = "$BUNDLE_ID" ] || { log "bundle id did not take"; exit 1; }
@@ -226,4 +238,5 @@ else
     case "$(basename "$q")" in com.staunch.muya.e2e.*) ;; *) log "an e2e LaunchAgent has a production name: $q"; exit 1 ;; esac
   done
 fi
+if [ -f "$NATIVE/labs/Cargo.toml" ]; then bash "$PARTS" check "$APP"; fi
 log "assembled $APP ($BUNDLE_ID $VERSION)"

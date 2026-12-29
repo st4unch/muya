@@ -32,9 +32,16 @@ func runAgentRunsTests() {
         check(u.total == "16.3K" && u.readText == "11.3K read" && u.writtenText == "5.0K written" && abs(u.readShare - 0.693) < 0.001, u.total)
         check(L.Usage(read: 0, cached: 0, written: 0) == nil && L.Usage(read: 12_500, cached: 10_000, written: 420)!.readText == "12.5K read (10.0K from cache)", "usage")
         let f = L.facts(agent("a", "closed", ["owner": "s-1", "ownerName": "docs tab", "tools": ["skills", "mcp"], "secrets": ["shop key"], "projectRules": true]), engine: "Claude · opus")
-        check(f == [.init("Model", "Claude · opus"), .init("Started by", "docs tab"), .init("Folder", "/w/shop"), .init("Tools", "skills, mcp"), .init("May use", "shop key"), .init("Rules", "This project's rules")], "\(f)")
-        check(L.facts(agent("a", "closed"), engine: "Claude").map(\.value) == ["Claude", "You", "/w/shop"], "started by you")
+        check(f == [.init("Model", "Claude · opus"), .init("Started by", "docs tab"), .init("Folder", "/w/shop"), .init("Tools", "Skills, MCP"), .init("May use", "shop key"), .init("Rules", "This project's rules")], "\(f)")
+        check(L.facts(agent("a", "closed"), engine: "Claude").map(\.value) == ["Claude", "You", "/w/shop", "No Muya tools"], "started by you")
         check(L.facts(agent("a", "closed", ["owner": "0123456789"]), engine: "Claude")[1].value == "Session 01234567", "a session without a name")
+    }
+    test("agent runs: attached groups and servers actually used are separate") {
+        let a = agent("a", "idle", ["tools": ["mcp", "ssh"], "usedServers": ["docs", "tracker"]])
+        check(L.toolLabels(a.tools) == ["MCP", "SSH"], "small labels")
+        check(L.rowLabels([]).isEmpty && L.rowLabels(["mcp", "skills", "ssh"]) == ["MCP", "Skills", "SSH"] && L.rowLabels(["mcp", "skills", "ssh", "secrets"]) == ["MCP", "Skills", "+2"], "a row holds three")
+        check(L.facts(a, engine: "Claude").contains(.init("Used", "docs, tracker")), "names actually called")
+        check(!L.facts(agent("a", "idle"), engine: "Claude").contains { $0.label == "Used" }, "no calls yet")
     }
     test("agent runs: a pending message to the session is the last fact") {
         let label = "Message"

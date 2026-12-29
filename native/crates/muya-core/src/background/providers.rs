@@ -177,6 +177,8 @@ struct Saved {
     schema: u64,
     providers: Vec<Provider>,
     pi_default_model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_tools: Option<Vec<String>>,
     default_lost: bool,
     claude_user_sign_in: bool,
     /// When the page last showed what agents added.
@@ -220,7 +222,7 @@ pub struct Patch {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct SaveReq {
-    id: Option<String>,
+    pub id: Option<String>,
     shown: Option<String>,
     provider: Patch,
     key: Option<Zeroizing<String>>,
@@ -754,6 +756,7 @@ impl Providers {
                 });
                 match parsed {
                     Some(mut saved) => {
+                        saved.default_tools = saved.default_tools.map(super::tools::clean_defaults);
                         // The list leads to deletions in the vault: only ids of Muya, and no more than there can be providers.
                         // A longer one is cut here; the entries of the ids cut off stay in the vault, unused.
                         let mut seen = HashSet::new();
@@ -901,6 +904,7 @@ impl Providers {
         if let Some(entry) = &p.suggested_secret {
             let named = credstore::list_meta(&self.cfg.vault).ok().and_then(|all| all.into_iter().find(|m| &m.id == entry)).map(|m| m.label);
             v["suggestedSecretName"] = json!(named);
+            v["suggestedSecretWas"] = json!(credstore::name_before(&self.cfg.vault, entry));
         }
         if state == "needs_key" && p.key_stored && self.entry(&p.id).is_none() {
             v["keyLost"] = json!(true);
@@ -948,6 +952,7 @@ impl Providers {
             "readOnly": g.read_only,
             "vault": match self.vault_state() { Vault::Missing => "missing", Vault::Locked => "locked", Vault::Unlocked => "unlocked" },
             "piDefaultModel": g.saved.pi_default_model,
+            "defaultTools": g.saved.default_tools,
             "defaultState": Self::default_state(&g),
             "rolesWithBuiltinModel": roles,
             "agentsAdd": adds,
@@ -1262,6 +1267,14 @@ impl Providers {
     }
 
     /// `background.config.reject`: a proposal is dropped.
+    /// The name of a waiting proposal, who made it, and when.
+    pub fn asked_by(&self, id: &str) -> Option<(String, String, u64)> {
+        let g = self.lock();
+        let p = self.find(&g, id).ok().filter(|p| p.approval == Approval::Pending)?;
+        let by = p.proposed_by.as_ref()?;
+        Some((p.name.clone(), by.by.clone(), by.at))
+    }
+
     pub fn reject(&self, id: &str) -> Result<(), String> {
         if self.find(&self.lock(), id)?.approval != Approval::Pending {
             return Err(fail("NOT_FOUND", "There is no proposal with that id."));
@@ -1337,6 +1350,19 @@ impl Providers {
             self.hold(&mut g, id);
         }
         self.audit("enable", id, &["enabled"], "", false);
+        drop(g);
+        self.done();
+        Ok(())
+    }
+
+    pub fn default_tools(&self) -> Option<Vec<String>> {
+        self.lock().saved.default_tools.clone()
+    }
+
+    pub fn set_default_tools(&self, tools: Vec<String>) -> Result<(), String> {
+        let mut g = self.lock();
+        let next = Saved { default_tools: Some(super::tools::clean_defaults(tools)), ..g.saved.clone() };
+        self.commit(&mut g, next)?;
         drop(g);
         self.done();
         Ok(())

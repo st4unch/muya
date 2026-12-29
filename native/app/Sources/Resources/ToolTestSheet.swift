@@ -11,6 +11,7 @@ final class ToolTestSheet: NSObject, NSTextFieldDelegate, NSTextViewDelegate {
     enum Phase: String { case idle, running, waiting, done, failed }
 
     private let service: ResourcesService
+    private let requests: RequestCenter
     private let server: String
     let entry: ToolPolicyEntry
     private let form: [ToolPolicyLogic.ParamField]?
@@ -29,18 +30,17 @@ final class ToolTestSheet: NSObject, NSTextFieldDelegate, NSTextViewDelegate {
     private let close = ThemedButton("Close")
     private(set) var phase = Phase.idle
     private var request = 0
-    private var card: PendingCallCard?
-    private var cardError: String?
+    private var card: RequestCard?
     private(set) var resultShown = ""
     private(set) var durationShown = ""
     private(set) var errorShown = ""
     var onClosed: (() -> Void)?
 
-    init(service: ResourcesService, server: String, entry: ToolPolicyEntry) {
-        self.service = service; self.server = server; self.entry = entry
+    init(service: ResourcesService, requests: RequestCenter, server: String, entry: ToolPolicyEntry) {
+        self.service = service; self.requests = requests; self.server = server; self.entry = entry
         form = ToolPolicyLogic.testForm(schema: entry.inputSchema)
         super.init()
-        NotificationCenter.default.addObserver(self, selector: #selector(noticed), name: .gatewayNotice, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(noticed), name: RequestCenter.changed, object: requests)
     }
 
     // MARK: Presenting
@@ -223,26 +223,12 @@ final class ToolTestSheet: NSObject, NSTextFieldDelegate, NSTextViewDelegate {
 
     @objc private func noticed() {
         guard phase == .waiting else { return }
-        let mine = request
-        service.gateway("calls_pending", [:]) { [weak self] reply in
-            guard let self, mine == self.request, self.phase == .waiting, case .success(let v) = reply else { return }
-            let call = ToolPolicyLogic.live(ToolPolicyLogic.parseCalls(v), now: Date()).first { $0.server == self.server && $0.tool == self.entry.name }
-            guard let call else { return }
-            if self.card?.call.id == call.id { return }
-            self.show(call)
-        }
-    }
-
-    private func show(_ call: ToolPolicyLogic.PendingCall) {
+        let pending = requests.testRequest(server: server, tool: entry.name)
+        guard pending != card?.request else { return }
         clearCard()
-        let c = PendingCallCard(call: call, heading: "Approve this test call to \(call.title)?", error: cardError)
+        guard let pending else { return }
+        let c = RequestCard(pending, form: .card, center: requests)
         c.setWidth(590)
-        c.onDecide = { [weak self, weak c] allow in
-            c?.setBusy(true)
-            self?.service.gateway("call_decide", ["id": call.id, "hash": call.hash, "allow": allow]) { [weak self] reply in
-                if case .failure(let e) = reply { self?.cardError = e.message; self?.show(call) }
-            }
-        }
         card = c
         c.translatesAutoresizingMaskIntoConstraints = false
         slot.addArrangedSubview(c)
@@ -277,9 +263,7 @@ final class ToolTestSheet: NSObject, NSTextFieldDelegate, NSTextViewDelegate {
     }
     func debugRun() { start() }
     func debugPressCard(approve: Bool) -> Bool {
-        guard let card else { return false }
-        (approve ? card.approve : card.deny).onClick?()
-        return true
+        card?.debugPress(approve ? "approve" : "reject") ?? false
     }
     var debugState: [String: Any] {
         ["tool": entry.name, "phase": phase.rawValue, "form": form != nil, "preview": previewBox?.view.string ?? "", "result": resultShown, "duration": durationShown,

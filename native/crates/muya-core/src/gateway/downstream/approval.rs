@@ -14,6 +14,8 @@ use super::{config, Failure, Gateway, Result};
 
 pub const WAIT: Duration = Duration::from_secs(45);
 const MAX_PENDING: usize = 32;
+/// What a person can still read; a longer call is refused, never shown in part.
+const MAX_SHOWN: usize = 32 * 1024;
 const MASK: &str = "••••";
 
 /// A call that waits for the operator. `arguments` is the masked preview, never the real values.
@@ -28,6 +30,8 @@ pub struct PendingCall {
     pub arguments: Value,
     pub hash: String,
     pub expires_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inner: Option<Value>,
 }
 
 pub struct Pending {
@@ -74,61 +78,51 @@ pub fn request_hash(server: &str, tool: &str, arguments: &Value) -> String {
     config::digest(format!("{server}\n{tool}\n{}", canonical(arguments)).as_bytes())
 }
 
-fn looks_secret(text: &str) -> bool {
-    const PREFIXES: [&str; 9] = [
-        "sk-",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "xox",
-        "AKIA",
-        "eyJ",
-        "Bearer ",
-        "-----BEGIN",
-    ];
-    if text.contains(SECRET_MARK) || PREFIXES.iter().any(|p| text.starts_with(p)) {
-        return true;
+/// `text` with what looks like a credential hidden. Whatever follows the credential stays readable: a value that
+/// only begins like a token must not hide the rest of itself from the operator.
+fn hide_secret(text: &str) -> Option<String> {
+    const PREFIXES: [&str; 7] = ["sk-", "ghp_", "gho_", "github_pat_", "xox", "AKIA", "eyJ"];
+    let after = |rest: &str| {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        format!("{MASK}{}", &rest[end..])
+    };
+    if text.contains(SECRET_MARK) {
+        return Some(MASK.into());
     }
-    text.len() >= 32
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    if text.starts_with("-----BEGIN") {
+        let end = text.rfind("-----").map_or(text.len(), |at| at + 5);
+        return Some(format!("{MASK}{}", &text[end..]));
+    }
+    if let Some(rest) = text.strip_prefix("Bearer ") {
+        return Some(format!("Bearer {}", after(rest.trim_start())));
+    }
+    if PREFIXES.iter().any(|p| text.starts_with(p)) {
+        return Some(after(text));
+    }
+    (text.len() >= 32
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         && text.bytes().any(|b| b.is_ascii_digit())
-        && text.bytes().any(|b| b.is_ascii_alphabetic())
+        && text.bytes().any(|b| b.is_ascii_alphabetic()))
+    .then(|| MASK.into())
 }
 
-fn mask_in(value: &Value, hide: bool, depth: usize) -> Value {
-    if hide && !value.is_null() {
-        return json!(MASK);
-    }
-    if depth > 6 {
-        return json!("…");
-    }
+fn mask_in(value: &Value, hide: bool) -> Value {
     match value {
+        Value::Null => Value::Null,
         Value::Object(map) => Value::Object(
-            map.iter()
-                .take(64)
-                .map(|(k, v)| (k.clone(), mask_in(v, sensitive_name(k), depth + 1)))
-                .collect(),
+            map.iter().map(|(k, v)| (k.clone(), mask_in(v, hide || sensitive_name(k)))).collect(),
         ),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .take(32)
-                .map(|v| mask_in(v, false, depth + 1))
-                .collect(),
-        ),
-        Value::String(text) if looks_secret(text) => json!(MASK),
-        Value::String(text) if text.chars().count() > 200 => {
-            json!(format!("{}…", text.chars().take(200).collect::<String>()))
-        }
+        Value::Array(items) => Value::Array(items.iter().map(|v| mask_in(v, hide)).collect()),
+        _ if hide => json!(MASK),
+        Value::String(text) => hide_secret(text).map_or_else(|| value.clone(), Value::String),
         other => other.clone(),
     }
 }
 
 /// The arguments for the operator's eyes: values under credential-like keys and secret-looking text hidden.
+/// Nothing is left out or shortened, since the approval counts for all of it.
 pub fn mask(arguments: &Value) -> Value {
-    mask_in(arguments, false, 0)
+    mask_in(arguments, false)
 }
 
 fn random_id() -> String {
@@ -188,7 +182,15 @@ impl Gateway {
         alias: Option<&str>,
         arguments: &Value,
         session: &str,
+        inner: Option<(&str, &Value)>,
     ) -> Result<()> {
+        let shown = mask(inner.map_or(arguments, |(_, args)| args));
+        if shown.to_string().len() > MAX_SHOWN {
+            return Err(Failure::new(
+                "approval_denied",
+                format!("The operator approves each call to {server}.{tool}, and these arguments are too long to be shown (at most {} KB). Send less at once.", MAX_SHOWN / 1024),
+            ));
+        }
         let wait = self.approval_wait();
         let (tx, rx) = oneshot::channel();
         let call = PendingCall {
@@ -197,7 +199,8 @@ impl Gateway {
             tool: tool.to_owned(),
             alias: alias.unwrap_or_default().to_owned(),
             session: session.to_owned(),
-            arguments: mask(arguments),
+            arguments: shown,
+            inner: inner.map(|(id, _)| json!({"id":id,"server":server})),
             hash: request_hash(server, tool, arguments),
             expires_at: (chrono::Utc::now() + chrono::Duration::from_std(wait).unwrap_or_default())
                 .to_rfc3339(),
@@ -242,5 +245,32 @@ impl Gateway {
             json!({"id": id, "server": server, "tool": tool, "decision": decision}),
         );
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_of_a_call_is_left_out_silently() {
+        let long = format!("{}; the end", "a ".repeat(300));
+        let items: Vec<Value> = (0..40).map(|n| json!(n)).collect();
+        let many: serde_json::Map<String, Value> = (0..80).map(|n| (format!("k{n}"), json!(n))).collect();
+        let deep = json!({"a": {"b": {"c": {"d": {"e": {"f": {"g": {"h": "deep"}}}}}}}});
+        let all = json!({"text": long, "items": items, "many": many, "deep": deep});
+        assert_eq!(mask(&all), all);
+    }
+
+    #[test]
+    fn only_the_credential_is_hidden() {
+        let shown = mask(&json!({
+            "a": "Bearer abc.def and then more", "b": "sk-test123 && run", "c": "eyJabc", "password": "x",
+            "token": {"inner": "x", "list": ["y"]}, "d": "-----BEGIN KEY-----\nabc\n-----END KEY----- tail", "e": "plain",
+        }));
+        assert_eq!(shown, json!({
+            "a": "Bearer •••• and then more", "b": "•••• && run", "c": "••••", "password": "••••",
+            "token": {"inner": "••••", "list": ["••••"]}, "d": "•••• tail", "e": "plain",
+        }));
     }
 }

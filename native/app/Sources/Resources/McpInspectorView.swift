@@ -8,19 +8,24 @@ final class McpServerDrawer {
     let drawer = McpDrawer(tabs: McpSubtab.allCases.map(\.title), label: "Server details")
     private let service: ResourcesService
     private unowned let manager: GatewayManager
+    private let requests: RequestCenter
+    private(set) var requestCard: RequestCard?
     private(set) var subtab = McpSubtab.overview
     private var row: McpRow?
     private var shownSignature = ""
+    var approvalRuleText: String? { row.flatMap { $0.pending ? nil : $0.ruleHost }.map(McpStandingRule.approvalText(host:)) }
     private var activity: McpServerActivityView?
     private var tools: ServerToolsView?
     /// Everything a person can do with the server goes through the tab, which owns the menu too.
     var onAction: ((McpAction, McpRow) -> Void)?
     var onToggle: ((McpRow, Bool) -> Void)?
+    var onSearchInside: ((McpRow, Bool) -> Void)?
+    private(set) var searchSwitch: ThemedSwitch?
     var onMenu: ((McpRow, NSView) -> Void)?
     var onWide: ((Bool) -> Void)?
 
-    init(service: ResourcesService, manager: GatewayManager) {
-        self.service = service; self.manager = manager
+    init(service: ResourcesService, manager: GatewayManager, requests: RequestCenter) {
+        self.service = service; self.manager = manager; self.requests = requests
         drawer.onTab = { [weak self] i in self?.select(subtab: McpSubtab(rawValue: i) ?? .overview) }
     }
 
@@ -29,10 +34,16 @@ final class McpServerDrawer {
     func show(_ new: McpRow, names: [String: String]) {
         let changed = row?.key != new.key
         let signature = new.signature + "\(new.toolCount ?? -1)\(new.toolNames)\(new.auth)\(new.importedFrom)\(new.oauthEligible)\(new.expiry ?? "")\(new.lastCall ?? "")\(new.unsandboxed)"
-            + McpTableLogic.json(new.definition ?? [:]) + (manager.tests[new.key].map { "\($0)" } ?? "") + (names[new.scopePath] ?? "")
+            + "\(new.nested)\(new.searchInside)" + McpTableLogic.json(new.definition ?? [:]) + (manager.tests[new.key].map { "\($0)" } ?? "") + (names[new.scopePath] ?? "") + (new.ruleHost ?? "")
+        let request = new.pending ? requests.request("server:" + new.name) : nil
+        let requestChanged = request != requestCard?.request
+        if requestChanged {
+            requestCard?.restoreFocus()
+            requestCard = request.map { RequestCard($0, form: .card, center: requests, footerInHost: true) }
+        }
         row = new; self.names = names
         if changed { activity = nil; tools = nil }
-        guard changed || signature != shownSignature else { return }
+        guard changed || requestChanged || signature != shownSignature else { return }
         shownSignature = signature
         render(keepScroll: !changed)
     }
@@ -46,6 +57,7 @@ final class McpServerDrawer {
     private func render(keepScroll: Bool) {
         guard let r = row else { return }
         let status = NSTextField(labelWithString: "\(r.status.text) · \(r.connection)")
+        searchSwitch = nil
         status.font = ThemeFont.sans(12); status.textColor = Theme.dynamic(.textMuted); status.lineBreakMode = .byTruncatingTail
         drawer.head(Self.icon(r), r.name, help: r.scopePath.isEmpty ? r.name : "\(r.name)\n\(r.scopePath)", sub: [McpStatusDot(r.status.tone), status])
         onWide?(subtab == .tools && r.kind == .managed)
@@ -54,13 +66,13 @@ final class McpServerDrawer {
         case .overview: views = overview(r)
         case .configuration: views = configuration(r)
         case .tools:
-            let v = tools ?? ServerToolsView(service: service, serverKey: r.key, serverName: r.name, kind: r.kind)
+            let v = tools ?? ServerToolsView(service: service, serverKey: r.key, serverName: r.name, kind: r.kind, requests: requests)
             v.toolNames = r.toolNames; v.toolCount = r.toolCount
-            v.serverEnabled = r.switchState == .on; v.serverPending = r.pending
+            v.serverEnabled = r.switchState == .on; v.serverPending = r.pending; v.searchInside = r.searchInside
             tools = v; v.load(); views = [v]
         case .diagnostics: views = diagnostics(r)
         }
-        drawer.show(views, keepScroll: keepScroll)
+        drawer.show((requestCard.map { [$0] } ?? []) + views, keepScroll: keepScroll)
         foot(r)
     }
 
@@ -81,6 +93,7 @@ final class McpServerDrawer {
             more = McpUI.button("More", .ellipsis, label: "More actions for \(r.name)") { [weak self] in self?.onMenu?(r, more) }
             views.append(more)
         }
+        if let requestCard { views += requestCard.footerButtons }
         drawer.foot(views)
     }
 
@@ -94,14 +107,13 @@ final class McpServerDrawer {
 
     private func overview(_ r: McpRow) -> [NSView] {
         var out: [NSView] = []
-        if r.pending, let w = r.wants {
-            out.append(McpCallout("Waiting for your approval. Nothing is connected or started until you approve. Review the request at the top of this page."))
-            out.append(McpUI.text(GatewayManager.wantsText(w)))
-        }
+        if r.pending { out.append(McpCallout("Nothing is connected or started until you approve.")) }
+        if let text = approvalRuleText { out.append(McpCallout(text, tone: .ok)) }
         if let t = testResult(r) { out.append(t) }
         if r.unsandboxed { out.append(McpCallout("Sandbox disabled. This process can read and write files accessible to your account.", tone: .danger, icon: .warning)) }
         out.append(McpUI.fact("Status", r.status.text, tone: r.status.tone, help: McpTableLogic.statusHelp(r)))
         out.append(r.switchState.offered ? switchRow(r) : McpUI.fact("Enabled", McpTableLogic.lockReason(r)))
+        if r.offersSearchInside { out += searchInside(r) }
         out.append(McpUI.fact("Managed by", r.owner))
         out.append(McpUI.fact("Workspace", McpTableLogic.workspaceTitle(r, names: names) + (r.scopePath.isEmpty ? " (\(McpTableLogic.workspaceHelp(r)))" : "")))
         if !r.scopePath.isEmpty { out.append(McpUI.fact("Project", r.scopePath, copy: r.scopePath)) }
@@ -113,7 +125,7 @@ final class McpServerDrawer {
         case .builtin: out.append(McpUI.fact("Tools", "Listed by the gateway"))
         }
         out.append(McpUI.fact("Source", r.source))
-        if let a = r.addedBy { out.append(McpUI.fact("Added by", "Agent \(String(a.prefix(12)))")) }
+        if !r.pending, let a = r.addedBy { out.append(McpUI.fact("Added by", RequestLogic.displayName(requests.who(a) ?? RequestLogic.unknown))) }
         if let e = r.expiry { out.append(McpUI.fact("Token expires", e)) }
         return out
     }
@@ -125,6 +137,20 @@ final class McpServerDrawer {
         sw.setAccessibilityLabel("Enable \(r.name)")
         sw.onChange = { [weak self] on in self?.onToggle?(r, on) }
         return McpUI.line([k, sw], spacing: 6)
+    }
+
+    /// Only for a server with a recognised search and run pair; only the operator turns it on.
+    private func searchInside(_ r: McpRow) -> [NSView] {
+        let title = ThemedText.title(McpRow.searchInsideTitle); title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let texts = McpUI.column([title, McpUI.text(McpRow.searchInsideHelp)], spacing: 4)
+        texts.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let sw = ThemedSwitch(isOn: r.searchInside); sw.keyboard = true
+        sw.setContentHuggingPriority(.required, for: .horizontal); sw.setContentCompressionResistancePriority(.required, for: .horizontal)
+        sw.setAccessibilityLabel("\(McpRow.searchInsideTitle): \(r.name)"); sw.setAccessibilityHelp(McpRow.searchInsideHelp)
+        sw.onChange = { [weak self] on in self?.onSearchInside?(r, on) }
+        searchSwitch = sw
+        let row = Kit.hstack([texts, sw], spacing: 12, alignment: .top); row.distribution = .fill
+        return r.searchInside ? [row] : [row, McpUI.text(McpRow.searchInsideHint, tone: .warn)]
     }
 
     // MARK: Configuration

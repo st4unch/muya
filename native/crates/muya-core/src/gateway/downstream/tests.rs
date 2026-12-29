@@ -325,7 +325,7 @@ async fn an_agent_cannot_enable_or_edit_its_way_past_approval_and_names_ignore_c
     gateway.agent_add_server(remote, "sess-a").await.unwrap();
     let e = gateway.agent_update_server("Web", &json!({"name": "Web", "enabled": true}), "sess-a", &Closed, &exists).await.unwrap_err();
     assert_eq!(e.kind, "pending_approval");
-    assert!(e.message.contains("Settings > MCP"), "{}", e.message);
+    assert!(e.message.contains("MCP page"), "{}", e.message);
     // The same name in another case is another way to say the same tool id.
     for name in ["web", "WEB"] {
         let again = agent_def_with(&["tavily-key"], json!({"name": name, "url": "https://other.example.com/mcp"}));
@@ -483,7 +483,7 @@ async fn a_failed_update_leaves_the_old_definition_and_an_operator_server_is_not
     // The operator's server: refused, byte for byte unchanged.
     let e = gateway.agent_update_server("fixture", &json!({"name": "fixture", "enabled": false}), "sess-a", &Closed, &exists).await.unwrap_err();
     assert_eq!(e.kind, "not_agent_added");
-    assert!(e.message.contains("Settings"), "{}", e.message);
+    assert!(e.message.contains("MCP page"), "{}", e.message);
     assert_eq!(gateway.agent_update_server("nope", &json!({"name": "nope"}), "sess-a", &Closed, &exists).await.unwrap_err().kind, "not_found");
     // Invalid values: refused before anything is written.
     for patch in [json!({"name": "loc", "program": "relative/path"}), json!({"name": "loc", "env": {"HOME": "gh-token"}}), json!({"name": "loc", "env": {"A": "SENTINEL-nope"}})] {
@@ -518,6 +518,8 @@ async fn a_name_that_flips_to_a_denied_address_cannot_be_approved() {
     let mixed = |_: &str, _: u16| vec!["10.0.0.7".parse().unwrap(), "169.254.169.254".parse().unwrap()];
     assert!(gateway.approve("web", Some(&hash), &mixed).is_err());
     let internal = |_: &str, _: u16| vec!["10.0.0.7".parse().unwrap()];
+    let moved = gateway.approve("web", Some(&hash), &internal).unwrap_err();
+    assert!(moved.kind == "consent_required" && moved.message.contains("internal network"), "shown again with the new place first: {}", moved.message);
     gateway.approve("web", Some(&hash), &internal).unwrap();
     assert!(!raw_record(&gateway, "web").pending());
 }
@@ -571,6 +573,8 @@ async fn an_agent_server_may_be_internal_after_approval_and_a_denied_answer_is_r
     let host = "agent-internal.gw.test";
     gateway.agent_add_server(agent_def_with(&[], json!({"name": "intra", "url": format!("https://{host}:9/mcp")})), "sess-a").await.unwrap();
     let hash = raw_record(&gateway, "intra").consent.definition_hash;
+    let moved = gateway.approve("intra", Some(&hash), &|_, _| vec!["10.0.0.7".parse().unwrap()]).unwrap_err();
+    assert!(moved.kind == "consent_required" && moved.message.contains("internal network"), "shown again with the new place first: {}", moved.message);
     gateway.approve("intra", Some(&hash), &|_, _| vec!["10.0.0.7".parse().unwrap()]).unwrap();
     assert!(raw_record(&gateway, "intra").added_by.as_ref().is_some_and(|by| by.approved_at.is_some()));
     remote::test_dns::set(host, &["127.0.0.1"]);
@@ -855,4 +859,95 @@ fn the_last_stderr_lines_are_shown_and_secrets_are_redacted() {
     assert!(!out.contains("hunter2-secret") && !out.contains('\x1b'), "{out}");
     assert!(out.contains("three") && out.contains("four") && !out.contains("one"), "{out}");
     assert_eq!(stderr_summary(b"", &secrets), "");
+}
+
+/// A server whose `nap` answers after `ms`; its process counts the calls.
+async fn napping() -> (tempfile::TempDir, std::sync::Arc<Gateway>) {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+import json, sys, time
+n = 0
+for line in sys.stdin:
+    q = json.loads(line)
+    if "id" not in q: continue
+    if q["method"] == "initialize":
+        r = {"protocolVersion": q["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "n", "version": "1"}}
+    elif q["method"] == "tools/list":
+        r = {"tools": [{"name": "nap", "inputSchema": {"type": "object"}}]}
+    else:
+        n += 1
+        time.sleep(q["params"]["arguments"]["ms"] / 1000)
+        r = {"content": [{"type": "text", "text": f"woke up {n}"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": q["id"], "result": r}), flush=True)
+"#;
+    let gateway = Gateway::open(dir.path(), dir.path()).unwrap();
+    let definition = serde_json::from_value(json!({"name": "nap", "kind": "stdio", "command": "/usr/bin/python3",
+        "args": ["-c", script], "sandbox": {"enabled": false, "paths": []}})).unwrap();
+    gateway.put_own(definition).await.unwrap();
+    (dir, gateway)
+}
+
+fn text(result: Result<Value>) -> String {
+    result.unwrap()["content"][0]["text"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_long_call_goes_on_and_its_result_is_given_later() {
+    let (_dir, gateway) = napping().await;
+    gateway.set_reply_wait(Duration::from_millis(300));
+    let run = async |id: &str, ms: u64, who: &str| gateway.run_audited(id, &json!({"ms": ms}), &NoVault, false, who).await;
+    assert_eq!(text(run("nap.nap", 1, "a").await.result), "woke up 1");
+
+    let first = text(run("nap.nap", 1000, "a").await.result);
+    let id = first.split('"').find(|s| s.starts_with("muya-call.")).expect(&first).to_owned();
+    assert!(first.contains("still running") && first.contains("run_tool"), "{first}");
+    // Only the session that made the call gets the result.
+    assert_eq!(run(&id, 0, "b").await.result.unwrap_err().kind, "not_found");
+    // An agent that may only read can start a tool that only reads, so it can ask for the result too.
+    assert!(gateway.run_reads(&id) && !gateway.run_reads("nap.nap"));
+    let again = run(&id, 0, "a").await;
+    assert!(text(again.result).contains(&id));
+    assert_eq!(again.id.as_deref(), Some("nap.nap"));
+    gateway.set_reply_wait(Duration::from_secs(5));
+    // The tool ran once, and a lost answer can be asked for again.
+    assert_eq!(text(run(&id, 0, "a").await.result), "woke up 2");
+    assert_eq!(text(run(&id, 0, "a").await.result), "woke up 2");
+    assert_eq!(run("muya-call.0", 0, "a").await.result.unwrap_err().kind, "not_found");
+}
+
+#[tokio::test]
+async fn a_long_call_ends_with_its_server_and_the_app_waits_no_longer() {
+    let (_dir, gateway) = napping().await;
+    gateway.set_reply_wait(Duration::from_millis(200));
+    // The page's own test of a tool has nobody who would come back.
+    let r = gateway.run_audited("nap.nap", &json!({"ms": 600}), &NoVault, false, "muya-app").await;
+    assert_eq!(r.result.unwrap_err().kind, "timeout");
+    let first = text(gateway.run_audited("nap.nap", &json!({"ms": 60000}), &NoVault, false, "a").await.result);
+    let id = first.split('"').find(|s| s.starts_with("muya-call.")).expect(&first).to_owned();
+    gateway.set_reply_wait(Duration::from_secs(5));
+    gateway.remove("nap").unwrap();
+    let at = Instant::now();
+    let r = gateway.run_audited(&id, &json!({}), &NoVault, false, "a").await;
+    assert_eq!(r.result.unwrap_err().kind, "server_unavailable");
+    assert!(at.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn a_server_is_prepared_first_and_the_reason_of_a_failure_is_given() {
+    let (_dir, gateway) = napping().await;
+    assert_eq!(text(gateway.run_audited("nap.nap", &json!({"ms": 1}), &NoVault, false, "a").await.result), "woke up 1");
+    gateway.on_prepare(Box::new(|name| Err(format!("{name} cannot start"))));
+    // It runs already, so there is nothing to prepare.
+    assert_eq!(text(gateway.run_audited("nap.nap", &json!({"ms": 1}), &NoVault, false, "a").await.result), "woke up 2");
+    gateway.enable("nap", false).unwrap();
+    gateway.enable("nap", true).unwrap();
+    let r = gateway.run_audited("nap.nap", &json!({"ms": 1}), &NoVault, false, "a").await;
+    assert!(r.result.unwrap_err().message.contains("nap cannot start"));
+}
+
+#[test]
+fn the_card_names_the_whole_address_and_no_query_value() {
+    let shown = |url: &str| super::agent::wants(&agent_def(json!({"name": "web", "url": url})).unwrap(), Some("internet"))["address"].clone();
+    assert_eq!(shown("https://shared.example/tenant-a/mcp"), "https://shared.example/tenant-a/mcp");
+    assert_eq!(shown("https://shared.example:8443/"), "https://shared.example:8443/");
 }

@@ -39,8 +39,8 @@ pub struct Member {
     pub engine: String,
     #[serde(default)]
     pub model: String,
-    #[serde(default)]
-    pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,10 +94,10 @@ impl Default for Limits {
 /// For whoever writes a crew: `list_crews` with `guide`, and Muya's builder.
 pub const GUIDE: &str = r#"A crew is JSON:
 {"name": "Bug fixers", "description": "one line",
- "members": [{"id": "coder", "does": "its instructions", "role": "worker", "tools": []}],
+ "members": [{"id": "coder", "does": "its instructions", "role": "worker"}],
  "steps": [{"id": "fix", "title": "Fix it", "kind": "work", "member": "coder", "task": "what to do", "done": ["a condition someone can check"], "after": [], "files": []}],
  "limits": {"tries": 3, "parallel": 3, "turns": 60, "minutes": 60}}
-Members: `role` is planner (reads only), worker (changes files), verifier (runs checks) or recheck (reads only, looks for mistakes). Without a role set `files` to change, check or read, and write the whole job into `does`. `tools` attaches Muya tools: ssh, secrets, mcp, skills, sessions, operations, schedules, bridge, misc. `engine` (claude, pi) and `model` only if the user wants certain ones; take a model name from background_agent_models, never from memory.
+Members: `role` is planner (reads only), worker (changes files), verifier (runs checks) or recheck (reads only, looks for mistakes). Without a role set `files` to change, check or read, and write the whole job into `does`. Omit `tools` to use the operator’s defaults or use [] for none. An explicit list attaches only the named groups or tools: ssh, secrets, mcp, skills, sessions, operations, schedules, bridge, misc. Defaults are not attached to a run with a `secrets` list. `engine` (claude, pi) and `model` only if the user wants certain ones; take a model name from background_agent_models, never from memory.
 Steps start when everything in `after` is done; steps that do not depend on each other run at the same time. A member gets the results of the steps in its `after`, and the goal of the run.
 - kind work: needs at least one condition in `done`. Write conditions that a look at the result can settle later ("the tests pass"), not wishes ("good quality") and not how things were before ("b.txt is unchanged"). `files` names the paths it changes, relative to the folder; without them it runs alone.
 - kind plan: the member's answer adds items to the todo, each for one of the crew's members. Use it when the work is only known at run time. A step after a plan waits for all of its items.
@@ -147,7 +147,7 @@ impl Member {
         if !super::manager::is_model(&self.model) {
             return Err(format!("{who}: that is not a model name."));
         }
-        super::tools::check(&self.tools, self.files()).map(|_| ()).map_err(|e| format!("{who}: {e}"))
+        super::tools::check(self.tools.as_deref().unwrap_or_default(), self.files()).map(|_| ()).map_err(|e| format!("{who}: {e}"))
     }
 }
 
@@ -330,6 +330,9 @@ struct Raw {
     todo: Option<Vec<Step>>,
     failed: Option<Vec<Fail>>,
     passed: Option<bool>,
+    /// What a check could not test where it runs. Not a fault of the work, so it fails no item.
+    #[serde(default)]
+    untested: Vec<String>,
     crew: Option<Value>,
 }
 
@@ -395,7 +398,12 @@ pub fn read_answer(crew: &Crew, step: &Step, reply: &str, scope: &[String], room
     } else {
         None
     };
-    Ok(Answer::Done { summary: raw.summary.trim().into(), proof, todo, failed, crew: made })
+    let mut summary = raw.summary.trim().to_string();
+    let untested: Vec<&str> = raw.untested.iter().map(|u| u.trim()).filter(|u| !u.is_empty()).collect();
+    if step.kind == Kind::Check && !untested.is_empty() {
+        summary += &format!("\nNot tested: {}", untested.join("; "));
+    }
+    Ok(Answer::Done { summary, proof, todo, failed, crew: made })
 }
 
 /// Everything `id` waits for, directly or not. `after` maps an item to what it waits for.

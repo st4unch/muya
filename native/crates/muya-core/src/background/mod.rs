@@ -21,6 +21,7 @@ pub mod providers;
 pub mod tools;
 pub mod usage;
 pub mod worker;
+pub(crate) mod waits;
 
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;

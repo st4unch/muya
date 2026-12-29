@@ -18,7 +18,7 @@ mod mcp_text;
 
 const SIDECAR: &str = env!("CARGO_BIN_EXE_muya-ssh-mcp");
 /// FNV-1a of the full advertised tool list.
-const TOOLS_HASH: &str = "b134325c";
+const TOOLS_HASH: &str = "25bf93b0";
 const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes without anyone using this Mac";
 
 fn repo_file(rel: &str) -> PathBuf {
@@ -308,7 +308,7 @@ fn meta_tool_stray_key_is_ignored() {
 }
 
 #[test]
-fn version_is_the_phase_2_hash_in_every_prefs_state() {
+fn version_is_the_catalog_hash_in_every_prefs_state() {
     let states: [Option<&str>; 5] = [None, Some("{}"), Some(r#"{"mcpToolMode":"full"}"#), Some(r#"{"mcpToolMode":"compact"}"#), Some("not json {")];
     let want = format!("{}+tools-{TOOLS_HASH}", app_version());
     for st in states {
@@ -347,6 +347,49 @@ fn search_tools_edges() {
     assert_eq!(payload(&r)["error"]["kind"], "invalid_arguments");
     let r = search(json!({"query": "ssh ".repeat(1250)}));
     assert_ne!(r["isError"], json!(true));
+}
+
+/// Muya is not running, or takes the question and never answers it: the tools known here are still found.
+#[test]
+fn a_search_without_the_daemon_still_answers_from_the_list() {
+    for (model, inside) in [(true, false), (false, true), (true, true)] {
+        for daemon in [false, true] {
+            let dir = work("nodaemon");
+            if model {
+                let prefs = json!({"mcpSearchModel": {"cli": "claude", "model": "haiku", "mode": "always"}});
+                std::fs::write(dir.join("home/.claude/muya-app.json"), prefs.to_string()).unwrap();
+            }
+            let list = json!({"entries": [], "servers": ["nested"], "searchInside": inside});
+            std::fs::write(dir.join("home/.claude/muya-gateway-tools.json"), list.to_string()).unwrap();
+            let sock = dir.join("s.sock");
+            // Takes each connection and closes it.
+            let closing = daemon.then(|| UnixListener::bind(&sock).unwrap());
+            if let Some(listener) = closing {
+                std::thread::spawn(move || listener.incoming().for_each(drop));
+            }
+            let mut child = Command::new(SIDECAR)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", dir.join("home"))
+                .env("MUYA_SSH_BROKER_SOCK", &sock)
+                .current_dir(dir.join("cwd"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            writeln!(child.stdin.take().unwrap(), "{}", call("search_tools", json!({"query": "run a command on a server"}))).unwrap();
+            let out = child.wait_with_output().unwrap();
+            let r = parsed(String::from_utf8_lossy(&out.stdout).lines().next().unwrap())["result"].clone();
+            let found = payload(&r);
+            let case = format!("model {model}, inside {inside}, daemon {daemon}: {r}");
+            assert_ne!(r["isError"], json!(true), "{case}");
+            assert!(!found["hits"].as_array().unwrap().is_empty(), "{case}");
+            let mode = match (model, daemon) { (false, _) => Value::Null, (_, false) => json!("keyword"), _ => json!("keyword_fallback") };
+            assert_eq!(found["searchMode"], mode, "{case}");
+            assert_eq!(found["missing"].as_array().map_or(0, Vec::len), usize::from(inside), "what was not searched is named: {case}");
+        }
+    }
 }
 
 #[test]
@@ -726,12 +769,12 @@ fn meta_tool_descriptions_are_final() {
     let dir = work("desc50");
     let list = parsed(&tools_list_line(&dir));
     let d = |name: &str| list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["description"].as_str().unwrap().to_string();
-    assert_eq!(d("describe_tool"), "Return the description and input schema of one Muya tool by its id (muya.<tool>), as found with search_tools. A tool that is in your tool list already shows its schema there.");
+    assert_eq!(d("describe_tool"), "Return the description and input schema of a tool by its exact id from search_tools, including <server>::<id> for inner tools. A tool that is in your tool list already shows its schema there.");
     let run = d("run_tool");
-    assert_eq!(run, "Run a Muya tool by its id (muya.<tool>) with the arguments its schema declares; the result is exactly what the tool itself returns. Use it only for a tool that is not in your tool list: a tool that is listed must be called directly by its name, so that permission rules and hooks written for that name apply.");
+    assert_eq!(run, "Run a tool by its exact id from search_tools, including <server>::<id> for inner tools, with the arguments its schema declares. Use it only for a tool that is not in your tool list: a tool that is listed must be called directly by its name, so that permission rules and hooks written for that name apply.");
     assert!(run.contains("a tool that is listed must be called directly by its name"));
     let s = d("search_tools");
-    let head = "Find Muya tools by what they do. Give a short plain-language query; the answer lists up to limit matching tools (default 5, at most 10) by id (muya.<tool>), with the input schema of the first three. A tool that is in your tool list is called directly by its name; use run_tool only for a tool that is not in your tool list. Catalog: ";
+    let head = "Find Muya and connected MCP tools by what they do, including inner tools of gateways with inner search enabled. Give a short plain-language query. Returns up to limit tools (default 5, max 10). Use the exact id as returned, including <server>::<id> for inner tools. Call tools already in your tool list directly by name. Catalog: ";
     let digest = s.strip_prefix(head).expect("the search_tools text, then the digest");
     assert!(digest.len() <= 600 && digest.contains("muya") && digest.contains("68"));
     for g in ["ssh 12", "sessions 19", "secrets 6", "operations 2", "schedules 7", "bridge 7", "misc 2", "mcp 4", "resources 3"] {
@@ -1129,9 +1172,14 @@ fn muya_agent_starts_an_agent_or_a_crew() {
     assert!(r["name"].as_str().unwrap().starts_with("worker-"), "{r}");
     let (_, req) = ask(json!({"task": "count", "cwd": "/w", "name": "mine"}));
     assert_eq!(sent(&req)["name"], "mine");
+    assert!(sent(&req).get("tools").is_none());
+    let (_, req) = ask(json!({"task": "count", "cwd": "/w", "tools": []}));
+    assert_eq!(sent(&req)["tools"], json!([]));
     let (_, req) = ask(json!({"task": "ship it", "cwd": "/w", "crew": "Developer", "projectRules": true}));
     let r = sent(&req);
     assert_eq!((&r["op"], &r["name"], &r["goal"], &r["cwd"], &r["projectRules"]), (&json!("run_crew"), &json!("Developer"), &json!("ship it"), &json!("/w"), &json!(true)), "{r}");
+    let (_, req) = ask(json!({"task": "ship it", "cwd": "/w", "crew": "Developer", "tools": []}));
+    assert_eq!(sent(&req)["tools"], json!([]));
     for (args, why) in [(json!({"cwd": "/w"}), "'task'"), (json!({"task": "x"}), "'cwd'"), (json!({"task": "x", "cwd": "/w", "crew": "Developer", "role": "worker"}), "'role'")] {
         let (r, req) = ask(args);
         assert!(parsed(&r)["result"]["isError"] == true && r.contains(why) && req.is_empty(), "{r}");

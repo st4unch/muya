@@ -26,10 +26,24 @@ extension DebugServer {
         servers.refreshMode()
         switch cmd {
         case "mcp-tab":
-            // mcp-tab <servers|inventory|activity|gateway>
-            guard let t = McpTab.allCases.first(where: { $0.title.lowercased() == arg.lowercased() }) else { return "error: mcp-tab servers|inventory|activity|gateway" }
+            // mcp-tab <servers|inventory|activity|gateway|always allowed>
+            guard let t = McpTab.allCases.first(where: { $0.title.lowercased() == arg.lowercased() }) else { return "error: mcp-tab servers|inventory|activity|gateway|always allowed" }
             layout.select(t)
             return "ok"
+        case "mcp-rules":
+            guard let rules = page.rulesView else { return "error: no rules" }
+            if arg == "unlock" { return rules.unlockButton?.accessibilityPerformPress() == true ? "ok" : "error: no Unlock" }
+            if arg.hasPrefix("remove ") {
+                return rules.removeButtons[String(arg.dropFirst(7))]?.accessibilityPerformPress() == true ? "ok" : "error: no Remove"
+            }
+            if arg == "tick" { return rules.switchOff?.accessibilityPerformPress() == true ? "ok" : "error: no tick" }
+            if arg == "confirm" { return rules.confirmation?.confirm.accessibilityPerformPress() == true ? "ok" : "error: no confirmation" }
+            if arg == "cancel", let sheet = rules.confirmation { sheet.close(); return "ok" }
+            return json(["locked": rules.locked, "problem": rules.problem ?? "", "unlock": rules.unlockButton?.isEnabled == true,
+                         "confirmation": rules.confirmation?.message ?? "", "switchOff": rules.switchOff?.isOn == true,
+                         "rules": rules.rules.map { ["id": $0.id, "endpoint": $0.scope.endpoint, "entries": $0.scope.credentials,
+                                                     "servers": $0.servers, "dated": $0.since != nil] as [String: Any] }])
+        case "mcp-rule-detail": return servers.inspector.approvalRuleText ?? ""
         case "mcp-rows":
             return json(servers.visibleRows.map { r in
                 ["key": r.key, "name": r.name, "owner": r.owner, "scope": r.scope, "connection": r.connection, "status": r.status.text,
@@ -165,6 +179,17 @@ extension DebugServer {
         case "mcp-owner":
             guard McpPageLogic.ownerFilters.contains(arg) else { return "error: mcp-owner " + McpPageLogic.ownerFilters.joined(separator: "|") }
             servers.setOwner(arg); return "ok"
+        case "mcp-search-inside":   // mcp-search-inside [on|off]: the switch in the details of the selected server
+            guard let sw = servers.inspector.searchSwitch, !sw.isHiddenOrHasHiddenAncestor else { return arg.isEmpty ? json(["offered": false]) : "error: no switch" }
+            if arg.isEmpty { return json(["offered": true, "on": sw.isOn]) }
+            sw.isOn = arg == "on"; sw.onChange?(sw.isOn); return "ok"
+        case "mcp-inner":   // mcp-inner [add <id> <mode> | set <id> <mode> | remove <id>]; modes: On, Ask every time, Off
+            guard let inner = servers.inspector.debugTools?.innerRules else { return "error: the Tools sub-tab is not open" }
+            if arg.isEmpty { return json(inner.debugState) }
+            let p = arg.split(separator: " ", maxSplits: 2).map(String.init)
+            guard p.count >= 2 else { return "error: mcp-inner add|set|remove <id> [mode]" }
+            let done = p[0] == "add" && p.count == 3 ? inner.debugAdd(p[1], p[2]) : p[0] == "set" && p.count == 3 ? inner.debugChange(p[1], p[2]) : p[0] == "remove" && inner.debugRemove(p[1])
+            return done ? "ok" : "error: not offered"
         case "mcp-toggle":
             // mcp-toggle <key>: presses the switch of a listed row
             return servers.debugToggle(key: arg) ? "ok" : "error: no switch on that row"
@@ -191,7 +216,7 @@ extension DebugServer {
              "mcp-tool-reset-confirm", "mcp-tool-editor-close", "mcp-tool-editor-scroll", "mcp-tool-test", "mcp-tool-test-run", "mcp-tool-test-state", "mcp-tool-test-card", "mcp-tool-test-close":
             return runToolCommand(cmd, arg, servers: servers)
         case "mcp-calls":
-            return json(page.pendingApprovals.debugCalls)
+            return json(page.pendingApprovals.center.debugCalls)
         case "mcp-call-press":
             // mcp-call-press <approve|deny> <index>
             let parts = arg.split(separator: " ").map(String.init)

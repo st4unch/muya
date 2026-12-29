@@ -596,9 +596,9 @@ fn ac23_without_a_provider_a_pi_start_is_as_before() {
     let start = d.starts()[0].clone();
     let argv: Vec<&str> = start["argv"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
     let after = |flag: &str| argv[argv.iter().position(|a| *a == flag).unwrap() + 1];
-    // As at 09f0462 with the entry condition.
+    // Every agent has `request_tools`, so Pi's MCP client, itself one of its extensions, always stays on.
     let flags: Vec<&str> = argv.iter().copied().filter(|a| a.starts_with("--")).collect();
-    assert_eq!(flags, ["--mode", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-approve", "--offline", "--no-extensions", "--no-mcp", "--extension", "--session-dir", "--session-id", "--tools", "--system-prompt", "--no-context-files", "--model"]);
+    assert_eq!(flags, ["--mode", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-approve", "--offline", "--extension", "--session-dir", "--session-id", "--tools", "--system-prompt", "--no-context-files", "--model"]);
     assert_eq!((after("--extension").ends_with("/pi/gate.js"), after("--model")), (true, "openai/example-large"));
     assert_eq!(start["node"], json!([]));
     let env: Vec<&str> = start["env"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();

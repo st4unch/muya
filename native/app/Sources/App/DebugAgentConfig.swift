@@ -37,6 +37,11 @@ extension DebugServer {
             ]
             if let s = view.importSheet { out["import"] = s.debugState }
             out["imported"] = view.importedText
+            let defaults = view.toolDefaults
+            out["toolDefaults"] = ["mcp": defaults.mcp.isOn, "skills": defaults.skills.isOn, "enabled": defaults.mcp.isEnabled, "error": defaults.errorText,
+                                   "visible": !defaults.isHiddenOrHasHiddenAncestor] as [String: Any]
+            out["toolQuestion"] = page.toolQuestion.isHiddenOrHasHiddenAncestor ? "" : page.toolQuestion.text
+            out["toolQuestionFocused"] = (c.window.firstResponder as? NSView)?.isDescendant(of: page.toolQuestion) ?? false
             out["links"] = ProviderReview.links(view)
             out["revealed"] = view.waiting.filter { view.inView($0.id) }.map(\.id)
             out["rowsInView"] = view.rows.map(\.record).filter { view.inView($0.id) }.map(\.name)
@@ -53,6 +58,13 @@ extension DebugServer {
             audit(w.contentView, &total, &bad)
             return "controls=\(total) unlabelled=\(bad.count) \(bad.joined(separator: "; "))\n" + LayoutAudit.report(w, name: "audited")
         case "cfg-texts": page.layoutSubtreeIfNeeded(); return texts(view).joined(separator: "\n")
+        case "cfg-tool-question":   // cfg-tool-question <on|choose|off>: a button of the row on the Agents page
+            let q = page.toolQuestion
+            return press(first == "on" ? q.turnOn : first == "choose" ? q.choose : first == "off" ? q.keepOff : nil)
+        case "cfg-tool-default":   // cfg-tool-default <mcp|skills> <on|off>: the switch under Configuration
+            let s = first == "mcp" ? view.toolDefaults.mcp : view.toolDefaults.skills
+            guard ["mcp", "skills"].contains(first), s.isEnabled, !s.isHiddenOrHasHiddenAncestor else { return "error: switch not available" }
+            s.isOn = rest == "on"; s.onChange?(s.isOn); return "ok"
         case "cfg-add": return press(view.add)
         case "cfg-import":   // cfg-import [open] | use <name> | close | scroll bottom
             if first.isEmpty || first == "open" { return press(view.importButton) }

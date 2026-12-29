@@ -5,6 +5,22 @@
 //! tracked modes -> ask ptyd for a SIGWINCH resync so programs that drew parts of their screen
 //! long ago repaint them.
 
+mod start;
+pub use start::run;
+
+use muya_core::broker::{ExtensionOp, Place};
+
+/// App methods, broker tools and terminal commands supplied by a companion build.
+pub trait Extension: Send + Sync {
+    fn call(&self, method: &str, caller: rpc_bridge::Caller, params: &str) -> Option<Result<serde_json::Value, String>>;
+    fn ops(&self) -> &[ExtensionOp];
+    fn tool(&self, op: &str, args: serde_json::Value, place: Place<'_>) -> Result<serde_json::Value, String>;
+    /// Return whether this terminal must stay out of the Mac's workspace folders.
+    fn argv_in(&self, cwd: &str, argv: Vec<String>) -> Result<(Vec<String>, bool), String>;
+}
+
+pub type ExtensionOpener = fn(&std::sync::Arc<Muyad>) -> Box<dyn Extension>;
+
 pub mod actor;
 mod screen_copy;
 pub mod bridge_host;
@@ -849,6 +865,10 @@ impl Muyad {
     /// [`Muyad::spawn_as`] with stored output shown above the new program (P2.5 restore).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_with(self: &Arc<Self>, uuid: Option<String>, argv: Vec<String>, cwd: String, env: Vec<(String, String)>, cols: u16, rows: u16, preload: Option<Vec<u8>>) -> io::Result<(u64, i32)> {
+        let (argv, extension_folder) = match self.rpc.get().and_then(|r| r.extension()) {
+            Some(extension) => extension.argv_in(&cwd, argv).map_err(io::Error::other)?,
+            None => (argv, false),
+        };
         muya_core::agent_setup::before_tab(&argv);
         let (argv, mut env) = session_command(argv, env);
         // Per-terminal zsh history (term_history) and the Claude status-line capture file, as the Tauri
@@ -886,7 +906,7 @@ impl Muyad {
                 };
                 let uuid = (tracked || recorded).then_some(uuid);
                 self.adopt(SessionInfo { id, pid, cols, rows, end_seq: 0, exited: None, cwd: cwd.clone(), uuid }, false, preload)?;
-                {
+                if !extension_folder {
                     let mut cwds = self.spawn_cwds.lock().unwrap();
                     if !cwds.contains(&cwd) && cwds.len() < 256 {
                         cwds.push(cwd);
@@ -2019,7 +2039,17 @@ impl Muyad {
         let (Some(dir), Some(home)) = (self.state_dir(), std::env::var_os("HOME")) else { return };
         let weak = Arc::downgrade(self);
         let emit = Arc::new(move |event: &str, payload: serde_json::Value| {
-            if let Some(app) = weak.upgrade() { let _ = app.emit_event(event, &payload); }
+            let Some(app) = weak.upgrade() else { return };
+            let _ = app.emit_event(event, &payload);
+            // The session that asked hears what it hears after a click.
+            if event == "muya://gateway-rule-approved" {
+                let name = payload["server"].as_str().unwrap_or_default().to_string();
+                std::thread::spawn(move || {
+                    if let Some((by, at)) = app.gateway().and_then(|g| g.asked_by_approved(&name)) {
+                        app.tell_decision(muya_core::background::notice::Kind::Server, &name, &by, at, true);
+                    }
+                });
+            }
         });
         match muya_core::gateway::downstream::Gateway::open_with_events(&dir, std::path::Path::new(&home), emit) {
             Ok(gateway) => { gateway.attach_vault(vault); let _ = self.gateway.set(gateway); }

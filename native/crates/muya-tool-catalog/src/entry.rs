@@ -2,7 +2,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::meta::{GROUPS, MUYA_TOOL_META, NATIVE_TOOL_META};
+use crate::{native_tool_meta, pack, GROUPS, MUYA_TOOL_META};
 use crate::muya_tools::muya_tools_json;
 use crate::native_tools::native_tools_json;
 
@@ -52,7 +52,7 @@ pub fn entries() -> Vec<CatalogEntry> {
     tools
         .map(|t| {
             let name = t["name"].as_str().unwrap_or_default().to_string();
-            let meta = MUYA_TOOL_META.iter().chain(NATIVE_TOOL_META.iter()).find(|m| m.name == name);
+            let meta = MUYA_TOOL_META.iter().chain(native_tool_meta()).find(|m| m.name == name);
             CatalogEntry {
                 id: format!("{SERVER}.{name}"),
                 server: SERVER.to_string(),
@@ -67,9 +67,49 @@ pub fn entries() -> Vec<CatalogEntry> {
         .collect()
 }
 
-/// Split `<server>.<tool>` at the first `.` (D30); `None` when there is no `.`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolId<'a> {
+    Muya(&'a str),
+    Server(&'a str, &'a str),
+    Inner(&'a str, &'a str),
+}
+
+pub fn valid_inner_id(id: &str) -> bool {
+    (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:/-".contains(&b))
+}
+
+/// The first `::` is the only inner separator, even if the inner id contains dots or colons.
+pub fn parse_id(id: &str) -> Option<ToolId<'_>> {
+    let server_ok = |s: &str| (1..=64).contains(&s.len()) && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
+    if let Some((server, inner)) = id.split_once("::") {
+        return (server_ok(server) && server != SERVER && valid_inner_id(inner)).then_some(ToolId::Inner(server, inner));
+    }
+    let (server, tool) = id.split_once('.')?;
+    if !server_ok(server) || !(1..=64).contains(&tool.len())
+        || !tool.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) {
+        return None;
+    }
+    Some(if server == SERVER { ToolId::Muya(tool) } else { ToolId::Server(server, tool) })
+}
+
 pub fn split_id(id: &str) -> Option<(&str, &str)> {
-    id.split_once('.')
+    match parse_id(id)? {
+        ToolId::Muya(tool) => Some((SERVER, tool)),
+        ToolId::Server(server, tool) | ToolId::Inner(server, tool) => Some((server, tool)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tool_ids_keep_the_inner_separator_and_reject_invalid_bytes() {
+    assert_eq!(parse_id("hub::Tracker.get/one::two"), Some(ToolId::Inner("hub", "Tracker.get/one::two")));
+    assert_eq!(parse_id("hub.get.one"), Some(ToolId::Server("hub", "get.one")));
+    assert_eq!(parse_id("muya.usage"), Some(ToolId::Muya("usage")));
+    assert!(parse_id(&format!("{}::{}", "s".repeat(64), "x".repeat(128))).is_some());
+    for bad in ["muya::usage", "hub::x y", "hub::x\u{200b}", "hub:", "hub::", "hub.foo::bar"] {
+        assert_eq!(parse_id(bad), None, "{bad}");
+    }
 }
 
 /// Levenshtein distance over chars.
@@ -99,8 +139,8 @@ pub fn suggestions(given: &str, entries: &[CatalogEntry]) -> Vec<String> {
 /// Built from the metadata table alone, so it is the same on every build and never depends on the broker.
 pub fn digest() -> String {
     let groups: Vec<String> = GROUPS
-        .iter()
-        .map(|(g, what)| format!("{g} {} ({what})", MUYA_TOOL_META.iter().chain(NATIVE_TOOL_META.iter()).filter(|m| m.group == *g).count()))
+        .into_iter().chain(pack().map(|p| p.group))
+        .map(|(g, what)| format!("{g} {} ({what})", MUYA_TOOL_META.iter().chain(native_tool_meta()).filter(|m| m.group == g).count()))
         .collect();
-    format!("server muya, {} tools: {}.", MUYA_TOOL_META.len() + NATIVE_TOOL_META.len(), groups.join("; "))
+    format!("server muya, {} tools: {}.", MUYA_TOOL_META.len() + native_tool_meta().count(), groups.join("; "))
 }

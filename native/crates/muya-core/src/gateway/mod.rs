@@ -6,12 +6,13 @@ pub mod audit;
 pub mod downstream;
 pub mod rerank;
 
+use crate::background::waits::{self, Refused};
 use serde_json::{json, Map, Value};
 
 const VIA: [&str; 5] = ["search_tools", "describe_tool", "run_tool", "set_reply_format", "test"];
 const DECISION: [&str; 3] = ["allow", "approved", "deny"];
 const CLIENT: [&str; 3] = ["claude", "codex", "unknown"];
-const OUTCOME: [&str; 17] = ["ok", "tool_error", "protocol_error", "not_found", "invalid_arguments", "server_unavailable", "server_disabled", "auth_required", "vault_locked", "timeout", "output_truncated", "egress_blocked", "auth_expired", "oauth_client_required", "tool_disabled", "approval_denied", "approval_timeout"];
+const OUTCOME: [&str; 18] = ["ok", "tool_error", "protocol_error", "not_found", "invalid_arguments", "server_unavailable", "server_disabled", "auth_required", "vault_locked", "timeout", "output_truncated", "egress_blocked", "auth_expired", "oauth_client_required", "tool_disabled", "approval_denied", "approval_timeout", "transport_error"];
 const JSON_TYPES: [&str; 6] = ["string", "number", "boolean", "array", "object", "null"];
 const MAX_SUMMARY: usize = 64;
 const MAX_ID: usize = 128;
@@ -81,9 +82,12 @@ fn clean_mismatch(v: &Value) -> Value {
 /// One audit record from a `gw.record` request: whitelisted fields only, each re-checked. `session` is what the
 /// broker bound to the peer, never a field of the request.
 pub fn sanitize(req: &Value, session: &str, ts: &str) -> Value {
-    let id = clean_id(&req["id"]);
-    let server = id.split_once('.').map(|(server, _)| server).filter(|s| is_name(s)).unwrap_or("muya");
-    let tool = id.split_once('.').map(|(_, t)| t.to_string()).unwrap_or_default();
+    // Keep the old cleanup for legacy dotted audit records, but never repair a malformed inner id.
+    let legacy = clean_id(&req["id"]);
+    let raw = req["id"].as_str().unwrap_or("");
+    let (server, tool) = muya_tool_catalog::split_id(raw)
+        .or_else(|| (!raw.contains("::")).then(|| muya_tool_catalog::split_id(&legacy)).flatten())
+        .unwrap_or(("muya", ""));
     let duration = req["durationMs"].as_u64().or_else(|| req["durationMs"].as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)).unwrap_or(0);
     let unknown = req["unknownArgCount"].as_u64().filter(|n| *n <= MAX_UNKNOWN).unwrap_or(0);
     let mut record = json!({
@@ -117,7 +121,7 @@ pub fn sanitize(req: &Value, session: &str, ts: &str) -> Value {
 
 /// The broker's `gw.` branch lands here with the raw request line and the verified caller. `Some(line)` is the
 /// answer; `None` means the op is not one this module implements, and the broker answers it as an unknown op.
-pub async fn handle<H: crate::broker::BrokerHost>(host: &H, op: &str, line: &str, caller: &str, peer: Option<i32>) -> Option<String> {
+pub async fn handle<H: crate::broker::BrokerHost>(host: &H, op: &str, line: &str, caller: &str, peer: Option<i32>, guest: Option<&crate::background::tools::Guest>) -> Option<String> {
     if op == "gw.set_reply_format" {
         use crate::app_prefs::{app_prefs_update, ReplyFormat};
 
@@ -138,24 +142,29 @@ pub async fn handle<H: crate::broker::BrokerHost>(host: &H, op: &str, line: &str
         let request = serde_json::from_str(line).unwrap_or(Value::Null);
         return Some(rerank::rerank(&request, peer, host.gateway().map(|gateway| gateway.entries()).unwrap_or_default()).await.to_string());
     }
-    if matches!(op, "gw.search" | "gw.describe" | "gw.run" | "gw.client_tools" | "gw.client_run") {
+    if matches!(op, "gw.search" | "gw.search_inside" | "gw.describe" | "gw.run" | "gw.client_tools" | "gw.client_run") {
         // Older test hosts and other embedders never enabled a downstream gateway.
         let gateway = host.gateway()?;
         let request: Value = serde_json::from_str(line).unwrap_or(Value::Null);
         let id = request["id"].as_str().unwrap_or("");
+        let background = host.background().map(|m| m.as_ref()).zip(guest);
         let reply = match op {
             "gw.search" => Ok(gateway.search(request["query"].as_str().unwrap_or(""), request["limit"].as_u64().unwrap_or(5).clamp(1, 10) as usize)),
-            "gw.describe" => gateway.describe(id),
+            "gw.search_inside" => Ok(gateway.search_inside(request["query"].as_str().unwrap_or(""), &downstream::BrokerVault(host), caller, background).await),
+            "gw.describe" => match muya_tool_catalog::parse_id(id) {
+                Some(muya_tool_catalog::ToolId::Inner(server, inner)) => gateway.describe_inside(server, inner, &downstream::BrokerVault(host), caller, background).await,
+                _ => gateway.describe(id),
+            },
             "gw.client_tools" => gateway.client_tools(id, &downstream::BrokerVault(host)).await,
             _ => {
-                let audited = gateway.run_audited(id, request.get("arguments").unwrap_or(&json!({})), &downstream::BrokerVault(host), op == "gw.client_run", caller).await;
+                let audited = gateway.run_for(id, request.get("arguments").unwrap_or(&json!({})), &downstream::BrokerVault(host), op == "gw.client_run", caller, background).await;
                 // What the sidecar needs for the audit record; it removes this before the agent sees the reply.
-                let mut reply = audited.result.unwrap_or_else(downstream::Failure::reply);
-                reply["muyaAudit"] = json!({"canonicalTool": audited.canonical, "decision": audited.decision});
+                let mut reply = audited.result.unwrap_or_else(store_refusal);
+                reply["muyaAudit"] = json!({"canonicalTool": audited.canonical, "decision": audited.decision, "id": audited.id});
                 Ok(reply)
             }
         };
-        return Some(reply.unwrap_or_else(downstream::Failure::reply).to_string());
+        return Some(reply.unwrap_or_else(store_refusal).to_string());
     }
     if matches!(op, "gw.mcp_add" | "gw.mcp_list" | "gw.mcp_remove" | "gw.mcp_update") {
         return Some(mcp_servers(host, op, line, caller).await);
@@ -178,6 +187,14 @@ pub async fn handle<H: crate::broker::BrokerHost>(host: &H, op: &str, line: &str
     // File I/O stays off the async path: the broker's other connections are never held up by a slow disk.
     let recorded = tokio::task::spawn_blocking(move || audit::record_now(&req, &session, search)).await.unwrap_or(false);
     Some(json!({ "ok": true, "recorded": recorded }).to_string())
+}
+
+/// Every `vault_locked` of a run or a describe is made where the store is asked, before the call goes out.
+fn store_refusal(error: downstream::Failure) -> Value {
+    if error.kind == "vault_locked" {
+        waits::refuse(Refused::Locked);
+    }
+    error.reply()
 }
 
 fn failed(error: downstream::Failure) -> String {
@@ -205,7 +222,8 @@ async fn mcp_servers<H: crate::broker::BrokerHost>(host: &H, op: &str, line: &st
     let args = request.get("arguments").cloned().unwrap_or_else(|| json!({}));
         let exists = |name: &str| -> downstream::Result<bool> {
             if !host.vault_is_unlocked() {
-                return Err(Failure::new("vault_locked", "The vault is locked: ask the operator to unlock it in Muya, then try again."));
+                waits::refuse(Refused::Locked);
+                return Err(Failure::new("vault_locked", "The Password Store is locked: ask the operator to unlock it in Muya, then try again."));
             }
             host.vault_list_meta()
                 .map(|metas| metas.iter().any(|m| m.label == name))

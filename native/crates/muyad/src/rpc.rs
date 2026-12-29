@@ -3,6 +3,7 @@
 //! D8) and the preferences stored by muya-core. One JSON object in, one JSON value out; errors are
 //! plain English messages the UI can show as they are.
 
+use muya_core::background::notice::Kind;
 use crate::Muyad;
 use crate::rpc_agents;
 use crate::rpc_git as git;
@@ -58,6 +59,7 @@ pub struct Rpc {
     inventory: Option<std::sync::Arc<crate::inventory_host::InventoryHost>>,
     /// Notes vault sync (`notes_sync.*`); None = this Rpc does not know those methods.
     sync: Option<crate::sync_host::SyncHost>,
+    extension: Option<Box<dyn crate::Extension>>,
 }
 
 #[derive(Deserialize)]
@@ -449,11 +451,26 @@ impl Rpc {
                 }
                 Ok(all)
             }
+            "background.config.defaultTools" => {
+                #[derive(Default, serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Tools { tools: Option<Vec<String>> }
+                let tools = read::<Tools>(params)?.tools.ok_or("Give `tools` as a list; use [] to keep defaults off.")?;
+                p.set_default_tools(tools).map(empty)
+            }
             "background.config.agentsAdd" => p.set_agents_add(read::<ClaudeSignInReq>(params)?.on).map(empty),
             "background.config.share" => p.share(&read::<IdReq>(params)?.id).map(empty),
             "background.config.import" => Ok(p.import()),
             "background.config.save" => p.save(read::<SaveReq>(params)?),
-            "background.config.approve" => p.approve(read::<SaveReq>(params)?),
+            "background.config.approve" => {
+                let q = read::<SaveReq>(params)?;
+                let asked = q.id.as_deref().and_then(|id| p.asked_by(id));
+                let done = p.approve(q)?;
+                if let Some((name, by, at)) = asked {
+                    self.tell_decision(Kind::Provider, &name, Some((by, at)), true);
+                }
+                Ok(done)
+            }
             "background.config.remove" => {
                 let q: IdReq = read(params)?;
                 p.remove(&q.id, q.close_agents).map(empty)
@@ -464,7 +481,15 @@ impl Rpc {
             }
             "background.config.setDefault" => p.set_default(&read::<DefaultReq>(params)?.model).map(empty),
             "background.config.place" => p.place(&read::<IdReq>(params)?.id),
-            "background.config.reject" => p.reject(&read::<IdReq>(params)?.id).map(empty),
+            "background.config.reject" => {
+                let id = read::<IdReq>(params)?.id;
+                let asked = p.asked_by(&id);
+                p.reject(&id)?;
+                if let Some((name, by, at)) = asked {
+                    self.tell_decision(Kind::Provider, &name, Some((by, at)), false);
+                }
+                Ok(json!({}))
+            }
             "background.config.endAccess" => {
                 // Locked first, so that nothing takes a new copy of a key in between.
                 if credstore::is_unlocked(&self.vault) {
@@ -486,10 +511,13 @@ impl Rpc {
             return self.config_call(method, params);
         }
         let m = self.background.as_ref().ok_or("background agents are not available here")?;
-        let pi = self.pi.as_ref().ok_or("Pi is not available here")?;
         let v: Value = serde_json::from_str(params).unwrap_or(Value::Null);
         let text = |k: &str| v[k].as_str().ok_or_else(|| format!("{k} missing"));
         let done = |()| Value::Null;
+        if matches!(method, "background.tools_approve" | "background.tools_reject") {
+            return m.decide_tools(text("id")?, text("group")?, text("requestId")?, text("hash")?, method == "background.tools_approve").map(done);
+        }
+        let pi = self.pi.as_ref().ok_or("Pi is not available here")?;
         let crews = self.crews.as_ref().ok_or("crews are not available here")?;
         let muyad = self.muyad.upgrade();
         // Why the session that started it was not told yet.
@@ -525,7 +553,7 @@ impl Rpc {
             "background.usage" => Ok(muya_core::background::usage::usage(pi.status()["signedIn"] == true)),
             "background.roles" => Ok(json!({
                 "roles": m.roles().list(),
-                "tools": muya_core::background::tools::GROUPS.map(|(id, name)| json!({"id": id, "name": name})),
+                "tools": muya_core::background::tools::groups().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
             })),
             // An empty change is the default again.
             "background.role.set" => m.roles().set(text("id")?, serde_json::from_value(v.clone()).map_err(|e| e.to_string())?).map(done),
@@ -543,10 +571,16 @@ impl Rpc {
     }
 
     pub fn new(schedules: schedules::ScheduleState) -> Self {
-        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), changing: Default::default(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None, background: None, crews: None, pi: None, providers: None, tester: None }
+        Self { schedules, muyad: Weak::new(), vault: std::sync::Arc::new(credstore::CredStore::default()), idle: crate::vault_idle::IdleClock::new(), changing: Default::default(), cyberark: std::sync::Arc::default(), metrics: rpc_agents::MetricsState::default(), bridge: None, send_host: std::sync::OnceLock::new(), inventory: None, sync: None, extension: None, background: None, crews: None, pi: None, providers: None, tester: None }
     }
 
     /// Lets the git/plan methods see the folders of the sessions this daemon spawned.
+    fn tell_decision(&self, kind: Kind, name: &str, asked: Option<(String, u64)>, approved: bool) {
+        if let (Some(m), Some((by, at))) = (self.muyad.upgrade(), asked) {
+            m.tell_decision(kind, name, &by, at, approved);
+        }
+    }
+
     pub fn with_muyad(mut self, muyad: Weak<Muyad>) -> Self {
         self.muyad = muyad;
         self
@@ -583,6 +617,15 @@ impl Rpc {
 
     pub fn with_bridge(mut self, bridge: crate::bridge_host::MuyadBridgeHost) -> Self {
         self.bridge = Some(bridge);
+        self
+    }
+
+    pub(crate) fn extension(&self) -> Option<&dyn crate::Extension> {
+        self.extension.as_deref()
+    }
+
+    pub fn with_extension(mut self, extension: Box<dyn crate::Extension>) -> Self {
+        self.extension = Some(extension);
         self
     }
 
@@ -629,6 +672,10 @@ impl Rpc {
         }
         if let Some(providers) = &self.providers {
             providers.unlocked();
+        }
+        // The next agent that waits for the store is told again, also when none waited for this unlock.
+        if let Some(background) = &self.background {
+            background.store_unlocked();
         }
         Ok(json!({ "unlocked": true, "touchId": touch, "earlierPassword": credstore::credstore_file_facts().earlier_password }))
     }
@@ -711,6 +758,10 @@ impl Rpc {
                 let warning = run_async(async { gateway.discover(&name, self.vault.as_ref()).await.map_err(error) }).err();
                 Ok(json!({"servers":gateway.list()["servers"], "discoveryWarning":warning}))
             }
+            "gateway.server_search_inside" => {
+                gateway.set_search_inside(name()?, v["on"].as_bool().ok_or("on must be a boolean")?).map_err(error)?;
+                Ok(gateway.list())
+            }
             "gateway.server_enabled" => {
                 gateway.enable(name()?, v["enabled"].as_bool().ok_or("Enabled must be a boolean")?).map_err(error)?;
                 Ok(gateway.list())
@@ -719,13 +770,25 @@ impl Rpc {
             // credential is resolved only now); rejecting deletes it.
             "gateway.server_approve" => {
                 let name = name()?;
-                gateway.approve(name, v["consentHash"].as_str(), &muya_core::gateway::downstream::system_addresses).map_err(error)?;
+                let asked = gateway.asked_by(name);
+                let approve = if v["allow"].as_bool() == Some(true) { Gateway::allow } else { Gateway::approve };
+                approve(gateway, name, v["consentHash"].as_str(), &muya_core::gateway::downstream::system_addresses).map_err(error)?;
+                self.tell_decision(Kind::Server, name, asked, true);
                 let warning = run_async(async { gateway.discover(name, self.vault.as_ref()).await.map_err(error) }).err();
                 Ok(json!({"servers":gateway.list()["servers"], "discoveryWarning":warning}))
             }
             "gateway.server_reject" => {
-                gateway.reject(name()?).map_err(error)?;
+                let name = name()?;
+                let asked = gateway.asked_by(name);
+                gateway.reject(name).map_err(error)?;
+                self.tell_decision(Kind::Server, name, asked, false);
                 Ok(gateway.list())
+            }
+            // Standing approvals. App-only, and no answer to an agent speaks of them.
+            "gateway.rules" => gateway.rules().map_err(error),
+            "gateway.rule_remove" => {
+                let id = v["id"].as_str().ok_or("Rule id required")?;
+                gateway.rule_remove(id, v["switchOff"].as_bool().ok_or("switchOff must be a boolean")?).map_err(error)
             }
             "gateway.server_remove" => {
                 gateway.remove(name()?).map_err(error)?;
@@ -741,6 +804,11 @@ impl Rpc {
             "gateway.tool_policy_save" => {
                 let tool = v["tool"].as_str().ok_or("Tool name required")?;
                 gateway.tool_policy_save(name()?, tool, &v["policy"]).map_err(error)
+            }
+            "gateway.inner_policy_save" => {
+                let id = v["id"].as_str().ok_or("Inner id required")?;
+                gateway.inner_policy_save(name()?, id, v.get("mode").ok_or("Mode required")?).map_err(error)?;
+                Ok(json!({"ok": true}))
             }
             "gateway.tool_policy_reset" => {
                 let tool = v["tool"].as_str().ok_or("Tool name required")?;
@@ -795,7 +863,7 @@ impl Rpc {
             "gateway.client_hook_preview" | "gateway.client_hook_configure" | "gateway.client_preview" |
             "gateway.client_move" | "gateway.client_restore" | "gateway.server_preview" | "gateway.server_save"
             | "gateway.server_enabled" | "gateway.server_remove" | "gateway.server_discover"
-            | "gateway.server_approve" | "gateway.server_reject" | "gateway.tool_policies" | "gateway.tool_policy_save"
+            | "gateway.server_search_inside" | "gateway.inner_policy_save" | "gateway.server_approve" | "gateway.server_reject" | "gateway.rules" | "gateway.rule_remove" | "gateway.tool_policies" | "gateway.tool_policy_save"
             | "gateway.tool_policy_reset" | "gateway.tool_test" | "gateway.calls_pending" | "gateway.call_decide")
         {
             if caller != crate::rpc_bridge::Caller::Operator {
@@ -812,6 +880,9 @@ impl Rpc {
             if let Some(r) = crate::rpc_notes_sync::call(sync, method, caller, params) {
                 return r;
             }
+        }
+        if let Some(r) = self.extension().and_then(|ext| ext.call(method, caller, params)) {
+            return r;
         }
         match method {
             "sessions.history" => {
@@ -944,7 +1015,10 @@ impl Rpc {
             "gateway.audit_tail" => {
                 let v: Value = parse_or_default(params)?;
                 let limit = v.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 100) as usize;
-                let records = muya_core::gateway::audit::tail(&muya_core::gateway::audit::audit_dir(), limit, muya_core::gateway::audit::TAIL_BUDGET);
+                let mut records = muya_core::gateway::audit::tail(&muya_core::gateway::audit::audit_dir(), limit, muya_core::gateway::audit::TAIL_BUDGET);
+                if caller != crate::rpc_bridge::Caller::Operator {
+                    records.retain(|r| !r["tool"].as_str().is_some_and(|t| t.starts_with("rule_")));
+                }
                 Ok(json!({ "records": records }))
             }
             "debug_log.get" => debuglog::debug_log_get(),
@@ -1204,6 +1278,11 @@ impl Rpc {
                     return Err("A password store already exists — unlock it with its master password.".into());
                 }
                 run_async(credstore::credstore_init(master.to_string(), &self.vault))?;
+                if let Some(app) = self.muyad.upgrade() {
+                    if let Some(gateway) = app.gateway() {
+                        gateway.vault_unlocked();
+                    }
+                }
                 if let Some(providers) = &self.providers {
                     providers.unlocked();
                 }
@@ -1431,7 +1510,7 @@ mod operator_only_tests {
     fn an_agent_caller_cannot_read_or_change_tool_policies_or_answer_an_approval() {
         let rpc = Rpc::new(schedules::ScheduleState::client());
         let cancel = AtomicBool::new(false);
-        for m in ["gateway.tool_policies", "gateway.tool_policy_save", "gateway.tool_policy_reset", "gateway.tool_test", "gateway.calls_pending", "gateway.call_decide", "background.answer", "background.start", "background.list", "background.crews", "background.crew.run"] {
+        for m in ["gateway.server_search_inside", "gateway.inner_policy_save", "gateway.tool_policies", "gateway.tool_policy_save", "gateway.tool_policy_reset", "gateway.tool_test", "gateway.calls_pending", "gateway.call_decide", "background.answer", "background.tools_approve", "background.tools_reject", "background.start", "background.list", "background.crews", "background.crew.run"] {
             let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, "{}", &cancel).unwrap_err();
             assert_eq!(e, format!("BadRequest: {m} is app-only"));
             let e = rpc.call_as(crate::rpc_bridge::Caller::Operator, m, "{}", &cancel).unwrap_err();
@@ -1460,7 +1539,7 @@ mod operator_only_tests {
         let rpc = Rpc::new(schedules::ScheduleState::client());
         let cancel = AtomicBool::new(false);
         let calls = [
-            "background.get", "background.config.get", "background.config.import", "background.config.save", "background.config.approve",
+            "background.get", "background.config.get", "background.config.defaultTools", "background.config.import", "background.config.save", "background.config.approve",
             "background.config.remove", "background.config.enable", "background.config.setDefault", "background.config.place",
             "background.config.reject", "background.config.endAccess", "background.config.claudeSignIn", "background.config.test",
             "background.config.models", "background.config.check", "background.config.agentsAdd", "background.config.share", "background.config.testCancel", "background.config.testStatus",

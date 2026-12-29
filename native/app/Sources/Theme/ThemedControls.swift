@@ -33,7 +33,7 @@ public final class ThemedCheckbox: NSControl {
     required init?(coder: NSCoder) { fatalError() }
     public override var isFlipped: Bool { true }
     public override func accessibilityValue() -> Any? { isOn ? 1 : 0 }
-    public override func accessibilityPerformPress() -> Bool { toggle(); return true }
+    public override func accessibilityPerformPress() -> Bool { guard isEnabled else { return false }; toggle(); return true }
     private func toggle() { isOn.toggle(); onChange?(isOn) }
     public override func draw(_ dirtyRect: NSRect) {
         let r = bounds.insetBy(dx: 0.5, dy: 0.5)

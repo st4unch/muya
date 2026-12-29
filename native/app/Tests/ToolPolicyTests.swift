@@ -21,6 +21,15 @@ private func listing(_ tools: [[String: Any]], stale: Bool = false, discovered: 
 }
 
 func runToolPolicyTests() {
+    test("inner rules: listing, mode words, validation and explicit removal") {
+        let l = ToolPolicyListing(json: ["server": "nested", "inner": [["id": "docs/read", "mode": "ask"], ["id": "x", "mode": "unknown"]]])!
+        check(l.inner == [InnerToolRule(id: "docs/read", mode: .ask)] && listing([]).inner.isEmpty, "listing and older daemon")
+        check(InnerToolRule.Mode.allCases.map(\.title) == ["On", "Ask every time", "Off"], "words")
+        check(InnerToolRule.valid("docs/Read_1.v2:-") && !InnerToolRule.valid("é") && !InnerToolRule.valid("") && !InnerToolRule.valid(String(repeating: "a", count: 129)), "valid ids")
+        let params = InnerToolRule.request(server: "nested", id: "docs/read", mode: nil)
+        check(params["mode"] is NSNull && params["name"] as? String == "nested" && params["id"] as? String == "docs/read", "null removes")
+    }
+
     let two = listing([toolJSON("inspect_fixture", alias: "look"), toolJSON("other_tool")])
 
     test("ToolPolicyTests: the tool_policies payload is read, including overrides and problems") {
@@ -152,7 +161,7 @@ func runToolPolicyTests() {
                                                 "arguments": ["apiKey": ToolPolicyLogic.mask, "n": 1], "hash": "h1", "expiresAt": "2026-12-17T10:00:30.123456+00:00"]]]
         let calls = ToolPolicyLogic.parseCalls(payload)
         check(calls.count == 1 && calls[0].hash == "h1" && calls[0].title == "loc.look (inspect_fixture)", "parsed: \(calls)")
-        check(ToolPolicyLogic.sessionText(calls[0].session) == "Session abcdefghijkl", "session shortened")
+        check(RequestLogic.call(calls[0], who: { _ in nil }).who == RequestLogic.unknown, "the caller’s session id is not displayed")
         let base = ToolPolicyLogic.date("2026-12-17T10:00:00+00:00")!
         check(calls[0].expiresAt == base.addingTimeInterval(30), "fractional seconds and an offset parse")
         check(ToolPolicyLogic.live(calls, now: base).count == 1 && ToolPolicyLogic.live(calls, now: base.addingTimeInterval(31)).isEmpty, "expired rows are hidden")

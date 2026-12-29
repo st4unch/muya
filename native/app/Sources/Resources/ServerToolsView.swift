@@ -8,6 +8,7 @@ import AppKit
 @MainActor
 final class ServerToolsView: NSView, NSSearchFieldDelegate {
     let service: ResourcesService
+    private let requests: RequestCenter
     let serverKey: String
     let serverName: String
     let kind: McpRowKind
@@ -17,6 +18,8 @@ final class ServerToolsView: NSView, NSSearchFieldDelegate {
     /// The managed server's own state: Refresh needs it running or startable.
     var serverEnabled = true
     var serverPending = false
+    var searchInside = false
+    private(set) lazy var innerRules = InnerRulesView(server: serverName)
 
     private let stack = Kit.vstack([], spacing: 8)
     /// The sentence the tab shows now (live checks read it).
@@ -46,7 +49,8 @@ final class ServerToolsView: NSView, NSSearchFieldDelegate {
     private(set) var editor: ToolEditorSheet?
     private(set) var tester: ToolTestSheet?
 
-    init(service: ResourcesService, serverKey: String, serverName: String, kind: McpRowKind) {
+    init(service: ResourcesService, serverKey: String, serverName: String, kind: McpRowKind, requests: RequestCenter) {
+        self.requests = requests
         self.service = service
         self.serverKey = serverKey
         self.serverName = serverName
@@ -125,6 +129,8 @@ final class ServerToolsView: NSView, NSSearchFieldDelegate {
         add(countLabel)
         add(blockedLabel); add(bannerLabel)
         add(list)
+        innerRules.onSave = { [weak self] id, mode in self?.saveInner(id, mode) }
+        add(innerRules)
         add(footnote)
         blockedLabel.isHidden = true; bannerLabel.isHidden = true
     }
@@ -171,6 +177,15 @@ final class ServerToolsView: NSView, NSSearchFieldDelegate {
         }
     }
 
+    /// One rule of a tool behind the gateway; nil removes it. The list is read again either way.
+    private func saveInner(_ id: String, _ mode: InnerToolRule.Mode?) {
+        service.gateway("inner_policy_save", InnerToolRule.request(server: serverName, id: id, mode: mode)) { [weak self] reply in
+            guard let self else { return }
+            if case let .failure(e) = reply { self.innerRules.report(e.message) } else { self.innerRules.saved(id) }
+            self.fetch()
+        }
+    }
+
     @objc private func noticed() {
         guard kind == .managed, window != nil, shell, !discovering else { return }
         fetch()
@@ -180,6 +195,8 @@ final class ServerToolsView: NSView, NSSearchFieldDelegate {
 
     private func redraw() {
         guard kind == .managed, shell else { return }
+        innerRules.isHidden = !searchInside || listing == nil
+        innerRules.show(listing?.inner ?? [])
         let blocked = ToolPolicyLogic.refreshBlocked(enabled: serverEnabled, pending: serverPending)
         state = serverPending ? .undiscovered : ToolPolicyLogic.classify(listing: listing, loading: loading, error: loadError, discoveryRan: discoveryRan)
         if listing != nil, loading, case .error = state { state = .loading }
@@ -259,7 +276,7 @@ final class ServerToolsView: NSView, NSSearchFieldDelegate {
     func test(_ tool: String, queued: Bool = false) {
         guard kind == .managed, let listing, let entry = listing.tools.first(where: { $0.name == tool }) else { return }
         guard let host = window, queued || host.attachedSheet == nil else { return }
-        let sheet = ToolTestSheet(service: service, server: serverName, entry: entry)
+        let sheet = ToolTestSheet(service: service, requests: requests, server: serverName, entry: entry)
         sheet.onClosed = { [weak self] in self?.tester = nil }
         tester = sheet
         sheet.present(on: host)

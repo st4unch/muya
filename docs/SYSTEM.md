@@ -242,3 +242,16 @@ Tests: `native/crates/muya-mcp/tests/direct_parity.rs` (`direct_parity_45`, agai
 | Entries handed to an agent or crew run are kept in memory only, by agent or run; one function, `value_for`, gives a value to a caller with such a list. Operations and SSH servers keep to it too | `native/crates/muya-core/src/background/handed.rs`, `native/crates/muya-core/src/broker.rs` |
 | Agents add providers on their own only when `agents_add` in the vault is on; the server is checked with the key first, and what was checked is what is stored | `native/crates/muya-core/src/background/providers_add.rs`, `native/crates/muya-core/src/background/provider_test.rs` |
 | The vault locks after 15 minutes without input on this Mac | `native/crates/muyad/src/vault_idle.rs:16` |
+
+### 15.10 Labs (a separate, licensed part)
+
+The code is in a private repository, checked out at `native/labs` (ignored here). Without it everything below is empty and Muya is complete.
+
+| Joint | Where | What the part gives |
+|---|---|---|
+| Tools | `ToolPack`, `native/crates/muya-tool-catalog/src/lib.rs`; `Pack`, `native/crates/muya-mcp/src/lib.rs` | names, schemas and replies of its tools |
+| Daemon | `Extension`, `native/crates/muyad/src/lib.rs`; `handle_extension`, `native/crates/muya-core/src/broker.rs` | methods for the app, operations for agents, commands of its terminals |
+| App | `native/app/build.sh` compiles `native/labs/app/Sources` or the empty stand-ins in `native/app/Sources/Absent` | page, rail item, file tree |
+| Packages | `native/scripts/build-product.sh`, `bundle.sh`, `sign.sh`, `gate.sh` | its programs, signing and checks |
+
+A release needs the part, or `MUYA_WITHOUT_LABS=yes`.

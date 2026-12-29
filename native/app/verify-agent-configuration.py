@@ -1231,9 +1231,97 @@ def page_checks():
     check(all(p.poll() is None for p in running), "the app and the daemons are still up")
 
 
+QUESTION = "Give new agents the connected MCP servers and skills?"
+
+
+def saved_tools():
+    try:
+        with open(STATE + "/agent-config.json") as fh:
+            return json.load(fh).get("defaultTools")
+    except OSError:
+        return None
+
+
+def configuration_read():
+    """Without this, "no question is shown" would also be true before the answer is in."""
+    dbg("cfg-view config")
+    ok = until(lambda: cfg()["toolDefaults"]["enabled"])
+    dbg("cfg-view agents")
+    return ok
+
+
+def ticks():
+    return dbg("bg-form see-ticks").split(",")
+
+
+def started(name, untick=()):
+    dbg("bg-form open")
+    dbg("bg-form engine claude")
+    until(lambda: "+MCP servers (default)" in ticks())
+    if untick:
+        dbg("bg-form tools " + ",".join(untick))
+    shown = ticks()
+    for command in (f"name {name}", "task look", "folder " + HOME + "/project", "start"):
+        dbg("bg-form " + command)
+    check(until(lambda: card(name) != {}, 30), f"tools: the agent {name} is started", dbg("bg-form error"))
+    return shown
+
+
+def tool_default_checks():
+    """docs/prd-agent-reach.md 5.1: the setting, the one question, the form's ticks and the `tools` it sends."""
+    use_home("home4")
+    prepare()
+    running = stack()
+    check(until(lambda: cfg()["toolQuestion"] == QUESTION, 30), "tools: the question is on the Agents page while it is not answered", cfg().get("toolQuestion"))
+    check(cfg()["toolQuestionFocused"] is False and cfg()["errors"] == "", "tools: it takes no focus and is no error")
+    shots("tools-question")
+    dbg("bg-form open")
+    check(ticks() != [""] and not any(t.startswith("+") or "(default)" in t for t in ticks()), "tools: nothing is ticked or marked before an answer", ticks())
+    dbg("bg-form cancel")
+    check(dbg("cfg-tool-question choose") == "ok" and until(lambda: cfg()["view"] == "config" and cfg()["toolDefaults"]["visible"]), "tools: Choose opens the setting", cfg())
+    d = cfg()["toolDefaults"]
+    check(not d["mcp"] and not d["skills"] and saved_tools() is None, "tools: both are off and nothing is saved", d)
+    check("Import on the MCP page moves them into Muya." in texts() and "never given by default" in texts(), "tools: the two notes", texts())
+    audits("tools for new agents")
+    shots("tools-setting")
+    dbg("cfg-view agents")
+    check(cfg()["toolQuestion"] == QUESTION, "tools: looking at the setting is no answer")
+    check(dbg("cfg-tool-question on") == "ok" and until(lambda: saved_tools() == ["mcp", "skills"] and cfg()["toolQuestion"] == ""), "tools: Turn on saves both and the row goes", saved_tools())
+    stop(running)
+    running = stack()
+    check(configuration_read() and cfg()["toolQuestion"] == "", "tools: not asked again after a restart")
+    shown = started("Defaulted")
+    check("+MCP servers (default)" in shown and "+Skills (default)" in shown and sum(t.startswith("+") for t in shown) == 2, "tools: the defaults are ticked and marked", shown)
+    check(until(lambda: dbg("bg-form sent") == "[mcp,skills]"), "tools: the form sends what it shows", dbg("bg-form sent"))
+    check(until(lambda: card("Defaulted").get("facts", {}).get("Tools") == "MCP, Skills"), "tools: the details name the groups", card("Defaulted").get("facts"))
+    check(any(r["labels"] == ["MCP", "Skills"] for r in bg()["runs"]["rows"]), "tools: the list row has the labels", bg()["runs"]["rows"])
+    shots("tools-labels")
+    shown = started("Bare", ("MCP servers", "Skills"))
+    check(not any(t.startswith("+") for t in shown), "tools: both unticked", shown)
+    check(until(lambda: dbg("bg-form sent") == "[]"), "tools: an empty list is sent", dbg("bg-form sent"))
+    check(until(lambda: card("Bare").get("facts", {}).get("Tools") == "No Muya tools"), "tools: the details say No Muya tools", card("Bare").get("facts"))
+    dbg("cfg-view config")
+    check(until(lambda: cfg()["toolDefaults"]["skills"]) and dbg("cfg-tool-default skills off") == "ok" and until(lambda: saved_tools() == ["mcp"]), "tools: a switch saves at once", saved_tools())
+    stop(running)
+
+    use_home("home5")
+    prepare()
+    running = stack()
+    check(until(lambda: cfg()["toolQuestion"] == QUESTION, 30), "tools: another Mac is asked too")
+    check(dbg("cfg-tool-question off") == "ok" and until(lambda: saved_tools() == [] and cfg()["toolQuestion"] == ""), "tools: Keep off saves an empty list", saved_tools())
+    stop(running)
+    running = stack()
+    check(configuration_read() and cfg()["toolQuestion"] == "", "tools: not asked again after Keep off and a restart")
+    stop(running)
+    use_home("home")
+
+
 try:
-    answer_checks()
-    if os.environ.get("CFG_ONLY") != "answers":
+    if os.environ.get("CFG_ONLY") in (None, "", "tools"):
+        tool_default_checks()
+    if os.environ.get("CFG_ONLY") != "tools":
+        answer_checks()
+    if os.environ.get("CFG_ONLY") not in ("answers", "tools"):
         agent_checks()
     if not os.environ.get("CFG_ONLY"):
         page_checks()
@@ -1242,7 +1330,7 @@ try:
     told = ("".join(seen) + logs).encode()
     holding, files = [], 0
     secrets = [s.encode() for s in (KEY, HEADER, MASTER, STORED, IMPORTED)]
-    for top in (WORK + "/home", WORK + "/home2", WORK + "/home3"):
+    for top in (WORK + "/home", WORK + "/home2", WORK + "/home3", WORK + "/home4", WORK + "/home5"):
         for root, _, names in os.walk(top):
             for n in names:
                 at = os.path.join(root, n)

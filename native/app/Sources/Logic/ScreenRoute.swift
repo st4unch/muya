@@ -4,8 +4,25 @@
 
 import Foundation
 
-public enum RailTarget: String, CaseIterable, Sendable {
-    case control = "Control", files = "Files", sessions = "Sessions", agents = "Agents", kanban = "Kanban", resources = "Resources", ssh = "SSH", schedules = "Schedules", mcp = "MCP"
+public struct RailTarget: RawRepresentable, Equatable, CaseIterable, Sendable {
+    public let rawValue: String
+    public init?(rawValue: String) {
+        guard let target = Self.offered.first(where: { $0.rawValue == rawValue }) else { return nil }
+        self = target
+    }
+    init(title: String) { rawValue = title }
+
+    public static let control = Self(title: "Control")
+    public static let files = Self(title: "Files")
+    public static let sessions = Self(title: "Sessions")
+    public static let agents = Self(title: "Agents")
+    public static let kanban = Self(title: "Kanban")
+    public static let resources = Self(title: "Resources")
+    public static let ssh = Self(title: "SSH")
+    public static let schedules = Self(title: "Schedules")
+    public static let mcp = Self(title: "MCP")
+    public static let allCases: [Self] = [.control, .files, .sessions, .agents, .kanban, .resources, .ssh, .schedules, .mcp]
+    static var offered: [Self] { allCases + LabsLogic.railTargets }
 }
 
 public struct ScreenRoute: Equatable, Sendable {

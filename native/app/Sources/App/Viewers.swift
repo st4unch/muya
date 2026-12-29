@@ -8,16 +8,17 @@ import PDFKit
 
 final class ViewerPane: NSView {
     private let header = NSView()
-    private let nameLabel = NSTextField(labelWithString: "")
+    let nameLabel = NSTextField(labelWithString: "")
     private let kindLabel = NSTextField(labelWithString: "")
-    private let closeButton = NSButton()
+    let closeButton = NSButton()
     private let separator = NSBox()
-    private var content: NSView?
-    private(set) var url: URL?
-    private(set) var kind: FileKind = .other
+    let labsCopy = LabsCopyState()
+    var content: NSView?
+    var url: URL?
+    var kind: FileKind = .other
     var onClose: (() -> Void)?
     /// "Open anyway" was chosen for this file: show its head although it is over the prompt size.
-    private var openAnyway: URL?
+    var openAnyway: URL?
     /// Editor documents by path: they live while the file is in the open-files list (unsaved edits survive a switch).
     private(set) var sessions: [String: EditorSession] = [:]
     /// The rendered Markdown view while it is on screen (the debug hooks read its block list and metrics).
@@ -52,7 +53,7 @@ final class ViewerPane: NSView {
         show(url, kind: kind)
     }
 
-    private func updateEditButton() {
+    func updateEditButton() {
         editButton.isHidden = kind != .markdown
         editButton.title = url.map { markdownEditing.contains($0.path) } == true ? "Preview" : "Edit"
     }
@@ -78,6 +79,7 @@ final class ViewerPane: NSView {
         closeButton.contentTintColor = Token.textSecondary
         closeButton.target = self
         closeButton.action = #selector(close)
+        closeButton.setAccessibilityLabel("Close viewer")
         closeButton.toolTip = "Close and return to the terminal"
         separator.boxType = .separator
         editButton.isBordered = false; editButton.font = .systemFont(ofSize: 11, weight: .medium); editButton.contentTintColor = Token.textSecondary
@@ -120,7 +122,7 @@ final class ViewerPane: NSView {
     var takesFocus = true
 
     /// Bumped by every `show`: a slow read that finishes after the user opened another file is dropped.
-    private var loadGeneration = 0
+    var loadGeneration = 0
 
     /// What the background read found out about the file (nil probe = not a regular file, or unreadable).
     private struct Loaded {
@@ -131,6 +133,7 @@ final class ViewerPane: NSView {
     }
 
     func show(_ url: URL, kind: FileKind) {
+        clearLabCopy()
         if openAnyway != url { openAnyway = nil }
         self.url = url
         self.kind = kind
@@ -192,7 +195,7 @@ final class ViewerPane: NSView {
         }
     }
 
-    private func loadingView() -> NSView {
+    func loadingView() -> NSView {
         let spinner = NSProgressIndicator()
         spinner.style = .spinning
         spinner.controlSize = .small
@@ -210,7 +213,7 @@ final class ViewerPane: NSView {
         return box
     }
 
-    private func install(_ v: NSView, note: String, name: String) {
+    func install(_ v: NSView, note: String, name: String) {
         content?.removeFromSuperview()
         if !(v is MarkdownPane) { markdownPane = nil }
         kindLabel.stringValue = note
@@ -279,13 +282,13 @@ final class ViewerPane: NSView {
 
     // MARK: Text, Markdown, other
 
-    private func scrollText(_ attr: NSAttributedString, monospaced: Bool, inset: CGFloat) -> NSScrollView {
+    func scrollText(_ attr: NSAttributedString, monospaced: Bool, inset: CGFloat, plain: Bool = false) -> NSScrollView {
         let tv = NSTextView()
         tv.isEditable = false
         tv.isSelectable = true
-        tv.isRichText = true
+        tv.isRichText = !plain
         tv.drawsBackground = true
-        tv.backgroundColor = .textBackgroundColor
+        tv.backgroundColor = plain ? Theme.dynamic(.bgApp) : .textBackgroundColor
         tv.textContainerInset = NSSize(width: inset, height: inset)
         tv.isAutomaticLinkDetectionEnabled = false
         tv.autoresizingMask = [.width]
@@ -296,7 +299,7 @@ final class ViewerPane: NSView {
         s.documentView = tv
         s.hasVerticalScroller = true
         s.drawsBackground = true
-        s.backgroundColor = .textBackgroundColor
+        s.backgroundColor = tv.backgroundColor
         return s
     }
 
@@ -398,7 +401,7 @@ final class ViewerPane: NSView {
         }
     }
 
-    private func message(_ text: String) -> (NSView, String) {
+    func message(_ text: String) -> (NSView, String) {
         let l = NSTextField(wrappingLabelWithString: text)
         l.alignment = .center
         l.textColor = Token.textSecondary

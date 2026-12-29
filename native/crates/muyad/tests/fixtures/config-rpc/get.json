@@ -2,7 +2,7 @@
   "schema": 1,
   "readOnly": null,
   "vault": "unlocked",
-  "piDefaultModel": "muya-example-7f3a91c04b2d/example-model",
+  "piDefaultModel": "muya-example-7f3a91c04b2d/example-model", "defaultTools": null,
   "defaultState": "ok",
   "rolesWithBuiltinModel": [{"id": "recheck", "name": "Recheck", "piModel": "openai/example-large"}],
   "agentsAdd": false,

@@ -22,6 +22,8 @@ REPO=$(cd "$NATIVE/.." && pwd)
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m  x %s\033[0m\n' "$*" >&2; exit 1; }
 
+[ -f "$NATIVE/labs/Cargo.toml" ] || [ "${MUYA_WITHOUT_LABS:-}" = yes ] || die "no Labs checkout; set MUYA_WITHOUT_LABS=yes to release without it"
+
 VERSION=${MUYA_PRODUCT_VERSION:-$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "$REPO/src-tauri/tauri.conf.json" | head -1)}
 BRIDGE=${MUYA_BRIDGE_VERSION:-4.1.27}
 ARCH=$(uname -m)

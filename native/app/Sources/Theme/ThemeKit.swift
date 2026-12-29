@@ -19,8 +19,9 @@ private func fillRounded(_ r: NSRect, radius: CGFloat, fill: NSColor?, stroke: N
 /// once (found in Settings on 2026-12-04: three helper texts cut off).
 public class WrappingLabel: NSTextField {
     public override func layout() {
-        if maximumNumberOfLines == 0, bounds.width > 1, abs(preferredMaxLayoutWidth - bounds.width) > 0.5 {
-            preferredMaxLayoutWidth = bounds.width
+        let width = alignmentRect(forFrame: frame).width   // the text has 2 pt less on each side than the frame: with the frame's width the last line could be cut
+        if maximumNumberOfLines == 0, width > 1, abs(preferredMaxLayoutWidth - width) > 0.5 {
+            preferredMaxLayoutWidth = width
             invalidateIntrinsicContentSize()
         }
         super.layout()

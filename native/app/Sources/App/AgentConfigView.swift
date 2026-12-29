@@ -66,6 +66,9 @@ final class AgentConfigView: NSView {
     let defaultModel = ThemedSelect(["ChatGPT default"])
     private var defaultIDs: [String] = [""]
     private let defaultHelp = BackgroundAskParts.text("", ThemeFont.sans(12), .textFaint)
+    let toolDefaults = ToolDefaultsSection()
+    private let toolsLabel = ThemedText.label(AgentToolDefaults.title)
+    private var revealTools = false
     let add = ModalButton("Add provider", style: .primary, icon: .plus, height: 32)
     let mode = ThemedSelect(AgentConfigLogic.agentsAddChoices)
     private let modeError = BackgroundAskParts.text("", ThemeFont.sans(12), .dangerText)
@@ -143,14 +146,17 @@ final class AgentConfigView: NSView {
         let endRow = BackgroundAskParts.fill([Kit.hstack([endAccess, BackgroundAskParts.spacer()], spacing: 0), endError], spacing: 4)
         empty.isHidden = true
 
+        toolDefaults.onSave = { [weak self] tools in
+            self?.center.configure("defaultTools", ["tools": tools]) { [weak self] _, e in self?.toolDefaults.report(e?.sentence); self?.show() }
+        }
         column.orientation = .vertical; column.alignment = .leading; column.spacing = 10
-        let blocks: [NSView] = [bannerRow, ThemedText.label("Connections"), claudeBox, piBox, defaultBox, ThemedText.label("Model providers"), modeBox, news, empty, providerHost, addRow, imported, ThemedText.label("Waiting for you"), waitingHost, endRow]
+        let blocks: [NSView] = [bannerRow, ThemedText.label("Connections"), claudeBox, piBox, defaultBox, toolsLabel, toolDefaults, ThemedText.label("Model providers"), modeBox, news, empty, providerHost, addRow, imported, ThemedText.label("Waiting for you"), waitingHost, endRow]
         for v in blocks {
             v.translatesAutoresizingMaskIntoConstraints = false
             column.addArrangedSubview(v)
             v.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
         }
-        column.setCustomSpacing(20, after: defaultBox); column.setCustomSpacing(20, after: imported); column.setCustomSpacing(24, after: waitingHost)
+        column.setCustomSpacing(20, after: defaultBox); column.setCustomSpacing(20, after: toolDefaults); column.setCustomSpacing(20, after: imported); column.setCustomSpacing(24, after: waitingHost)
         column.setCustomSpacing(18, after: bannerRow)
         Kit.pin(column, in: self)
         NotificationCenter.default.addObserver(self, selector: #selector(changed), name: BackgroundCenter.configChanged, object: nil)
@@ -199,8 +205,10 @@ final class AgentConfigView: NSView {
         }
         providerHost.isHidden = rows.isEmpty
         for (row, p) in zip(rows, c.providers) { row.show(p, readOnly: readOnly); row.report(notes[p.id] ?? "") }
+        toolDefaults.show(c)
         showWaiting(c)
         testMoved()
+        showToolsReveal()
     }
 
     private func makeRow(_ p: ModelProviderRecord) -> ProviderRow {
@@ -243,6 +251,18 @@ final class AgentConfigView: NSView {
         }
         Kit.pin(ModalLayout.rowsBox(views, inset: NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)), in: waitingHost)
         showReveal()
+    }
+
+    /// "Choose…" on the Agents page: scrolls to the two switches.
+    func revealToolDefaults() { revealTools = true; showToolsReveal() }
+    private func showToolsReveal() {
+        guard revealTools, center.config != nil else { return }
+        revealTools = false
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.window?.layoutIfNeeded()
+            self.toolDefaults.scrollToVisible(self.toolDefaults.bounds.insetBy(dx: 0, dy: -36))
+        }
     }
 
     /// Scrolls to a proposal. It never opens the review: only that click may look its host up.
@@ -312,6 +332,11 @@ final class AgentConfigView: NSView {
             self.review?.close()
             if let fresh = self.center.config?.provider(p.id), AgentConfigLogic.needsReview(fresh) { self.openReview(fresh, notice: AgentConfigLogic.changedText) }
         }
+    }
+
+    func reviewProposal(_ id: String) {
+        guard let p = center.config?.provider(id), p.approval == "pending" else { return }
+        openReview(p)
     }
 
     private func openReview(_ p: ModelProviderRecord, notice: String = "") {

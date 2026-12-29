@@ -153,6 +153,14 @@ impl BrokerHost for MuyadBrokerHost {
         self.0.background.as_ref()
     }
 
+    fn extension_op(&self, op: &str) -> Option<muya_core::broker::ExtensionOp> {
+        self.0.muyad.rpc.get()?.extension()?.ops().iter().find(|item| item.name == op).copied()
+    }
+
+    fn extension_tool(&self, op: &str, args: Value, place: muya_core::broker::Place<'_>) -> Result<Value, String> {
+        self.0.muyad.rpc.get().and_then(|r| r.extension()).ok_or("Tool extension is not available here.")?.tool(op, args, place)
+    }
+
     fn crews(&self) -> Option<&Arc<muya_core::background::crew_run::Crews>> {
         self.0.crews.as_ref()
     }
@@ -254,7 +262,7 @@ impl BrokerHost for MuyadBrokerHost {
     }
 
     fn vault_edit_credential(&self, reference: &str, e: muya_core::broker::SecretEdit) -> Result<SecretMeta, String> {
-        let edit = credstore::CredEdit { value: e.value, new_name: e.new_name, description: e.description, kind: e.kind, group: e.group };
+        let edit = credstore::CredEdit { value: e.value, new_name: e.new_name, description: e.description, kind: e.kind, group: e.group, by_agent: true };
         credstore::edit_credential(&self.0.vault, reference, edit).map(secret_meta).map_err(locked_or)
     }
 

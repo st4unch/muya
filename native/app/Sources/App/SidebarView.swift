@@ -7,9 +7,31 @@ final class SidebarView: FillView {
     let agents: NSView, files: NSView
     /// The rail's Files item: the open-files list replaces the agents, the tree fills the panel (ControlScreen mode "files").
     let openFiles = OpenFilesList()
-    var filesMode = false { didSet { if filesMode != oldValue { agents.isHidden = filesMode; openFiles.isHidden = !filesMode; files.isHidden = !expanded; needsLayout = true; needsDisplay = true } } }
+    var filesMode = false { didSet { if filesMode != oldValue { agents.isHidden = filesMode; openFiles.isHidden = !filesMode; updateTree() } } }
     var onExpand: ((Bool) -> Void)?   // P4: muya.panels.filesOpen
-    var expanded = false { didSet { onExpand?(expanded); files.isHidden = !expanded; needsLayout = true; needsDisplay = true } }
+    var onTreeVisibility: (() -> Void)?
+    var expanded = false { didSet { onExpand?(expanded); updateTree(); onTreeVisibility?() } }
+    var alternateTreeTitle: String? { didSet { if alternateTreeTitle != oldValue { updateTree() } } }
+    private var alternateExpanded = true
+    var treeExpanded: Bool { alternateTreeTitle != nil ? alternateExpanded : expanded }
+
+    private func updateTree() {
+        files.isHidden = !treeExpanded; needsLayout = true; needsDisplay = true
+        setAccessibilityCustomActions(alternateTreeTitle.map { title in [NSAccessibilityCustomAction(name: "\(treeExpanded ? "Collapse" : "Expand") \(title)") { [weak self] in
+            self?.toggleTree(); return true
+        }] } ?? [])
+    }
+    private func toggleTree() {
+        if alternateTreeTitle != nil { alternateExpanded.toggle(); updateTree(); onTreeVisibility?() }
+        else { expanded.toggle() }
+    }
+    override var acceptsFirstResponder: Bool { alternateTreeTitle != nil }
+    override func becomeFirstResponder() -> Bool { needsDisplay = true; return super.becomeFirstResponder() }
+    override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
+    override func keyDown(with event: NSEvent) {
+        if alternateTreeTitle != nil, event.keyCode == 36 || event.keyCode == 49 { toggleTree() }
+        else { super.keyDown(with: event) }
+    }
     var count: () -> Int = { 0 }
     /// The dragged height of the FILES section (header + tree); nil = fill what the agents list leaves (classic filesH).
     var filesHeight: CGFloat? { didSet { if filesHeight != oldValue { needsLayout = true; needsDisplay = true } } }
@@ -31,7 +53,7 @@ final class SidebarView: FillView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    private var geometry: SidebarGeometry { SidebarGeometry.layout(width: bounds.width, height: bounds.height, expanded: expanded, filesMode: filesMode, openFilesWanted: openFiles.wantedHeight, agentsWanted: (agents as? AgentsPanel)?.wantedHeight ?? 0, filesHeight: filesHeight) }
+    private var geometry: SidebarGeometry { SidebarGeometry.layout(width: bounds.width, height: bounds.height, expanded: treeExpanded, filesMode: filesMode, openFilesWanted: openFiles.wantedHeight, agentsWanted: (agents as? AgentsPanel)?.wantedHeight ?? 0, filesHeight: filesHeight) }
     var filesHeaderFrame: NSRect { geometry.header }
     override func layout() {
         super.layout()
@@ -43,11 +65,16 @@ final class SidebarView: FillView {
     }
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+        if alternateTreeTitle != nil, window?.firstResponder === self {
+            Theme.dynamic(.borderSelected).setStroke()
+            let ring = NSBezierPath(roundedRect: filesHeaderFrame.insetBy(dx: 2, dy: 2), xRadius: 4, yRadius: 4)
+            ring.lineWidth = 2; ring.stroke()
+        }
         if filesMode {   // the section header sits under the open files, the tree takes the rest; no hint lines
             let b = filesHeaderFrame
             Theme.dynamic(.border).setFill(); NSRect(x: 0, y: b.minY, width: bounds.width - 1, height: 1).fill()
             if let ctx = NSGraphicsContext.current?.cgContext {
-                ctx.saveGState(); ctx.translateBy(x: 14 + 5, y: b.midY + 1); ctx.rotate(by: expanded ? .pi / 2 : 0); ctx.translateBy(x: -5, y: -5)
+                ctx.saveGState(); ctx.translateBy(x: 14 + 5, y: b.midY + 1); ctx.rotate(by: treeExpanded ? .pi / 2 : 0); ctx.translateBy(x: -5, y: -5)
                 ThemeIcons.draw(.chevronRight, in: ctx, size: 10, color: Theme.dynamic(.textMuted)); ctx.restoreGState()
             }
             let a: [NSAttributedString.Key: Any] = [.font: ThemeFont.sans(11, .semibold), .kern: 0.66, .foregroundColor: Theme.dynamic(.textMuted)]
@@ -59,7 +86,7 @@ final class SidebarView: FillView {
         let b = filesHeaderFrame
         Theme.dynamic(.border).setFill(); NSRect(x: 0, y: b.minY, width: bounds.width - 1, height: 1).fill()
         if let ctx = NSGraphicsContext.current?.cgContext {
-            ctx.saveGState(); ctx.translateBy(x: 14 + 5, y: b.midY); ctx.rotate(by: expanded ? .pi / 2 : 0); ctx.translateBy(x: -5, y: -5)
+            ctx.saveGState(); ctx.translateBy(x: 14 + 5, y: b.midY); ctx.rotate(by: treeExpanded ? .pi / 2 : 0); ctx.translateBy(x: -5, y: -5)
             ThemeIcons.draw(.chevronRight, in: ctx, size: 10, color: Theme.dynamic(.textMuted)); ctx.restoreGState()
         }
         let a: [NSAttributedString.Key: Any] = [.font: ThemeFont.sans(11, .semibold), .kern: 0.66, .foregroundColor: Theme.dynamic(.textMuted)]
@@ -82,7 +109,7 @@ final class SidebarView: FillView {
     }
     /// The divider between the agents list and FILES (classic: the "Resize files section" handle on the section's top edge).
     var dividerFrame: NSRect? {
-        guard expanded, !filesMode else { return nil }
+        guard treeExpanded, !filesMode else { return nil }
         let y = filesHeaderFrame.minY
         return NSRect(x: 0, y: y - 3, width: bounds.width - 1, height: 7)
     }
@@ -97,7 +124,7 @@ final class SidebarView: FillView {
             if event.clickCount == 2 { filesHeight = nil; onFilesHeight?(nil); return }   // double-click: back to fill
             dragging = true; return
         }
-        if filesHeaderFrame.contains(convert(event.locationInWindow, from: nil)) { expanded.toggle() } else { super.mouseDown(with: event) }
+        if filesHeaderFrame.contains(convert(event.locationInWindow, from: nil)) { toggleTree() } else { super.mouseDown(with: event) }
     }
     override func mouseDragged(with event: NSEvent) {
         guard dragging else { return super.mouseDragged(with: event) }

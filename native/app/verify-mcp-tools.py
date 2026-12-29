@@ -189,6 +189,28 @@ check(first.get("isError") is False and count == 1, f"baseline: the fixture coun
 cold = {"name": "cold-fixture", "kind": "stdio", "command": "/bin/echo", "args": [], "envRefs": [], "sandbox": {"enabled": True, "paths": []}}
 preview = rpc("gateway.server_preview", {"definition": cold})
 rpc("gateway.server_save", {"definition": cold, "consentHash": preview["definitionHash"]})
+# A server that is a gateway itself, for T10. The page reads its list when it opens.
+NESTED = r'''import json, sys
+TOOLS = [{"name": "search_tools", "description": "Search", "annotations": {"readOnlyHint": True},
+          "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+         {"name": "run_tool", "description": "Run",
+          "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "arguments": {"type": "object"}}}}]
+for line in sys.stdin:
+    r = json.loads(line)
+    if "id" not in r:
+        continue
+    out = {}
+    if r["method"] == "initialize":
+        out = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "nested-fixture", "version": "1"}}
+    elif r["method"] == "tools/list":
+        out = {"tools": TOOLS}
+    print(json.dumps({"jsonrpc": "2.0", "id": r["id"], "result": out}), flush=True)
+'''
+(HOME / "nested_fixture.py").write_text(NESTED)
+nested = {"name": "nested-fixture", "kind": "stdio", "command": sys.executable, "args": ["-I", str(HOME / "nested_fixture.py")], "envRefs": [],
+          "sandbox": {"enabled": False, "paths": []}}
+preview = rpc("gateway.server_preview", {"definition": nested})
+rpc("gateway.server_save", {"definition": nested, "consentHash": preview["definitionHash"]})
 
 # --- T1 the Tools tab ------------------------------------------------------------------------------------------------------------------
 check(debug("mcp-open") == "ok", "the MCP page opens")
@@ -425,6 +447,50 @@ inspector_900 = inspector()
 check(inspector_900["overlay"], "T9 at 900 the Tools detail is a full-width overlay with Back")
 check(debug("mcp-key escape").startswith("ok handled=true") and state()["selection"] == "muya:loc", "T9 Back keeps the selection")
 debug("window 1440 900")
+
+# --- T10 search inside a gateway and the rules of its inner tools (docs/prd-agent-reach.md 5.2) ----------------------------------------
+
+
+def server(name):
+    return next(s for s in rpc("gateway.servers")["servers"] if s["definition"]["name"] == name)
+
+
+def inner():
+    return jdebug("mcp-inner")
+
+
+def saved_inner():
+    return rpc("gateway.tool_policies", {"name": "nested-fixture"})["inner"]
+
+
+check(until(lambda: server("nested-fixture")["nested"]) and server("nested-fixture")["searchInside"] is False, "T10 the pair is recognised and the switch is off")
+debug("window 1440 900")
+debug("mcp-open")
+check(until(lambda: any(r["key"] == "muya:nested-fixture" for r in jdebug("mcp-rows"))), "T10 the nested server is listed")
+check(debug("mcp-select muya:loc") == "ok" and debug("mcp-subtab overview") == "ok" and jdebug("mcp-search-inside")["offered"] is False, "T10 no switch without a pair")
+check(debug("mcp-select muya:nested-fixture") == "ok" and debug("mcp-subtab overview") == "ok"
+      and until(lambda: jdebug("mcp-search-inside") == {"offered": True, "on": False}), "T10 a recognised pair offers the switch, off")
+check(both("search-inside-off", "1440x900"), "T10 switch screenshots")
+debug("mcp-subtab tools")
+check(until(lambda: tools()["state"] == "ready") and inner()["visible"] is False, "T10 no inner rules while the switch is off")
+debug("mcp-subtab overview")
+check(debug("mcp-search-inside on") == "ok" and until(lambda: server("nested-fixture")["searchInside"] and jdebug("mcp-search-inside")["on"]), "T10 the switch turns it on")
+debug("mcp-subtab tools")
+check(until(lambda: inner()["visible"] and inner()["rules"] == []), "T10 Tools behind this gateway, without rules")
+check(debug("mcp-inner add bad!id Off") == "ok" and inner()["error"] != "" and saved_inner() == [], "T10 a bad id is explained and not saved: " + inner()["error"])
+check(debug("mcp-inner add docs/read Off") == "ok" and until(lambda: saved_inner() == [{"id": "docs/read", "mode": "off"}]), "T10 a rule is added")
+check(until(lambda: inner()["rules"] == [{"id": "docs/read", "mode": "Off"}] and inner()["field"] == "" and inner()["error"] == ""), "T10 it is listed and the field is free: " + json.dumps(inner()))
+check(debug("mcp-inner set docs/read Ask every time") == "ok" and until(lambda: saved_inner() == [{"id": "docs/read", "mode": "ask"}]), "T10 the rule is changed")
+check(both("inner-rules", "1440x900"), "T10 inner rule screenshots")
+debug("window 760 900")
+time.sleep(0.8)
+check(both("inner-rules", "760x900"), "T10 inner rule screenshots at 760 points")
+debug("window 1440 900")
+check(until(lambda: debug("mcp-inner remove docs/read") == "ok") and until(lambda: saved_inner() == []), "T10 the rule is removed")
+debug("mcp-subtab overview")
+check(debug("mcp-search-inside off") == "ok" and until(lambda: server("nested-fixture")["searchInside"] is False), "T10 the switch turns it off")
+debug("mcp-subtab tools")
+check(until(lambda: inner()["visible"] is False), "T10 the part is gone again")
 
 print(f"verify-mcp-tools.py: {fails} failure(s)", flush=True)
 sys.exit(1 if fails else 0)

@@ -142,8 +142,12 @@ public enum SVGPath {
 public enum ThemeIcons {
     /// All shapes of an icon as one CGPath in viewBox coordinates.
     public static func path(_ icon: ThemeIcon) -> CGPath {
+        path(icon.def)
+    }
+
+    static func path(_ icon: ThemeIconDef) -> CGPath {
         let all = CGMutablePath()
-        for s in icon.def.shapes {
+        for s in icon.shapes {
             switch s {
             case .path(let d): all.addPath(SVGPath.parse(d))
             case .circle(let cx, let cy, let r): all.addEllipse(in: CGRect(x: cx - r, y: cy - r, width: 2 * r, height: 2 * r))
@@ -157,11 +161,15 @@ public enum ThemeIcons {
 
     /// Draws the icon into the current CGContext, in a flipped (y-down) square of side `size` at the origin.
     public static func draw(_ icon: ThemeIcon, in ctx: CGContext, size: CGFloat, color: NSColor, stroke: CGFloat? = nil) {
-        let d = icon.def, k = size / 24
+        draw(icon.def, in: ctx, size: size, color: color, stroke: stroke)
+    }
+
+    static func draw(_ icon: ThemeIconDef, in ctx: CGContext, size: CGFloat, color: NSColor, stroke: CGFloat? = nil) {
+        let k = size / 24
         ctx.saveGState()
         ctx.scaleBy(x: k, y: k)
         ctx.setStrokeColor(color.cgColor)
-        ctx.setLineWidth(stroke ?? d.stroke)
+        ctx.setLineWidth(stroke ?? icon.stroke)
         ctx.setLineCap(.round); ctx.setLineJoin(.round)
         ctx.addPath(path(icon)); ctx.strokePath()
         ctx.restoreGState()

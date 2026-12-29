@@ -13,7 +13,7 @@ func runBackgroundAgentsTests() {
         check(a.asks.count == 2 && a.asks[0].agentName == "Totals" && a.asks[0].agentID == "a1", "\(a.asks)")
         check(a.asks[0].detail == "rm a && \(long)\ntimeout: 5", "nothing cut or hidden: \(a.asks[0].detail.suffix(30))")
         check(a.asks[1].detail == "/w/f\nReplace:\na\nWith:\nb", a.asks[1].detail)
-        check(!a.asks[0].fitsOneLine && !a.asks[1].fitsOneLine, "long or multi-line questions are not answered from the bar")
+        check(!RequestLogic.ask(a.asks[0]).fits && !RequestLogic.ask(a.asks[1]).fits, "long or multi-line questions are not answered from the bar")
         check(BackgroundAsk.visible("rm \u{202E}txt\u{200B}\r\n\tx") == "rm \\u{202e}txt\\u{200b}\\u{d}\n\tx", BackgroundAsk.visible("rm \u{202E}txt\u{200B}\r\n\tx"))
         check(a.canStop && a.isOpen && a.stateLabel == "Needs permission", a.stateLabel)
     }

@@ -168,7 +168,7 @@ fn handoff_link_verifies_ptyd_peer_f_unsigned_build_as_today() {
 }
 
 /// (g) the compiled ledger holds the cdhash of the released 5.0.12 ptyd (fixture taken from the release artifact) and
-/// one entry per published Muya 5 release (git tags `v5.*`).
+/// one entry per published Muya 5 release (git tags `v5.*`), and those that were given out without a public release.
 #[test]
 fn handoff_link_verifies_ptyd_peer_g_ledger() {
     let fixture = include_str!("fixtures/ptyd-5.0.12.cdhash").trim();
@@ -185,6 +185,11 @@ fn handoff_link_verifies_ptyd_peer_g_ledger() {
     assert!(tags.status.success(), "git tag -l failed");
     let mut published: Vec<String> = String::from_utf8_lossy(&tags.stdout).lines().filter_map(|t| t.trim().strip_prefix('v')).filter(|v| v.split('.').all(|p| p.parse::<u32>().is_ok())).map(str::to_owned).collect();
     assert!(!published.is_empty(), "no v5.* tags: fetch tags before running this release check");
+    // Installed on Macs, never published here.
+    for given_out in ["5.0.33"] {
+        assert!(!published.iter().any(|v| v == given_out), "{given_out} is published now: take it out of this list");
+        published.push(given_out.to_owned());
+    }
     published.sort();
     let mut listed: Vec<String> = versions.iter().map(|v| v.to_string()).collect();
     listed.sort();

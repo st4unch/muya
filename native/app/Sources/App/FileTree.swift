@@ -123,6 +123,31 @@ final class FileRowView: NSTableCellView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
+enum FileTreeIcon {
+    private static var iconCache: [String: NSImage] = [:]
+
+    /// lucide Folder / FolderOpen (indigo) and FileText (neutral), like today's tree rows (14 px).
+    static func image(folder: Bool, open: Bool = false) -> NSImage {
+        let key = folder ? (open ? "\u{0}open" : "\u{0}dir") : "\u{0}file"
+        if let i = iconCache[key] { return i }
+        let paths: [String]
+        if folder { paths = open ? GlyphIcon.folderOpenPaths : ["M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"] }
+        else { paths = ["M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z", "M14 2v4a2 2 0 0 0 2 2h4", "M10 9H8", "M16 13H8", "M16 17H8"] }
+        let color = NSColor(name: nil) { a in
+            let dark = a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return folder ? (dark ? ThemeRaw.indigo400 : ThemeRaw.indigo500) : Theme.dynamic(.textMuted)
+        }
+        let img = NSImage(size: NSSize(width: 16, height: 16), flipped: true) { r in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.translateBy(x: 1, y: 1)
+            GlyphIcon.paths(paths).draw(in: ctx, size: 14, color: color, stroke: 2)
+            return true
+        }
+        iconCache[key] = img
+        return img
+    }
+}
+
 final class FileOutline: NSOutlineView {
     /// The triangle of a root row is shown too: a workspace folder collapses and expands like any other folder.
     func disclosureFrame(row: Int) -> NSRect { super.frameOfOutlineCell(atRow: row) }
@@ -154,7 +179,12 @@ final class FileTreePanel: NSObject, NSOutlineViewDataSource, NSOutlineViewDeleg
     private(set) var roots: [FileNode] = []
     private(set) var multiMode = false
     /// The workspace of the selected agent: its root row is marked.
-    var activeRoot: String? { didSet { if activeRoot != oldValue { outline.reloadData(); expandRoots(); restoreAll() } } }
+    var activeRoot: String? { didSet {
+        if activeRoot != oldValue {
+            let selection = selectedPaths
+            outline.reloadData(); expandRoots(); restoreAll(); restoreSelection(selection)
+        }
+    } }
     private var chips: [String: String] = [:]
     private(set) var collapsedRoots = CollapsedRoots()
     /// Expands every workspace root except the ones the operator collapsed.
@@ -167,7 +197,6 @@ final class FileTreePanel: NSObject, NSOutlineViewDataSource, NSOutlineViewDeleg
     private var watcher: DirectoryWatcher?
     private var coalescer = EventCoalescer(interval: 0.15)
     private var flushTimer: Timer?
-    private var iconCache: [String: NSImage] = [:]
     weak var window: NSWindow?
     var home = NSHomeDirectory()
     /// Test hook: report errors in the return value instead of a sheet.
@@ -270,9 +299,13 @@ final class FileTreePanel: NSObject, NSOutlineViewDataSource, NSOutlineViewDeleg
         var seen = Set<String>(); let unique = valid.filter { seen.insert($0.path).inserted }
         let newChips = Dictionary(uniqueKeysWithValues: unique.compactMap { e in e.chip.map { (e.path, $0) } })
         if multiMode, unique.map(\.path) == roots.map(\.path) {
-            if newChips != chips { chips = newChips; outline.reloadData(); expandRoots(); restoreAll() }
+            if newChips != chips {
+                let selection = selectedPaths
+                chips = newChips; outline.reloadData(); expandRoots(); restoreAll(); restoreSelection(selection)
+            }
             return
         }
+        let selection = selectedPaths
         watcher?.stop(); watcher = nil; watchers.forEach { $0.stop() }; watchers = []
         flushTimer?.invalidate(); flushTimer = nil
         coalescer = EventCoalescer(interval: 0.15)
@@ -291,7 +324,15 @@ final class FileTreePanel: NSObject, NSOutlineViewDataSource, NSOutlineViewDeleg
         outline.reloadData()
         expandRoots()
         restoreAll()
+        restoreSelection(selection)
         watchers = roots.compactMap { r in DirectoryWatcher(path: r.path) { [weak self] paths in self?.changed(paths) } }
+    }
+    private var selectedPaths: [String] {
+        outline.selectedRowIndexes.compactMap { (outline.item(atRow: $0) as? FileNode)?.path }
+    }
+    private func restoreSelection(_ paths: [String]) {
+        let rows = paths.compactMap { node(path: $0) }.map { outline.row(forItem: $0) }.filter { $0 >= 0 }
+        outline.selectRowIndexes(IndexSet(rows), byExtendingSelection: false)
     }
     private func restoreAll() { for r in roots { restoreExpansion(r) } }
     /// The root node a path is inside (multi-root), or the single root.
@@ -487,7 +528,7 @@ final class FileTreePanel: NSObject, NSOutlineViewDataSource, NSOutlineViewDeleg
         let cell = (outlineView.makeView(withIdentifier: id, owner: nil) as? FileRowView) ?? { let c = FileRowView(frame: .zero); c.identifier = id; return c }()
         cell.label.stringValue = node.name
         cell.label.textColor = node.ignored ? Token.textSecondary.withAlphaComponent(0.6) : Token.text
-        cell.icon.image = icon(for: node, open: node.isDirectory && outlineView.isItemExpanded(node))
+        cell.icon.image = FileTreeIcon.image(folder: node.isDirectory, open: node.isDirectory && outlineView.isItemExpanded(node))
         let chipText = multiMode ? chips[node.path] : nil
         cell.chip.stringValue = chipText.map { " \($0) " } ?? ""; cell.chip.isHidden = chipText == nil
         let isRoot = multiMode && roots.contains(where: { $0 === node })
@@ -510,28 +551,7 @@ final class FileTreePanel: NSObject, NSOutlineViewDataSource, NSOutlineViewDeleg
     private func refreshIcon(of n: FileNode) {
         let row = outline.row(forItem: n)
         guard row >= 0, let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? FileRowView else { return }
-        cell.icon.image = icon(for: n, open: outline.isItemExpanded(n))
-    }
-
-    /// lucide Folder / FolderOpen (indigo) and FileText (neutral), like today's tree rows (14 px).
-    private func icon(for node: FileNode, open: Bool = false) -> NSImage {
-        let key = node.isDirectory ? (open ? "\u{0}open" : "\u{0}dir") : "\u{0}file"
-        if let i = iconCache[key] { return i }
-        let paths: [String]
-        if node.isDirectory { paths = open ? GlyphIcon.folderOpenPaths : ["M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"] }
-        else { paths = ["M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z", "M14 2v4a2 2 0 0 0 2 2h4", "M10 9H8", "M16 13H8", "M16 17H8"] }
-        let color = NSColor(name: nil) { a in
-            let dark = a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return node.isDirectory ? (dark ? ThemeRaw.indigo400 : ThemeRaw.indigo500) : Theme.dynamic(.textMuted)
-        }
-        let img = NSImage(size: NSSize(width: 16, height: 16), flipped: true) { r in
-            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            ctx.translateBy(x: 1, y: 1)
-            GlyphIcon.paths(paths).draw(in: ctx, size: 14, color: color, stroke: 2)
-            return true
-        }
-        iconCache[key] = img
-        return img
+        cell.icon.image = FileTreeIcon.image(folder: n.isDirectory, open: outline.isItemExpanded(n))
     }
 
     // MARK: Actions

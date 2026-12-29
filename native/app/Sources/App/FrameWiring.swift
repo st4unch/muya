@@ -23,18 +23,7 @@ extension MainController {
             MainActor.assumeIsolated { self.resourcesService.termHistory { r in if case let .success(l) = r { done(l) } else { done([]) } } }
         }
         agentsPanel.home = store.home
-        if !store.mockMode {
-            MainActor.assumeIsolated {
-                pendingBar.insets = NSEdgeInsets()
-                pendingBar.onOpenMCP = { [weak self] in self?.showPage(self?.mcpPage) }
-                pendingBar.configure(service: resourcesService)
-            }
-        }
-        MainActor.assumeIsolated { backgroundBar.onOpen = { [weak self] id in
-            self?.showPage(self?.backgroundPage)
-            if let id { self?.backgroundPage.runsView.reveal("agent:" + id) }
-        } }
-        store.notifier.onOpenBackground = { [weak self] in guard let self else { return }; self.window.makeKeyAndOrderFront(nil); self.showPage(self.backgroundPage) }
+        wireRequests()
         store.notifier.onOpenProposal = { [weak self] id in guard let self else { return }; self.window.makeKeyAndOrderFront(nil); self.showPage(self.backgroundPage); self.backgroundPage.showProposal(id) }
         MainActor.assumeIsolated { store.background.load() }
         composer.onModeMenu = { [weak self] anchor in self?.modeMenu(anchor) }
@@ -136,7 +125,7 @@ extension MainController {
         refreshFrame()
     }
 
-    func railSelected(_ item: RailItem) {
+    func railSelected(_ item: RailTarget) {
         switch item {
         case .control: showControl()
         case .files: showFiles()
@@ -147,24 +136,25 @@ extension MainController {
         case .resources: showPage(resourcesPage)   // not showResources(): that one toggles, a rail click on the active item must stay
         case .ssh: showPage(sshPage)
         case .schedules: showPage(schedulesPage)
+        default: showExtraRailPage(item)
         }
     }
 
     /// The FILES screen: the tree and the open files on the left, the file (or the empty state) in the middle.
     /// Every way in comes through here — the rail's FILES item, ⌘O, a file from Finder — so a file never opens
     /// onto a screen that does not show it (the Finder route used to leave the app on Control: L106).
-    /// The tree keeps whatever open/closed state the FILES header was left in (one shared state, FilesSection.tsx).
+    /// Each tree keeps the open/closed state of its FILES section.
     func showFiles(restoreSelection: Bool = true) {
         filesMode = true
         showPage(nil)
         if let host = tileView.superview, filesHome.superview == nil {
             filesHome.translatesAutoresizingMaskIntoConstraints = false
-            Kit.pin(filesHome, in: host)
             host.addSubview(filesHome, positioned: .below, relativeTo: sessionsPage)
+            NSLayoutConstraint.activate([filesHome.topAnchor.constraint(equalTo: host.topAnchor), filesHome.bottomAnchor.constraint(equalTo: pageBottom.bottomAnchor),
+                                         filesHome.leadingAnchor.constraint(equalTo: host.leadingAnchor), filesHome.trailingAnchor.constraint(equalTo: host.trailingAnchor)])
         }
         if restoreSelection, viewer.isHidden, let path = viewerPath {
-            let url = URL(fileURLWithPath: path)
-            openViewer(url, FileKind.detect(url), revealInList: false)
+            openListedFile(path)
         }
         refreshFrame()
     }
@@ -197,18 +187,6 @@ extension MainController {
     func refreshFrame() {
         guard let f = frameView else { return }
         let page = currentPage
-        // The centred terminal-area message ("No sessions yet…", "Not connected to the background
-        // service…") belongs to the terminal. While a page or the Files screen covers that area it is
-        // just text lying under other text, waiting for a gap to show through, so it steps aside.
-        banner.isHidden = page != nil || filesMode
-        placeViewer()
-        store.terminalsCovered(page != nil || filesMode || (!viewer.isHidden && !documentBeside))
-        if !store.areTerminalsCovered, !gridMode, terminal.lastGrid.cols > 0 { store.grid = terminal.lastGrid }
-        MainActor.assumeIsolated { pendingBar.suppressed = page != nil || filesMode; backgroundBar.suppressed = page != nil || filesMode }   // the bar belongs to the Control page
-        filesHome.isHidden = !ScreenRoute(page: page == nil ? nil : "page", filesMode: filesMode).filesEmptyStateVisible(fileOpen: !viewer.isHidden)
-        filesHome.count = viewer.isHidden ? 0 : 1
-        f.rail.active = page == nil ? (filesMode ? .files : .control) : page === sessionsPage ? .sessions : page === backgroundPage ? .agents : page === schedulesPage ? .schedules : page === sshPage ? .ssh
-            : page === queuePage ? .kanban : (page === resourcesPage ? .resources : page === mcpPage ? .mcp : nil)
         // Pages (Sessions, Queue, SSH …) take the whole width in today's Muya: the agents panel is only beside the terminals.
         if let side = rootSplit.arrangedSubviews.first {
             let hide = sidebarCollapsed || currentPage != nil || gridMode   // the grid takes the width, like today's GridScreen
@@ -232,6 +210,19 @@ extension MainController {
                 }
             }
         }
+        syncLabFiles()
+        // The centred terminal-area message ("No sessions yet…", "Not connected to the background
+        // service…") belongs to the terminal. While a page or the Files screen covers that area it is
+        // just text lying under other text, waiting for a gap to show through, so it steps aside.
+        banner.isHidden = page != nil || filesMode
+        placeViewer()
+        store.terminalsCovered(page != nil || filesMode || (!viewer.isHidden && !documentBeside))
+        if !store.areTerminalsCovered, !gridMode, terminal.lastGrid.cols > 0 { store.grid = terminal.lastGrid }
+        MainActor.assumeIsolated { refreshRequestsBar() }
+        filesHome.isHidden = !ScreenRoute(page: page == nil ? nil : "page", filesMode: filesMode).filesEmptyStateVisible(fileOpen: !viewer.isHidden)
+        filesHome.count = viewer.isHidden ? 0 : 1
+        f.rail.active = page == nil ? (filesMode ? .files : .control) : page === sessionsPage ? .sessions : page === backgroundPage ? .agents : page === schedulesPage ? .schedules : page === sshPage ? .ssh
+            : page === queuePage ? .kanban : (page === resourcesPage ? .resources : page === mcpPage ? .mcp : labsRailActive)
         f.header.sidebarToggle.toolTip = sidebarCollapsed ? "Show sidebar" : "Hide sidebar"
         agentsPanel.reload()
         let single = !gridMode && store.selected != nil
@@ -245,15 +236,14 @@ extension MainController {
         f.footer.hint = gridMode ? "Tab to switch panels · ⌘↵ maximize" : ""
         composer.configure(store.selected)
         statusStrip.configure(single ? store.selected : nil, updateReady: (store.mockMode && single) || UpdateCenter.available != nil, composerOpen: composerOpen)
-        sidebar?.count = { [unowned self] in store.mockMode ? 3 : Set(store.sessions.map(\.cwd)).count }
-        sidebar?.openFiles.onOpen = { [weak self] path in
-            let url = URL(fileURLWithPath: path)
-            self?.openViewer(url, FileKind.detect(url), revealInList: false)
+        sidebar?.count = { [unowned self] in
+            usesLabFiles ? 1 : store.mockMode ? 3 : Set(store.sessions.map(\.cwd).filter { !LabsLogic.isFolder($0) }).count
         }
+        sidebar?.openFiles.onOpen = { [weak self] path in self?.openListedFile(path) }
         sidebar?.openFiles.onClose = { [weak self] p in self?.closeFile(p) }
         viewer.onDirtyChange = { [weak self] in guard let self else { return }; self.sidebar?.openFiles.dirty = Set(self.viewer.dirtyPaths) }
         viewer.autoSaveEnabled = { [weak self] in self?.store.prefs.bool("autoSave") ?? false }
-        f.header.workspace = WorkspaceScope.chipLabel(scope: store.selectedRoot, hasSessions: !store.sessions.isEmpty)
+        f.header.workspace = labWorkspaceChip ?? WorkspaceScope.chipLabel(scope: store.selectedRoot, hasSessions: !store.sessions.isEmpty)
         let pref = store.prefs.string("appearance")
         f.header.themeButton.icon = pref == "Light" ? .themeSun : pref == "Dark" ? .themeMoon : .themeMonitor
         f.header.themeButton.toolTip = "Theme: \(pref.isEmpty ? "System" : pref)"
@@ -318,7 +308,7 @@ extension MainController {
 
     /// "Schedule…" on a session: the schedule editor, pre-filled to type into THAT session at the chosen time.
     func openSessionSchedule(_ s: SessionModel) {
-        guard s.exited == nil else { return }
+        guard s.exited == nil, !LabsLogic.isFolder(s.cwd) else { return }
         schedulesPage.openEditor(nil, target: ScheduleTarget(id: s.id, name: s.name, cwd: s.cwd))
     }
 
@@ -334,8 +324,10 @@ extension MainController {
         item(pinnedNow ? "Unpin" : "Pin") { [weak self] in self?.togglePin(s) }
         item("Rename…") { [weak self] in self?.renameDialog(s) }
         item("Duplicate") { [weak self] in self?.store.spawn(cwd: s.cwd, name: "\(s.name) (copy)") }
-        item("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: s.cwd)]) }
-        item("Schedule…") { [weak self] in self?.openSessionSchedule(s) }
+        if !LabsLogic.isFolder(s.cwd) {
+            item("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: s.cwd)]) }
+            item("Schedule…") { [weak self] in self?.openSessionSchedule(s) }
+        }
         addRefreshItems(to: m, for: s)
         addTerminalGroupItems(to: m, for: s)
         m.addItem(.separator())
@@ -460,7 +452,7 @@ extension MainController {
     #endif
     /// The "Workspace <name> ⌄" menu (src/App.tsx "workspaces" menu): "All workspaces", then the folders the sessions work in.
     /// Choosing one sets the workspace scope (Store.selectedRoot); the tick follows the scope, not the selected session.
-    var workspaceRows: [WorkspaceMenuLogic.Row] { WorkspaceMenuLogic.rows(cwds: store.sessions.map(\.cwd), keep: store.selectedRoot) }
+    var workspaceRows: [WorkspaceMenuLogic.Row] { labWorkspaceRows ?? WorkspaceMenuLogic.rows(cwds: store.sessions.map(\.cwd), keep: store.selectedRoot) }
 
     /// The menu as titles ("-" = separator, "✓ " = ticked), for the menu and the debug socket alike. `digit` is the ⌥⌘
     /// shortcut; the menu gives it to AppKit as a key equivalent so macOS draws it right-aligned, as every other menu does.
@@ -472,7 +464,8 @@ extension MainController {
             out.append(("All workspaces   \(agents(store.sessions.count))", "⌥⌘0", 0, store.selectedRoot == nil, nil, true))
         }
         for (i, r) in rows.enumerated() {
-            out.append(("\(r.title)   \(agents(r.count)) · \(r.path.abbreviatingHome(store.home))", i < 9 ? "⌥⌘\(i + 1)" : "", i < 9 ? i + 1 : nil, r.path == store.selectedRoot, r.path, true))
+            let path = LabsLogic.isFolder(r.path) ? "" : " · \(r.path.abbreviatingHome(store.home))"
+            out.append(("\(r.title)   \(agents(r.count))\(path)", i < 9 ? "⌥⌘\(i + 1)" : "", i < 9 ? i + 1 : nil, r.path == store.selectedRoot, r.path, true))
         }
         return out
     }

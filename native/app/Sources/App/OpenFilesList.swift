@@ -4,7 +4,9 @@
 import AppKit
 
 final class OpenFilesList: NSView, NSViewToolTipOwner {
-    var paths: [String] = [] { didSet { if paths != oldValue { scrollOffset = layoutModel.clamp(scrollOffset); needsDisplay = true; onResize?() } } }
+    var paths: [String] = [] { didSet { if paths != oldValue { scrollOffset = layoutModel.clamp(scrollOffset); needsDisplay = true; onResize?(); updateFileActions() } } }
+    var labels: [String: String] = [:] { didSet { if labels != oldValue { needsDisplay = true; updateFileActions() } } }
+    var keyboardNavigation = false { didSet { if keyboardNavigation != oldValue { needsDisplay = true; onResize?(); updateFileActions() } } }
     var current: String? { didSet { if current != oldValue { needsDisplay = true } } }
     /// Files with unsaved edits: an amber dot after the name.
     var dirty = Set<String>() { didSet { if dirty != oldValue { needsDisplay = true } } }
@@ -18,15 +20,44 @@ final class OpenFilesList: NSView, NSViewToolTipOwner {
 
     /// Height the list wants: the empty state is 99 px (title row + one line), each file card adds 44.
     static let emptyText = "No open files. Pick one in the tree below, or with ⌘K."
+    var emptyHint = OpenFilesList.emptyText { didSet { if emptyHint != oldValue { needsDisplay = true; onResize?() } } }
     private static let emptyAttrs: [NSAttributedString.Key: Any] = [.font: ThemeFont.sans(12), .foregroundColor: Theme.dynamic(.textMuted)]
     /// The empty hint wraps like the web's (line height 18): one more line adds 18 px.
-    private var emptyTextHeight: CGFloat { ceil((Self.emptyText as NSString).boundingRect(with: NSSize(width: max(bounds.width - 32, 40), height: 200), options: .usesLineFragmentOrigin, attributes: Self.emptyAttrs).height / 18) * 18 }
+    private var emptyTextHeight: CGFloat { ceil((emptyHint as NSString).boundingRect(with: NSSize(width: max(bounds.width - 32, 40), height: 200), options: .usesLineFragmentOrigin, attributes: Self.emptyAttrs).height / 18) * 18 }
     var wantedHeight: CGFloat { paths.isEmpty ? max(99, 63 + emptyTextHeight) : OpenFilesLayout.wantedHeight(count: paths.count) }
     override func layout() { super.layout(); scrollOffset = layoutModel.clamp(scrollOffset); refreshTooltips(); onResize?() }
 
     override var isFlipped: Bool { true }
     override init(frame: NSRect) { super.init(frame: frame); setAccessibilityRole(.group); setAccessibilityLabel("Open files") }
     required init?(coder: NSCoder) { fatalError() }
+
+    private var focused = 0
+    override var acceptsFirstResponder: Bool { keyboardNavigation && !paths.isEmpty }
+    override func becomeFirstResponder() -> Bool {
+        focused = current.flatMap { paths.firstIndex(of: $0) } ?? 0
+        scroll(to: layoutModel.offsetRevealing(focused, from: scrollOffset))
+        return super.becomeFirstResponder()
+    }
+    override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
+    override func keyDown(with event: NSEvent) {
+        guard acceptsFirstResponder else { super.keyDown(with: event); return }
+        focused = min(focused, paths.count - 1)
+        switch event.keyCode {
+        case 125, 126:
+            focused = max(0, min(focused + (event.keyCode == 125 ? 1 : -1), paths.count - 1))
+            scroll(to: layoutModel.offsetRevealing(focused, from: scrollOffset))
+        case 36, 49, 76: onOpen?(paths[focused])
+        case 51, 117: onClose?(paths[focused]); needsDisplay = true
+        default: super.keyDown(with: event)
+        }
+    }
+    private func updateFileActions() {
+        setAccessibilityCustomActions(keyboardNavigation ? paths.flatMap { key -> [NSAccessibilityCustomAction] in
+            guard let label = labels[key] else { return [] }
+            return [NSAccessibilityCustomAction(name: "Open \(label)") { [weak self] in self?.onOpen?(key); return true },
+                    NSAccessibilityCustomAction(name: "Close \(label)") { [weak self] in self?.onClose?(key); return true }]
+        } : [])
+    }
 
     func revealCurrent() {
         guard let c = current, let i = paths.firstIndex(of: c) else { return }
@@ -46,7 +77,7 @@ final class OpenFilesList: NSView, NSViewToolTipOwner {
         t.draw(at: NSPoint(x: 16, y: 23), withAttributes: ta)
         ("\(paths.count)" as NSString).draw(at: NSPoint(x: 16 + t.size(withAttributes: ta).width + 6, y: 24), withAttributes: [.font: ThemeFont.sans(14), .foregroundColor: Theme.dynamic(.textMuted)])
         if paths.isEmpty {
-            (Self.emptyText as NSString).draw(with: NSRect(x: 16, y: 59, width: bounds.width - 32, height: emptyTextHeight), options: .usesLineFragmentOrigin, attributes: Self.emptyAttrs)
+            (emptyHint as NSString).draw(with: NSRect(x: 16, y: 59, width: bounds.width - 32, height: emptyTextHeight), options: .usesLineFragmentOrigin, attributes: Self.emptyAttrs)
             return
         }
         let m = layoutModel
@@ -58,13 +89,18 @@ final class OpenFilesList: NSView, NSViewToolTipOwner {
             let p = paths[i], r = m.card(i, offset: scrollOffset), on = p == current
             let path = NSBezierPath(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), xRadius: 8, yRadius: 8)
             if on { Theme.dynamic(.bgSelected).setFill(); path.fill(); Theme.dynamic(.borderSelected).setStroke(); path.lineWidth = 1; path.stroke() }
-            let name = (p as NSString).lastPathComponent, isDirty = dirty.contains(p)
+            if keyboardNavigation, window?.firstResponder === self, i == min(focused, paths.count - 1) {
+                Theme.dynamic(.borderSelected).setStroke(); path.lineWidth = 2; path.stroke()
+            }
+            let label = labels[p]
+            let shown = (label ?? p) as NSString
+            let name = shown.lastPathComponent, isDirty = dirty.contains(p)
             let nameAttrs: [NSAttributedString.Key: Any] = [.font: ThemeFont.sans(13, on ? .semibold : .regular), .foregroundColor: Theme.dynamic(.text)]
             // Classic's row: the file-kind icon, then the name over its folder, then (when unsaved) the dot, then the ×.
             if let ctx = NSGraphicsContext.current?.cgContext {
                 let box = OpenFilesLayout.iconRect(card: r)
                 ctx.saveGState(); ctx.translateBy(x: box.minX, y: box.minY)
-                ThemeIcons.draw(Self.icon(for: p), in: ctx, size: OpenFilesLayout.iconSize, color: Theme.dynamic(.textMuted))
+                ThemeIcons.draw(label == nil ? Self.icon(for: p) : .fileCode, in: ctx, size: OpenFilesLayout.iconSize, color: Theme.dynamic(.textMuted))
                 ctx.restoreGState()
             }
             let room = OpenFilesLayout.nameWidth(card: r, dirty: isDirty)
@@ -74,7 +110,7 @@ final class OpenFilesList: NSView, NSViewToolTipOwner {
                 Theme.dynamic(.warning).setFill()
                 NSBezierPath(ovalIn: OpenFilesLayout.dotRect(card: r)).fill()
             }
-            let dir = ((p as NSString).deletingLastPathComponent).abbreviatingHome(home)
+            let dir = label == nil ? shown.deletingLastPathComponent.abbreviatingHome(home) : shown.deletingLastPathComponent
             let ps = NSMutableParagraphStyle(); ps.lineBreakMode = .byTruncatingHead
             (dir as NSString).draw(in: NSRect(x: OpenFilesLayout.textLead(card: r), y: r.minY + 22, width: OpenFilesLayout.nameWidth(card: r, dirty: isDirty), height: 14), withAttributes: [.font: ThemeFont.mono(11), .foregroundColor: Theme.dynamic(.textMuted), .paragraphStyle: ps])
             let x = OpenFilesLayout.closeRect(card: r)
@@ -124,8 +160,11 @@ final class OpenFilesList: NSView, NSViewToolTipOwner {
         }
     }
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
-        guard case let .open(i) = layoutModel.hit(point, offset: scrollOffset) else { return "" }
-        return paths[i].abbreviatingHome(home)
+        switch layoutModel.hit(point, offset: scrollOffset) {
+        case .open(let i): return labels[paths[i]] ?? paths[i].abbreviatingHome(home)
+        case .close(let i): return labels[paths[i]].map { "Close \($0)" } ?? ""
+        case .none: return ""
+        }
     }
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }

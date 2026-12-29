@@ -9,7 +9,7 @@ NATIVE=$PWD; HERE=$NATIVE/app; fails=0
 bad() { echo "FAIL $1"; fails=$((fails + 1)); }
 export PATH=/opt/homebrew/opt/zig@0.15/bin:$PATH
 eval "$(bash "$NATIVE/scripts/ghostty-env.sh")" >/dev/null 2>&1
-cargo build --locked -p muyad -p muya-ptyd --features muyad/test-hooks >/tmp/muya-bg-build.$$ 2>&1 || { tail -20 /tmp/muya-bg-build.$$; rm -f /tmp/muya-bg-build.$$; echo "FAIL building the daemons"; exit 1; }
+cargo build --locked -p muyad -p muya-ptyd -p muya-mcp --features muyad/test-hooks >/tmp/muya-bg-build.$$ 2>&1 || { tail -20 /tmp/muya-bg-build.$$; rm -f /tmp/muya-bg-build.$$; echo "FAIL building the daemons"; exit 1; }
 rm -f /tmp/muya-bg-build.$$
 APP="$HERE/build/MuyaNative.app/Contents/MacOS/MuyaNative"
 [ -x "$APP" ] || bash app/build.sh >/dev/null || { echo "FAIL building the app"; exit 1; }
@@ -32,7 +32,12 @@ case "$1" in
 esac
 printf '%s\n' "$@" > "$HOME/claude-args"
 resumed=no
-for a in "$@"; do [ "$a" = --resume ] && resumed=yes; done
+prior=
+for a in "$@"; do
+  [ "$a" = --resume ] && resumed=yes
+  [ "$prior" = --mcp-config ] && mcp_config=$a
+  prior=$a
+done
 result() { echo '{"type":"result","subtype":"success","is_error":'$2',"result":"'"$1"'","session_id":"s","usage":{"input_tokens":10,"cache_creation_input_tokens":2490,"cache_read_input_tokens":10000,"output_tokens":420}}'; }
 ask() { printf '%s\n' '{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"Bash","description":"Run the tests","input":{"command":"'"$1"'"}}}'; }
 while IFS= read -r line; do
@@ -48,6 +53,8 @@ while IFS= read -r line; do
     *'Your item: '*'(check)'*) cat "$HOME/crew-done";;
     *TASK-ASK*) ask 'npm test -- --run';;
     *TASK-LONG-ASK*) ask 'cd project \n npm ci \n npm test -- --run';;
+    *TASK-STORE*|*TASK-TOOLS*) /usr/bin/python3 -I "$HOME/agent-mcp.py" "$mcp_config" "$line" "$resumed";;
+    *'The tools schedules are attached now.'*) /usr/bin/python3 -I "$HOME/agent-mcp.py" "$mcp_config" RESUME "$resumed";;
     *TASK-WORK*) ;;
     *TASK-LONGREPLY*) cat "$HOME/long-result";;
     *TASK-OUT*) result 'Not logged in · Please run /login' true;;
@@ -55,6 +62,41 @@ while IFS= read -r line; do
   esac
 done
 CLI
+# The stand-in sends real MCP calls as a child of the managed Claude process.
+cat > "$H/agent-mcp.py" <<'PYMCP'
+import concurrent.futures, json, os, subprocess, sys
+server = json.loads(sys.argv[1])["mcpServers"]["muya"]
+task, resumed = sys.argv[2:]
+assert "--agent" in server["args"]
+
+
+def call(name, arguments=None):
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments or {}}}
+    result = subprocess.run([server["command"], *server["args"]], env={**os.environ, **server["env"]},
+                            input=json.dumps(request) + "\n", capture_output=True, text=True, timeout=90)
+    return json.loads(result.stdout.splitlines()[0]).get("result", {})
+
+
+def succeeded(reply):
+    return bool(reply) and not reply.get("isError")
+
+
+if task == "RESUME":
+    ok = resumed == "yes" and succeeded(call("schedules_list"))
+    text = "Resumed and listed schedules." if ok else "Could not use schedules after restarting."
+elif "TASK-TOOLS" in task:
+    long = "TASK-TOOLS-LONG" in task
+    reply = call("request_tools", {"group": "skills" if long else "schedules",
+                                  "reason": "Read the handover first. " * 8 if long else "To see what runs tonight."})
+    said = " ".join(p.get("text", "") for p in reply.get("content", []))
+    ok = True
+    text = "Group already refused." if "already refused" in said else "Group refused." if "operator refused" in said else "Request answered." if succeeded(reply) else "Unexpected tool request failure."
+else:
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        ok = all(pool.map(lambda _: succeeded(call("list_secrets")), range(2 if "TASK-STORE-TWO" in task else 1)))
+    text = "Password Store calls returned." if ok else "Password Store calls did not return."
+print(json.dumps({"type": "result", "subtype": "success", "is_error": not ok, "result": text, "session_id": "s"}))
+PYMCP
 # What the members of a crew answer.
 python3 -I - "$H" <<'PY'
 import json, sys

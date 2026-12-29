@@ -7,8 +7,6 @@ import Foundation
 public struct BackgroundAsk: Equatable, Sendable {
     public let agentID: String, agentName: String, cwd: String
     public let id: String, tool: String, description: String
-    /// Short enough to be read whole in one line: only then may a bar offer Allow next to it.
-    public var fitsOneLine: Bool { detail.count <= 140 && !detail.contains("\n") }
     /// What the tool would do: the command, or the file and the new text.
     public let detail: String
 
@@ -53,17 +51,38 @@ public struct BackgroundAsk: Equatable, Sendable {
     }
 }
 
+struct BackgroundToolRequest: Equatable, Sendable {
+    let id: String, agentID: String, agentName: String, group: String, reason: String, scope: String, hash: String
+
+    init?(json: [String: Any], agentID: String) {
+        guard json["agentId"] as? String == agentID, let id = json["id"] as? String, !id.isEmpty,
+              let name = json["agentName"] as? String, let group = json["group"] as? String, !group.isEmpty,
+              let reason = json["reason"] as? String, let scope = json["scope"] as? String, !scope.isEmpty,
+              let hash = json["hash"] as? String, !hash.isEmpty else { return nil }
+        self.id = id; self.agentID = agentID; agentName = name; self.group = group
+        self.reason = reason; self.scope = scope; self.hash = hash
+    }
+
+    var answerParams: [String: String] { ["id": agentID, "group": group, "requestId": id, "hash": hash] }
+}
+
 public struct BackgroundAgent: Equatable, Sendable {
-    public enum State: String, Sendable { case starting, working, waiting, idle, closed, failed }
+    public enum State: String, Sendable { case starting, working, waiting, restarting, idle, closed, failed }
     public let id: String, name: String, engine: String, model: String, cwd: String, owner: String
     public let state: State, lastReply: String, error: String?, unread: Int, changedMs: Int64, ownerName: String, task: String, read: Int, cached: Int, written: Int, hasHistory: Bool, projectRules: Bool
     public let asks: [BackgroundAsk]
+    public let storeWaitSinceMs: Int64?
+    public let storeWaitMore: Int
+    let toolWaitSinceMs: Int64?
+    /// `tools` as people read them: an attached group by its name.
+    let shownTools: [String]
+    let toolRequest: BackgroundToolRequest?
     /// The list carries only the start of a long reply; an older `muyad` sends it whole and no length.
     public let replyLength: Int
     public var replyIsCut: Bool { replyLength > lastReply.unicodeScalars.count }
     /// Whom a session's agent answers: the operator is not its reader.
     public var resultLine: String? { owner.isEmpty || lastReply.isEmpty || body.isEmpty ? nil : "The result is for \(ownerName.isEmpty ? "the session that started it" : ownerName)." }
-    public let role: String, note: String, touched: [String], tools: [String]
+    public let role: String, note: String, touched: [String], tools: [String], usedServers: [String]
     /// The crew it works for; empty = none.
     public let crew: String
     /// Names of the Password Store entries it was given.
@@ -87,9 +106,17 @@ public struct BackgroundAgent: Equatable, Sendable {
         read = t["read"] as? Int ?? 0; cached = t["cached"] as? Int ?? 0; written = t["written"] as? Int ?? 0
         hasHistory = json["hasHistory"] as? Bool ?? false; projectRules = json["projectRules"] as? Bool ?? false
         role = json["role"] as? String ?? ""; note = json["note"] as? String ?? ""; touched = json["touched"] as? [String] ?? []; tools = json["tools"] as? [String] ?? []
+        shownTools = json["shownTools"] as? [String] ?? tools
+        usedServers = json["usedServers"] as? [String] ?? []
         crew = (json["seat"] as? [String: Any])?["crew"] as? String ?? ""
         secrets = json["secrets"] as? [String] ?? []; limited = json["limited"] as? Bool ?? !secrets.isEmpty
         permission = json["permission"] as? String ?? ""; createdMs = (json["createdMs"] as? NSNumber)?.int64Value ?? changedMs
+        let wait = json["waitsFor"] as? [String: Any]
+        let waitsForStore = state == .waiting && wait?["kind"] as? String == "store"
+        storeWaitSinceMs = waitsForStore ? (wait?["sinceMs"] as? NSNumber)?.int64Value ?? 0 : nil
+        storeWaitMore = waitsForStore ? max(0, wait?["more"] as? Int ?? 0) : 0
+        toolWaitSinceMs = state == .waiting && wait?["kind"] as? String == "tools" ? (wait?["sinceMs"] as? NSNumber)?.int64Value ?? 0 : nil
+        toolRequest = state == .waiting ? (json["toolRequest"] as? [String: Any]).flatMap { BackgroundToolRequest(json: $0, agentID: id) } : nil
         let cwd = self.cwd
         asks = (json["asks"] as? [[String: Any]] ?? []).compactMap { BackgroundAsk(agentID: id, agentName: name, cwd: cwd, json: $0) }
     }
@@ -104,14 +131,18 @@ public struct BackgroundAgent: Equatable, Sendable {
 
     public var isOpen: Bool { state != .closed && state != .failed }
     /// Stop ends a turn, so there must be one.
-    public var canStop: Bool { state == .starting || state == .working || state == .waiting }
+    public var canStop: Bool { state == .starting || state == .working || state == .waiting || state == .restarting }
     /// Claude's own words for "no login" (seen live: "Not logged in · Please run /login").
     public var signedOut: Bool { engine == "pi" ? (error ?? "").contains("No API key found for openai") : [error ?? "", state == .failed ? lastReply : ""].contains { $0.localizedCaseInsensitiveContains("not logged in") || $0.contains("/login") } }
 
     public var stateLabel: String {
-        if signedOut { return "Not signed in" }
+        if toolWaitSinceMs != nil { return "Asks for tools" }
+        if storeWaitSinceMs != nil {
+            return "Waits for the Password Store" + (storeWaitMore > 0 ? " (+\(storeWaitMore) more call\(storeWaitMore == 1 ? "" : "s"))" : "")
+        }
+        if state != .restarting && signedOut { return "Not signed in" }
         switch state {
-        case .starting: return "Starting"; case .working: return "Working"; case .waiting: return "Needs permission"
+        case .starting: return "Starting"; case .working: return "Working"; case .restarting: return "Restarting with new tools"; case .waiting: return "Needs permission"
         case .idle: return error == nil ? "Ready" : "Failed"; case .closed: return "Closed"; case .failed: return "Failed"
         }
     }
@@ -124,6 +155,7 @@ public struct BackgroundAgent: Equatable, Sendable {
     }
     /// The problem to show, or nil.
     public var problem: String? {
+        if state == .restarting { return nil }
         if signedOut && engine == "pi" { return "Pi is not signed in. Sign in with ChatGPT under Agents › Configuration, then send a message here." }
         if signedOut { return "Claude is not signed in. Sign in under Agents › Configuration, then send a message here." }
         return (error?.isEmpty ?? true) ? nil : error
@@ -136,7 +168,7 @@ public struct BackgroundAgent: Equatable, Sendable {
     }
     public var sendHint: String {
         switch state {
-        case .starting, .working, .waiting: return "Message \(name). It reads this at its next step."
+        case .starting, .working, .waiting, .restarting: return "Message \(name). It reads this at its next step."
         case .idle: return "Message \(name)"
         case .closed, .failed: return hasHistory ? "Message \(name). It reopens and remembers the conversation." : "Message \(name). It starts again."
         }
@@ -213,8 +245,8 @@ public enum BackgroundAgentsLogic {
     /// "2 working · 1 needs permission · 3 closed". Counts by the label on each card, so the header and the cards cannot disagree.
     public static func summary(_ agents: [BackgroundAgent]) -> String {
         func n(_ labels: String...) -> Int { agents.filter { labels.contains($0.stateLabel) }.count }
-        let waiting = n("Needs permission")
-        return [(n("Working", "Starting"), "working"), (waiting, waiting == 1 ? "needs permission" : "need permission"), (n("Ready"), "ready"), (n("Not signed in"), "not signed in"), (n("Failed"), "failed"), (n("Closed"), "closed")]
+        let waiting = n("Needs permission", "Asks for tools")
+        return [(n("Working", "Starting", "Restarting with new tools"), "working"), (waiting, waiting == 1 ? "needs permission" : "need permission"), (n("Ready"), "ready"), (n("Not signed in"), "not signed in"), (n("Failed"), "failed"), (n("Closed"), "closed")]
             .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
     }
 

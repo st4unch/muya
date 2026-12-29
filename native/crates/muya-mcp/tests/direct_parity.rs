@@ -280,7 +280,7 @@ fn all_schema_less_muya_tool_fields_survive_text_rendering() {
         }
         if matches!(name, "mcp_add_server" | "mcp_update_server") {
             assert_eq!(new["content"][1]["text"], old["content"][0]["text"], "{name}");
-            assert!(new["content"][1]["text"].as_str().unwrap().contains("pending operator approval"), "{name}");
+            assert!(new["content"][1]["text"].as_str().unwrap().contains("waits for the operator's approval"), "{name}");
         }
         if let Some(data) = old.get("structuredContent") {
             if old["isError"] == true {

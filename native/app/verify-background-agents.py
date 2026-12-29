@@ -3,6 +3,7 @@ import glob
 import json
 import os
 import socket
+import struct
 import sys
 import time
 
@@ -79,7 +80,8 @@ for d in glob.glob(os.path.dirname(APP) + "/muya-status-*"):
 dbg("rail Control"); dbg("rail Agents")
 check(until(lambda: state()["claudeUsage"].startswith("5-hour limit 40% used, resets ") and "Weekly limit 10% used" in state()["claudeUsage"]), "what is left of the Claude plan", state()["claudeUsage"])
 rows = [r.rsplit(" ", 2) for r in dbg("bg-rail").splitlines()]
-check(len(rows) == 10 and all(int(a[2]) <= int(b[1]) for a, b in zip(rows, rows[1:])), "the rail's items and Settings do not overlap", rows)
+main_items = ["Control", "Files", "Sessions", "Agents", "Kanban", "Resources", "SSH", "Schedules", "MCP", "Settings"]
+check([r[0] for r in rows if r[0] != "Labs"] == main_items and all(int(a[2]) <= int(b[1]) for a, b in zip(rows, rows[1:])), "the rail's items and Settings do not overlap", rows)
 shots("empty")
 
 start("", "x")
@@ -434,4 +436,125 @@ check(until(lambda: runs()["detailsHidden"] and not runs()["listHidden"]), "on a
 dbg("bg-press Handed open")
 check(runs()["listHidden"] and dbg("bg-press Handed shut") == "ok" and not runs()["listHidden"] and runs()["detailsHidden"], "and × goes back to it", runs())
 dbg("window 1200 800")
+
+# Phase 5. The standby engine above makes genuine broker calls, with two calls from one agent.
+def rpc(method, params=None):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(25)
+        client.connect(os.path.join(os.path.dirname(APP), "m.sock"))
+
+        def send(value):
+            frame = b"\x01" + json.dumps(value).encode()
+            client.sendall(struct.pack(">I", len(frame)) + frame)
+
+        send({"type": "hello", "major": 1, "minor": 5, "role": "app", "build": "background-verify"})
+        with client.makefile("rb") as reply:
+            while header := reply.read(4):
+                frame = reply.read(struct.unpack(">I", header)[0])
+                if frame[0] != 1:
+                    continue
+                msg = json.loads(frame[1:])
+                if msg["type"] == "welcome":
+                    send({"type": "rpc", "req": 1, "method": method, "params": json.dumps(params or {})})
+                elif msg["type"] == "rpc_reply":
+                    if not msg["ok"]:
+                        raise RuntimeError(f"{method}: {msg['result']}")
+                    return json.loads(msg["result"])
+    raise RuntimeError(f"{method}: verifier socket closed before the reply")
+
+
+for previous in state()["cards"]:
+    if "close" in previous["buttons"] or previous["state"] not in ("Closed", "Failed"):
+        rpc("background.close", {"id": previous["id"]})
+master = "background-wait-test-password"
+if not rpc("vault.status")["initialized"]:
+    rpc("vault.init", {"master": master})
+rpc("vault.lock")
+notices = dbg("notify-state").count("waits for the Password Store") + dbg("notify-state").count("agents wait for the Password Store")
+names = ["StoreAlpha", "StoreBravo", "StoreCharlie"]
+for number, name in enumerate(names):
+    rpc("background.start", {"name": name, "task": "TASK-STORE-TWO" if number == 0 else "TASK-STORE",
+                             "engine": "claude", "cwd": HOME + "/project", "tools": ["secrets"]})
+
+
+def wait_ui():
+    return json.loads(dbg("bg-store-wait"))
+
+
+check(until(lambda: wait_ui()["names"] == names, 20), "P5 all three agents appear in one request card", wait_ui())
+ui = wait_ui()
+check(ui["cards"] == 1 and ui["buttons"] == ["unlock"] and ui["title"] == "3 agents wait for the Password Store",
+      "P5 the request card names everyone and only offers Unlock", ui)
+check(until(lambda: "+1 more call" in card(names[0]).get("state", "")), "P5 extra calls are counted")
+check(dbg("bg-press StoreAlpha open") == "ok" and "unlock" in card(names[0])["buttons"], "P5 details offer Unlock too")
+check(until(lambda: {r["name"] for r in wait_ui()["rows"] if r["unlock"] and r["state"].startswith("Waits for the Password Store")} == set(names)),
+      "P5 each waiting row says why and offers Unlock", wait_ui())
+check(dbg("notify-state").count("waits for the Password Store") + dbg("notify-state").count("agents wait for the Password Store") == notices + 1,
+      "P5 the three waits produce only one system notification")
+shots("waits-for-store")
+dbg("rail Control"); shots("waits-for-store-card"); dbg("rail Agents")
+check(dbg("bg-store-press StoreBravo") == "ok" and until(lambda: wait_ui()["unlockSheet"]), "P5 the row button opens the existing unlock dialog")
+dbg("bg-store-cancel")
+check(dbg("bg-store-press card") == "ok" and until(lambda: wait_ui()["unlockSheet"]), "P5 the grouped card opens the existing unlock dialog")
+dbg("bg-store-cancel")
+check(dbg("bg-store-press notice") == "ok" and until(lambda: wait_ui()["unlockSheet"]) and not rpc("vault.status")["unlocked"],
+      "P5 clicking the notification opens the unlock dialog without unlocking")
+check(dbg("cfg-master " + master) == "ok" and until(lambda: wait_ui()["cards"] == 0), "P5 unlocking removes the grouped request")
+check(until(lambda: all(card(n).get("body") == "Password Store calls returned." for n in names), 20), "P5 the existing agents receive the held replies")
+
+# Phase 6: real requests from two managed agents, starting with no tool groups.
+for name in names:
+    if card(name):
+        rpc("background.close", {"id": card(name)["id"]})
+dbg("rail Control")
+check(dbg("gw-request-focus-control terminal") == "ok", "P6 keyboard starts in the terminal")
+prior = dbg("gw-request-focus")
+for name, task in (("AskAttach", "TASK-TOOLS"), ("AskRefuse", "TASK-TOOLS-LONG")):
+    rpc("background.start", {"name": name, "task": task, "engine": "claude", "cwd": HOME + "/project", "tools": []})
+
+
+def tool_card(name, place="bar"):
+    answer = dbg(f"gw-request-card tools-{place} {name}")
+    return json.loads(answer) if answer.startswith("{") else {}
+
+
+def agent(name):
+    """What the daemon says: the Agents page is not in front here."""
+    return next((a for a in rpc("background.list")["agents"] if a["name"] == name), {})
+
+
+check(until(lambda: tool_card("AskAttach") and tool_card("AskRefuse"), 20), "P6 both agents' requests appear on Control")
+check(dbg("gw-request-focus") == prior and "TerminalView" in dbg("focus"), "P6 arriving cards do not take terminal focus")
+attach = tool_card("AskAttach")
+check(attach.get("title") == "AskAttach asks for Schedules" and 'Reason: "To see what runs tonight."' in attach.get("facts", [])
+      and attach.get("buttons") == {"approve": True, "reject": True, "review": True}, "P6 compact card shows the attributed reason and answer buttons", attach)
+check(tool_card("AskRefuse").get("buttons") == {"review": True}, "P6 the long compact card only offers Review", tool_card("AskRefuse"))
+check(dbg("gw-request-tab-target tools-bar approve AskAttach") == "ok", "P6 Attach can take keyboard focus")
+dbg("gw-request-key repeat")
+check(bool(tool_card("AskAttach")) and agent("AskAttach").get("state") == "waiting", "P6 repeated Return does not attach tools")
+check(dbg("gw-request-focus-control composer") == "ok", "P6 focus the composer before clicking Attach")
+composer_focus = dbg("gw-request-focus")
+check(until(lambda: dbg("gw-request-click tools-bar approve AskAttach") == "ok"), "P6 click the real Attach button")
+check(until(lambda: agent("AskAttach").get("lastReply") == "Resumed and listed schedules.", 25), "P6 automatically resumes and calls the attached group's tool", agent("AskAttach"))
+check(not tool_card("AskAttach") and bool(tool_card("AskRefuse")) and dbg("gw-request-focus") == composer_focus,
+      "P6 only the answered card goes away; composer focus stays")
+
+dbg("window 760 800")
+check(tool_card("AskRefuse").get("buttonsFit") and json.loads(dbg("gw-request-bar"))["width"] == 760, "P6 narrow bar buttons fit")
+for look in ("dark", "light"):
+    dbg("appearance " + look)
+    time.sleep(0.6)
+    shot = f"{SHOTS}/bg-agents-tools-request-{look}.png"
+    check(dbg(f"snap {shot}").startswith("ok") and os.path.isfile(shot) and os.path.getsize(shot) > 2000, "P6 screenshot at 760 wide: " + look)
+check(dbg("gw-request-press tools-bar review AskRefuse") == "ok" and until(lambda: tool_card("AskRefuse", "details")),
+      "P6 Review opens the asking agent's details")
+full = tool_card("AskRefuse", "details")
+check(full.get("buttons", {}).get("reject") and any("final for this agent" in fact for fact in full.get("facts", [])),
+      "P6 the details offer Refuse and state that it is final", full)
+check(dbg("gw-request-press tools-details reject AskRefuse") == "ok" and until(lambda: card("AskRefuse").get("body") == "Group refused."),
+      "P6 Refuse answers the managed agent")
+check(until(lambda: card("AskAttach")) and "Schedules" in str(card("AskAttach").get("facts", {}).get("Tools", "")), "P6 details show the newly attached tools", card("AskAttach"))
+dbg("bg-type AskRefuse TASK-TOOLS-LONG")
+check(dbg("bg-press AskRefuse send") == "ok" and until(lambda: card("AskRefuse").get("body") == "Group already refused."),
+      "P6 the same agent cannot ask again for the refused group")
 sys.exit(1 if fails else 0)

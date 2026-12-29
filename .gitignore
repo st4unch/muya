@@ -73,3 +73,6 @@ docs/screenshots/
 docs/design/redesign-v0.4/diff/
 docs/design/redesign-v0.4/light/
 docs/native/release-bundle-launch.png
+
+# Private parts, checked out here on the Macs that build them.
+native/labs/

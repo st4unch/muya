@@ -309,7 +309,7 @@ extension DebugServer {
             if arg == "off" { if !c.inspector.isHidden { split.toggle() }; return "ok" }
             if c.inspector.isHidden { c.toggleInspector() }
             c.inspector.select(tab: arg == "files" ? .files : arg == "activity" ? .activity : .changes)
-            c.inspector.cwd = c.store.selected?.cwd
+            c.inspector.cwd = c.store.workFolder
             return "ok"
         case "files-focus": return c.window.makeFirstResponder(c.files.outline) ? "ok" : "error"
         case "files-selected":
@@ -367,9 +367,9 @@ extension DebugServer {
             let keys: [String: (String, UInt16, NSEvent.ModifierFlags)] = [
                 "tab": ("\t", 48, []), "shift-tab": ("\u{19}", 48, [.shift]), "return": ("\r", 36, []), "esc": ("\u{1b}", 53, []),
                 "down": (String(UnicodeScalar(0xF701)!), 125, []), "up": (String(UnicodeScalar(0xF700)!), 126, []),
-                "left": (String(UnicodeScalar(0xF702)!), 123, []), "right": (String(UnicodeScalar(0xF703)!), 124, []), "space": (" ", 49, []),
+                "left": (String(UnicodeScalar(0xF702)!), 123, []), "right": (String(UnicodeScalar(0xF703)!), 124, []), "space": (" ", 49, []), "x": ("x", 7, []),
             ]
-            guard words.count > 1, let k = keys[words[1]] else { return "error: pressin <target> <tab|shift-tab|return|esc|down|up|left|right|space>" }
+            guard words.count > 1, let k = keys[words[1]] else { return "error: pressin <target> <tab|shift-tab|return|esc|down|up|left|right|space|x>" }
             // First the key monitor, as in the real event loop (see p3-key).
             if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: k.2, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
                                         context: nil, characters: k.0, charactersIgnoringModifiers: k.0, isARepeat: false, keyCode: k.1),

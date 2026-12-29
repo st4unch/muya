@@ -391,6 +391,56 @@ fn each_program_gets_the_line_once_for_an_end_a_failure_and_a_question() {
     });
 }
 
+/// The session that asked for an MCP server hears the operator's answer once, and no other tab does.
+#[test]
+fn the_answer_to_a_request_for_a_server_reaches_the_session_that_asked() {
+    let env = Env::new("decision", &[("GAP", 100)]);
+    std::thread::scope(|s| {
+        for p in PROGRAMS {
+            let env = &env;
+            s.spawn(move || {
+                let (t, other) = (env.tab(p, &format!("{p}1"), ""), env.tab(p, &format!("{p}2"), ""));
+                let ask = |name: &str| {
+                    let r = t.call("mcp_add_server", json!({"name": name, "program": "/bin/cat"}));
+                    assert_eq!(r["isError"], false, "{r}");
+                    let all = env.rpc("gateway.servers", json!({}));
+                    all["servers"].as_array().unwrap().iter().find(|s| s["definition"]["name"] == name).unwrap()["consent"]["definitionHash"].clone()
+                };
+                let (yes, no) = (format!("{p}-yes"), format!("{p}-no"));
+                let hash = ask(&yes);
+                env.rpc("gateway.server_approve", json!({"name": yes, "consentHash": hash}));
+                assert_eq!(t.next("submit"), json!(format!("[Muya] The operator approved the MCP server \"{yes}\". Find its tools with search_tools.")));
+                ask(&no);
+                env.rpc("gateway.server_reject", json!({"name": no}));
+                assert_eq!(t.next("submit"), json!(format!("[Muya] The operator rejected the MCP server \"{no}\". Do not add it again.")));
+                t.quiet(1500);
+                assert_eq!((t.submits().len(), other.submits().len()), (2, 0));
+            });
+        }
+    });
+}
+
+/// A server that the operator's rule approves is told like a click, and says nothing about the rule.
+#[test]
+fn an_approval_by_a_rule_reaches_the_session_that_asked() {
+    let env = Env::new("byrule", &[("GAP", 100)]);
+    env.rpc("vault.init", json!({"master": "pw"}));
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (t, other) = (env.tab("claude", "one", ""), env.tab("claude", "two", ""));
+    let add = |name: &str| t.call("mcp_add_server", json!({"name": name, "url": format!("https://127.0.0.1:{port}/mcp")}));
+    let said = |name: &str| json!(format!("[Muya] The operator approved the MCP server \"{name}\". Find its tools with search_tools."));
+    add("first");
+    let all = env.rpc("gateway.servers", json!({}));
+    let hash = all["servers"].as_array().unwrap().iter().find(|s| s["definition"]["name"] == "first").unwrap()["consent"]["definitionHash"].clone();
+    env.rpc("gateway.server_approve", json!({"name": "first", "consentHash": hash, "allow": true}));
+    assert_eq!(t.next("submit"), said("first"));
+    let answer = add("second").to_string();
+    assert!(!answer.contains("rule"), "{answer}");
+    assert_eq!(t.next("submit"), said("second"));
+    t.quiet(1500);
+    assert_eq!((t.submits().len(), other.submits().len()), (2, 0));
+}
+
 /// AC-4, AC-6 and the negative control of the ready gate: what is on the screen takes keys, so none may come.
 #[test]
 fn nothing_is_typed_into_a_dialog_a_draft_or_a_shell() {

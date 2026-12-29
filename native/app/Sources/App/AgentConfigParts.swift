@@ -50,19 +50,22 @@ final class AskSheet: ConfigSheet {
     let accessory: NSView?
     private let cancel = ModalButton("Cancel", height: 32)
 
-    init(title: String, message: String, accessory: NSView? = nil, confirm name: String, danger: Bool = false, onConfirm: @escaping () -> Void) {
+    init(title: String, message: String, accessory: NSView? = nil, confirm name: String, danger: Bool = false, scrollLongMessage: Bool = false, explicitConfirm: Bool = false, onConfirm: @escaping () -> Void) {
         self.message = message; self.accessory = accessory
-        confirm = ModalButton(name, style: danger ? .danger : .primary, height: 32)
+        confirm = explicitConfirm ? RequestButton(name, style: danger ? .danger : .primary, height: 32)
+            : ModalButton(name, style: danger ? .danger : .primary, height: 32)
         super.init(title: title, width: 440)
         let text = BackgroundAskParts.text(message, ThemeFont.sans(13), .text)
         text.preferredMaxLayoutWidth = 400
         confirm.onClick = { [weak self] in self?.close(); onConfirm() }
         cancel.onClick = { [weak self] in self?.close() }
-        panel.onSubmit = confirm.onClick; panel.onCancel = cancel.onClick
+        panel.onSubmit = explicitConfirm ? nil : confirm.onClick; panel.onCancel = cancel.onClick
         var height: CGFloat = 56 + 20 + text.sizeThatFits(NSSize(width: 400, height: 10_000)).height + 16 + 61
         if accessory != nil { height += 56 }
         let frame = ModalFrame.make(title: title, footerLeft: NSView(), footerRight: [cancel, confirm], width: 440, height: max(170, min(460, height)))
-        frame.add(text)
+        if scrollLongMessage, height > 380 {
+            frame.add(BackgroundAskParts.box(message, limit: 218, label: title))
+        } else { frame.add(text) }
         if let accessory { frame.add(accessory) }
         panel.contentView = frame.root
     }
@@ -72,19 +75,27 @@ final class AskSheet: ConfigSheet {
 @MainActor
 enum VaultUnlock {
     private(set) static var sheet: FormSheet?
+    private static var checking = false
 
     static func run(over window: NSWindow, store: Store, done: @escaping @MainActor () -> Void) {
+        guard !checking, window.attachedSheet == nil else { return }
+        checking = true
         let service = SSHService(rpc: StoreSSHRpc(store: store))
         service.vaultStatus { status in
-            if status.unlocked { return done() }
-            guard status.initialized, status.biometricAvailable else { return ask(window, service, create: !status.initialized, done: done) }
+            if status.unlocked { checking = false; return done() }
+            guard status.initialized, status.biometricAvailable else {
+                checking = false
+                return ask(window, service, create: !status.initialized, done: done)
+            }
             service.unlock(biometric: true) { r in
+                checking = false
                 if case .success = r { done() } else { ask(window, service, create: false, done: done) }
             }
         }
     }
 
     private static func ask(_ window: NSWindow, _ service: SSHService, create: Bool, done: @escaping @MainActor () -> Void) {
+        guard window.attachedSheet == nil else { return }
         var fields = [FormField(id: "master", title: "Master password", helper: create ? "Protects every secret in the store. There is no way to recover it." : "The password you chose when you created the Password Store.", kind: .secure)]
         if create { fields.append(FormField(id: "again", title: "Repeat it", kind: .secure)) }
         let f = FormSheet(title: create ? "Create password store" : "Unlock Password Store", fields: fields, primary: create ? "Create" : "Unlock")

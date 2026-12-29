@@ -5,6 +5,8 @@
 import AppKit
 
 final class FilesHome: FillView {
+    static let defaultHints = ["Pick a file in the tree on the left, or search with ⌘K.", "Images and PDFs open here too."]
+    var emptyHints = FilesHome.defaultHints { didSet { if emptyHints != oldValue { needsDisplay = true } } }
     var count = 0 { didSet { needsDisplay = true } }
     init() {
         super.init(.bgApp)
@@ -18,7 +20,9 @@ final class FilesHome: FillView {
         }
         let mid = bounds.midY
         centered("No file open", mid - 30, [.font: ThemeFont.sans(15, .semibold), .foregroundColor: Theme.dynamic(.text)])
-        centered("Pick a file in the tree on the left, or search with ⌘K.", mid - 4, [.font: ThemeFont.sans(12), .foregroundColor: Theme.dynamic(.textMuted)])
-        centered("Images and PDFs open here too.", mid + 16, [.font: ThemeFont.sans(12), .foregroundColor: Theme.dynamic(.textMuted)])
+        for (i, hint) in emptyHints.enumerated() {
+            centered(hint, mid - 4 + CGFloat(i) * 20, [.font: ThemeFont.sans(12), .foregroundColor: Theme.dynamic(.textMuted)])
+        }
+
     }
 }

@@ -315,7 +315,7 @@ final class GlyphView: NSView {
 
 /// Small button of the redesigned pages: ghost / primary / danger, 13px, optional icon; `height` 28 for the in-card buttons
 /// (modalKit smallGhost), 32 for dialogs. `iconOnly` draws a plain icon with a hover-less 28px hit area (card edit/delete).
-final class ModalButton: NSControl {
+class ModalButton: NSControl {
     var style: ThemedButton.Style { didSet { needsDisplay = true } }
     var title: String { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
     var icon: GlyphIcon? { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
@@ -518,7 +518,7 @@ struct ModalFrame {
 }
 
 /// The editor sheet: Return (or ⌘Return) saves, Escape cancels, like the web dialog.
-final class EditorPanel: NSPanel {
+class EditorPanel: NSPanel {
     var onSubmit: (() -> Void)?
     var onCancel: (() -> Void)?
     override func cancelOperation(_ sender: Any?) { onCancel?() }

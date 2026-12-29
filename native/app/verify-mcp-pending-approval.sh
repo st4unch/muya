@@ -75,7 +75,7 @@ env HOME="$HOME_DIR" PATH="$WORK/bin:/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="$WOR
   MUYA_DEBUG_SOCKET="$WORK/app.sock" "$APP" >"$WORK/app.log" 2>&1 &
 PIDS+=($!); APPPID=$!
 for _ in $(seq 100); do [ -S "$WORK/app.sock" ] && break; sleep 0.1; done
-[ -S "$WORK/app.sock" ] || { bad "the throwaway app never bound its debug socket"; exit 1; }
+[ -S "$WORK/app.sock" ] || { bad "the throwaway app never bound its debug socket"; tail -20 "$WORK/app.log"; exit 1; }
 
 python3 -I "$HERE/verify-mcp-pending-approval.py" "$SIDECAR" "$HOME_DIR" "$WORK/b.sock" "$WORK/m.sock" "$WORK/app.sock" "$SHOTS" \
   || fails=$((fails + 1))

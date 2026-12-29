@@ -1478,3 +1478,22 @@ mod adding {
         assert!(v["addedBy"].is_null(), "{v}");
     }
 }
+
+#[test]
+fn reach3_config_is_read_once_and_keep_off_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    credstore::test_use_folder(dir.path());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let vault = Arc::new(CredStore::default());
+    let file = dir.path().join("state/agent-config.json");
+    let p = open(dir.path(), &vault, &rt);
+    assert!(p.get(vec![])["defaultTools"].is_null());
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, json!({"schema": SCHEMA, "defaultTools": ["ssh", "all", "mcp", "mcp"]}).to_string()).unwrap();
+    assert!(p.default_tools().is_none());
+    let p = open(dir.path(), &vault, &rt);
+    assert_eq!(p.get(vec![])["defaultTools"], json!(["mcp"]));
+    p.set_default_tools(vec![]).unwrap();
+    let reopened = open(dir.path(), &vault, &rt);
+    assert_eq!(reopened.get(vec![])["defaultTools"], json!([]));
+}

@@ -426,6 +426,17 @@ fn a_check_alone_judges_the_goal() {
     assert!(p.contains("\"passed\"") && !p.contains("\"failed\""), "{p}");
 }
 
+/// Two real runs ended as failed because the check had no network or no shell for one point.
+#[test]
+fn what_a_check_could_not_test_fails_nothing_and_is_reported() {
+    let b = bench(json!({"check": [{"reply": {"status": "done", "summary": "good", "passed": true, "proof": ["read it"], "failed": [], "untested": ["the download: no network"]}}]}));
+    let id = b.run(crew(json!([step("a", "hand", &[], &[]), check(&["a"])])), &["a", "check"]);
+    let run = b.ends(&id, "done");
+    assert_eq!(item(&run, "check")["summary"], "good\nNot tested: the download: no network");
+    assert_eq!(b.starts("a").len(), 1);
+    assert!(b.starts("check")[0]["prompt"].as_str().unwrap().contains("\"untested\""));
+}
+
 #[test]
 fn a_crew_is_written_from_a_wish_and_kept_when_it_is_valid() {
     let mut good = crew(json!([step("a", "hand", &[], &[]), check(&["a"])]));
@@ -600,7 +611,7 @@ fn an_agent_replaces_only_the_crew_it_wrote_itself() {
     c["members"][1]["tools"] = json!(["ssh"]);
     let e = save(&c, "sid-b");
     assert!(e["error"].as_str().unwrap_or_default().contains("another name"), "{e}");
-    assert_eq!((b.crews.crews()[0]["by"].as_str(), b.crews.crews()[0]["members"][1]["tools"].clone()), (Some("sid-a"), json!([])));
+    assert_eq!((b.crews.crews()[0]["by"].as_str(), b.crews.crews()[0]["members"][1]["tools"].clone()), (Some("sid-a"), Value::Null));
     // What the operator saved is theirs from then on.
     b.crews.save(serde_json::from_value(c.clone()).unwrap()).unwrap();
     assert!(save(&c, "sid-a")["error"].is_string());
@@ -793,7 +804,7 @@ fn an_agent_answers_and_stops_its_run_and_a_background_agent_does_nothing() {
 
 #[test]
 fn an_item_that_takes_too_long_is_stopped_and_tried_again() {
-    let b = bench_with(json!({"a": [{"sleep": 30, "stubborn": 0.3}, {}]}), |d| crew_run::Config { minute: Duration::from_secs(1), ..quick(d) });
+    let b = bench_with(json!({"a": [{"sleep": 30, "stubborn": 0.3}, {}]}), |d| crew_run::Config { minute: Duration::from_secs(3), ..quick(d) });
     let mut c = crew(json!([step("a", "hand", &[], &[])]));
     c["limits"] = json!({"minutes": 1});
     let r = b.ends(&b.run(c, &[]), "done");

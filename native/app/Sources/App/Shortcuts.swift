@@ -42,6 +42,7 @@ final class ShortcutRouter: NSObject {
     func handle(_ e: NSEvent) -> NSEvent? {
         if KeyWalk.handle(e) == nil { return nil }   // Tab in a dialog, card or page
         guard e.window === controller.window else { return e }
+        if !overlayOpen, controller.walkLabFiles(e) { return nil }
         let k = TerminalView.chord(e)
         let fr = controller.window.firstResponder
         if k.keyCode == VK.escape, controller.gridMode {
@@ -103,7 +104,7 @@ final class ShortcutRouter: NSObject {
     @objc func newFile() {
         let panel = NSSavePanel()
         panel.title = "New File"
-        panel.directoryURL = URL(fileURLWithPath: controller.store.selected?.cwd ?? controller.store.home)
+        panel.directoryURL = URL(fileURLWithPath: controller.store.workFolder ?? controller.store.home)
         panel.beginSheetModal(for: controller.window) { [weak self] r in
             guard r == .OK, let url = panel.url else { return }
             self?.createFile(url)
@@ -123,7 +124,7 @@ final class ShortcutRouter: NSObject {
         panel.title = "Open"
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        panel.directoryURL = URL(fileURLWithPath: controller.store.selected?.cwd ?? controller.store.home)
+        panel.directoryURL = URL(fileURLWithPath: controller.store.workFolder ?? controller.store.home)
         panel.beginSheetModal(for: controller.window) { [weak self] r in
             guard r == .OK else { return }
             for u in panel.urls { self?.open(u) }
@@ -131,6 +132,7 @@ final class ShortcutRouter: NSObject {
     }
 
     func open(_ url: URL) {
+        if controller.usesLabFiles { controller.chooseWorkspace(nil) }
         controller.showFiles(restoreSelection: false)   // the screen that shows a file, not whichever one happened to be up
         controller.openViewer(url, FileKind.detect(url))
     }
@@ -140,7 +142,8 @@ final class ShortcutRouter: NSObject {
         let c = controller
         if !c.viewer.isHidden {
             guard let p = c.viewerPath else { c.closeViewer(); return }
-            c.closeFile(p) { [weak self] closedIt in if closedIt { self?.closed.push(.file(path: p)) } }
+            let local = !c.isLabFile(p)
+            c.closeFile(p) { [weak self] closedIt in if closedIt && local { self?.closed.push(.file(path: p)) } }
         } else if let s = c.store.selected {
             c.store.close(s)
         }

@@ -68,15 +68,21 @@ impl Muyad {
             Some(c) => c.to_string(),
             None => std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?,
         };
-        let (id, pid) = self.spawn(vec![], cwd.clone(), vec![], COLS, ROWS).map_err(|e| e.to_string())?;
+        let id = self.open_command(name, &cwd, vec![])?;
+        if let Some(c) = command {
+            self.type_text(id, c, true, false)?;
+        }
+        Ok(id)
+    }
+
+    /// A terminal that runs `argv` (the login shell when empty), named `name`, shown as a tab.
+    pub fn open_command(self: &Arc<Self>, name: &str, cwd: &str, argv: Vec<String>) -> Result<u64, String> {
+        let (id, pid) = self.spawn(argv, cwd.to_string(), vec![], COLS, ROWS).map_err(|e| e.to_string())?;
         self.term_names.lock().unwrap().insert(id, name.to_string());
         let _ = self.emit_event(
             "muya://terminal-opened",
             &serde_json::json!({ "id": id, "pid": pid, "name": name, "cwd": cwd, "cols": COLS, "rows": ROWS }),
         );
-        if let Some(c) = command {
-            self.type_text(id, c, true, false)?;
-        }
         Ok(id)
     }
 

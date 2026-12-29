@@ -277,7 +277,7 @@ final class TileContainer: NSView {
     }
 }
 
-final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSplitViewDelegate, StoreDelegate, NSMenuDelegate, NSWindowDelegate {
+final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSplitViewDelegate, StoreDelegate, NSMenuDelegate, NSMenuItemValidation, NSWindowDelegate {
     let store: Store
     let window: NSWindow
     let tileView: TileContainer
@@ -296,9 +296,8 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private(set) var viewerSplit: ViewerSplit?
     let sessionsPage: SessionsPage
     let schedulesPage: SchedulesPage
+    let labsUI: LabsUI
     let backgroundPage: BackgroundAgentsPage
-    /// Permission questions of the background agents, on the Control page.
-    let backgroundBar: BackgroundAsksBar
     let queuePage = QueuePage()
     lazy var sshPage: SSHHubPage = SSHPageFactory.make(store: store, showTerminal: { [weak self] in self?.showControl() })
     lazy var resourcesService: ResourcesService = MainActor.assumeIsolated { ResourcesService(rpc: StoreSSHRpc(store: store)) }
@@ -332,8 +331,9 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     var frameView: FrameView!
     var rootSplit: NSSplitView!
     let frameStats = FrameStats()
-    /// MCP servers an agent added that wait for the operator: a notification bar at the bottom of the Control page's terminal area.
-    lazy var pendingBar: PendingApprovalsView = MainActor.assumeIsolated { let v = PendingApprovalsView(); v.compact = true; return v }
+    lazy var requestsBar: RequestsBar = MainActor.assumeIsolated { RequestsBar(center: store.background.requests) }
+    let pageBottom = NSLayoutGuide()
+    var requestsBarControl, requestsBarPage, pageBottomFull, pageBottomInset: NSLayoutConstraint?
     let agentsPanel = AgentsPanel(), sessionBar = SessionBar(), composer = Composer(), statusStrip = StatusStrip()   // WP2
     var sidebar: SidebarView!
     var onInspectorChoice: ((Bool) -> Void)?   // the operator opened / closed the inspector (not an automatic hide): saved by PanelPrefs
@@ -362,8 +362,8 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         spotlight = SpotlightSearch(home: store.home)
         sessionsPage = SessionsPage(store: store, agents: agents)
         schedulesPage = SchedulesPage(store: store)
+        labsUI = LabsUI(store: store)
         backgroundPage = BackgroundAgentsPage(store: store)
-        backgroundBar = MainActor.assumeIsolated { BackgroundAsksBar(center: store.background) }
         settings = SettingsController(store: store)
         tileView = TileContainer(store: store, first: Tile(store: store))
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 700), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
@@ -417,12 +417,13 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
             self.closeFile(path)
         }
         SettingsController.applyAppearance(store.prefs.string("appearance"))
-        queuePage.cwdProvider = { [weak self] in self?.store.selected?.cwd }
+        queuePage.cwdProvider = { [weak self] in self?.store.workFolder }
         queuePage.onOpenDocument = { [weak self] path in self?.openDocument(path) }
-        queuePage.pathsProvider = { [weak self] in self?.store.sessions.map(\.cwd) ?? [] }
+        queuePage.pathsProvider = { [weak self] in self?.store.sessions.map(\.cwd).filter { !LabsLogic.isFolder($0) } ?? [] }
         for page in [sessionsPage, backgroundPage, schedulesPage, queuePage, sshPage, resourcesPage, mcpPage] as [PageView] { page.onClose = { [weak self] in self?.showPage(nil) } }
         sessionsPage.onResume = { [weak self] _ in self?.showPage(nil) }
         sessionsPage.onAgents = { [weak self] rows in self?.resume.remember(rows) }
+        wireLabs()
         schedulesPage.onScheduledPrompt = { [weak self] in self?.openScheduledPrompt() }
         // A live agent row maps to an open terminal only when exactly one open terminal sits in its folder.
         let terminalFor: (AgentRow) -> SessionModel? = { [weak self] row in
@@ -450,31 +451,47 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// The tree's roots (FileTree.tsx): one per workspace folder — the folders of the sessions, in the order of the agents list —
     /// each with the name of the agent working there.
     func refreshFileRoots() {
+        guard !usesLabFiles else { return }
         var entries: [(path: String, chip: String?)] = []
         if store.mockMode {   // the web mock's three workspaces and the agent in each
             let d = store.home + "/Documents/"
             entries = [(d + "claude-control-plane", "muya-all"), (d + "iptv", "iptv-2a"), (d + "numbat", "numbat-c3")]
         }
         for s in store.sessions where s.exited == nil && !store.mockMode {
-            guard !s.cwd.isEmpty else { continue }
+            guard !s.cwd.isEmpty, !LabsLogic.isFolder(s.cwd) else { continue }
             if let i = entries.firstIndex(where: { $0.path == s.cwd }) { if entries[i].chip == nil { entries[i].chip = s.name }; continue }
             entries.append((s.cwd, s.name))
         }
         files.setRoots(entries)
-        files.activeRoot = store.mockMode ? entries.first?.path : store.selected?.cwd
+        files.activeRoot = store.mockMode ? entries.first?.path : store.workFolder
         if store.mockMode { for e in entries { _ = files.expand(path: e.path + "/" + (e.path as NSString).lastPathComponent) } }   // the web mock's tree shows its sub-folder open
     }
 
-    /// Files open in the viewer, oldest first (the palette's "Files" lists them); the viewer shows one at a time.
+    /// Files open in the viewer, oldest first. Only local paths are saved.
     var onOpenFilesChanged: (([String]) -> Void)?   // P4: muya.openFiles
-    var openFilePaths: [String] = [] { didSet { onOpenFilesChanged?(openFilePaths); sidebar?.openFiles.paths = openFilePaths } }
+    var openFilePaths: [String] = [] {
+        didSet { onOpenFilesChanged?(openFilePaths.filter { !isLabFile($0) }); updateOpenFiles() }
+    }
     private(set) var viewerPath: String?
 
+    func openListedFile(_ path: String, revealInList: Bool = false) {
+        guard !openLabFile(path, revealInList: revealInList) else { return }
+        let url = URL(fileURLWithPath: path)
+        openViewer(url, FileKind.detect(url), revealInList: revealInList)
+    }
+
     func openViewer(_ url: URL, _ kind: FileKind, revealInList: Bool = true) {
+        guard !filesMode || !usesLabFiles else { return }
         let path = url.path
-        viewer.takesFocus = filesMode   // beside the terminal or the board the keyboard stays where it is
+        showOpenFile(path, revealInList: revealInList) {
+            if viewerPath != path || viewer.isHidden { viewer.show(url, kind: kind) }
+        }
+    }
+
+    func showOpenFile(_ path: String, revealInList: Bool, show: () -> Void) {
+        viewer.takesFocus = filesMode
         if !openFilePaths.contains(path) { openFilePaths.append(path) }
-        if viewerPath != path || viewer.isHidden { viewer.show(url, kind: kind) }
+        show()
         viewerPath = path
         sidebar?.openFiles.current = path
         viewer.isHidden = false
@@ -504,6 +521,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
             openFilePaths.removeAll { $0 == path }
             viewerPath = nil
             sidebar?.openFiles.current = nil
+            forgetLabFile(path, clearViewer: true)
             viewer.discardSession(path)
         }
         hideViewer()
@@ -514,7 +532,8 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func closeFile(_ path: String, _ done: ((Bool) -> Void)? = nil) {
         viewer.confirmClose(path, window: window) { [weak self] ok in
             guard let self, ok else { done?(false); return }
-            if path == self.viewerPath { self.closeViewer() } else { self.openFilePaths.removeAll { $0 == path } }
+            if path == self.viewerPath { self.closeViewer() }
+            else { self.openFilePaths.removeAll { $0 == path }; self.forgetLabFile(path, clearViewer: false) }
             done?(true)
         }
     }
@@ -547,7 +566,9 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// behaviour (docs/prd-native-menubar-icon.md). With the setting off the window really closes and the app quits
     /// (applicationShouldTerminateAfterLastWindowClosed).
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard sender === window, store.keepRunningInBackground else { return true }
+        guard sender === window else { return true }
+        dismissLabsFlow()
+        guard store.keepRunningInBackground else { return true }
         window.orderOut(nil)
         store.flushPrefs()
         return false
@@ -690,6 +711,10 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     @objc func checkForUpdates() { settings.beta.checkFromMenu() }
     func installUpdate() { settings.show(); settings.beta.installNow() }
     @objc func returnToClassic() { settings.show(); settings.beta.confirmSwitchBack() }
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        menuItem.action != #selector(saveFile) || viewer.isHidden || viewerPath.map { !isLabFile($0) } != false
+    }
+
     @objc func saveFile() { if !viewer.isHidden, let p = viewerPath { viewer.sessions[p]?.save() } }
     @objc func goToLine() { if !viewer.isHidden, let p = viewerPath { viewer.sessions[p]?.goToLineSheet() } }
     @objc func showControl() { filesMode = false; hideViewer(); showPage(nil) }
@@ -699,7 +724,6 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func showPage(_ page: PageView?) {
         if palette.isOpen { palette.dismiss() }
         if page != nil { filesMode = false }   // a page and the Files screen are never up together (the rail's Files item is a mode of the terminal area, not a page)
-        if page == nil { MainActor.assumeIsolated { pendingBar.load() } }   // back on Control: an agent may have asked while another page was up
         guard page !== currentPage else { refreshFrame(); return }   // same page (nil -> nil: Files -> Control): the frame still has to follow filesMode
         currentPage?.isHidden = true
         currentPage?.didHide()
@@ -727,11 +751,15 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         var items: [PaletteItem] = []
         for s in store.scopedSessions { items.append(PaletteItem(id: "term:\(s.id)", group: "Terminals", title: s.name, subtitle: s.cwd.abbreviatingHome(store.home))) }
         // Today's order: Agents, Files (open files + the selected agent's changed files, as in src/App.tsx), Commands; history last.
-        let snap = inspector.snapshot
-        items += PaletteFiles.items(open: openFilePaths, changes: store.selected == nil ? [] : snap.status.changes.map { (path: $0.path, deleted: $0.x == "D" || $0.y == "D") },
-                                    root: snap.root, home: store.home)
-        if store.mockMode, !items.contains(where: { $0.group == "Files" }) {   // dev mock mode: the web mock's changed files (src/mock)
-            items += ["src-tauri/src/pty.rs", "src-tauri/src/agents.rs", "tasks/todo.md", "src/App.tsx", "src/components/Terminal.tsx"].map { PaletteItem(id: "file:\(store.home)/\($0)", group: "Files", title: $0) }
+        if let alternate = labFilePaletteItems() {
+            items += alternate
+        } else {
+            let snap = inspector.snapshot
+            items += PaletteFiles.items(open: openFilePaths.filter { !isLabFile($0) }, changes: store.selected == nil ? [] : snap.status.changes.map { (path: $0.path, deleted: $0.x == "D" || $0.y == "D") },
+                                        root: snap.root, home: store.home)
+            if store.mockMode, !items.contains(where: { $0.group == "Files" }) {   // dev mock mode: the web mock's changed files (src/mock)
+                items += ["src-tauri/src/pty.rs", "src-tauri/src/agents.rs", "tasks/todo.md", "src/App.tsx", "src/components/Terminal.tsx"].map { PaletteItem(id: "file:\(store.home)/\($0)", group: "Files", title: $0) }
+            }
         }
         items += [
             PaletteItem(id: "view:control", group: "Views", title: "Terminals"),
@@ -739,6 +767,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
             PaletteItem(id: "view:agents", group: "Views", title: "Agents (background)"),
             PaletteItem(id: "view:schedules", group: "Views", title: "Schedules"),
             PaletteItem(id: "view:mcp", group: "Views", title: "MCP"),
+        ] + labsPaletteItems() + [
             PaletteItem(id: "view:resources", group: "Views", title: "Resources"),
             PaletteItem(id: "cmd:slash", group: "Commands", title: "Slash commands…"),
             PaletteItem(id: "view:queue", group: "Views", title: "Queue (push / merge)"),
@@ -763,6 +792,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     func runPalette(_ item: PaletteItem) {
+        if runLabsPalette(item) { return }
         let kind = item.id.prefix(while: { $0 != ":" }), arg = String(item.id.drop(while: { $0 != ":" }).dropFirst())
         switch kind {
         case "term":
@@ -870,7 +900,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
         // Sidebar: sessions on top, the file tree of the selected session below.
         files.setRoots([])   // the sidebar has its own FILES row: the panel's own "Files" header must never show, not even before the first session (it did on an empty first launch)
-        let side = SidebarView(agents: agentsPanel, files: files.view)
+        let side = SidebarView(agents: agentsPanel, files: filesTreeView())
         sidebar = side
         let sessionsBox = NSView()
         let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("session"))
@@ -934,17 +964,15 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         banner.translatesAutoresizingMaskIntoConstraints = false
         main.addSubview(tileView)
         main.addSubview(sessionBar); main.addSubview(composer); main.addSubview(statusStrip)
-        // Over the terminal's bottom rows, above the composer and the status strip; it never resizes the grid.
-        pendingBar.translatesAutoresizingMaskIntoConstraints = false
-        main.addSubview(pendingBar)
-        backgroundBar.translatesAutoresizingMaskIntoConstraints = false
-        main.addSubview(backgroundBar)
-        NSLayoutConstraint.activate([
-            pendingBar.leadingAnchor.constraint(equalTo: main.leadingAnchor, constant: 16), pendingBar.trailingAnchor.constraint(equalTo: main.trailingAnchor, constant: -16),
-            pendingBar.bottomAnchor.constraint(equalTo: statusStrip.topAnchor, constant: -10),
-            backgroundBar.leadingAnchor.constraint(equalTo: pendingBar.leadingAnchor), backgroundBar.trailingAnchor.constraint(equalTo: pendingBar.trailingAnchor),
-            backgroundBar.bottomAnchor.constraint(equalTo: pendingBar.topAnchor, constant: -8),
-        ])
+        main.addLayoutGuide(pageBottom)
+        pageBottomFull = pageBottom.bottomAnchor.constraint(equalTo: main.bottomAnchor)
+        pageBottomFull?.isActive = true
+        requestsBarControl = requestsBar.bottomAnchor.constraint(equalTo: statusStrip.topAnchor, constant: -10)
+        requestsBarPage = requestsBar.bottomAnchor.constraint(equalTo: main.bottomAnchor, constant: -8)
+        pageBottomInset = pageBottom.bottomAnchor.constraint(equalTo: requestsBar.topAnchor, constant: -8)
+        NSLayoutConstraint.activate([pageBottom.leadingAnchor.constraint(equalTo: main.leadingAnchor),
+                                     pageBottom.trailingAnchor.constraint(equalTo: main.trailingAnchor),
+                                     pageBottom.heightAnchor.constraint(equalToConstant: 0)])
         NSLayoutConstraint.activate([
             sessionBar.topAnchor.constraint(equalTo: main.topAnchor), sessionBar.leadingAnchor.constraint(equalTo: main.leadingAnchor), sessionBar.trailingAnchor.constraint(equalTo: main.trailingAnchor),
             composer.bottomAnchor.constraint(equalTo: main.bottomAnchor), composer.leadingAnchor.constraint(equalTo: main.leadingAnchor), composer.trailingAnchor.constraint(equalTo: main.trailingAnchor),
@@ -953,12 +981,19 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         main.addSubview(banner)
         viewer.translatesAutoresizingMaskIntoConstraints = false
         viewer.isHidden = true
-        for v in [sessionsPage, backgroundPage, schedulesPage, queuePage, sshPage, resourcesPage, mcpPage] as [PageView] {
+        let pages: [PageView] = [sessionsPage, backgroundPage, schedulesPage, queuePage, sshPage, resourcesPage, mcpPage]
+        for v in pages + labsPages.map(\.1) {
             v.isHidden = true
-            Kit.pin(v, in: main)
+            v.translatesAutoresizingMaskIntoConstraints = false; main.addSubview(v)
+            NSLayoutConstraint.activate([v.topAnchor.constraint(equalTo: main.topAnchor), v.bottomAnchor.constraint(equalTo: pageBottom.bottomAnchor),
+                                         v.leadingAnchor.constraint(equalTo: main.leadingAnchor), v.trailingAnchor.constraint(equalTo: main.trailingAnchor)])
         }
         slashPopover.translatesAutoresizingMaskIntoConstraints = false
         main.addSubview(viewer)   // over the pages: with no room beside the Kanban board a document covers it
+        requestsBar.translatesAutoresizingMaskIntoConstraints = false; main.addSubview(requestsBar)
+        NSLayoutConstraint.activate([requestsBar.leadingAnchor.constraint(equalTo: main.leadingAnchor, constant: 12),
+                                     requestsBar.trailingAnchor.constraint(equalTo: main.trailingAnchor, constant: -12)])
+        requestsBarControl?.isActive = true
         main.addSubview(slashPopover)
         Kit.pin(slashPopover, in: main)
         wireSlash()
@@ -972,11 +1007,11 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
             tileView.topAnchor.constraint(equalTo: sessionBar.bottomAnchor), tileView.bottomAnchor.constraint(equalTo: statusStrip.topAnchor),
             tileView.leadingAnchor.constraint(equalTo: main.leadingAnchor), tileView.trailingAnchor.constraint(equalTo: main.trailingAnchor),
             banner.centerXAnchor.constraint(equalTo: main.centerXAnchor), banner.centerYAnchor.constraint(equalTo: main.centerYAnchor),
-            viewer.topAnchor.constraint(equalTo: main.topAnchor), viewer.bottomAnchor.constraint(equalTo: main.bottomAnchor),
+            viewer.topAnchor.constraint(equalTo: main.topAnchor), viewer.bottomAnchor.constraint(equalTo: pageBottom.bottomAnchor),
             viewer.leadingAnchor.constraint(equalTo: main.leadingAnchor), viewer.trailingAnchor.constraint(equalTo: main.trailingAnchor),
         ])
         split.addArrangedSubview(side)
-        let documents = ViewerSplit(content: main, viewer: viewer)
+        let documents = ViewerSplit(content: main, viewer: viewer, coverBottom: pageBottom.bottomAnchor)
         viewerSplit = documents
         split.addArrangedSubview(InspectorSplit(content: documents, inspector: inspector))
         split.setHoldingPriority(.init(260), forSubviewAt: 0)
@@ -1003,9 +1038,9 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     @objc func newSession() {
         guard newAgentSheet == nil else { return }
         var known: [String] = [store.home.abbreviatingHome(store.home)]
-        for s in store.sessions { let c = s.cwd.abbreviatingHome(store.home); if !known.contains(c) { known.append(c) } }
-        let initial = (store.selected?.cwd ?? store.home).abbreviatingHome(store.home)
-        let sheet = NewAgentSheet(store: store, workspaces: known, initial: initial)
+        for s in store.sessions where !LabsLogic.isFolder(s.cwd) { let c = s.cwd.abbreviatingHome(store.home); if !known.contains(c) { known.append(c) } }
+        let initial = (store.workFolder ?? store.home).abbreviatingHome(store.home)
+        let sheet = makeNewAgentSheet(workspaces: known, initial: initial)
         newAgentSheet = sheet
         sheet.onClose = { [weak self] in self?.newAgentSheet = nil; self?.window.makeFirstResponder(self?.terminal) }
         sheet.present(on: window)
@@ -1140,6 +1175,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     private func updateChrome() {
+        MainActor.assumeIsolated { store.background.requests.rebuild() }
         banner.stringValue = !store.connected ? banner.stringValue : emptyBanner
         window.subtitle = store.selected.map { $0.name } ?? ""
         let size = gridMode ? "grid" : "\(terminal.lastGrid.cols)×\(terminal.lastGrid.rows)"
@@ -1158,13 +1194,13 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         table.reloadData()
         syncSelection()
         refreshTiles()
-        refreshFileRoots(); inspector.cwd = store.selected?.cwd
+        refreshFileRoots(); inspector.cwd = store.workFolder
     }
 
     func store(_ store: Store, didUpdate session: SessionModel) {
         guard let i = store.sessions.firstIndex(where: { $0 === session }) else { return }
         table.reloadData(forRowIndexes: IndexSet(integer: i), columnIndexes: IndexSet(integer: 0))
-        if session === store.selected { window.subtitle = session.name; refreshFileRoots(); inspector.cwd = session.cwd }
+        if session === store.selected { window.subtitle = session.name; refreshFileRoots(); inspector.cwd = store.workFolder }
         for t in tileView.tiles where t.terminal.session === session { t.configure(session) }
         refreshFrame()
         MainActor.assumeIsolated { autoAllowSuggest.sessionsChanged() }
@@ -1174,14 +1210,17 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func store(_ store: Store, selectionChanged session: SessionModel?) {
         syncSelection()
         refreshTiles()
-        refreshFileRoots(); inspector.cwd = session?.cwd
+        refreshFileRoots(); inspector.cwd = store.workFolder
         if !filesMode { hideViewer() }
     }
 
     func store(_ store: Store, connectionChanged connected: Bool, message: String) {
         MainActor.assumeIsolated { store.background.load() }
         if connected {
-            MainActor.assumeIsolated { sshPage.serviceCameBack() }
+            MainActor.assumeIsolated {
+                sshPage.serviceCameBack()
+                if !store.mockMode { store.background.requests.load(); store.background.loadConfig() }
+            }
             NotificationCenter.default.post(name: InventoryLogic.connectedNotification, object: nil)
             runLaunchTasks()
             banner.stringValue = emptyBanner

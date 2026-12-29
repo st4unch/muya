@@ -57,12 +57,11 @@ fn tools_list_is_the_snapshot_byte_for_byte() {
 }
 
 #[test]
-fn version_line_is_app_version_plus_the_phase_1_hash() {
+fn version_line_is_app_version_plus_the_catalog_hash() {
     let home = throwaway("b");
     let out = run(&home.join("no-such.sock"), &home, &["--version"], "");
-    // Phase 2 (AC-4, AC-17): the list grew by the three meta-tools, so the Phase 1 value 865da32e (printed by the
-    // The hash covers the complete 72-tool list, including the agent MCP and reply format tools.
-    assert_eq!(out.trim_end(), format!("muya-mcp {}+tools-b134325c", app_version()));
+    // The hash covers the names and arguments of the whole list, including the agent MCP and reply format tools.
+    assert_eq!(out.trim_end(), format!("muya-mcp {}+tools-25bf93b0", app_version()));
 }
 
 #[test]
@@ -87,4 +86,66 @@ fn connect_path_never_touches_a_silent_broker() {
     let v = run(&sock, &home, &["--version"], "");
     assert!(t.elapsed() < Duration::from_secs(1) && v.starts_with("muya-mcp "));
     assert_eq!(conns.load(Ordering::SeqCst), 0, "the connect path opened a broker connection");
+}
+
+#[test]
+fn reach6_a_tab_cannot_list_or_call_request_tools() {
+    let home = throwaway("tab");
+    let ask = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "request_tools", "arguments": {"group": "ssh", "reason": "Check a host."}
+    }});
+    let out = run(&home.join("no-such.sock"), &home, &[], &format!("{INIT}\n{LIST}\n{ask}\n"));
+    let lines = out.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()).collect::<Vec<_>>();
+    assert!(!lines[1]["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "request_tools"));
+    assert_eq!(lines[2]["result"]["isError"], true);
+    assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("only a background agent"));
+}
+
+#[test]
+fn reach6_background_sidecar_lists_the_tool_and_acknowledges_its_reply() {
+    use serde_json::{json, Value};
+    use std::io::{BufRead, BufReader};
+    let home = throwaway("bg");
+    let sock = home.join("b.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mock = std::thread::spawn(move || {
+        for (op, reply) in [
+            ("background_tools", json!({"ok": true, "tools": ["request_tools"]})),
+            ("request_tools", json!({"ok": true, "message": "Attached. Muya restarts you with these tools; end your turn.", "restartId": "fixture"})),
+            ("background_tools_received", json!({"ok": true})),
+        ] {
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+                    Err(e) => panic!("waiting for {op}: {e}"),
+                }
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["op"], op);
+            if op == "background_tools_received" {
+                assert_eq!(v["restartId"], "fixture");
+            } else if op == "request_tools" {
+                assert_eq!(v["arguments"], json!({"group": "mcp", "reason": "Read a ticket."}));
+            }
+            writeln!(stream, "{reply}").unwrap();
+        }
+    });
+    let ask = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "request_tools", "arguments": {"group": "mcp", "reason": "Read a ticket."}
+    }});
+    let out = run(&sock, &home, &["--agent"], &format!("{INIT}\n{LIST}\n{ask}\n"));
+    mock.join().unwrap();
+    let lines = out.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>();
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(lines[1]["result"]["tools"][0]["name"], "request_tools");
+    assert_eq!(lines[2]["result"]["isError"], false);
+    assert!(lines[2]["result"].to_string().contains("Attached. Muya restarts you"));
+    assert!(!lines[2]["result"].to_string().contains("fixture"));
+    std::fs::remove_dir_all(&home).unwrap();
 }

@@ -124,6 +124,7 @@ fn ac1_without_the_operators_choice_it_stays_a_proposal() {
     let id = id_of(&tab.propose(wanted("Gateway", &at(&p))));
     assert_eq!(w.d.view_of(&id)["state"], "pending");
     assert_eq!(w.d.view_of(&id)["suggestedSecretName"], "gateway-key");
+    assert_eq!(w.d.view_of(&id)["suggestedSecretWas"], json!(null));
     assert!(p.log().is_empty(), "nothing is contacted: {:?}", p.log());
     kept_nowhere(&w);
 

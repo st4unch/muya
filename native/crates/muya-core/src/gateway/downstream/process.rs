@@ -21,9 +21,11 @@ use tokio::{
 
 use super::{
     arguments_for, bounded_result, config::Transport, Failure, Gateway, Record, Result, Secret,
-    VaultAccess, CALL_TIMEOUT,
+    VaultAccess,
 };
-use super::{approval, fs, json, policy, CancellationToken, CatalogEntry, Map, Path, PathBuf, Value};
+use muya_tool_catalog::{parse_id, ToolId};
+
+use super::{nested, fs, json, policy, CancellationToken, CatalogEntry, Path, PathBuf, Value};
 
 /// What one `run` learned about the call, for the audit: the tool the name resolved to and the policy's decision
 /// (`allow`, `approved` or `deny`).
@@ -31,6 +33,8 @@ pub struct Audited {
     pub result: Result<Value>,
     pub canonical: Option<String>,
     pub decision: &'static str,
+    /// The tool that the id of a running call stands for.
+    pub id: Option<String>,
 }
 
 struct Meta {
@@ -38,6 +42,10 @@ struct Meta {
     decision: &'static str,
 }
 
+pub(super) type BackgroundCall<'a> = (&'a crate::background::manager::Manager, &'a crate::background::tools::Guest);
+
+/// For the search and describe tools of another gateway.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 const START_TIMEOUT: Duration = Duration::from_secs(8);
 pub(super) const FRAME_LIMIT: usize = 1024 * 1024;
 const MAX_TOOLS: usize = 300;
@@ -574,6 +582,17 @@ impl Gateway {
         })
     }
 
+    fn startup_lock(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.startup.lock().unwrap();
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = locks.get(name).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(name.into(), Arc::downgrade(&lock));
+        lock
+    }
+
     async fn permit(&self) -> Result<OwnedSemaphorePermit> {
         if let Ok(permit) = self.slots.clone().try_acquire_owned() {
             return Ok(permit);
@@ -603,6 +622,7 @@ impl Gateway {
         token: &CancellationToken,
     ) -> Result<Started> {
         let definition = &record.definition;
+        let access = &self.bound(record, access);
         if let Transport::Remote { url, auth } = &definition.transport {
             let (tx, changes) = mpsc::channel(1);
             let oauth = self.oauth_secrets(record)?;
@@ -712,7 +732,7 @@ impl Gateway {
                 return Err(Failure::unavailable("The server was stopped."));
             }
             if !definition.env_refs.is_empty() && !access.unlocked() {
-                return Err(Failure::new("vault_locked", "Unlock the vault in Muya."));
+                return Err(Failure::new("vault_locked", "The Password Store is locked: the user has to unlock it in Muya."));
             }
             child_command
                 .spawn()
@@ -766,7 +786,17 @@ impl Gateway {
         name: &str,
         access: &(impl VaultAccess + ?Sized),
     ) -> Result<()> {
-        let _start = self.startup.lock().await;
+        self.prepared(name).await?;
+        self.discover_ready(name, access).await
+    }
+
+    pub(super) async fn discover_ready(
+        self: &Arc<Self>,
+        name: &str,
+        access: &(impl VaultAccess + ?Sized),
+    ) -> Result<()> {
+        let startup = self.startup_lock(name);
+        let _start = startup.lock().await;
         let record = self.record(name)?;
         if self.state.lock().unwrap().running.contains_key(name) {
             return Ok(());
@@ -818,7 +848,10 @@ impl Gateway {
         {
             return Ok(known);
         }
-        let _start = self.startup.lock().await;
+        // Before the lock: other servers do not wait for it.
+        self.prepared(name).await?;
+        let startup = self.startup_lock(name);
+        let _start = startup.lock().await;
         let record = self.record(name)?;
         {
             let mut state = self.state.lock().unwrap();
@@ -1029,7 +1062,6 @@ impl Gateway {
     }
 
     /// `run`, also saying which tool the call resolved to and what the operator's policy decided, for the audit.
-    /// `session` is the verified session that asked ("" when unknown); it is shown beside a pending approval.
     pub async fn run_audited(
         self: &Arc<Self>,
         id: &str,
@@ -1038,98 +1070,219 @@ impl Gateway {
         client_relay: bool,
         session: &str,
     ) -> Audited {
+        self.run_for(id, arguments, access, client_relay, session, None).await
+    }
+
+    pub(crate) async fn run_for(
+        self: &Arc<Self>, id: &str, arguments: &Value, access: &(impl VaultAccess + ?Sized),
+        client_relay: bool, session: &str, background: Option<BackgroundCall<'_>>,
+    ) -> Audited {
+        if let Some(audited) = self.followed(id, session, access).await {
+            return audited;
+        }
         let mut meta = Meta { canonical: None, decision: "allow" };
-        let result = self.run_inner(id, arguments, access, client_relay, session, &mut meta).await;
-        Audited { result, canonical: meta.canonical, decision: meta.decision }
+        let result = self.run_inner(id, arguments, access, client_relay, session, background, &mut meta).await;
+        Audited { result, canonical: meta.canonical, decision: meta.decision, id: None }
     }
 
     async fn run_inner(
-        self: &Arc<Self>,
-        id: &str,
-        arguments: &Value,
-        access: &(impl VaultAccess + ?Sized),
-        client_relay: bool,
-        session: &str,
-        meta: &mut Meta,
+        self: &Arc<Self>, id: &str, arguments: &Value, access: &(impl VaultAccess + ?Sized),
+        client_relay: bool, session: &str, background: Option<BackgroundCall<'_>>, meta: &mut Meta,
     ) -> Result<Value> {
-        let (server, requested) =
-            muya_tool_catalog::split_id(id).ok_or_else(|| Failure::bad("Use a server.tool id."))?;
-        let record = self.record(server)?;
-        if record.client_relay != client_relay {
-            return Err(Failure::unavailable(
-                "The requested server belongs to another client.",
-            ));
-        }
-        // The operator's policy is resolved first: an alias becomes the real tool before any check, and a
-        // disabled tool is refused whichever name was used.
-        let policies = self.state.lock().unwrap().policies.clone();
-        let plan = policy::plan(&record, &policies, requested);
-        if let Some(plan) = &plan {
-            meta.canonical = Some(plan.tool.name.clone());
-            if !plan.enabled {
-                meta.decision = "deny";
-                return Err(Self::disabled(server, requested));
-            }
-        }
-        if record.definition.has_credentials() && !access.unlocked() {
-            return Err(Failure::new("vault_locked", "Unlock the vault in Muya."));
-        }
-        let name = plan.as_ref().map_or(requested, |p| p.tool.name.as_str());
-        let canonical_id = format!("{server}.{name}");
-        let effective = match &plan {
-            Some(plan) => policy::merge_defaults(arguments, &plan.defaults),
-            None => arguments.clone(),
+        let (asked, asked_id) = (Instant::now(), id);
+        let read_only = background.is_some_and(|(_, g)| g.files == crate::background::roles::Files::Read);
+        let id = parse_id(id).ok_or_else(|| Failure::bad("Use the id exactly as search_tools gave it."))?;
+        let (ToolId::Server(server, _) | ToolId::Inner(server, _)) = id else {
+            return Err(Failure::bad("Use a connected server's tool id."));
         };
-        if let Some(plan) = &plan {
-            arguments_for(&plan.tool, &effective)?;
-        }
-        if let Some(plan) = plan.as_ref().filter(|p| p.ask) {
-            if let Err(error) = self.await_approval(server, &plan.tool.name, plan.alias.as_deref(), &effective, session).await {
+        let record = self.record(server)?;
+        let check = |meta: &mut Meta| {
+            let ready = Self::prepare_run(&self.state.lock().unwrap(), &record, id, arguments, client_relay, read_only, meta)?;
+            if let Some(ready) = &ready { arguments_for(&ready.tool, &ready.arguments)?; }
+            Ok::<_, Failure>(ready)
+        };
+        let proposed = check(meta)?;
+        Self::require_unlocked(&record, access)?;
+        let mut lease = None;
+        let ready = match proposed {
+            Some(ready) if ready.ask => ready,
+            _ => {
+                // A cold gateway may have changed tools. Use the refreshed tools/list before sending.
+                lease = Some(self.call_lease(&record, access).await?);
+                check(meta)?.ok_or_else(|| Failure::new("not_found", "The requested tool is unavailable."))?
+            }
+        };
+        if ready.ask {
+            let inner = ready.inner.as_ref().map(|(id, args)| (id.as_str(), args));
+            if let Err(error) = self.await_approval(server, &ready.tool.name, ready.alias.as_deref(), &ready.arguments, session, inner).await {
                 meta.decision = "deny";
                 return Err(error);
             }
-            // The approval covers this exact request. If the operator changed the tool's policy while it
-            // waited, the call is not made.
-            let record = self.record(server)?;
-            let policies = self.state.lock().unwrap().policies.clone();
-            match policy::plan(&record, &policies, requested) {
-                Some(now) if now.enabled && now.tool.name == plan.tool.name
-                    && approval::canonical(&policy::merge_defaults(arguments, &now.defaults)) == approval::canonical(&effective) => {}
-                Some(now) if !now.enabled => {
-                    meta.decision = "deny";
-                    return Err(Self::disabled(server, requested));
-                }
-                _ => {
-                    meta.decision = "deny";
-                    return Err(Failure::new("approval_denied", "The tool's settings changed while the operator was asked. Try again."));
-                }
+            if check(meta)?.as_ref() != Some(&ready) {
+                meta.decision = "deny";
+                return Err(settings_changed());
             }
             meta.decision = "approved";
         }
-        let mut lease = self.checkout(server, access).await?;
-        if !super::remote::credentials_current(&record, access, &lease.0.secrets) {
-            self.retire(server, &lease.0);
-            drop(lease);
-            lease = self.checkout(server, access).await?;
-        }
-        let current = self.record(server)?;
+        let lease = match lease {
+            Some(lease) => lease,
+            None => {
+                let lease = self.call_lease(&record, access).await?;
+                if check(meta)?.as_ref() != Some(&ready) {
+                    meta.decision = "deny";
+                    return Err(settings_changed());
+                }
+                lease
+            }
+        };
+        let request = Self::sending(&record, &ready, &lease, background)?;
+        let mut redactions = access.redactions();
+        // An alias is named by its real tool.
+        let shown = if matches!(id, ToolId::Server(..)) { format!("{server}.{}", ready.tool.name) } else { asked_id.to_owned() };
+        let gateway = self.clone();
+        let work = async move {
+            // It holds the lease, so the server is not stopped as unused.
+            let value = gateway.send_call(&record, &lease, request, super::calls::CALL_LIMIT).await?;
+            redactions.extend(gateway.call_redactions(&lease));
+            bounded_result(value, &redactions)
+        };
+        let value = self.follow(work, session, &shown, meta.canonical.clone(), asked).await?;
+        // A secret that was stored since the call started is hidden too.
+        bounded_result(value, &access.redactions())
+    }
+
+    fn prepare_run(state: &super::State, record: &Record, id: ToolId<'_>, arguments: &Value, client_relay: bool, read_only: bool, meta: &mut Meta) -> Result<Option<Prepared>> {
+        let current = current(state, record)?;
+        let server = &current.definition.name;
         if current.client_relay != client_relay {
-            return Err(Failure::unavailable("The server ownership changed."));
+            return Err(Failure::unavailable("The requested server belongs to another client."));
         }
-        let tool = current
-            .tools
-            .iter()
-            .find(|t| t.id == canonical_id)
-            .ok_or_else(|| Failure::new("not_found", "The requested tool is unavailable."))?;
-        let args: Map<String, Value> = arguments_for(tool, &effective)?;
-        let reply = lease
-            .0
-            .peer
-            .call_tool(CallToolRequestParams::new(name.to_owned()).with_arguments(args));
+        if read_only && !nested::reads(current, state, id) {
+            meta.decision = "deny";
+            return Err(Failure::new("tool_disabled", "This agent can only read. For an inner tool marked read-only, search for it first."));
+        }
+        let (requested, wrapped) = match id {
+            ToolId::Inner(_, inner) => {
+                let pair = nested::pair(&current.tools).filter(|_| nested::active(current))
+                    .ok_or_else(|| Failure::unavailable("Inner search is not enabled for this gateway."))?;
+                if !arguments.is_object() {
+                    return Err(Failure::bad("Inner tool arguments must be an object."));
+                }
+                (pair.run.name, json!({(pair.run.field):inner, (pair.arguments):arguments}))
+            }
+            ToolId::Server(_, tool) => (tool.to_owned(), arguments.clone()),
+            ToolId::Muya(_) => unreachable!(),
+        };
+        let Some(plan) = policy::plan(current, &state.policies, &requested) else { return Ok(None); };
+        meta.canonical = Some(plan.tool.name.clone());
+        let mut ready = prepare(server, &requested, plan, &wrapped).inspect_err(|_| meta.decision = "deny")?;
+        let enforce = current.search_inside || policy::inner(current, &state.policies).is_some_and(|r| !r.is_empty());
+        if nested::run_name(&ready.tool.name) {
+            let declared = nested::pair(&current.tools).filter(|p| p.run.name == ready.tool.name).map(|p| p.run.field.to_string());
+            let inner = if enforce {
+                // All recognised id fields must agree, even when a downstream accepts several spellings.
+                let inner = nested::inner_id(&ready.arguments, declared.as_deref()).inspect_err(|_| meta.decision = "deny")?;
+                ready.ask = nested::gate(current, state, ready.ask, inner).inspect_err(|_| meta.decision = "deny")?;
+                Some(inner)
+            } else if ready.ask && nested::pair(&current.tools).is_some_and(|pair| pair.run.name == ready.tool.name) {
+                nested::inner_id(&ready.arguments, None).ok()
+            } else {
+                None
+            };
+            ready.inner = inner.map(|id| (id.to_string(), nested::inner_arguments(&ready.arguments)));
+        }
+        Ok(Some(ready))
+    }
+
+    pub(super) async fn nested_metadata(
+        self: &Arc<Self>, record: &Record, pair: &nested::Pair, describe: bool,
+        arguments: &Value, access: &impl VaultAccess, session: &str, background: Option<BackgroundCall<'_>>,
+    ) -> Result<(Value, Vec<Secret>)> {
+        let only_reads = background.is_some_and(|(_, g)| g.files == crate::background::roles::Files::Read);
+        let server = &record.definition.name;
+        let endpoint = if describe { pair.describe.as_ref().unwrap() } else { &pair.search };
+        let check = || {
+            let state = self.state.lock().unwrap();
+            let current = current(&state, record)?;
+            if !nested::active(current) || nested::pair(&current.tools).as_ref() != Some(pair) {
+                return Err(Failure::unavailable("The nested gateway settings changed."));
+            }
+            let plan = policy::plan(current, &state.policies, &endpoint.name)
+                .ok_or_else(|| Failure::new("not_found", "The requested tool is unavailable."))?;
+            drop(state);
+            let ready = prepare(server, &endpoint.name, plan, arguments)?;
+            arguments_for(&ready.tool, &ready.arguments)?;
+            if only_reads && !ready.tool.read_only {
+                return Err(Failure::new("tool_disabled", "This agent can only read, and this gateway's own tool is not marked as only reading."));
+            }
+            if ready.ask && !describe {
+                return Err(Failure::new("approval_denied", "The inner search tool needs approval."));
+            }
+            Ok(ready)
+        };
+        check()?;
+        let lease = self.call_lease(record, access).await?;
+        let ready = check()?;
+        if ready.ask {
+            self.await_approval(server, &ready.tool.name, ready.alias.as_deref(), &ready.arguments, session, None).await?;
+            if check()? != ready {
+                return Err(Failure::new("approval_denied", "The tool's settings changed while the operator was asked. Try again."));
+            }
+        }
+        let request = Self::sending(record, &ready, &lease, background)?;
+        let value = self.send_call(record, &lease, request, METADATA_TIMEOUT).await?;
+        let mut secrets = access.redactions();
+        secrets.extend(self.call_redactions(&lease));
+        if value.to_string().len() > super::OUTPUT_LIMIT {
+            return Err(Failure::new("output_truncated", "The tool response exceeded 256 KiB."));
+        }
+        Ok((value, secrets))
+    }
+
+    fn require_unlocked(record: &Record, access: &(impl VaultAccess + ?Sized)) -> Result<()> {
+        if record.definition.has_credentials() && !access.unlocked() {
+            return Err(Failure::new("vault_locked", "The Password Store is locked: the user has to unlock it in Muya."));
+        }
+        Ok(())
+    }
+
+    async fn call_lease(self: &Arc<Self>, record: &Record, access: &(impl VaultAccess + ?Sized)) -> Result<Lease> {
+        Self::require_unlocked(record, access)?;
+        let server = &record.definition.name;
+        let lease = self.checkout(server, access).await?;
+        if super::remote::credentials_current(record, &self.bound(record, access), &lease.0.secrets) {
+            return Ok(lease);
+        }
+        self.retire(server, &lease.0);
+        drop(lease);
+        // The server was already sent a credential, so this call is not one that was refused before anything was sent.
+        self.checkout(server, access).await.map_err(|e| match e.kind {
+            "vault_locked" => Failure::unavailable("The Password Store was locked during the call. Unlock it and try again."),
+            _ => e,
+        })
+    }
+
+    /// The request of a call for which every check has passed: it is sent next.
+    fn sending(current: &Record, ready: &Prepared, lease: &Lease, background: Option<BackgroundCall<'_>>) -> Result<CallToolRequestParams> {
+        let args = arguments_for(&ready.tool, &ready.arguments)?;
+        if let Some((manager, guest)) = background.filter(|_| !lease.0.cancel.is_cancelled() && !lease.0.peer.is_transport_closed()) {
+            crate::broker::blocking(|| manager.used_server(&guest.id, &current.definition.name));
+        }
+        Ok(CallToolRequestParams::new(ready.tool.name.clone()).with_arguments(args))
+    }
+
+    /// What a reply must not show besides the secrets of the vault.
+    fn call_redactions(&self, lease: &Lease) -> Vec<Secret> {
+        self.oauth_redactions().into_iter().chain(lease.0.secrets.iter().cloned()).collect()
+    }
+
+    async fn send_call(self: &Arc<Self>, current: &Record, lease: &Lease, request: CallToolRequestParams, limit: Duration) -> Result<Value> {
+        let server = &current.definition.name;
+        let reply = lease.0.peer.call_tool(request);
         let output = tokio::select! {
             biased;
             _ = lease.0.cancel.cancelled() => return Err(Failure::unavailable("The server was stopped.")),
-            result = tokio::time::timeout(CALL_TIMEOUT, reply) => match result {
+            result = tokio::time::timeout(limit, reply) => match result {
                 Ok(Ok(output)) => output,
                 Ok(Err(error)) => {
                     if super::remote::session_expired(&error) {
@@ -1149,12 +1302,56 @@ impl Gateway {
             .lock()
             .unwrap()
             .last_call
-            .insert(server.into(), chrono::Utc::now().to_rfc3339());
-        let value = serde_json::to_value(output)
-            .map_err(|_| Failure::unavailable("Invalid tool response."))?;
-        let mut redactions = access.redactions();
-        redactions.extend(self.oauth_redactions());
-        redactions.extend(lease.0.secrets.iter().cloned());
-        bounded_result(value, &redactions)
+            .insert(server.clone(), chrono::Utc::now().to_rfc3339());
+        serde_json::to_value(output).map_err(|_| Failure::unavailable("Invalid tool response."))
+    }
+}
+
+#[derive(PartialEq)]
+struct Prepared {
+    tool: CatalogEntry,
+    alias: Option<String>,
+    arguments: Value,
+    ask: bool,
+    inner: Option<(String, Value)>,
+}
+
+fn prepare(server: &str, requested: &str, plan: policy::Plan, arguments: &Value) -> Result<Prepared> {
+    if !plan.enabled {
+        return Err(Gateway::disabled(server, requested));
+    }
+    let arguments = policy::merge_defaults(arguments, &plan.defaults);
+    Ok(Prepared { tool: plan.tool, alias: plan.alias, arguments, ask: plan.ask, inner: None })
+}
+
+fn current<'a>(state: &'a super::State, record: &Record) -> Result<&'a Record> {
+    state.config.servers.iter().find(|r| r.definition.name == record.definition.name && r.enabled && !r.pending()
+        && r.consent.definition_hash == record.consent.definition_hash && r.consent.at == record.consent.at)
+        .ok_or_else(|| Failure::unavailable("The server configuration changed."))
+}
+
+fn settings_changed() -> Failure {
+    Failure::new("approval_denied", "The tool's settings changed while the operator was asked. Try again.")
+}
+
+#[cfg(test)]
+#[test]
+fn both_nested_routes_run_the_same_inner_policy_gate() {
+    use super::State;
+    let record = nested::tests::record();
+    let mut state = State::default();
+    state.config.servers.push(record.clone());
+    state.policies.servers.insert("hub".into(), policy::ServerPolicy {
+        identity: policy::identity(&record.definition), ..Default::default()
+    });
+    state.policies.inner.entry("hub".into()).or_default().insert("tracker.get_issue".into(), policy::Mode::Off);
+    for (id, args) in [
+        ("hub::Tracker.Get_Issue", json!({})),
+        ("hub.issue_execute_tool", json!({"toolName":"Tracker.Get_Issue","input":{}})),
+    ] {
+        let mut meta = Meta { canonical: None, decision: "allow" };
+        let plan = Gateway::prepare_run(&state, &record, parse_id(id).unwrap(), &args, false, false, &mut meta);
+        assert_eq!(plan.err().map(|e| e.kind), Some("tool_disabled"), "{id}");
+        assert_eq!(meta.decision, "deny");
     }
 }

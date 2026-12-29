@@ -176,7 +176,8 @@ impl PiHome {
         let mut s = server.clone();
         // A command on a server or an approval can take long; "direct" shows the tools without a search first.
         s["exposure"] = json!("direct");
-        s["timeout"] = json!(3600);
+        // 50 minutes of waiting for the Password Store and the 60 that `run_with_secrets` may take.
+        s["timeout"] = json!(7200);
         atomic_write(&self.agent().join("mcp.json"), json!({"mcpServers": {"muya": s}, "autoEnableCodemode": false}).to_string().as_bytes())
     }
 }

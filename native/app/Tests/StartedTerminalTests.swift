@@ -5,7 +5,7 @@ import Foundation
 func runStartedTerminalTests() {
     test("terminal-opened: payload with id, pid, name and size") {
         let t = StartedTerminal(payload: "{\"id\":7,\"pid\":4242,\"name\":\"logs\",\"cwd\":\"/tmp\",\"cols\":120,\"rows\":30}")
-        check(t == StartedTerminal(payload: "{\"id\":7,\"pid\":4242,\"name\":\"logs\",\"cols\":120,\"rows\":30}"), "cwd is not part of it")
+        check(t?.cwd == "/tmp" && StartedTerminal(payload: "{\"id\":7,\"pid\":1,\"name\":\"x\"}")?.cwd == nil, "the folder, when it is given")
         check(t?.id == 7 && t?.pid == 4242 && t?.name == "logs" && t?.cols == 120 && t?.rows == 30, "fields")
         check(StartedTerminal(payload: "{\"id\":7,\"pid\":1,\"name\":\"x\"}")?.cols == nil, "size is optional")
     }

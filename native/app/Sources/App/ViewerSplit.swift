@@ -5,6 +5,7 @@ import AppKit
 
 final class ViewerSplit: HidingDividerSplit, NSSplitViewDelegate {
     private let content: NSView, viewer: ViewerPane, dock = NSView()
+    private let coverBottom: NSLayoutYAxisAnchor
     private(set) var placement = ViewerPlacement.cover
     /// The document's share of the width. Only a drag of the divider changes it.
     private var share = 0.5
@@ -13,8 +14,8 @@ final class ViewerSplit: HidingDividerSplit, NSSplitViewDelegate {
     fileprivate var toldBeside = false
 
     /// `viewer` sits in `content` already (the cover place).
-    init(content: NSView, viewer: ViewerPane) {
-        self.content = content; self.viewer = viewer
+    init(content: NSView, viewer: ViewerPane, coverBottom: NSLayoutYAxisAnchor) {
+        self.content = content; self.viewer = viewer; self.coverBottom = coverBottom
         super.init(frame: .zero)
         isVertical = true
         dividerStyle = .thin
@@ -42,7 +43,7 @@ final class ViewerSplit: HidingDividerSplit, NSSplitViewDelegate {
         let host = p == .beside ? dock : content
         if p == .beside { dock.addSubview(viewer) } else { content.addSubview(viewer, positioned: .below, relativeTo: above) }
         NSLayoutConstraint.activate([
-            viewer.topAnchor.constraint(equalTo: host.topAnchor), viewer.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            viewer.topAnchor.constraint(equalTo: host.topAnchor), viewer.bottomAnchor.constraint(equalTo: p == .cover ? coverBottom : host.bottomAnchor),
             viewer.leadingAnchor.constraint(equalTo: host.leadingAnchor), viewer.trailingAnchor.constraint(equalTo: host.trailingAnchor),
         ])
     }

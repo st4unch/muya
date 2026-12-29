@@ -20,6 +20,7 @@ public enum WorkspaceScope {
     /// Is a session opened in `cwd` part of workspace `root`?
     public static func belongsTo(cwd: String, root: String) -> Bool {
         if cwd.isEmpty { return false }
+        if LabsLogic.isFolder(cwd) || LabsLogic.isFolder(root) { return trimmed(cwd) == trimmed(root) }
         if within(cwd, root) { return true }
         return worktreeDir(root).map { within(cwd, $0) } ?? false
     }
@@ -51,7 +52,7 @@ public enum WorkspaceScope {
         return n >= 1 && n <= rows.count && n <= 9 ? .root(rows[n - 1]) : .none
     }
 
-    private static func trimmed(_ root: String) -> String {
+    static func trimmed(_ root: String) -> String {
         var r = root
         while r.count > 1, r.hasSuffix("/") { r.removeLast() }
         return r == "/" ? "" : r   // root "/" : every absolute path is under it (path.hasPrefix("" + "/"))

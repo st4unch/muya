@@ -83,6 +83,7 @@ impl BrokerHost for TauriBrokerHost {
             description: e.description,
             kind: e.kind,
             group: e.group,
+            by_agent: true,
         };
         crate::credstore::edit_credential(&self.0.state::<crate::credstore::CredStore>(), reference, edit)
             .map(secret_meta)

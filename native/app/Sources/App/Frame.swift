@@ -82,19 +82,22 @@ final class FrameText: NSView {
 
 // MARK: Rail
 
-enum RailItem: String, CaseIterable {
-    case control = "Control", files = "Files", sessions = "Sessions", agents = "Agents", kanban = "Kanban", resources = "Resources", ssh = "SSH", schedules = "Schedules", mcp = "MCP"
-    var icon: ThemeIcon {
+extension RailTarget {
+    var icon: ThemeIconDef {
         switch self {
-        case .control: return .controlRail; case .files: return .filesRail; case .sessions: return .sessionsRail; case .agents: return .agentsRail;
-        case .kanban: return .kanbanRail; case .resources: return .resourcesRail; case .ssh: return .sshRail; case .schedules: return .schedulesRail; case .mcp: return .mcpRail
+        case .control: return ThemeIcon.controlRail.def; case .files: return ThemeIcon.filesRail.def
+        case .sessions: return ThemeIcon.sessionsRail.def; case .agents: return ThemeIcon.agentsRail.def
+        case .kanban: return ThemeIcon.kanbanRail.def; case .resources: return ThemeIcon.resourcesRail.def
+        case .ssh: return ThemeIcon.sshRail.def; case .schedules: return ThemeIcon.schedulesRail.def
+        case .mcp: return ThemeIcon.mcpRail.def
+        default: return LabsUI.railIcon(self) ?? ThemeIcon.controlRail.def
         }
     }
 }
 
 final class RailView: FillView {
-    var active: RailItem? = .control { didSet { if active != oldValue { needsDisplay = true } } }
-    var onSelect: ((RailItem) -> Void)?
+    var active: RailTarget? = .control { didSet { if active != oldValue { needsDisplay = true } } }
+    var onSelect: ((RailTarget) -> Void)?
     var onSettings: (() -> Void)?
     private let size = NSSize(width: 48, height: 48)
     /// Sessions rail: with the Agents column closed the rail has a Sessions page and a Menu page (SessionsRail.swift).
@@ -124,20 +127,20 @@ final class RailView: FillView {
         refreshToolTips(); needsDisplay = true
     }
 
-    private func menuCell(_ i: Int) -> (y: CGFloat, height: CGFloat, label: Bool) { RailMenu.cell(i, of: RailItem.allCases.count, top: itemsTop, bottom: settingsFrame.minY - 4) }
+    private func menuCell(_ i: Int) -> (y: CGFloat, height: CGFloat, label: Bool) { RailMenu.cell(i, of: RailTarget.offered.count, top: itemsTop, bottom: settingsFrame.minY - 4) }
     private func frameFor(_ i: Int) -> NSRect { let c = menuCell(i); return NSRect(x: 8, y: c.y, width: 48, height: c.height) }
     private func refreshToolTips() {   // a name that is not drawn is shown under the pointer
         removeAllToolTips()
         guard !pages.showsSessions, !menuCell(0).label else { return }
-        for (i, item) in RailItem.allCases.enumerated() { addToolTip(frameFor(i), owner: item.rawValue as NSString, userData: nil) }
+        for (i, item) in RailTarget.offered.enumerated() { addToolTip(frameFor(i), owner: item.rawValue as NSString, userData: nil) }
     }
     /// For the live check: the lowest point of the pages, the top of the settings button, and whether names are drawn.
-    func debugMenu() -> String { "bottom=\(Int(frameFor(RailItem.allCases.count - 1).maxY.rounded(.up))) settings=\(Int(settingsFrame.minY)) labels=\(menuCell(0).label)" }
+    func debugMenu() -> String { "bottom=\(Int(frameFor(RailTarget.offered.count - 1).maxY.rounded(.up))) settings=\(Int(settingsFrame.minY)) labels=\(menuCell(0).label)" }
     private var settingsFrame: NSRect { NSRect(x: 8, y: bounds.height - 56, width: 48, height: 48) }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        func cell(_ r: NSRect, _ icon: ThemeIcon, _ label: String?, active: Bool) {
+        func cell(_ r: NSRect, _ icon: ThemeIconDef, _ label: String?, active: Bool) {
             if active { let p = NSBezierPath(roundedRect: r, xRadius: 10, yRadius: 10); Theme.dynamic(.bgRailActive).setFill(); p.fill() }
             let color = Theme.dynamic(active ? .text : .textMuted)
             guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -149,18 +152,18 @@ final class RailView: FillView {
                 (label as NSString).draw(at: NSPoint(x: r.midX - s.width / 2, y: r.minY + 30 * r.height / 48), withAttributes: a)
             }
         }
-        if !pages.showsSessions { for (i, item) in RailItem.allCases.enumerated() { cell(frameFor(i), item.icon, menuCell(i).label ? item.rawValue : nil, active: item == active) } }
-        cell(settingsFrame, .settingsRail, nil, active: false)
+        if !pages.showsSessions { for (i, item) in RailTarget.offered.enumerated() { cell(frameFor(i), item.icon, menuCell(i).label ? item.rawValue : nil, active: item == active) } }
+        cell(settingsFrame, ThemeIcon.settingsRail.def, nil, active: false)
     }
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         if settingsFrame.contains(p) { onSettings?(); return }
-        if !pages.showsSessions, let i = RailItem.allCases.indices.first(where: { frameFor($0).contains(p) }) { onSelect?(RailItem.allCases[i]) }
+        if !pages.showsSessions, let i = RailTarget.offered.indices.first(where: { frameFor($0).contains(p) }) { onSelect?(RailTarget.offered[i]) }
     }
     // Accessibility: one button per item.
     override func accessibilityChildren() -> [Any]? {
         var out: [NSAccessibilityElement] = []
-        for (i, item) in RailItem.allCases.enumerated() where !pages.showsSessions {
+        for (i, item) in RailTarget.offered.enumerated() where !pages.showsSessions {
             let e = NSAccessibilityElement()
             e.setAccessibilityRole(.button); e.setAccessibilityLabel(item.rawValue); e.setAccessibilityParent(self)
             e.setAccessibilityFrameInParentSpace(frameFor(i)); out.append(e)

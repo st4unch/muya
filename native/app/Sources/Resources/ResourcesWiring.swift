@@ -10,7 +10,7 @@ enum ResourcesPageFactory {
     /// Called from MainController (main thread, not annotated), hence assumeIsolated.
     static func make(controller c: MainController, scope: ResourcesScope = .resources) -> ResourcesPage {
         MainActor.assumeIsolated {
-            let page = ResourcesPage(service: c.resourcesService, model: c.resourcesModel, scope: scope)
+            let page = ResourcesPage(service: c.resourcesService, model: c.resourcesModel, requests: c.store.background.requests, scope: scope)
             page.openTerminal = { [unowned c] name, command, launch in
                 c.showPage(nil)
                 c.store.openShell(cwd: c.store.home, name: name, typing: command, launch: launch)
@@ -62,7 +62,7 @@ extension MainController {
             let agent = store.selected?.agentKind ?? "claude"
             slashPopover.open(agent: agent, loading: agent != "codex")
             guard agent != "codex" else { return }
-            resourcesService.slashDisk(agent: agent, cwd: store.selected?.cwd) { [weak self] disk in
+            resourcesService.slashDisk(agent: agent, cwd: store.workFolder) { [weak self] disk in
                 guard let self, self.slashPopover.isOpen else { return }
                 self.slashPopover.update(agent: agent, disk: disk)
             }

@@ -129,7 +129,7 @@ final class GatewayManager: NSObject {
 
     func apply(_ reply: Result<Any, RpcFailure>) {
         switch reply {
-        case .failure(let error): note(error.message)
+        case .failure(let error): note(RequestLogic.sentence(error.message))
         case .success(let value):
             guard let payload = value as? [String: Any] else { return }
             loading = false
@@ -138,24 +138,6 @@ final class GatewayManager: NSObject {
             if let warning = payload["discoveryWarning"] as? String, !warning.isEmpty { notice = warning; noticeTone = .warn }
             onChange?()
         }
-    }
-
-    /// "Connects to <host>" or "Runs <program> <args>", then the vault secret NAMES it wants and how each is sent.
-    static func wantsText(_ wants: [String: Any]) -> String {
-        var lines: [String] = []
-        if let host = wants["host"] as? String {
-            let network = (wants["network"] as? String).map { " (\($0))" } ?? ""
-            lines.append("Connects to \(host)\(network)")
-        } else if let program = wants["program"] as? String {
-            let args = (wants["args"] as? [String] ?? []).joined(separator: " ")
-            lines.append("Runs \(program)\(args.isEmpty ? "" : " " + args)")
-        }
-        let secrets = (wants["secrets"] as? [[String: Any]] ?? []).compactMap { item -> String? in
-            guard let name = item["name"] as? String, let how = item["sendAs"] as? String else { return nil }
-            return "\(name) (\(how))"
-        }
-        lines.append(secrets.isEmpty ? "Wants no vault secret" : "Wants vault secret: " + secrets.joined(separator: ", "))
-        return lines.joined(separator: "\n")
     }
 
     private func clientStatus(_ item: [String: Any]) -> String {
@@ -188,6 +170,14 @@ final class GatewayManager: NSObject {
     /// The switch of a managed server. `done(false)` lets the row put its switch back; the error is the page notice.
     func setEnabled(_ name: String, _ enabled: Bool, done: @escaping (Bool) -> Void = { _ in }) {
         service.gateway("server_enabled", ["name": name, "enabled": enabled]) { [weak self] reply in
+            if case .failure = reply { done(false) } else { done(true) }
+            self?.apply(reply)
+            self?.load()
+        }
+    }
+
+    func setSearchInside(_ name: String, _ on: Bool, done: @escaping (Bool) -> Void = { _ in }) {
+        service.gateway("server_search_inside", ["name": name, "on": on]) { [weak self] reply in
             if case .failure = reply { done(false) } else { done(true) }
             self?.apply(reply)
             self?.load()

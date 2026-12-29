@@ -54,6 +54,7 @@ struct ToolPolicyListing {
     var discovered: Bool
     var tools: [ToolPolicyEntry]
     var orphaned: [String]
+    var inner: [InnerToolRule]
 
     init?(json value: Any?) {
         guard let d = value as? [String: Any], let server = d["server"] as? String else { return nil }
@@ -64,6 +65,7 @@ struct ToolPolicyListing {
         discovered = d["discovered"] as? Bool ?? false
         tools = (d["tools"] as? [[String: Any]] ?? []).compactMap(ToolPolicyEntry.init(json:))
         orphaned = d["orphaned"] as? [String] ?? []
+        inner = (d["inner"] as? [[String: Any]] ?? []).compactMap(InnerToolRule.init(json:))
     }
 }
 
@@ -363,7 +365,7 @@ enum ToolPolicyLogic {
         switch kind {
         case "tool_disabled": return "This tool is turned off in Muya, so it was not called. Turn Enabled on and save, then run the test again."
         case "approval_denied": return "The call was denied, so the server was not called. \(message)"
-        case "approval_timeout": return "Nobody answered the approval request in time, so the server was not called. Run the test again and answer the request at the top of this page."
+        case "approval_timeout": return "Nobody answered the approval request in time, so the server was not called. Run the test again and answer the request in its card."
         case "timeout": return "The server did not answer in time. Check that it is running, then try again. \(message)"
         case "bad": return message
         default: return message.isEmpty ? raw : message
@@ -413,8 +415,6 @@ enum ToolPolicyLogic {
         if s <= 0 { return "Expired" }
         return s >= 60 ? "Expires in \(s / 60) min \(s % 60) s" : "Expires in \(s) s"
     }
-
-    static func sessionText(_ session: String) -> String { session.isEmpty ? "An unidentified caller" : "Session \(session.prefix(12))" }
 
     /// One line of the audit detail: the tool an alias stands for and a decision that was not a plain allow.
     static func activityDetail(_ record: [String: Any]) -> String {

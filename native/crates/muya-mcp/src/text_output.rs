@@ -101,6 +101,8 @@ pub(crate) fn render_result(
     }
     let text = if name == "schedules_list" {
         encode_schedules(&data)
+    } else if name == "search_tools" && data["source"].is_string() {
+        nested_search(&data)
     } else if matches!(name, "search_tools" | "mcp_list_servers") {
         // Agent, operator, local and remote server rows deliberately expose different fields.
         data.to_string()
@@ -122,6 +124,7 @@ pub(crate) fn render_result(
                 | "add_secret"
                 | "update_secret"
                 | "model_provider_propose"
+                | "muya_agent"
         )
         || (name == "ssh_session_exec" && data["timedOut"] == true)
         || (matches!(name, "mcp_add_server" | "mcp_update_server")
@@ -137,6 +140,19 @@ pub(crate) fn render_result(
 
 fn text_block(text: String) -> Value {
     json!({ "type": "text", "text": text })
+}
+
+/// Carry schemas as JSON cells in the TOON table so argument names remain visible to the model.
+pub(crate) fn nested_search(data: &Value) -> String {
+    let mut table = data.clone();
+    if let Some(hits) = table["hits"].as_array_mut() {
+        for hit in hits {
+            if let Some(schema) = hit.as_object_mut().and_then(|o| o.get_mut("inputSchema")) {
+                *schema = json!(schema.to_string());
+            }
+        }
+    }
+    table_object(&table).unwrap_or_else(|| data.to_string())
 }
 
 /// Schedule types have different fields, some with arrays. Carry nested cells as compact

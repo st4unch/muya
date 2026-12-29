@@ -7,6 +7,8 @@ import AppKit
 final class McpServersView: NSView, NSSearchFieldDelegate {
     private let service: ResourcesService
     private let manager: GatewayManager
+    private let requests: RequestCenter
+    private var revealKey: String?
     let inspector: McpServerDrawer
     private let list = McpTable(McpColumns.servers, label: "MCP servers")
     private var split: McpSplit!
@@ -42,11 +44,13 @@ final class McpServersView: NSView, NSSearchFieldDelegate {
     var emptyText: String { list.empty.isHidden ? "" : list.empty.text }
     var sort: McpSort? { list.sort }
 
-    init(service: ResourcesService, manager: GatewayManager) {
-        self.service = service; self.manager = manager
-        inspector = McpServerDrawer(service: service, manager: manager)
+    init(service: ResourcesService, manager: GatewayManager, requests: RequestCenter) {
+        self.service = service; self.manager = manager; self.requests = requests
+        inspector = McpServerDrawer(service: service, manager: manager, requests: requests)
         super.init(frame: .zero)
+        list.requests = requests
         build()
+        NotificationCenter.default.addObserver(self, selector: #selector(requestsChanged), name: RequestCenter.changed, object: requests)
         manager.onChange = { [weak self] in self?.reload() }
         reload()
     }
@@ -83,6 +87,7 @@ final class McpServersView: NSView, NSSearchFieldDelegate {
         inspector.drawer.onClose = { [weak self] in _ = self?.closeInspector() }
         inspector.onToggle = { [weak self] r, on in self?.toggle(r, on) }
         inspector.onAction = { [weak self] a, r in self?.run(a, r) }
+        inspector.onSearchInside = { [weak self] r, on in self?.manager.setSearchInside(r.name, on) { [weak self] ok in if !ok { self?.reload() } } }
         inspector.onMenu = { [weak self] r, v in self?.showMenu(r, under: v) }
         inspector.onWide = { [weak self] on in self?.split.wide = on }
     }
@@ -109,6 +114,11 @@ final class McpServersView: NSView, NSSearchFieldDelegate {
 
     private func row(_ key: String) -> McpRow? { allRows.first { $0.key == key } }
 
+    @objc private func requestsChanged() {
+        list.show(visibleRows.map(cells))
+        if let key = selectedKey, let r = row(key) { inspector.show(r, names: names) }
+    }
+
     /// The manager's data changed: redraw what differs, keep the filters, the order, the selection and the scroll position.
     func reload() {
         allRows = manager.serverRows
@@ -126,6 +136,7 @@ final class McpServersView: NSView, NSSearchFieldDelegate {
         else { list.empty.show("", icon: .server) }
         if let key = inspectorState.selection, let r = row(key) { inspector.show(r, names: names) }
         applyLayout()
+        if let key = revealKey, row(key) != nil { openRequest(key) }
     }
 
     private func cells(_ r: McpRow) -> McpTableRow {
@@ -138,7 +149,8 @@ final class McpServersView: NSView, NSSearchFieldDelegate {
             "status": .status(r.status.tone, r.status.text, help: McpTableLogic.statusHelp(r)),
             "enabled": .toggle(on, label: "Enable \(r.name)", help: on == nil ? McpTableLogic.lockReason(r) : on! ? "Enabled. Click to disable." : "Disabled. Click to enable."),
             "actions": .menu(label: "Actions for \(r.name)"),
-        ], spoken: "\(r.name), \(workspace), managed by \(r.owner), \(r.connection), status \(r.status.text)" + (on.map { $0 ? ", enabled" : ", disabled" } ?? ", read-only"), dimmed: r.pending)
+        ], spoken: "\(r.name), \(workspace), managed by \(r.owner), \(r.connection), status \(r.status.text)" + (on.map { $0 ? ", enabled" : ", disabled" } ?? ", read-only"), dimmed: r.pending,
+           request: r.pending ? requests.request("server:" + r.name) : nil)
     }
 
     private func showBanner() {
@@ -199,6 +211,24 @@ final class McpServersView: NSView, NSSearchFieldDelegate {
     func focusSearch() { window?.makeFirstResponder(search) }
 
     // MARK: Selection and keys
+
+    func revealRequest(_ name: String) {
+        let key = "muya:" + name
+        if row(key) != nil { openRequest(key) }
+        else { revealKey = key; manager.load() }
+    }
+
+    private func openRequest(_ key: String) {
+        revealKey = nil
+        if !visibleRows.contains(where: { $0.key == key }) { clearFilters() }
+        select(key: key, open: true)
+        inspector.select(subtab: .overview)
+    }
+
+    #if MUYA_TEST_HOOKS
+    var debugWidths: [[CGFloat]] { list.debugWidths }
+    func debugRequestRow(_ name: String) -> RequestCard? { list.debugRequest("muya:" + name) }
+    #endif
 
     func select(key: String?, open: Bool) {
         refreshMode()

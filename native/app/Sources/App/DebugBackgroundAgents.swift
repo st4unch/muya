@@ -14,12 +14,26 @@ extension DebugServer {
         }
         func json(_ v: Any) -> String { (try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys])).map { String(decoding: $0, as: UTF8.self) } ?? "error: json" }
         switch cmd {
+        case "bg-store-wait":
+            let v = c.requestsBar.card("store:all")
+            let rows = page.runsView.rows.filter { !$0.unlock.isHidden }
+            return json(["cards": c.requestsBar.visibleRequests.filter { $0.kind == .store }.count,
+                         "title": v?.request.title ?? "", "names": v?.request.facts.map(\.value) ?? [],
+                         "buttons": v?.debugButtons.keys.sorted() ?? [], "unlockSheet": VaultUnlock.sheet?.window.isVisible == true,
+                         "rows": rows.map { ["name": $0.item.name, "state": $0.texts.state, "unlock": $0.unlock.isEnabled] as [String: Any] }])
+        case "bg-store-press":
+            if arg == "notice" { return c.store.notifier.debugClickStoreWait() ? "ok" : "error: no store notice" }
+            if let row = page.runsView.rows.first(where: { $0.item.name == arg }) { return press(row.unlock) }
+            return press(c.requestsBar.card("store:all")?.debugButtons["unlock"])
+        case "bg-store-cancel":
+            guard let sheet = VaultUnlock.sheet, sheet.window.isVisible else { return "error: no unlock sheet" }
+            sheet.close(); return "ok"
         case "bg-state":
             page.layoutSubtreeIfNeeded()
             return json(["claude": page.claudeStatus, "pi": page.piRow.text, "claudeStep": page.claudeStep.isHidden ? "" : page.claudeStep.title, "claudeUsage": page.claudeUsage.text, "piUsage": page.piRow.usage.text, "piWidth": Int(page.piRow.textWidth), "piButtons": page.piRow.buttons.keys.map(\.rawValue).sorted(), "message": page.messageText, "summary": page.summaryText, "runs": page.runsView.debugState, "form": page.form != nil, "cards": page.cards.map { k -> [String: Any] in
                 ["name": k.agent.name, "id": k.agent.id, "engine": k.engineText, "state": k.agent.stateLabel, "body": k.agent.body, "facts": Dictionary(uniqueKeysWithValues: k.factsView.facts.map { ($0.label, $0.value) }), "factsCut": k.isOpened && k.factsView.isCut, "usage": k.usage.text, "whyNot": k.whyNotText, "task": k.taskText, "hint": k.agent.hint ?? "", "problem": k.agent.problem ?? "", "refusal": k.refusalText, "draft": k.field.stringValue, "height": Int(k.frame.height), "width": Int(k.frame.width),
                  "open": k.isOpened, "result": k.resultText, "boxHeight": Int(k.replyBoxHeight), "boxLength": k.replyBoxLength, "boxSelectable": k.replyIsSelectable, "held": k.agent.lastReply.unicodeScalars.count,
-                 "asks": k.askCards.map { ["tool": $0.ask.tool, "detail": $0.ask.detail] }, "buttons": [("stop", k.stop), ("close", k.close), ("remove", k.remove), ("again", k.again), ("send", k.send)].filter { !$0.1.isHiddenOrHasHiddenAncestor && $0.1.isEnabled }.map(\.0)]
+                 "asks": k.agent.asks.map { ["tool": $0.tool, "detail": $0.detail] }, "buttons": [("unlock", k.unlock), ("stop", k.stop), ("close", k.close), ("remove", k.remove), ("again", k.again), ("send", k.send)].filter { !$0.1.isHiddenOrHasHiddenAncestor && $0.1.isEnabled }.map(\.0)]
             }])
         case "bg-crews":
             page.layoutSubtreeIfNeeded()
@@ -61,12 +75,16 @@ extension DebugServer {
             if w[1] == "start" { return press(r.start) }
             r.choices.first?.run(); return "ok"
         case "bg-bar":
-            let b = c.backgroundBar
-            b.superview?.layoutSubtreeIfNeeded()
-            return json(["hidden": b.isHidden, "height": Int(b.frame.height), "rows": b.asks.map { a in ["agent": a.agentName, "tool": a.tool, "buttons": (b.buttons["\(a.agentID)/\(a.id)"] ?? [:]).keys.sorted()] as [String: Any] }])
-        case "bg-bar-press":   // bg-bar-press <allow|deny|review>: on the first row
-            guard let a = c.backgroundBar.asks.first else { return "error: no question" }
-            return press(c.backgroundBar.buttons["\(a.agentID)/\(a.id)"]?[arg])
+            let b = c.requestsBar
+            b.window?.layoutIfNeeded()
+            let asks = c.store.background.asks.filter { b.card(RequestLogic.ask($0).id) != nil }
+            return json(["hidden": b.isHidden, "height": Int(b.frame.height), "rows": asks.map { a in
+                let buttons = b.card(RequestLogic.ask(a).id)?.debugButtons.keys.map { $0 == "approve" ? "allow" : $0 == "reject" ? "deny" : $0 }.sorted() ?? []
+                return ["agent": a.agentName, "tool": a.tool, "buttons": buttons] as [String: Any]
+            }])
+        case "bg-bar-press":
+            guard let a = c.requestsBar.visibleRequests.first(where: { $0.kind == .ask }) else { return "error: no question" }
+            return press(c.requestsBar.card(a.id)?.debugButtons[arg == "allow" ? "approve" : arg == "deny" ? "reject" : arg])
         case "bg-claude-step": return press(page.claudeStep)
         case "bg-pi":   // bg-pi <install|installNode|updateNode|signIn|signOut|cancel|openLink>
             return press(BackgroundAgentsLogic.Pi.Action(rawValue: arg).flatMap { page.piRow.buttons[$0] })
@@ -75,7 +93,10 @@ extension DebugServer {
             if w[1] == "shut" { return k.isOpened ? press(page.runsView.close) : "error: not open" }
             page.runsView.reveal("agent:" + k.agent.id)
             if w[1] == "open" { return "ok" }
-            return press(["stop": k.stop, "close": k.close, "remove": k.remove, "again": k.again, "send": k.send, "allow": k.askCards.first?.allow, "deny": k.askCards.first?.deny][w[1]] ?? nil)
+            if w[1] == "allow" || w[1] == "deny" {
+                return press(k.agent.asks.first.flatMap(k.askCard)?.debugButtons[w[1] == "allow" ? "approve" : "reject"])
+            }
+            return press(["unlock": k.unlock, "stop": k.stop, "close": k.close, "remove": k.remove, "again": k.again, "send": k.send][w[1]])
         case "bg-runs":   // bg-runs tab <running|history> | find [text] | kind <crews|agents> | menu
             let v = w.count > 1 ? arg.split(separator: " ", maxSplits: 1).map(String.init)[1] : "", r = page.runsView!
             switch w.first {
@@ -99,15 +120,17 @@ extension DebugServer {
         case "bg-form":   // bg-form open | name|task|folder|model <text> | rules on | start | cancel | error
             let p = arg.split(separator: " ", maxSplits: 1).map(String.init), v = p.count > 1 ? p[1] : ""
             if p.first == "open" { page.openForm(); return page.form == nil ? "error: no form" : "ok" }
+            if p.first == "sent" { return BackgroundAgentForm.debugSentTools.map { "[" + $0.joined(separator: ",") + "]" } ?? "nothing sent" }
             guard let f = page.form else { return "error: no form" }
             switch p.first {
             case "name": f.name.stringValue = v; case "task": f.task.string = v; case "folder": f.folder.stringValue = v; case "model": f.model.stringValue = v
             case "engine": f.choose(engine: v == "auto" ? "" : v)
             case "role": f.roleSelect.selected = max(0, f.roleSelect.titles.firstIndex(of: v) ?? 0); f.roleSelect.onChange?(f.roleSelect.selected)
             case "tools":
-                f.toolButtons.filter { v.split(separator: ",").contains(Substring($0.title)) }.forEach { $0.performClick(nil) }
+                f.toolButtons.filter { b in v.split(separator: ",").contains { b.title == $0 || b.title == "\($0) (default)" } }.forEach { $0.performClick(nil) }
                 if let b = f.toolButtons.last { b.scrollToVisible(b.bounds.insetBy(dx: 0, dy: -40)) }
                 return f.toolButtons.map { ($0.state == .on ? "+" : "") + $0.title }.joined(separator: ",")
+            case "see-ticks": return f.toolButtons.map { ($0.state == .on ? "+" : "") + $0.title }.joined(separator: ",")
             case "task-help": return f.taskHelpText
             case "see-task": return f.task.string
             case "see-tools": return f.pickedTools.joined(separator: ",") + "|" + f.toolHelpText
@@ -129,7 +152,7 @@ extension DebugServer {
 private extension AgentRunsView {
     var debugState: [String: Any] {
         ["tab": tab == .running ? "running" : "history", "running": running.count, "history": history.count, "calls": running.calls, "listHidden": listIsHidden, "detailsHidden": detailsAreHidden, "empty": emptyText, "width": Int(bounds.width), "height": Int(bounds.height),
-         "rows": rows.map { ["name": $0.texts.name, "line": $0.texts.line, "state": $0.texts.state, "time": $0.texts.time, "on": $0.isOn] as [String: Any] }]
+         "rows": rows.map { ["name": $0.texts.name, "line": $0.texts.line, "state": $0.texts.state, "time": $0.texts.time, "labels": $0.labels, "on": $0.isOn] as [String: Any] }]
     }
 }
 #endif

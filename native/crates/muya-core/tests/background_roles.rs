@@ -86,6 +86,26 @@ fn each_role_brings_its_text_model_and_tools() {
 }
 
 #[test]
+fn an_agent_with_the_connected_servers_is_told_once_how_to_use_them() {
+    let d = tempfile::tempdir().unwrap();
+    let (m, _) = manager(d.path(), Ready::Yes, Ready::No);
+    let told = || args(d.path()).matches("found with search_tools and called with run_tool").count();
+    for role in ["", "planner", "worker"] {
+        let v = m.start(Who::Agent("s"), StartReq { tools: Some(vec!["mcp".into()]), ..req(d.path(), role, "x") }).unwrap();
+        wait(&m, &v, "idle");
+        assert_eq!(told(), 1, "{role}");
+    }
+    let v = m.start(Who::Agent("s"), StartReq { tools: Some(vec!["skills".into()]), ..req(d.path(), "worker", "y") }).unwrap();
+    let v = wait(&m, &v, "idle");
+    assert_eq!(told(), 0);
+    let id = v["id"].as_str().unwrap();
+    m.attach(Who::Agent("s"), id, &["mcp".into()]).unwrap();
+    m.send(Who::Agent("s"), id, "x").unwrap();
+    wait(&m, &v, "idle");
+    assert_eq!(told(), 1, "attached later");
+}
+
+#[test]
 fn every_role_runs_on_either_engine_and_automatic_takes_one_that_can() {
     use Ready::{Full, No, Yes};
     let d = tempfile::tempdir().unwrap();
@@ -168,7 +188,7 @@ fn a_reading_role_is_never_opened_wider_and_uses_are_counted() {
     m.send(Who::Operator, v["id"].as_str().unwrap(), "DIE").unwrap();
     wait(&m, &v, "failed");
     let w = seen.lock().unwrap().last().unwrap().clone();
-    assert!(w.files == Files::Read && w.role_text == ROLES[0].text, "a reopened agent keeps its role");
+    assert!(w.files == Files::Read && w.role_text.starts_with(ROLES[0].text), "a reopened agent keeps its role");
     m.remove(v["id"].as_str().unwrap()).unwrap();
     drop(m);
     let (m, _) = manager(d.path(), Ready::Yes, Ready::No);

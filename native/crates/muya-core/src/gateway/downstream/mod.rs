@@ -3,11 +3,15 @@
 mod agent;
 mod approval;
 mod clients;
+mod calls;
 mod config;
+mod nested;
 mod oauth;
 mod oauth_protocol;
 mod policy;
 mod process;
+mod rules;
+mod standing;
 // The model proxy of the background agents shares its address and header rules.
 pub(crate) mod remote;
 #[cfg(test)]
@@ -31,20 +35,19 @@ use zeroize::Zeroizing;
 
 pub use agent::{agent_definition, system_addresses};
 pub use clients::{Client, ClientSource};
-pub use config::Definition;
+pub use config::{Definition, Transport};
 pub use process::Audited;
 use config::{Consent, Record, Store};
 
 const OUTPUT_LIMIT: usize = 256 * 1024;
 const IDLE: Duration = Duration::from_secs(600);
 const CRASH_WINDOW: Duration = Duration::from_secs(300);
-const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub type Result<T> = std::result::Result<T, Failure>;
 type Secret = (String, Zeroizing<String>);
 type Emit = dyn Fn(&str, Value) + Send + Sync;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Failure {
     pub kind: &'static str,
     pub message: String,
@@ -89,6 +92,8 @@ struct State {
     next_oauth: u64,
     policies: policy::Policies,
     pending: HashMap<String, approval::Pending>,
+    calls: HashMap<String, calls::Call>,
+    inner: nested::Cache,
 }
 
 pub struct Gateway {
@@ -96,13 +101,33 @@ pub struct Gateway {
     home: PathBuf,
     state: Mutex<State>,
     slots: Arc<Semaphore>,
-    startup: tokio::sync::Mutex<()>,
+    startup: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     emit: Arc<Emit>,
     idle: Duration,
     vault: std::sync::OnceLock<std::sync::Weak<crate::credstore::CredStore>>,
     executor: std::sync::OnceLock<tokio::runtime::Handle>,
     oauth_vault: std::sync::OnceLock<Arc<dyn OAuthVault>>,
     approval_ms: std::sync::atomic::AtomicU64,
+    reply_ms: std::sync::atomic::AtomicU64,
+    prepare: std::sync::OnceLock<Prepare>,
+}
+
+/// Runs before a server is started, with its name; it may take longer than a server may take to start.
+pub type Prepare = Box<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>;
+
+/// For a server without credentials.
+struct NoVault;
+
+impl VaultAccess for NoVault {
+    fn unlocked(&self) -> bool {
+        false
+    }
+    fn secret(&self, _: &str) -> Result<zeroize::Zeroizing<String>> {
+        Err(Failure::new("vault_locked", "This server has no credentials."))
+    }
+    fn redactions(&self) -> Vec<Secret> {
+        vec![]
+    }
 }
 
 impl Gateway {
@@ -126,7 +151,9 @@ impl Gateway {
             emit,
             vault: Default::default(),
             executor: Default::default(),
+            prepare: Default::default(),
             oauth_vault: Default::default(),
+            reply_ms: std::sync::atomic::AtomicU64::new(calls::REPLY_WAIT.as_millis() as u64),
             approval_ms: std::sync::atomic::AtomicU64::new(
                 if cfg!(feature = "test-hooks") {
                     std::env::var("MUYA_TEST_GATEWAY_APPROVAL_MS")
@@ -160,6 +187,10 @@ impl Gateway {
         let _ = self.vault.set(Arc::downgrade(vault));
     }
 
+    fn store(&self) -> Option<Arc<crate::credstore::CredStore>> {
+        self.vault.get().and_then(std::sync::Weak::upgrade)
+    }
+
     fn vault_redactions(&self) -> Vec<Secret> {
         let mut secrets = self
             .vault
@@ -187,7 +218,8 @@ impl Gateway {
             .filter(|r| r.enabled && !r.pending() && !r.client_relay)
             .flat_map(|r| policy::exposed(r, policies))
             .collect();
-        Some(json!({"servers":servers, "entries":tools}))
+        let search_inside = store.servers.iter().any(|r| nested::active(r));
+        Some(json!({"servers":servers, "entries":tools, "searchInside":search_inside}))
     }
 
     fn publish(&self, store: &Store, policies: &policy::Policies) -> io::Result<()> {
@@ -235,9 +267,13 @@ impl Gateway {
             let status = crate::credstore::credstore_status(&store)
                 .map_err(|_| Failure::unavailable("Could not check the vault status."))?;
             if status.initialized && !status.unlocked {
+                // A definition that names no entry has nothing to wait for.
+                if definition.has_credentials() {
+                    crate::background::waits::refuse(crate::background::waits::Refused::Locked);
+                }
                 return Err(Failure::new(
                     "vault_locked",
-                    "Unlock the vault before saving a server definition.",
+                    "The Password Store is locked: unlock it before saving a server definition.",
                 ));
             }
         }
@@ -262,6 +298,10 @@ impl Gateway {
             ));
         }
         self.precheck(&definition)?;
+        self.save_definition(definition, fingerprint)
+    }
+
+    fn save_definition(&self, definition: Definition, fingerprint: String) -> Result<()> {
         let name = definition.name.clone();
         let mut state = self.state.lock().unwrap();
         let mut next = state.config.clone();
@@ -276,8 +316,9 @@ impl Gateway {
             }
         }
         if previous.is_some_and(|r| r.consent.definition_hash == fingerprint) {
-            return Ok(());
+            return self.seal_saved(&mut state, &name);
         }
+        self.unseal(&name, &state.config)?;
         let enabled = previous.is_none_or(|r| r.enabled);
         let record = Record {
             definition,
@@ -287,8 +328,10 @@ impl Gateway {
             },
             enabled,
             client_relay: false,
+            search_inside: false,
             tools: vec![],
             added_by: None,
+            held_off: previous.is_some_and(|r| r.held_off && !r.enabled),
         };
         match next.servers.iter().position(|r| r.definition.name == name) {
             Some(i) => next.servers[i] = record,
@@ -307,10 +350,44 @@ impl Gateway {
             self.delete_oauth(&name);
             state.crashes.remove(&name);
         }
-        result
+        result.and_then(|()| self.seal_saved(&mut state, &name))
+    }
+
+    /// Set once, by the part of Muya that owns servers which need a preparation.
+    pub fn on_prepare(&self, prepare: Prepare) {
+        let _ = self.prepare.set(prepare);
+    }
+
+    async fn prepared(self: &Arc<Self>, name: &str) -> Result<()> {
+        if self.prepare.get().is_none() {
+            return Ok(());
+        }
+        let (me, name) = (self.clone(), name.to_string());
+        tokio::task::spawn_blocking(move || me.prepare.get().map_or(Ok(()), |f| f(&name)))
+            .await
+            .map_err(|_| Failure::unavailable("The server could not be prepared."))?
+            .map_err(Failure::unavailable)
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.state.lock().unwrap().config.servers.iter().any(|r| r.definition.name == name)
+    }
+
+    /// A server of Muya itself, whose program is ready to start, and its tools. It holds no credential, so a locked vault does not matter.
+    pub async fn put_own(self: &Arc<Self>, definition: Definition) -> Result<()> {
+        if definition.has_credentials() {
+            return Err(Failure::bad("A server of Muya has no credentials."));
+        }
+        let (name, hash) = (definition.name.clone(), definition.fingerprint()?);
+        self.save_definition(definition, hash)?;
+        self.discover_ready(&name, &NoVault).await
     }
 
     pub fn enable(self: &Arc<Self>, name: &str, enabled: bool) -> Result<()> {
+        self.enable_by(name, enabled, false)
+    }
+
+    pub(super) fn enable_by(self: &Arc<Self>, name: &str, enabled: bool, agent: bool) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         let mut next = state.config.clone();
         let record = next
@@ -324,7 +401,23 @@ impl Gateway {
                 "Approve or reject this server first: an agent added it.",
             ));
         }
+        if agent && enabled && !record.enabled && record.held_off {
+            return Err(Failure::new("tool_disabled", "The operator switched this server off. Only the operator can turn it on, on Muya's MCP page."));
+        }
+        let was = record.clone();
         record.enabled = enabled;
+        if enabled {
+            record.held_off = false;
+        } else if !agent && !record.pending() {
+            record.held_off = true;
+        }
+        if was.held_off != record.held_off {
+            // Switching off works with a locked store too; the next unlock saves it there.
+            match self.reseal(&was, record) {
+                Err(e) if enabled => return Err(e),
+                _ => {}
+            }
+        }
         let result = self.persist(&mut state, next);
         if !enabled
             && state
@@ -358,6 +451,7 @@ impl Gateway {
     fn remove_in(&self, state: &mut State, name: &str) -> Result<()> {
         let mut next = state.config.clone();
         next.servers.retain(|r| r.definition.name != name);
+        self.unseal(name, &state.config)?;
         let result = self.persist(state, next);
         if !state
             .config
@@ -390,6 +484,7 @@ impl Gateway {
     }
 
     fn stop(state: &mut State, name: &str) {
+        state.inner.remove_server(name);
         if let Some(draining) = state.draining.remove(name) {
             for connection in draining.iter().filter_map(std::sync::Weak::upgrade) {
                 connection.cancel.cancel();
@@ -419,8 +514,16 @@ impl Gateway {
     }
 
     pub fn list(&self) -> Value {
+        if let Some(store) = self.store() {
+            // Another copy of Muya may have renamed an entry.
+            crate::credstore::refresh(&store);
+        }
         let state = self.state.lock().unwrap();
         let servers: Vec<_> = state.config.servers.iter().filter(|r| !r.client_relay).map(|record| {
+            // For the app: whether "always allow" can be offered, and which rule approved it.
+            let target = rules::target(&record.definition);
+            let by = record.added_by.as_ref();
+            let rule = by.and_then(|by| by.rule.as_ref()).zip(target.as_ref()).map(|(id, (host, _))| json!({"id": id, "host": host}));
             let name = &record.definition.name;
             let oauth = state.oauth.get(name);
             let status = if record.pending() { "pending_approval" }
@@ -429,11 +532,26 @@ impl Gateway {
                 else if state.crashes.get(name).is_some_and(|c| c.len() >= 3) { "error" }
                 else if state.running.contains_key(name) { "running" }
                 else { "idle" };
+            // A waiting server is approved with the hash of all that is shown.
+            let mut consent = json!(record.consent);
+            let mut wants = Value::Null;
+            if record.pending() {
+                let (hash, named) = self.shown(record);
+                consent["definitionHash"] = json!(hash);
+                wants = agent::wants(&record.definition, by.and_then(|a| a.network.as_deref()));
+                for secret in wants["secrets"].as_array_mut().into_iter().flatten() {
+                    if let Some((_, Some(was))) = secret["name"].as_str().and_then(|name| named.get(name)) {
+                        secret["was"] = json!(was);
+                    }
+                }
+            }
             json!({"definition":record.definition, "enabled":record.enabled, "status":status,
-                "consent":record.consent, "toolCount":record.tools.len(), "lastCall":state.last_call.get(name),
+                "consent":consent, "toolCount":record.tools.len(), "lastCall":state.last_call.get(name),
                 "unsandboxed":record.definition.unsandboxed(),"auth":record.definition.auth_method(),
                 "addedBy":record.added_by, "pending":record.pending(),
-                "wants": if record.pending() { agent::wants(&record.definition, record.added_by.as_ref().and_then(|a| a.network.as_deref())) } else { Value::Null },
+                "canAllow": record.pending() && target.is_some(), "rule": rule,
+                "searchInside":record.search_inside, "nested":nested::pair(&record.tools).is_some(),
+                "wants": wants,
                 "tokenExpiry": oauth.and_then(oauth::Status::expires_at)})
         }).collect();
         json!({"servers":servers})
@@ -555,9 +673,10 @@ impl Gateway {
             .ok_or_else(|| Failure::unavailable("The requested server is unavailable."))?;
         // Belt and braces: a pending record is also disabled, but nothing may start for it by any path.
         if record.pending() {
+            let waits = "This server waits for the operator's approval, in Muya's request card or on the MCP page.";
             return Err(Failure::new(
                 "pending_approval",
-                "This server is pending operator approval in Muya > Settings > MCP.",
+                record.added_by.as_ref().and_then(|a| a.reason.as_deref()).unwrap_or(waits),
             ));
         }
         if !record.enabled {
@@ -581,8 +700,9 @@ impl Gateway {
     }
 
     pub fn describe(&self, id: &str) -> Result<Value> {
-        let (server, requested) =
-            muya_tool_catalog::split_id(id).ok_or_else(|| Failure::bad("Use a server.tool id."))?;
+        let Some(muya_tool_catalog::ToolId::Server(server, requested)) = muya_tool_catalog::parse_id(id) else {
+            return Err(Failure::bad("Use a server.tool id."));
+        };
         let record = self.record(server)?;
         if record.client_relay {
             return Err(Failure::unavailable("The server is managed by its client."));
@@ -645,6 +765,9 @@ impl Gateway {
             }
         }
         if entry.tools != tools {
+            if nested::pair(&entry.tools) != nested::pair(&tools) {
+                state.inner.remove_server(name);
+            }
             entry.tools = tools;
             self.persist(&mut state, next)?;
         }
@@ -732,7 +855,7 @@ impl VaultAccess for crate::credstore::CredStore {
 
     fn secret(&self, reference: &str) -> Result<Zeroizing<String>> {
         if !self.unlocked() {
-            return Err(Failure::new("vault_locked", "Unlock the vault in Muya."));
+            return Err(Failure::new("vault_locked", "The Password Store is locked: the user has to unlock it in Muya."));
         }
         crate::credstore::secret_for_ref(self, reference).map_err(|_| {
             Failure::new(
@@ -808,7 +931,7 @@ impl<H: crate::broker::BrokerHost> VaultAccess for BrokerVault<'_, H> {
 
     fn secret(&self, reference: &str) -> Result<Zeroizing<String>> {
         if !self.unlocked() {
-            return Err(Failure::new("vault_locked", "Unlock the vault in Muya."));
+            return Err(Failure::new("vault_locked", "The Password Store is locked: the user has to unlock it in Muya."));
         }
         self.0.vault_secret_for_ref(reference).map_err(|_| {
             Failure::new(

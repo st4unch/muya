@@ -6,11 +6,11 @@ use serde_json::{json, Value};
 /// `mcp_add_server`, `mcp_update_server`, `mcp_list_servers`, `mcp_remove_server`, `list_terminals`, the four
 /// background agent and crew tools, the three for installed skills and agents, `muya_agent`, a model provider proposal and the model list.
 pub fn native_tools_json() -> Value {
-    json!({
+    let mut list = json!({
         "tools": [
             {
                 "name": "mcp_add_server",
-                "description": "Add an MCP server to Muya's gateway so agents reach its tools through search_tools and run_tool. Give `url` (remote https) or `program` (local, sandboxed). A credential is never a value: name a vault secret in `secret` and say how to send it in `sendAs`: \"bearer\", \"header:<Name>\" or \"query:<param>\"; a local server takes secrets as `env` {VAR: secret name}. The server starts PENDING: nothing connects, starts or sends a credential, and none of its tools is offered, until the operator approves it in Muya > Settings > MCP (the operator is notified). Refused: an existing name (any case), an unknown secret, a host that is loopback/private, an unverified caller.",
+                "description": "Add an MCP server to Muya's gateway so agents reach its tools through search_tools and run_tool. Give `url` (remote https) or `program` (local, sandboxed). A credential is never a value: name a vault secret in `secret` and say how to send it in `sendAs`: \"bearer\", \"header:<Name>\" or \"query:<param>\"; a local server takes secrets as `env` {VAR: secret name}. The answer says whether it is in use at once or PENDING. While it is pending nothing connects, starts or sends a credential, and none of its tools is offered, until the operator approves it in the request card that Muya shows, or on the MCP page; one line tells this session what they decided. Hosts of the internal network are accepted. Refused: an existing name (any case), an unknown secret, a host that does not resolve or has a cloud metadata, link-local or reserved address, an unverified caller.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -28,7 +28,7 @@ pub fn native_tools_json() -> Value {
             },
             {
                 "name": "mcp_update_server",
-                "description": "Edit a gateway server an agent added; give only the fields to change: `url` (remote), `program`, `args`, `env` (local), the credential (`secret`, `sendAs`, or `sendAs` \"none\" to drop it) or `enabled`. Same checks as adding. Changing url/program/args/env/credential switches the server off and back to pending: the operator must approve it again; you cannot turn a pending server on, only off. Servers the operator added are edited in Settings > MCP. No rename: remove and add.",
+                "description": "Edit a gateway server an agent added; give only the fields to change: `url` (remote), `program`, `args`, `env` (local), the credential (`secret`, `sendAs`, or `sendAs` \"none\" to drop it) or `enabled`. Same checks as adding. Changing url/program/args/env/credential switches the server off and back to pending: the operator must approve it again; you cannot turn a pending server on, only off. Servers the operator added are edited on Muya's MCP page. No rename: remove and add.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -52,7 +52,7 @@ pub fn native_tools_json() -> Value {
             },
             {
                 "name": "mcp_remove_server",
-                "description": "Remove a gateway server that an agent added with mcp_add_server. A server the operator added is refused: only the operator removes those, in Settings > MCP.",
+                "description": "Remove a gateway server that an agent added with mcp_add_server. A server the operator added is refused: only the operator removes those, on Muya's MCP page.",
                 "inputSchema": {
                     "type": "object",
                     "properties": { "name": { "type": "string", "description": "The server's name (from mcp_list_servers)." } },
@@ -67,7 +67,7 @@ pub fn native_tools_json() -> Value {
             },
             {
                 "name": "start_background_agent",
-                "description": "Hand a task to a new agent that runs in the background: no terminal tab opens. It starts lean (only file and shell tools, none of your MCP servers, skills or settings), so put everything it needs in `task` and attach the Muya tools the task needs with `tools`. It works without asking: claude with permission checks off, pi with a shell that writes only in `cwd` and has no network, where a command that needs more asks. Questions go to the operator; you cannot answer them. A one-line message comes into this session when it finishes, fails or needs the operator (`notify`), so do not poll: go on or end your turn, then read the result with read_background_agents and close it. For an agent the user wants to watch in a tab, use open_session.",
+                "description": "Hand a task to a new agent that runs in the background: no terminal tab opens. It sees only `task` and the folder, plus any Muya tools attached explicitly or by the operator's defaults. It does not inherit the caller's MCP servers or settings. The answer says what was attached. It works without asking: claude with permission checks off, pi with a shell that writes only in `cwd` and has no network, where a command that needs more asks. Questions go to the operator; you cannot answer them. A one-line message comes into this session when it finishes, fails or needs the operator (`notify`), so do not poll: go on or end your turn, then read the result with read_background_agents and close it. For an agent the user wants to watch in a tab, use open_session.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -78,7 +78,7 @@ pub fn native_tools_json() -> Value {
                         "engine": { "type": "string", "enum": ["claude", "pi"], "description": "Default: the role's choice, else claude, or pi when the operator set a custom default model. claude uses the operator's Claude Code sign-in. pi uses the operator's ChatGPT plan, another sign-in or key set up in Pi, or a model the operator added under Agents › Configuration; the operator sets Pi up once on Muya's Agents page." },
                         "model": { "type": "string", "description": "Leave it out unless the user asked for a certain model or the task clearly needs one. Then take a name from background_agent_models, exactly as listed; prefer an alias, which follows new versions. Default: the engine's own default." },
                         "projectRules": { "type": "boolean", "description": "Also load that folder's CLAUDE.md (pi: AGENTS.md and CLAUDE.md) and, for claude, its project settings. Default false." },
-                        "tools": { "type": "array", "items": { "type": "string" }, "description": "Muya tools to attach. Groups: ssh, secrets (used by name, the values stay hidden), mcp (the servers connected to Muya), skills (find and load installed skills), sessions, operations, schedules, bridge, misc; all; or single tool names such as ssh_run. Each costs it tokens, so attach what the task needs. They run outside its sandbox. planner and recheck get only the ones that read. More can be attached later with send_to_background_agent." },
+                        "tools": { "type": "array", "items": { "type": "string" }, "description": "Omit to use the operator's defaults; [] attaches no groups. With a secrets list no defaults are attached; you can still explicitly attach mcp. An explicit list replaces defaults. Groups: ssh, secrets (used by name, the values stay hidden), mcp (the servers connected to Muya), skills (find and load installed skills), sessions, operations, schedules, bridge, misc; all; or single tool names such as ssh_run. Each costs it tokens, so attach what the task needs. They run outside its sandbox. planner and recheck get only the ones that read. More can be attached later with send_to_background_agent." },
                         "secrets": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Names of Password Store entries this agent may use, at most 16. It can name no other entry. Attached SSH servers and operations work only with these entries too." },
                         "notify": { "type": "boolean", "description": "Send this session one line when it stops or needs the operator. Default true. The answer says `notify: false` with the reason when this session is in no tab of Muya; look with read_background_agents then." }
                     },
@@ -152,7 +152,7 @@ pub fn native_tools_json() -> Value {
             },
             {
                 "name": "run_crew",
-                "description": "Give a crew a goal in a folder. It works through its todo by itself, with a check at the end and a limit on tries, and changes files there without asking. Do not change that folder yourself meanwhile. With `only` just those steps run, so you can use one part of a crew. Follow it with read_crew_run.",
+                "description": "Give a crew a goal in a folder. It works through its todo by itself, with a check at the end and a limit on tries, and changes files there without asking. Do not change that folder yourself meanwhile. With `only` just those steps run, so you can use one part of a crew. The answer says what tools each member will get. Follow it with read_crew_run.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -160,6 +160,7 @@ pub fn native_tools_json() -> Value {
                         "goal": { "type": "string", "description": "What should be true at the end, with the context: the crew sees nothing of your conversation. No secrets." },
                         "cwd": { "type": "string", "description": "Full path of the existing folder it works in." },
                         "secrets": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Names of Password Store entries members that may change files can use, at most 16. They can name no other entry. Attached SSH servers and operations work only with these entries too." },
+                        "tools": { "type": "array", "items": { "type": "string" }, "description": "Optional tools for every member of this run. Omit to keep each saved choice or use the operator's defaults if the member has no choice. [] attaches no groups. No defaults with a secrets list." },
                         "only": { "type": "array", "items": { "type": "string" }, "description": "Ids of steps. The others are left out, and nothing waits for them." },
                         "projectRules": { "type": "boolean", "description": "Also load that folder's CLAUDE.md or AGENTS.md. Default false." }
                     },
@@ -248,18 +249,18 @@ pub fn native_tools_json() -> Value {
             },
             {
                 "name": "muya_agent",
-                "description": "Give work to an agent or a crew of Muya. Think of it whenever you are about to start a subagent. Prefer it when the work is long, should go on after this session ends, should run on another engine (Claude or Pi), must be planned, done and checked without anyone watching, or when the user asks for a crew, a team or background work. Use your own subagent, or no agent, for short lookups and small jobs. With `crew` a team works through the task with a check at the end; otherwise one agent does it. Both see only `task` and the folder, and change files there without asking. The answer names the tool that reads the result. Guide: read_resource(id: \"muya:skill:muya-agents\").",
+                "description": "Give work to an agent or a crew of Muya. Think of it whenever you are about to start a subagent. Prefer it when the work is long, should go on after this session ends, should run on another engine (Claude or Pi), must be planned, done and checked without anyone watching, or when the user asks for a crew, a team or background work. Use your own subagent, or no agent, for short lookups and small jobs. With `crew` a team works through the task with a check at the end; otherwise one agent does it. Both see only `task` and the folder, and change files there without asking. The answer says what was attached and names the tool that reads the result. Guide: read_resource(id: \"muya:skill:muya-agents\").",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "task": { "type": "string", "description": "The whole task with its context, the paths and the result you expect. No secrets." },
                         "cwd": { "type": "string", "description": "Full path of the existing folder it works in." },
-                        "crew": { "type": "string", "description": "A team instead of one agent: Developer (plan, code, review, test), Daily jobs (plan, do, check), Video, or another one from list_crews. Not together with role, engine, model, tools or name." },
+                        "crew": { "type": "string", "description": "A team instead of one agent: Developer (plan, code, review, test), Daily jobs (plan, do, check), Video, or another one from list_crews. Not together with role, engine, model or name." },
                         "role": { "type": "string", "enum": ["planner", "worker", "verifier", "recheck"], "description": "One ready-made agent: planner (plan only), worker (does the task), verifier (tests a result against its task), recheck (independent look for mistakes)." },
                         "name": { "type": "string", "description": "Short name for the agent. Default: made from the role." },
                         "engine": { "type": "string", "enum": ["claude", "pi"], "description": "Default: the role's choice, else claude." },
                         "model": { "type": "string", "description": "As in start_background_agent." },
-                        "tools": { "type": "array", "items": { "type": "string" }, "description": "Muya tools to attach, as in start_background_agent: groups such as ssh, secrets, mcp, skills, or single names." },
+                        "tools": { "type": "array", "items": { "type": "string" }, "description": "Omit to use the operator's defaults (or each crew member's saved choice); [] attaches no groups. An explicit list replaces those choices. With a secrets list no defaults are attached. Groups such as ssh, secrets, mcp, skills, or single names." },
                         "secrets": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Names of Password Store entries this agent may use, at most 16. It can name no other entry. Attached SSH servers and operations work only with these entries too." },
                         "projectRules": { "type": "boolean", "description": "Also load that folder's CLAUDE.md or AGENTS.md. Default false." }
                     },
@@ -331,5 +332,12 @@ pub fn native_tools_json() -> Value {
                 }
             }
         ]
-    })
+    });
+    if let Some(pack) = crate::pack() {
+        let mut extra = (pack.tools)();
+        let tools = extra["tools"].as_array_mut().expect("pack tools array");
+        let at = crate::pack_at();
+        list["tools"].as_array_mut().unwrap().splice(at..at, tools.drain(..));
+    }
+    list
 }

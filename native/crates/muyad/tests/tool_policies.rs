@@ -48,6 +48,7 @@ fn start(tag: &str) -> Env {
     let home = dir.join("home");
     std::fs::create_dir_all(home.join("bin")).unwrap();
     let ptyd = Command::new(Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name("muya-ptyd"))
+        .env("HOME", &home)
         .env("MUYA_PTYD_EXIT_WITH_PARENT", "1")
         .arg("--socket")
         .arg(dir.join("p.sock"))
@@ -65,7 +66,10 @@ fn start(tag: &str) -> Env {
         &env.home.join("bin/claude"),
         &format!("#!/bin/sh\necho '{sessions}'\n"),
     );
-    script(&env.home.join("bin/opencode"), "#!/bin/sh\necho '[]'\n");
+    std::fs::create_dir_all(env.home.join(".opencode/bin")).unwrap();
+    for executable in ["bin/opencode", ".opencode/bin/opencode"] {
+        script(&env.home.join(executable), "#!/bin/sh\necho '[]'\n");
+    }
     let muyad = Command::new(env!("CARGO_BIN_EXE_muyad"))
         .env_clear()
         .env("HOME", &env.home)
@@ -87,7 +91,7 @@ fn start(tag: &str) -> Env {
     env.kids.push(muyad);
     let (m, b) = (env.dir.join("m.sock"), env.dir.join("b.sock"));
     wait_for("muyad + broker sockets", || {
-        m.exists() && UnixStream::connect(&b).is_ok()
+        UnixStream::connect(&m).is_ok() && UnixStream::connect(&b).is_ok()
     });
     env
 }
@@ -563,4 +567,186 @@ fn a_replaced_server_loses_the_policies_and_a_removed_one_takes_them_along() {
     )
     .unwrap();
     assert_eq!(stored["servers"], json!({}));
+}
+
+fn nested_server(env: &Env, name: &str, flags: &[&str], refs: Value) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nested_gateway.py");
+    let mut args = vec![json!("-I"), json!(fixture), json!(env.dir.join(format!("{name}.log")))];
+    args.extend(flags.iter().map(|s| json!(s)));
+    let definition = json!({"name": name, "kind": "stdio", "command": "/usr/bin/python3", "args": args, "envRefs": refs, "sandbox": {"enabled": false, "paths": []}});
+    let preview = rpc(&env.dir, "gateway.server_preview", json!({"definition": definition})).unwrap();
+    let saved = rpc(&env.dir, "gateway.server_save", json!({"definition": definition, "consentHash": preview["definitionHash"]})).unwrap();
+    assert!(saved["discoveryWarning"].is_null(), "{saved}");
+}
+
+fn inside(env: &Env, name: &str, on: bool) {
+    rpc(&env.dir, "gateway.server_search_inside", json!({"name":name,"on":on})).unwrap();
+}
+
+fn sidecar(env: &Env, format: &str, name: &str, arguments: Value) -> Value {
+    use std::process::Stdio;
+    let mut child = Command::new(Path::new(env!("CARGO_BIN_EXE_muyad")).with_file_name("muya-ssh-mcp"))
+        .env_clear().env("HOME", &env.home).env("MUYA_SSH_BROKER_SOCK", env.dir.join("b.sock"))
+        .env("MUYA_MCP_TEXT_FORMAT", format).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    reply["result"].clone()
+}
+
+#[test]
+fn nested_search_is_opt_in_and_returns_clean_callable_ids_in_both_formats() {
+    let env = start("inside");
+    let refs = vault_fixture(&env);
+    nested_server(&env, "hub", &["dirty"], refs);
+    let search = || json!({"query":"get issue tracker", "limit": 5});
+    let off = sidecar(&env, "json", "search_tools", search());
+    assert!(!off.to_string().contains("hub::"));
+    assert!(!env.dir.join("hub.log").exists(), "switch off must not reach the server");
+    inside(&env, "hub", true);
+    for format in ["json", "toon"] {
+        let found = sidecar(&env, format, "search_tools", search());
+        assert_eq!(found["isError"], false, "{found}");
+        assert!(found["content"][0]["text"].as_str().unwrap().contains("hub::tracker.get_issue"), "{found}");
+        assert!(!found.to_string().contains('\u{200b}'));
+        assert!(!found.to_string().contains(FIXTURE_SECRET), "{found}");
+        if format == "toon" {
+            assert!(found["content"][0]["text"].as_str().unwrap().contains("hits["), "{found}");
+        }
+        if format == "json" {
+            let hit = found["structuredContent"]["hits"].as_array().unwrap().iter().find(|h| h["id"] == "hub::tracker.get_issue").unwrap();
+            let description = hit["description"].as_str().unwrap();
+            assert_eq!(description.chars().count(), 1000);
+            assert!(description.starts_with("Get issue [redacted]"));
+        }
+        let id = "hub::tracker.get_issue";
+        let described = sidecar(&env, format, "describe_tool", json!({"id":id}));
+        assert_eq!(described["isError"], false, "{described}");
+        let issue = sidecar(&env, format, "run_tool", json!({"id":id,"arguments":{"key":"HARBOR-58"}}));
+        assert_eq!(issue["structuredContent"]["issue"]["status"], "Blocked", "{issue}");
+    }
+    let wrong = sidecar(&env, "json", "run_tool", json!({"id":"tracker.get_issue"}));
+    assert!(wrong.to_string().contains("<server>::<id>"), "{wrong}");
+    nested_server(&env, "hub", &[], json!([]));
+    let servers = rpc(&env.dir, "gateway.servers", json!({})).unwrap();
+    assert_eq!(servers["servers"][0]["searchInside"], false);
+    assert_eq!(servers["servers"][0]["nested"], true);
+}
+
+#[test]
+fn nested_hang_and_unreadable_server_leave_room_for_working_servers() {
+    let env = start("inside-time");
+    for (name, flags) in [("a_hang", &["hang"][..]), ("b_bad", &["bad"][..]), ("c_hub", &[][..]), ("d_hub", &["structured"][..])] {
+        nested_server(&env, name, flags, json!([]));
+        inside(&env, name, true);
+    }
+    let start = Instant::now();
+    let found = sidecar(&env, "json", "search_tools", json!({"query":"get issue", "limit":10}));
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    let payload = &found["structuredContent"];
+    let hits = payload["hits"].as_array().unwrap();
+    for name in ["c_hub", "d_hub"] {
+        assert!(hits.iter().any(|h| h["id"].as_str().is_some_and(|id| id.starts_with(&format!("{name}::")))), "{found}");
+    }
+    assert_eq!(payload["missing"], json!([{"server":"a_hang","reason":"no answer"},{"server":"b_bad","reason":"its answer could not be read"}]));
+}
+
+#[test]
+fn nested_policy_checks_both_routes_after_aliases_and_defaults() {
+    let env = start("inside-policy");
+    nested_server(&env, "hub", &[], json!([]));
+    inside(&env, "hub", true);
+    let search = raw(&env.dir, json!({"op":"gw.search_inside","query":"get issue"}));
+    assert!(search.to_string().contains("hub::tracker.get_issue"), "{search}");
+    let outer = |enabled, ask| rpc(&env.dir, "gateway.tool_policy_save", json!({"name":"hub","tool":"run_tool","policy":{"enabled":enabled,"ask":ask,"alias":"go"}})).unwrap();
+    let inner = |mode| rpc(&env.dir, "gateway.inner_policy_save", json!({"name":"hub","id":"Tracker.Get_Issue","mode":mode})).unwrap();
+    for (enabled, ask, rule, known, expected) in [
+        (false, false, json!("on"), true, "off"),
+        (true, true, json!("on"), true, "on"),
+        (true, true, json!("ask"), true, "ask"),
+        (true, true, json!("off"), true, "off"),
+        (true, true, Value::Null, true, "ask"),
+        (true, false, json!("off"), true, "off"),
+        (true, false, json!("ask"), true, "ask"),
+        (true, false, json!("on"), true, "on"),
+        (true, false, Value::Null, true, "on"),
+        (true, false, json!("on"), false, "ask"),
+    ] {
+        outer(enabled, ask);
+        inner(rule);
+        for direct in [false, true] {
+            let id = if known { "TRACKER.GET_ISSUE" } else { "wiki.create_page" };
+            let path = if direct { format!("hub::{id}") } else { "hub.go".into() };
+            let args = if direct { json!({"query":"HARBOR-58"}) } else { json!({"id":id,"arguments":{"query":"HARBOR-58"}}) };
+            let before = std::fs::read_to_string(env.dir.join("hub.log")).unwrap().lines().count();
+            let out = if expected == "ask" {
+                let dir = env.dir.clone();
+                let call = std::thread::spawn(move || raw(&dir, json!({"op":"gw.run","id":path,"arguments":args})));
+                let shown = wait_pending(&env);
+                assert_eq!(shown["inner"], json!({"id":id,"server":"hub"}));
+                assert_eq!(shown["arguments"], json!({"query":"HARBOR-58"}));
+                decide(&env, &shown, shown["hash"].as_str().unwrap(), false).unwrap();
+                call.join().unwrap()
+            } else {
+                run(&env, &path, args)
+            };
+            match expected {
+                "ask" => assert_eq!(kind(&out), Some("approval_denied")),
+                "off" => assert_eq!(kind(&out), Some("tool_disabled"), "direct={direct}: {out}"),
+                _ => assert_eq!(out["structuredContent"]["issue"]["status"], "Blocked", "{out}"),
+            }
+            assert_eq!(std::fs::read_to_string(env.dir.join("hub.log")).unwrap().lines().count(), before + usize::from(expected == "on"));
+        }
+    }
+    let listing = rpc(&env.dir, "gateway.tool_policies", json!({"name":"hub"})).unwrap();
+    assert_eq!(listing["inner"], json!([{"id":"tracker.get_issue","mode":"on"}]));
+    for args in [json!({}), json!({"id":"bad id"}), json!({"id":5}), json!({"id":"tracker.get_issue","tool":"wiki.get_page"})] {
+        assert_eq!(kind(&run(&env, "hub.go", args)), Some("invalid_arguments"));
+    }
+    inner(json!("off"));
+    inside(&env, "hub", false);
+    rpc(&env.dir, "gateway.tool_policy_save", json!({"name":"hub","tool":"run_tool",
+        "policy":{"alias":"go","defaults":{"id":"tracker.get_issue","arguments":{"query":"HARBOR-58"}}}})).unwrap();
+    assert_eq!(kind(&run(&env, "hub.go", json!({}))), Some("tool_disabled"),
+        "the outer alias and its default id still go through the inner policy when search is off");
+
+}
+
+const FIXTURE_SECRET: &str = "nested-fixture-not-a-real-secret-5072";
+
+fn vault_fixture(env: &Env) -> Value {
+    rpc(&env.dir, "vault.init", json!({"master":"nested-fixture-password"})).unwrap();
+    rpc(&env.dir, "vault.add", json!({"label":"fixture-token","secretKind":"password","secret":FIXTURE_SECRET})).unwrap();
+    json!([{"name":"NESTED_SECRET","vaultRef":"fixture-token"}])
+}
+
+#[test]
+fn nested_locked_server_is_reported_without_waiting_or_sending() {
+    let env = start("inside-locked");
+    let refs = vault_fixture(&env);
+    nested_server(&env, "locked", &[], refs);
+    inside(&env, "locked", true);
+    rpc(&env.dir, "vault.lock", json!({})).unwrap();
+    let start = Instant::now();
+    let found = sidecar(&env, "json", "search_tools", json!({"query":"get issue"}));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert_eq!(found["structuredContent"]["missing"], json!([{"server":"locked","reason":"the Password Store is locked"}]));
+    let result = sidecar(&env, "json", "describe_tool", json!({"id":"locked::tracker.get_issue"}));
+    assert_eq!(kind(&result), Some("vault_locked"));
+    assert!(!env.dir.join("locked.log").exists());
+}
+
+#[test]
+fn nested_describe_without_endpoint_uses_only_the_session_cache() {
+    let env = start("inside-cache");
+    nested_server(&env, "hub", &["no_describe"], json!([]));
+    inside(&env, "hub", true);
+    let describe = || sidecar(&env, "json", "describe_tool", json!({"id":"hub::tracker.get_issue"}));
+    assert!(describe().to_string().contains("search first"));
+    sidecar(&env, "json", "search_tools", json!({"query":"get issue"}));
+    assert_eq!(describe()["structuredContent"]["tool"]["inputSchema"]["properties"]["key"]["type"], "string");
+    assert_eq!(std::fs::read_to_string(env.dir.join("hub.log")).unwrap().lines().count(), 1);
+    inside(&env, "hub", false);
+    inside(&env, "hub", true);
+    assert!(describe().to_string().contains("search first"));
 }

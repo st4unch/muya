@@ -87,9 +87,10 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// A background agent asks for permission and nobody is looking at Muya: it would wait without end. A click opens the Agents page.
-    func backgroundAsk(_ ask: BackgroundAsk) {
-        background("Background agent needs permission", "\(ask.agentName) wants to use \(ask.tool).", agent: ask.agentID, id: "background-\(ask.agentID)-\(ask.id)")
+    /// A click opens the agent that asked. If Muya is already in view, the request card is enough.
+    func backgroundAsk(_ request: OperatorRequest) {
+        guard let agent = request.owner else { return }
+        background("Background agent needs permission", request.title + ".", agent: agent, id: "background-" + request.id)
     }
     /// A crew is finished, or cannot go on alone.
     func crewNews(_ r: CrewRun) {
@@ -116,8 +117,52 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
         posted[index].outcome = "handed-over"
     }
 
-    /// Set by the main window: opens the Agents page.
-    var onOpenBackground: (() -> Void)?
+    var onUnlockStore: (() -> Void)?
+    private var toldStoreWait = false
+
+    func agentsWaitForStore(payload: String) {
+        guard !disabled, let fields = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any],
+              let count = fields["agents"] as? Int, count > 0 else { return }
+        // The daemon emits once per locked period; keep one notification for the group, not one per agent.
+        toldStoreWait = true
+        sendNotice(title: RequestLogic.storeWaitTitle(count), body: "Open Muya to unlock the Password Store.",
+                   info: ["storeWait": "1"], id: "agents-wait-for-store", thread: "muya-background")
+    }
+
+    private func openStoreWait() {
+        NSApp.activate(ignoringOtherApps: true)
+        onUnlockStore?()
+    }
+
+    #if MUYA_TEST_HOOKS
+    func debugClickStoreWait() -> Bool {
+        guard toldStoreWait else { return false }
+        openStoreWait(); return true
+    }
+    #endif
+
+    private func sendNotice(title: String, body: String, info: [String: String], id: String, thread: String) {
+        let index = posted.count
+        posted.append((0, title, body, "pending"))
+        guard let center else { posted[index].outcome = "no-bundle"; return }
+        let send: @Sendable () -> Void = {
+            let content = UNMutableNotificationContent()
+            content.title = title; content.body = body; content.userInfo = info; content.threadIdentifier = thread
+            center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+        }
+        let canAsk = mayAskForPermission
+        center.getNotificationSettings { settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral: send()
+            case .notDetermined where canAsk: center.requestAuthorization(options: [.alert]) { granted, _ in if granted { send() } }
+            default: break
+            }
+        }
+        posted[index].outcome = "handed-over"
+    }
+
+    /// Set by the main window: opens the Agents page at the agent, if named.
+    var onOpenBackground: ((String) -> Void)?
 
     /// Set by the main window: opens Agents › Configuration at a proposal. It opens no review.
     var onOpenProposal: ((String) -> Void)?
@@ -169,6 +214,28 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
     }
     private func openProposal(_ id: String) { NSApp.activate(ignoringOtherApps: true); onOpenProposal?(id) }
 
+    var onOpenGatewayRequest: ((OperatorRequest.Kind, String) -> Void)?
+    var onOpenApprovedServer: ((String) -> Void)?
+    var onRuleApproved: ((String) -> Void)?
+    private var lastGatewayRequest: [String: String] = [:]
+
+    private func openGatewayRequest(_ info: [String: String]) -> Bool {
+        if let server = info["gatewayApproved"] {
+            NSApp.activate(); onOpenApprovedServer?(server); return true
+        }
+        if let call = info["gatewayCall"], !call.isEmpty {
+            NSApp.activate(); onOpenGatewayRequest?(.call, call); return true
+        }
+        if let server = info["gatewayRequest"] {
+            NSApp.activate(); onOpenGatewayRequest?(.server, server); return true
+        }
+        return false
+    }
+
+    #if MUYA_TEST_HOOKS
+    func debugClickGatewayRequest() -> Bool { openGatewayRequest(lastGatewayRequest) }
+    #endif
+
     func gateway(_ event: String, payload: String) {
         guard !disabled, let data = payload.data(using: .utf8),
               let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -186,11 +253,15 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
         }
         let body: String
         var banner = true
+        var click: [String: String] = [:]
+        var arrival: String?
+        let name = RequestLogic.displayName(server)
         switch event {
         case "muya://gateway-call-pending":
             // The pending list shows the call itself; a banner would outlive the answer. The system notification still tells the operator.
             let tool = fields["tool"] as? String ?? "a tool"
-            body = "A call to \(server).\(tool) waits for your approval. Answer it at the top of the MCP page; without an answer the tool is not called."
+            body = "A call to \(name).\(RequestLogic.displayName(tool)) waits for your approval. Approve or deny it in the request card, or open the call on the MCP page."
+            if let id = fields["id"] as? String { click["gatewayCall"] = id; arrival = "call:" + id }
             banner = false
         case "muya://gateway-auth-expiry":
             body = fields["level"] as? String == "seven_days" ? "\(server) expires in seven days." : "\(server) expires within one day."
@@ -199,31 +270,30 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
         case "muya://gateway-login-needed": body = "\(server) needs login."
         case "muya://gateway-tool-changed": body = "\(server) updated the definition of \(fields["tool"] as? String ?? "a tool")."
         case "muya://gateway-server-error": body = "\(server) stopped after repeated failures."
-        case "muya://gateway-agent-added": body = "An agent added the MCP server \(server). Approve or reject it on the Control page or the MCP page; it does nothing until you approve."
-        case "muya://gateway-agent-updated":
-            let changed = (fields["fields"] as? [String] ?? []).joined(separator: ", ")
-            body = "An agent changed the MCP server \(server)\(changed.isEmpty ? "" : " (" + changed + ")"). " + (fields["approvalNeeded"] as? Bool == true ? "It needs your approval again on the Control page or the MCP page." : "Review it on the MCP page.")
+        case "muya://gateway-agent-added", "muya://gateway-agent-updated":
+            let added = event == "muya://gateway-agent-added"
+            let pending = fields["approvalNeeded"] as? Bool ?? added
+            // An automatically approved add already had a rule-approved notice.
+            if added && !pending { return }
+            click[pending ? "gatewayRequest" : "gatewayApproved"] = server
+            if pending { arrival = "server:" + server }
+            body = RequestLogic.serverChangeNotice(name: name, added: added, approvalNeeded: pending)
+        case "muya://gateway-rule-approved":
+            guard let host = fields["host"] as? String else { return }
+            click["gatewayApproved"] = server
+            body = "MCP server \(name) was approved by your rule for \(RequestLogic.visibleFact(host))."
+            onRuleApproved?(body)
+            NotificationCenter.default.post(name: .gatewayRulesChanged, object: nil)
         case "muya://gateway-agent-removed": body = "An agent removed the MCP server \(server)."
         default: return
         }
-        NotificationCenter.default.post(name: .gatewayNotice, object: nil, userInfo: banner ? ["body": body] : ["callPending": fields["id"] as? String ?? "", "server": server])
-        guard event != "muya://gateway-authenticated", let center else { return }
-        let send: @Sendable () -> Void = {
-            let content = UNMutableNotificationContent()
-            content.title = "MCP Gateway"
-            content.body = body
-            content.threadIdentifier = "muya-gateway"
-            center.add(UNNotificationRequest(identifier: "gateway-\(server)-\(event)", content: content, trigger: nil))
-        }
-        let canAsk = mayAskForPermission
-        center.getNotificationSettings { settings in
-            switch settings.authorizationStatus {
-            case .authorized, .provisional, .ephemeral: send()
-            case .notDetermined where canAsk:
-                center.requestAuthorization(options: [.alert]) { granted, _ in if granted { send() } }
-            default: break
-            }
-        }
+        var notice = banner ? ["body": body] : ["callPending": fields["id"] as? String ?? "", "server": server]
+        notice["requestArrived"] = arrival
+        if !click.isEmpty { lastGatewayRequest = click }
+        NotificationCenter.default.post(name: .gatewayNotice, object: nil, userInfo: notice)
+        guard event != "muya://gateway-authenticated" else { return }
+        sendNotice(title: "MCP Gateway", body: body, info: click,
+                   id: "gateway-\(click["gatewayCall"] ?? server)-\(event)", thread: "muya-gateway")
     }
 
     private static func name(_ s: UNAuthorizationStatus) -> String {
@@ -252,11 +322,16 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
-        let id = (response.notification.request.content.userInfo["session"] as? NSNumber)?.uint64Value
-        let background = response.notification.request.content.userInfo["background"] != nil
-        let proposed = response.notification.request.content.userInfo["modelProvider"] as? String
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { done(); return }
+        let info = response.notification.request.content.userInfo
+        let id = (info["session"] as? NSNumber)?.uint64Value, background = info["background"] as? String
+        let proposed = info["modelProvider"] as? String, waitsForStore = info["storeWait"] != nil
+        let request = ["gatewayRequest": info["gatewayRequest"] as? String, "gatewayCall": info["gatewayCall"] as? String,
+                       "gatewayApproved": info["gatewayApproved"] as? String].compactMapValues { $0 }
         DispatchQueue.main.async {
-            if let proposed { self.openProposal(proposed) } else if let id { self.focus(session: id) } else if background { NSApp.activate(ignoringOtherApps: true); self.onOpenBackground?() }
+            if waitsForStore { self.openStoreWait(); done(); return }
+            if self.openGatewayRequest(request) { done(); return }
+            if let proposed { self.openProposal(proposed) } else if let id { self.focus(session: id) } else if let background { NSApp.activate(ignoringOtherApps: true); self.onOpenBackground?(background) }
             done()
         }
     }
@@ -290,5 +365,6 @@ final class PromptNotifier: NSObject, UNUserNotificationCenterDelegate {
 }
 
 extension Notification.Name {
+    static let gatewayRulesChanged = Notification.Name("MuyaGatewayRulesChanged")
     static let gatewayNotice = Notification.Name("MuyaGatewayNotice")
 }

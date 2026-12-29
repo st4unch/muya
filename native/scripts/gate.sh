@@ -5,6 +5,7 @@
 #   GATE_LOG=<dir> bash native/scripts/gate.sh       results in <dir>: summary.txt, <name>.log, <name>.rc, bin-plain/, bin-hooks/
 #   GATE_POOL=<n>                                    headless pool size (default: cores/4, 2..6)
 #   GATE_ONLY="verify-p0 verify-files"               run only these verify scripts (cargo and Swift tests are skipped)
+#   MUYA_GATE_BASE=<dir>                            prepared base for companion verify scripts
 #   GATE_SKIP_TESTS=1                                skip cargo and Swift tests (verify scripts only)
 #   GATE_CARGO_JOBS=<n>                              cargo jobs for the gate and every cargo it starts (default 4)
 #   GATE_SCRIPT_TIMEOUT=<s>                          one verify script gets this long (default 2400)
@@ -30,13 +31,16 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 NATIVE=$(cd "$HERE/.." && pwd)
 ROOT=$(cd "$NATIVE/.." && pwd)
 APP=$NATIVE/app
+PARTS=$NATIVE/labs/scripts/gate-parts.sh
+WITH_PARTS=
+[ ! -f "$NATIVE/labs/Cargo.toml" ] || WITH_PARTS=1
 NCPU=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
 # Pool size: the GUI queue is the critical path (~45 min); the headless total (~30 min of work, longest script 12 min) fits in
 # three workers. More workers only take CPU from the GUI scripts (AX audit, timing budgets), so: cores/4, at least 2, at most 6.
 POOL=${GATE_POOL:-$((NCPU / 4))}; [ "$POOL" -lt 2 ] && POOL=2; [ "$POOL" -gt 6 ] && POOL=6
 export GATE_TIMEOUT=${GATE_SCRIPT_TIMEOUT:-2400}
 export PATH=/opt/homebrew/opt/zig@0.15/bin:$PATH OPENCODE_DISABLE_AUTOUPDATE=1
-# Tests and verify scripts point HOME at a throwaway dir and still run cargo (the hooked-ptyd build is `cargo build --offline`):
+# Tests and verify scripts point HOME at a throwaway dir and still run cargo (the hooked-ptyd build is `cargo build`):
 # without these two the child cargo looks for its registry under the fake HOME and fails with "no matching package".
 export CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}
 # Every cargo the gate starts (the test lane and the builds inside mcp-gateway / durable-restore) is capped, so compiling does
@@ -45,7 +49,12 @@ export CARGO_BUILD_JOBS=${GATE_CARGO_JOBS:-4}
 [ -d "$HOME/.rustup" ] && export RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}
 
 # ---- one verify script (also the xargs entry point: gate.sh __one <name> [rerun]) --------------------------------------------
-marker() { sed -n 's/^# muya-verify: *\([a-z]*\).*/\1/p' "$APP/$1.sh" | head -1; }
+verify_path() {
+  if [ -f "$APP/$1.sh" ]; then printf '%s\n' "$APP/$1.sh"
+  elif [ -n "$WITH_PARTS" ]; then bash "$PARTS" path "$1"
+  fi
+}
+marker() { local path; path=$(verify_path "$1"); [ -n "$path" ] && sed -n 's/^# muya-verify: *\([a-z]*\).*/\1/p' "$path" | head -1; }
 # Leaks: a daemon or app copy the gate built (so its path lies under $GATE_LOG or $APP/build) that outlives the script that
 # started it. Only those paths are ever matched, so the operator's Muya and anything else on the machine are never touched.
 # gate_procs [needle]: "pid<TAB>command" of the gate's own binaries still running; with a needle, only those whose command
@@ -65,11 +74,19 @@ reap_leaks() {
   return 0
 }
 run_one() {
-  local n=$1 tag=${2:-} log rc T bin args=()
+  local n=$1 tag=${2:-} log rc T bin path args=() runner=()
   log=$GATE_LOG/$n${tag:+.$tag}.log
   T=$(mktemp -d /tmp/mg.XXXXXX)                      # short: unix socket paths are limited to 104 bytes
   bin=$GATE_LOG/bin-plain
-  grep -q 'lib-hooks-daemons\|verify-update-keeps-sessions.sh' "$APP/$n.sh" && bin=$GATE_LOG/bin-hooks
+  path=$(verify_path "$n")
+  if [ -z "$path" ]; then echo "unknown verify script: $n" >"$log"; echo 2 > "$GATE_LOG/$n${tag:+.$tag}.rc"; rm -rf "$T"; return; fi
+  if [ "$path" = "$APP/$n.sh" ]; then
+    grep -q 'lib-hooks-daemons\|verify-update-keeps-sessions.sh' "$path" && bin=$GATE_LOG/bin-hooks
+    runner=(bash "$path")
+  else
+    bash "$PARTS" needs-hooks "$n" && bin=$GATE_LOG/bin-hooks
+    runner=(bash "$PARTS" run "$n")
+  fi
   [ "$n" = verify-caller-binding ] && args=("$bin/muyad")
   # A headless script may still start a copy of the app (to read its replica over the debug socket). That copy must not take
   # the focus from the GUI script that holds it, and must not count as hidden because other windows lie over it.
@@ -77,7 +94,7 @@ run_one() {
   ( cd "$APP" && env ${bg[@]+"${bg[@]}"} TMPDIR=$T MUYA_BIN_DIR=$bin MUYA_GATE_PREBUILT=1 perl -e '
       my $t = shift; my $p = fork(); if (!$p) { exec @ARGV or exit 127 }
       $SIG{ALRM} = sub { kill "TERM", $p; sleep 8; kill "KILL", $p; };
-      alarm $t; waitpid($p, 0); exit(($? >> 8) || ($? & 127 ? 124 : 0));' "$GATE_TIMEOUT" bash "$APP/$n.sh" ${args[@]+"${args[@]}"} ) </dev/null >"$log" 2>&1
+      alarm $t; waitpid($p, 0); exit(($? >> 8) || ($? & 127 ? 124 : 0));' "$GATE_TIMEOUT" "${runner[@]}" ${args[@]+"${args[@]}"} ) </dev/null >"$log" 2>&1
   rc=$?
   reap_leaks "$n${tag:+.$tag}" "$T"
   rm -rf "$T"
@@ -98,14 +115,6 @@ say() { echo "$*" | tee -a "$S"; }
 T0=$(date +%s)
 stamp() { echo "$(( $(date +%s) - T0 ))s"; }
 say "gate: results in $GATE_LOG (pool $POOL, $NCPU cores)"
-[ -f "$ROOT/src-tauri/binaries/muya-ssh-mcp-aarch64-apple-darwin" ] || { say "FAIL set-up: src-tauri/binaries/muya-ssh-mcp-aarch64-apple-darwin is missing (gitignored; the cargo build needs it: seed it from another checkout or build it)"; exit 2; }
-
-# Two scripts (vault-unlock, secrets-parity) drive classic Muya's original password-store code, a gitignored helper binary.
-CLASSIC=$NATIVE/tools/classic-vault/target/debug/classic-vault
-if [ ! -x "$CLASSIC" ]; then
-  say "set-up: building the classic-vault helper (not in this checkout)"
-  bash "$NATIVE/scripts/build-classic-vault.sh" >"$GATE_LOG/classic-vault-build.log" 2>&1 || { say "FAIL set-up: classic-vault helper did not build ($GATE_LOG/classic-vault-build.log)"; exit 2; }
-fi
 
 snapshot_bins() { # <dest>: every executable the debug build produced, copied so a later rebuild cannot change it
   mkdir -p "$1"; local f
@@ -113,10 +122,28 @@ snapshot_bins() { # <dest>: every executable the debug build produced, copied so
 }
 {
   say "build: cargo build --workspace ($(stamp))"
-  (cd "$NATIVE" && cargo build --workspace) >"$GATE_LOG/build-cargo.log" 2>&1 || { say "FAIL build: cargo build --workspace (see $GATE_LOG/build-cargo.log)"; exit 2; }
+  {
+    (cd "$NATIVE" && cargo build --locked --workspace --exclude muyad --exclude muya-mcp) &&
+      bash "$HERE/build-product.sh" daemon --target-dir "$NATIVE/target" &&
+      bash "$HERE/build-product.sh" sidecar --target-dir "$NATIVE/target"
+  } >"$GATE_LOG/build-cargo.log" 2>&1 || { say "FAIL build: cargo (see $GATE_LOG/build-cargo.log)"; exit 2; }
+  if [ -n "$WITH_PARTS" ]; then
+    bash "$PARTS" build "$NATIVE/target" "$GATE_LOG" >"$GATE_LOG/build-parts.log" 2>&1 || { say "FAIL build: companion programs (see $GATE_LOG/build-parts.log)"; exit 2; }
+  fi
+  TRIPLE=$(rustc -Vv | sed -n 's/^host: //p')
+  mkdir -p "$ROOT/src-tauri/binaries" && cp "$NATIVE/target/debug/muya-ssh-mcp" "$ROOT/src-tauri/binaries/muya-ssh-mcp-$TRIPLE" || { say "FAIL staging sidecar for Tauri"; exit 2; }
+  # Two scripts (vault-unlock, secrets-parity) drive classic Muya's original password-store code, a gitignored helper binary.
+  CLASSIC=$NATIVE/tools/classic-vault/target/debug/classic-vault
+  if [ ! -x "$CLASSIC" ]; then
+    say "set-up: building the classic-vault helper (not in this checkout)"
+    bash "$NATIVE/scripts/build-classic-vault.sh" >"$GATE_LOG/classic-vault-build.log" 2>&1 || { say "FAIL set-up: classic-vault helper did not build ($GATE_LOG/classic-vault-build.log)"; exit 2; }
+  fi
   snapshot_bins "$GATE_LOG/bin-plain"
   say "build: daemons with --features test-hooks ($(stamp))"
-  (cd "$NATIVE" && cargo build -p muyad -p muya-ptyd --features test-hooks) >"$GATE_LOG/build-hooks.log" 2>&1 || { say "FAIL build: test-hooks daemons (see $GATE_LOG/build-hooks.log)"; exit 2; }
+  {
+    (cd "$NATIVE" && cargo build --locked -p muyad -p muya-ptyd --features test-hooks) &&
+      bash "$HERE/build-product.sh" daemon --features test-hooks --target-dir "$NATIVE/target"
+  } >"$GATE_LOG/build-hooks.log" 2>&1 || { say "FAIL build: test-hooks daemons (see $GATE_LOG/build-hooks.log)"; exit 2; }
   snapshot_bins "$GATE_LOG/bin-hooks"
   say "build: app ($(stamp))"
   bash "$APP/build.sh" >"$GATE_LOG/build-app.log" 2>&1 || { say "FAIL build: app/build.sh (see $GATE_LOG/build-app.log)"; exit 2; }
@@ -124,6 +151,11 @@ snapshot_bins() { # <dest>: every executable the debug build produced, copied so
 
 # ---- the lists --------------------------------------------------------------------------------------------------------------
 ALL=(); for f in "$APP"/verify-*.sh; do ALL+=("$(basename "$f" .sh)"); done
+if [ -n "$WITH_PARTS" ]; then
+  while IFS= read -r n; do
+    [ -f "$APP/$n.sh" ] || ALL+=("$n")
+  done < <(bash "$PARTS" list)
+fi
 if [ -n "${GATE_ONLY:-}" ]; then ALL=(); for n in $GATE_ONLY; do ALL+=("$n"); done; fi
 LONG_FIRST=" verify-durable-restore verify-mcp-gateway verify-update-takeover verify-permission-mode verify-prompt-answer verify-workspace-scope verify-session-identity "
 # Scripts whose result depends on a quiet machine (Accessibility audits, timing budgets, CPU samples) go to the END of the
@@ -149,7 +181,10 @@ PIDS=()
 (
   if [ -z "${GATE_ONLY:-}" ] && [ -z "${GATE_SKIP_TESTS:-}" ]; then
     bash "$APP/build.sh" test >"$GATE_LOG/swift-tests.log" 2>&1; echo $? > "$GATE_LOG/swift-tests.rc"
-    (cd "$NATIVE" && cargo test --workspace --no-fail-fast -j "$CARGO_BUILD_JOBS") >"$GATE_LOG/cargo-workspace.log" 2>&1; echo $? > "$GATE_LOG/cargo-workspace.rc"
+    (cd "$NATIVE" && cargo test --locked --workspace --no-fail-fast -j "$CARGO_BUILD_JOBS") >"$GATE_LOG/cargo-workspace.log" 2>&1; echo $? > "$GATE_LOG/cargo-workspace.rc"
+    if [ -n "$WITH_PARTS" ]; then
+      bash "$PARTS" test "$NATIVE/target" >"$GATE_LOG/cargo-parts.log" 2>&1; echo $? > "$GATE_LOG/cargo-parts.rc"
+    fi
   fi
   if [ "${#HEADLESS[@]}" -gt 0 ]; then
     printf '%s\n' "${HEADLESS[@]}" | xargs -P "$POOL" -I{} bash "$HERE/gate.sh" __one {}
@@ -187,7 +222,7 @@ if [ -f "$GATE_LOG/cargo-workspace.rc" ]; then
     say "cargo: first run failed: $(echo $FAILED_TESTS)"
     if [ -n "$FAILED_TESTS" ]; then
       ARGS=(); for t in $FAILED_TESTS; do ARGS+=("$t"); done
-      (cd "$NATIVE" && cargo test --workspace --no-fail-fast -- --exact "${ARGS[@]}") >"$GATE_LOG/cargo-rerun.log" 2>&1; echo $? > "$GATE_LOG/cargo-rerun.rc"
+      (cd "$NATIVE" && cargo test --locked --workspace --no-fail-fast -- --exact "${ARGS[@]}") >"$GATE_LOG/cargo-rerun.log" 2>&1; echo $? > "$GATE_LOG/cargo-rerun.rc"
       CARGO_RERUN="rerun alone of those tests: $(cargo_totals "$GATE_LOG/cargo-rerun.log") rc=$(cat "$GATE_LOG/cargo-rerun.rc")"
       [ "$(cat "$GATE_LOG/cargo-rerun.rc")" = 0 ] && grep -qE '^test result: ok\. [1-9]' "$GATE_LOG/cargo-rerun.log" || CARGO_FAIL=1
     else CARGO_RERUN="no failed test name found (build error?)"; CARGO_FAIL=1; fi
@@ -209,5 +244,10 @@ say "recovered on rerun (flaky first run): ${RECOVERED[*]:-none}"
 # A leak is stopped here and reported, not counted as a failure: the check itself passed, only its clean-up did not. Fix the
 # script named here (its processes and command lines are in leaks.txt).
 say "leaked processes (stopped by the gate): ${LEAKS:-none}${LEAKS:+ - see $GATE_LOG/leaks.txt}"
-BAD=$(( CARGO_FAIL + SWIFT_FAIL + ${#FINAL_FAIL[@]} ))
+PARTS_FAIL=0
+if [ -f "$GATE_LOG/cargo-parts.rc" ]; then
+  [ "$(cat "$GATE_LOG/cargo-parts.rc")" = 0 ] || PARTS_FAIL=1
+  say "companion cargo: $(cargo_totals "$GATE_LOG/cargo-parts.log")"
+fi
+BAD=$(( CARGO_FAIL + PARTS_FAIL + SWIFT_FAIL + ${#FINAL_FAIL[@]} ))
 if [ "$BAD" = 0 ]; then say "GATE PASS"; exit 0; else say "GATE FAIL"; exit 1; fi

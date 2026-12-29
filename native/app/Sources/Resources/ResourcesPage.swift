@@ -165,11 +165,13 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     private(set) lazy var gatewaySettings = McpGatewaySettings(service: service)
     private(set) lazy var gatewayManager = GatewayManager(service: service)
     /// Servers an agent added that wait for approval, at the top of the MCP page (zero height when none).
-    let pendingApprovals = PendingApprovalsView()
+    private let requests: RequestCenter
+    lazy var pendingApprovals = RequestsList(center: requests, place: .mcp)
     /// The MCP page's own frame (tabs Servers / Inventory / Activity / Gateway); nil on the Resources page.
     private(set) var mcpLayout: McpLayoutView?
     private(set) var serversView: McpServersView?
     private(set) var activityView: McpActivityView?
+    private(set) var rulesView: McpRulesView?
     private(set) var gatewayView: McpGatewayView?
     private(set) var inventoryView: McpInventoryView?
     #if MUYA_TEST_HOOKS
@@ -189,10 +191,11 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
     /// The detail pane (test hooks inspect its scroll view).
     var detailView: NSView { inventoryView?.drawer ?? detail }
 
-    init(service: ResourcesService, model: ResourcesModel, scope: ResourcesScope = .resources) {
+    init(service: ResourcesService, model: ResourcesModel, requests: RequestCenter, scope: ResourcesScope = .resources) {
         self.service = service
         self.model = model
         self.scope = scope
+        self.requests = requests
         tab = scope == .mcp ? .mcps : .skills
         super.init(title: scope == .mcp ? "MCP" : "Claude Resources")
         buildUI()
@@ -268,17 +271,18 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         render()
     }
 
-    /// The MCP page: pending requests over four tabs. The inventory container is the third; the others are new views over the
+    /// The MCP page: pending requests over its tabs. The inventory container is the third; the others are new views over the
     /// same manager, card and model-search objects the page owned before, so nothing loads twice.
     private func buildMcpFrame() {
         gatewayManager.hostWindow = { [weak self] in self?.window }
-        pendingApprovals.configure(service: service)
-        pendingApprovals.insets = NSEdgeInsets(top: 12, left: 16, bottom: 0, right: 16)
-        let servers = McpServersView(service: service, manager: gatewayManager)
+        let servers = McpServersView(service: service, manager: gatewayManager, requests: pendingApprovals.center)
         let activity = McpActivityView(service: service, manager: gatewayManager)
         let gateway = McpGatewayView(settings: gatewaySettings)
         let inventory = McpInventoryView()
-        let layout = McpLayoutView(pending: pendingApprovals, servers: servers, inventory: inventory, activity: activity, gateway: gateway)
+        let rules = McpRulesView(manager: gatewayManager, requests: requests)
+        rulesView = rules
+        let layout = McpLayoutView(pending: pendingApprovals, servers: servers, inventory: inventory, activity: activity, gateway: gateway, rules: rules)
+        layout.onSelect = { [weak rules] tab in if tab == .rules { rules?.load() } }
         serversView = servers; activityView = activity; gatewayView = gateway; mcpLayout = layout
         servers.onCount = { [weak layout] n in layout?.setCount(.servers, n) }
         layout.setCount(.servers, servers.allRows.count)
@@ -309,7 +313,7 @@ final class ResourcesPage: PageView, NSSearchFieldDelegate {
         let from = (window?.firstResponder as? NSView).flatMap { $0.isDescendant(of: self) ? $0 : nil } ?? self
         if event.modifierFlags.contains(.shift) { window?.selectKeyView(preceding: from) } else { window?.selectKeyView(following: from) }
     }
-    override func didShow() { if scope == .mcp { keyboardWalk(true) }; shown = true; model.reload(); model.loadInventory(); if scope == .mcp { pendingApprovals.load(); activityView?.load(); gatewaySettings.load(); gatewayManager.load() } }
+    override func didShow() { if scope == .mcp { keyboardWalk(true) }; shown = true; model.reload(); model.loadInventory(); if scope == .mcp { pendingApprovals.center.load(); activityView?.load(); gatewaySettings.load(); gatewayManager.load(); if mcpLayout?.tab == .rules { rulesView?.load() } } }
     override func didHide() { shown = false; if scope == .mcp { keyboardWalk(false) } }
     /// The tables, drawers and forms of this page come and go, so AppKit keeps the order of Tab up to date while it is shown.
     private func keyboardWalk(_ on: Bool) {

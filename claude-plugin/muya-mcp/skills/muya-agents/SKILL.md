@@ -29,6 +29,31 @@ It comes as a message of its own, or before the answer of the next Muya tool you
 `notify: false` on `start_background_agent` turns it off. When the answer says `notify: false` with a reason, this session is in no
 Muya tab and gets no line: look now and then, or use `waitSeconds` when nothing else is left to do.
 
+## Give it the tools it needs
+
+An agent has file and shell tools and can inherit the operator's default MCP and skills groups. Leave `tools` out to use those defaults, use `[]` to attach no groups, or name the tools the task needs. An explicit list replaces the defaults; a `secrets` list prevents defaults. The start reply says what was attached.
+
+| The task touches | `tools` |
+|---|---|
+| A connected system: tickets, mail, monitoring, a database behind an MCP server | `["mcp"]` |
+| Commands on a server | `["ssh"]` |
+| A stored key | `["secrets"]`, or better `secrets: ["<entry>"]` for exactly the entries it may use |
+| Only files in the folder, with no Muya tool groups | `[]` |
+
+It sees the servers connected to **Muya's gateway** (`mcp_list_servers`), not those of your own client. A server that only you have is
+out of its reach: read what it needs yourself and write it into the task.
+
+An agent that lacks a group can ask for it itself (`request_tools`, at most three times). The operator answers in Muya and the
+agent goes on by itself, so give the tools you know it needs at the start: a question waits for a person.
+
+```
+muya_agent(
+  task: "Find the open tickets of the project HARBOR that mention 'login' in the ticket system connected to Muya. Write number, title and state into tickets.md in this folder. Change nothing in the ticket system. If you cannot reach it, say what is missing.",
+  cwd: "/path/to/project",
+  role: "worker",
+  tools: ["mcp"])
+```
+
 ## One agent
 
 - `start_background_agent(name, task, cwd, role?, engine?, model?, projectRules?, tools?, notify?)` starts an agent without a tab. It sees only
@@ -80,7 +105,7 @@ what can start, accepts an item only with evidence for each of its conditions, s
 - `list_crews()` shows them. Built in: Developer, Daily jobs, Video. `list_crews(name)` gives one whole definition.
 - "Make me a crew that ...": read `list_crews(guide: true)`, write the smallest crew that does it, `save_crew(crew)`. A refusal says
   what is wrong; correct it and save again. The same name changes a crew only if this session saved it; anything else needs a new name, or the user changes it on the Agents page. Tell the user who is in it and in which order.
-- `run_crew(name, goal, cwd, only?, projectRules?)`: the crew sees only `goal` and the folder. Write what must be true at the end, with
+- `run_crew(name, goal, cwd, only?, projectRules?, tools?)`: the crew sees only `goal` and the folder. Omit `tools` for each member's saved choice or the operator's defaults when no choice is saved. An explicit list overrides the choices for the run. Write what must be true at the end, with
   paths and limits, no secrets. It changes files without asking, so leave that folder alone until it ends. `only: ["review", "test"]`
   runs just those steps, for example a check of work you did yourself.
 - `read_crew_run(run, waitSeconds)`: `running`; `waiting` = a plan is used up and it goes on by itself, so do not start it again;

@@ -92,6 +92,10 @@ pub struct Run {
     pub id: String,
     /// As it was at the start: a later change does not touch a run.
     pub crew: Crew,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    attached: BTreeMap<String, super::tools::Attached>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_defaults: Option<Vec<String>>,
     pub goal: String,
     pub cwd: String,
     pub project_rules: bool,
@@ -141,6 +145,8 @@ pub struct RunReq {
     /// Only these steps; empty = all.
     pub only: Vec<String>,
     pub project_rules: bool,
+    /// An explicit choice for every member of this run.
+    pub tools: Option<Vec<String>>,
     /// Names of Password Store entries that members who may change something can use.
     pub secrets: Vec<String>,
     /// Only Muya itself knows it.
@@ -415,7 +421,8 @@ impl Run {
             p += &if s.files.is_empty() { "\nNobody else of the crew changes files while you work.\n".to_string() } else { format!("\nOthers may be working in this folder now. Change only: {}. Do not commit, stash or switch branches.\n", s.files.join(", ")) };
         }
         if s.kind == Kind::Check {
-            p += "\nItems to check. Test each condition yourself; the evidence given is a claim. A condition you could test and did not is not met. One about how something was before, which nothing here shows any more, is no reason to fail an item: say so in `summary`.\n";
+            p += "\nFor each fact from outside, say which tool or file it came from and treat it as not shown if it has no source.\n";
+            p += "\nItems to check. Test each condition yourself; the evidence given is a claim. A condition you could test and did not is not met. One about how something was before, which nothing here shows any more, is no reason to fail an item: say so in `summary`. What cannot be tested where you run (no permission, no network, a program that does not start in your shell) is no fault of the work either: put it into `untested` with the reason, never into `failed`, and use it only after you tried.\n";
             let scope = self.scope(&s.id);
             let share = RESULTS / 5 / scope.len().max(1);
             for i in self.items.iter().filter(|i| scope.contains(&i.step.id)) {
@@ -447,8 +454,8 @@ impl Run {
         let s = &item.step;
         let extra = match s.kind {
             Kind::Plan => r#", "todo": [{"id": "", "title": "", "member": "", "task": "", "done": [""], "after": [], "files": []}]"#,
-            Kind::Check if !self.scope(&s.id).is_empty() => r#", "passed": true, "failed": [{"item": "the id in brackets", "why": "what is wrong and how you saw it"}]"#,
-            Kind::Check => r#", "passed": true"#,
+            Kind::Check if !self.scope(&s.id).is_empty() => r#", "passed": true, "failed": [{"item": "the id in brackets", "why": "what is wrong and how you saw it"}], "untested": []"#,
+            Kind::Check => r#", "passed": true, "untested": []"#,
             Kind::Crew => r#", "crew": {}"#,
             _ => "",
         };
@@ -461,7 +468,7 @@ impl Run {
             },
             match s.kind {
                 Kind::Check if self.scope(&s.id).is_empty() => "`passed` is false if anything of the goal is not met; `summary` then says what.\n",
-                Kind::Check => "`passed` is true only when every item and the goal itself are met; then `failed` is []. What the goal needs and no item covers goes to the item closest to it.\n",
+                Kind::Check => "`passed` is true only when every item and the goal itself are met, apart from what is in `untested`; then `failed` is []. What the goal needs and no item covers goes to the item closest to it.\n",
                 _ => "",
             },
         )
@@ -563,15 +570,17 @@ impl Crews {
         }
     }
 
-    /// The time an item may take does not run while the Mac sleeps.
+    /// The time an item may take does not run while the Mac sleeps, or while its agent waits for Muya or the operator.
     fn skip_sleep(&self) {
+        let waiting = self.agents.waiting();
         let (now, up) = (now_ms(), Instant::now());
         let mut g = self.lock();
-        let slept = g.looked.replace((now, up)).map_or(0, |(t, u)| asleep(now.saturating_sub(t), up.duration_since(u)));
-        if slept > 0 {
-            for i in g.runs.iter_mut().flat_map(|r| &mut r.items).filter(|i| i.state == ItemState::Working) {
-                i.started_ms += slept;
-            }
+        let Some((t, u)) = g.looked.replace((now, up)) else { return };
+        // `awake` leaves sleep out, so that it is not counted twice.
+        let awake = up.duration_since(u);
+        let slept = asleep(now.saturating_sub(t), awake);
+        for i in g.runs.iter_mut().flat_map(|r| &mut r.items).filter(|i| i.state == ItemState::Working) {
+            i.started_ms += slept + if waiting.contains(&i.agent) { awake.as_millis() as u64 } else { 0 };
         }
     }
 
@@ -674,7 +683,8 @@ impl Crews {
         for (run, item, agent, started, minutes) in working {
             let v = self.agents.view(Who::Operator, &agent).unwrap_or_else(|e| json!({"state": "failed", "error": e}));
             let late = now_ms().saturating_sub(started) > minutes * self.cfg.minute.as_millis() as u64;
-            if matches!(v["state"].as_str(), Some("starting" | "working" | "waiting")) && !late {
+            let expired = self.agents.wait_expired(&agent);
+            if expired.is_none() && (v["state"] == "restarting" || (matches!(v["state"].as_str(), Some("starting" | "working" | "waiting")) && !late)) {
                 continue;
             }
             moved = true;
@@ -698,7 +708,15 @@ impl Crews {
                     if !is_plan_limit(error) {
                         r.waiting_ms = 0;
                     }
-                    if late {
+                    if let Some(why) = expired {
+                        // Not its fault: the try and the turn are given back, and a person has to look.
+                        let note = if why == super::waits::STAYED_LOCKED { format!("{why}. Unlock it and go on.") } else { why.into() };
+                        r.take(&item, Answer::Blocked(note));
+                        if let Some(i) = r.item(&item) {
+                            i.tries = i.tries.saturating_sub(1);
+                        }
+                        r.turns = r.turns.saturating_sub(1);
+                    } else if late {
                         r.missed(&item, &format!("It took longer than {minutes} minutes and was stopped."));
                     } else if is_plan_limit(error) {
                         self.wait(r, &item, self.cfg.again.as_millis() as u64);
@@ -816,7 +834,7 @@ impl Crews {
                 model: member.model.clone(),
                 project_rules: r.project_rules,
                 role: member.role.clone(),
-                tools: member.tools.clone(),
+                tools: Some(r.attached.get(&member.id).map(|a| a.tools.clone()).or_else(|| member.tools.clone()).unwrap_or_default()),
                 seat: Some(seat(r, &member)),
                 ..Default::default()
             };
@@ -989,7 +1007,7 @@ impl Crews {
         };
         let dir = self.cfg.dir.join("crew-builder");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        self.begin_run(Who::Operator, by, RunReq { goal: wish.into(), cwd: dir.to_string_lossy().into_owned(), ..Default::default() }, change)
+        self.begin_run(Who::Operator, by, RunReq { goal: wish.into(), tools: Some(vec![]), cwd: dir.to_string_lossy().into_owned(), ..Default::default() }, change)
     }
 
     fn begin_run(&self, who: Who, mut crew: Crew, q: RunReq, replaces: &str) -> Result<Value, String> {
@@ -1016,24 +1034,32 @@ impl Crews {
                 s.after = steps.iter().map(|x| &x.id).filter(|x| before.contains(x.as_str()) && q.only.contains(x)).cloned().collect();
             }
         }
+        if !q.secrets.is_empty() && matches!(who, Who::Operator) {
+            return Err("FORBIDDEN: only a session in a Muya tab can hand on Password Store entries.".into());
+        }
+        let defaults = self.agents.providers().and_then(|p| p.default_tools());
+        let attached = crew.members.iter().map(|m| {
+            let files = m.files();
+            let choice = q.tools.as_deref().or(m.tools.as_deref());
+            let tools = super::tools::resolve(choice, defaults.as_deref(), !q.secrets.is_empty(), files).and_then(|a| {
+                if !q.secrets.is_empty() && files != Files::Read {
+                    super::tools::beside_list(&a.tools)?;
+                }
+                Ok(a)
+            }).map_err(|e| format!("Member \"{}\": {e}", m.id))?;
+            Ok::<_, String>((m.id.clone(), tools))
+        }).collect::<Result<_, _>>()?;
         let handed = self.agents.providers().map(|p| p.handed());
         let entries = if q.secrets.is_empty() {
             vec![]
         } else {
-            if matches!(who, Who::Operator) {
-                return Err("FORBIDDEN: only a session in a Muya tab can hand on Password Store entries.".into());
-            }
-            for m in &crew.members {
-                let files = roles::find(&m.role).map_or(m.files, |r| r.files);
-                if files != Files::Read {
-                    super::tools::beside_list(&m.tools).map_err(|e| format!("Member \"{}\": {e}", m.id))?;
-                }
-            }
             handed.ok_or("Password Store entries cannot be handed on here.")?.resolve(&q.secrets)?
         };
         let r = Run {
             id: new_id(),
             limited: !entries.is_empty(),
+            attached,
+            tool_defaults: Some(defaults.unwrap_or_default()),
             items: crew.steps.iter().map(|s| Item { step: s.clone(), ..Default::default() }).collect(),
             crew,
             goal: q.goal.trim().into(),
@@ -1237,7 +1263,8 @@ impl Crews {
                 }
                 "run_crew" => {
                     let q = RunReq { owner_tab: tab.clone(), ..serde_json::from_value(v.clone()).map_err(|e| e.to_string())? };
-                    Ok(json!({"run": self.run(who, q)?}))
+                    let run = self.run(who, q)?;
+                    Ok(json!({"attached": run["attached"], "run": run}))
                 }
                 "read_crew_run" if text("run").is_empty() => Ok(json!({"runs": self.runs(who)})),
                 "read_crew_run" => {
@@ -1294,7 +1321,9 @@ fn work_files(cwd: &str, own: &[PathBuf]) -> BTreeMap<String, u64> {
 }
 
 fn seat(r: &Run, m: &Member) -> Seat {
-    Seat { run: r.id.clone(), crew: r.crew.name.clone(), text: m.does.clone(), files: m.files, owner: Some(r.owner.clone()), limited: r.limited }
+    Seat { run: r.id.clone(), crew: r.crew.name.clone(), text: m.does.clone(), files: m.files, owner: Some(r.owner.clone()), limited: r.limited,
+        no_tools: r.attached.get(&m.id).map_or_else(|| m.tools.as_ref().is_some_and(Vec::is_empty), |a| a.no_tools),
+        tool_defaults: r.tool_defaults.clone() }
 }
 
 /// Without the definition: whoever wants it asks for the crew.
@@ -1316,6 +1345,13 @@ fn view(r: &Run) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reach3_check_asks_for_sources() {
+        let r = Run::default();
+        let item = Item { step: Step { kind: Kind::Check, id: "check".into(), ..Default::default() }, ..Default::default() };
+        assert!(r.prompt(&item).contains("say which tool or file it came from and treat it as not shown if it has no source"));
+    }
 
     #[test]
     fn only_real_sleep_is_taken_off_the_time_of_an_item() {

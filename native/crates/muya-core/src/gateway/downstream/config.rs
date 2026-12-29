@@ -244,6 +244,24 @@ impl Definition {
         refs
     }
 
+    /// The vault names the definition refers to.
+    pub(super) fn refs(&self) -> Vec<&str> {
+        let mut refs: Vec<&str> = self.env_refs.iter().map(|e| e.vault_ref.as_str()).collect();
+        if let Transport::Remote { auth, .. } = &self.transport {
+            match auth {
+                Auth::None => {}
+                Auth::Bearer { vault_ref } | Auth::Query { vault_ref, .. } => refs.push(vault_ref),
+                Auth::Basic { username_ref, password_ref } => refs.extend([username_ref.as_str(), password_ref]),
+                Auth::Headers { headers } => refs.extend(headers.iter().map(|h| h.vault_ref.as_str())),
+                Auth::OAuth { options } => {
+                    refs.extend([&options.pre_registered_ref, &options.manual_client_ref].into_iter().flatten().map(String::as_str));
+                    refs.extend(options.manual.as_ref().and_then(|m| m.client_secret_ref.as_deref()));
+                }
+            }
+        }
+        refs
+    }
+
     pub(super) fn has_credentials(&self) -> bool {
         self.auth_method() != "none"
     }
@@ -257,6 +275,7 @@ impl Definition {
         let valid_name = !name.is_empty()
             && name.len() <= 48
             && name != "muya"
+            && name != "muya-call"
             && name.as_bytes()[0].is_ascii_alphanumeric()
             && name
                 .bytes()
@@ -343,12 +362,17 @@ pub struct Record {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub client_relay: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub search_inside: bool,
     #[serde(default)]
     pub tools: Vec<CatalogEntry>,
     /// Set when an agent added this server through `mcp_add_server`. It lives here, not in the
     /// definition, so the consent hash of a server does not depend on who added it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_by: Option<AddedBy>,
+    /// The operator switched it off: no agent turns it on again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held_off: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -364,6 +388,30 @@ pub struct AddedBy {
     /// "internet". Stored then so building a row never resolves a name; shown to the operator beside Approve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+    /// Id of the operator's standing rule that approved it (docs/prd-agent-reach.md 5.5). The rule itself is in the Password Store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// The Password Store entries the definition led to when it was approved. A name that leads elsewhere is not served.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_entries: Vec<BoundEntry>,
+    /// Why it waits again, after it had been approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BoundEntry {
+    pub label: String,
+    /// Empty: the name led nowhere at the approval.
+    pub id: String,
+}
+
+impl AddedBy {
+    /// What an approval gave is gone: the definition is judged anew.
+    pub(super) fn withdraw(&mut self) {
+        (self.approved_at, self.rule, self.reason) = (None, None, None);
+        self.bound_entries.clear();
+    }
 }
 
 impl Record {

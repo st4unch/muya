@@ -28,7 +28,7 @@ public enum WorkspaceMenuLogic {
 /// Workspace menu's folders, absolute and never `/`, sorted so an unchanged set compares equal. muyad takes at most 512.
 public enum WorkspaceRootsLogic {
     public static func roots(cwds: [String], keep: String?) -> [String] {
-        let paths = WorkspaceMenuLogic.rows(cwds: cwds, keep: keep).map(\.path).filter { $0.hasPrefix("/") && $0 != "/" }
+        let paths = (cwds + [keep].compactMap { $0 }).filter { $0.hasPrefix("/") && $0 != "/" && !LabsLogic.isFolder($0) }
         return Array(Set(paths).sorted().prefix(512))
     }
 }

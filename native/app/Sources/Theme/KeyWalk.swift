@@ -15,9 +15,16 @@ protocol KeyListRow: NSView {
     var isKeyChoice: Bool { get }
 }
 
+/// A persistent control strip outside the page's keyboard scope.
+protocol SupplementalKeyArea: NSView {}
+protocol SupplementalKeyTarget: NSView {
+    func prepareFocus(from responder: NSResponder?)
+}
+
 enum KeyWalk {
     /// The window with the terminals. In every other window (sheets, dialogs, Settings) Tab walks the whole window.
     nonisolated(unsafe) static weak var main: NSWindow?
+    nonisolated(unsafe) static weak var nativeTabOrigin: NSResponder?
 
     /// Tab stops at the controls here.
     static func covers(_ v: NSView) -> Bool {
@@ -34,7 +41,15 @@ enum KeyWalk {
               e.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return e }
         let back = e.modifierFlags.contains(.shift)
         if e.keyCode == 36, !back, let b = w.firstResponder as? NSButton, b.isEnabled, covers(b) { b.performClick(nil); return nil }
-        guard e.keyCode == 48, let root = scope(w), move(in: w, root: root, back: back) else { return e }
+        guard e.keyCode == 48 else { return e }
+        if !(w.firstResponder is SupplementalKeyTarget) {
+            let field = (w.firstResponder as? NSTextView).flatMap { $0.isFieldEditor ? $0.delegate as? NSView : nil }
+            nativeTabOrigin = field ?? w.firstResponder
+        }
+        let primary = scope(w)
+        if primary == nil, w.autorecalculatesKeyViewLoop { return e }
+        let strip = w === main && ((primary as? KeyScope)?.keyLevel ?? 0) == 0 ? supplemental(w.contentView) : nil
+        guard let root = primary ?? strip, move(in: w, root: root, extra: primary == nil ? nil : strip, back: back) else { return e }
         return nil
     }
 
@@ -51,20 +66,29 @@ enum KeyWalk {
         return w === main ? nil : content
     }
 
-    private static func move(in w: NSWindow, root: NSView, back: Bool) -> Bool {
+    private static func supplemental(_ root: NSView?) -> NSView? {
+        guard let root, !root.isHidden else { return nil }
+        if root is SupplementalKeyArea { return root }
+        for sub in root.subviews { if let found = supplemental(sub) { return found } }
+        return nil
+    }
+
+    private static func move(in w: NSWindow, root: NSView, extra: NSView?, back: Bool) -> Bool {
         var at = w.firstResponder as? NSView
         if let t = at as? NSTextView {
             if t.hasMarkedText() { return false }
             if t.isFieldEditor { at = t.delegate as? NSView } else if t.isEditable, !(t is TabLeaves) { return false }
         } else if at is NSTextInputClient { return false }   // a terminal
         // Something outside the page or card has the keyboard: its Tab is not ours.
-        if let at, at !== root, !at.isDescendant(of: root) { return false }
-        let stops = self.stops(root, current: at)
+        if let at, at !== root, !at.isDescendant(of: root), extra.map({ at.isDescendant(of: $0) }) != true,
+           !(root is SupplementalKeyArea) { return false }
+        let stops = self.stops(root, current: at) + (extra.map { self.stops($0, current: at) } ?? [])
         let current = at.flatMap { a in stops.firstIndex { $0 === a } ?? stops.firstIndex { a.isDescendant(of: $0) } }
         // A stop that cannot take the keyboard after all is passed over.
         var i = current
         for _ in stops {
             guard let n = KeyOrder.next(i, count: stops.count, back: back) else { return false }
+            (stops[n] as? SupplementalKeyTarget)?.prepareFocus(from: w.firstResponder)
             if stops[n] !== at, w.makeFirstResponder(stops[n]) { stops[n].scrollToVisible(stops[n].bounds.insetBy(dx: 0, dy: -8)); return true }
             i = n
         }

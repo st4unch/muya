@@ -349,6 +349,17 @@ pub fn record_model_provider_attempt(dir: &Path, action: &str, provider: &str, s
     ok
 }
 
+/// A standing approval: saved, removed, or used. `rule` is its id; never a value or an entry name.
+pub(crate) fn record_rule(dir: &Path, tool: &str, server: &str, session: &str, rule: &str) {
+    let now = Utc::now();
+    let row = serde_json::json!({
+        "v": 1, "ts": now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+        "session": session, "sessionVerified": !session.is_empty(),
+        "server": server, "tool": tool, "via": "agent_server", "decision": "allow", "outcome": "ok", "rule": rule,
+    });
+    note_failure(!append_at(dir, now, &row.to_string(), CAP_BYTES, &|_, len| len));
+}
+
 pub(super) fn record_gateway_event(event: &str, fields: &Value) {
     let now = Utc::now();
     let mut record = fields.clone();
@@ -463,6 +474,17 @@ mod tests {
         let f = dir.join("2026-01-02.jsonl");
         assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(f).unwrap(), "{\"x\":1}\n{\"x\":2}\n");
+    }
+
+    #[test]
+    fn sanitizer_keeps_the_nested_tool_id_without_repairing_invalid_ids() {
+        let req = |id| serde_json::json!({"id":id,"via":"run_tool","outcome":"transport_error"});
+        let good = super::super::sanitize(&req("hub::Tracker/path::read.one"), "caller", "T");
+        assert_eq!(good["server"], "hub");
+        assert_eq!(good["tool"], "Tracker/path::read.one");
+        assert_eq!(good["outcome"], "transport_error");
+        let bad = super::super::sanitize(&req("hub::mal formed"), "caller", "T");
+        assert_eq!(bad["tool"], "");
     }
 
     #[test]

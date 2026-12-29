@@ -8,6 +8,7 @@
 #   T4 Disabled: refused by alias and by original id, count unchanged      T5 Test Tool from the UI (result, duration, audit via test)
 #   T6 Reset to Original lists what changes, then removes the policy       T7 direct client / built-in rows are read-only
 #   T8 states: undiscovered, disabled server        T9 dark and light screenshots native/app/screenshots/mcp-tools-*.png
+#   T10 search inside a gateway: the switch, and add, change and remove of an inner rule
 # Stops only the pids it started. No kill-by-name.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."          # native/

@@ -139,6 +139,7 @@ extension String {
     /// `/Users/x/dev` -> `~/dev` for the given home.
     func abbreviatingHome(_ home: String) -> String {
         if self == home { return "~" }
+        if let label = LabsLogic.folderLabel(self) { return label }
         if hasPrefix(home + "/") { return "~" + dropFirst(home.count) }
         return self
     }
@@ -161,6 +162,7 @@ final class Store: @unchecked Sendable {
     var selectedRoot: String? { didSet { pushWorkspaceRoots() } }
     /// The roots last sent with `workspace.set_roots`; nil = not yet sent on this link.
     private var pushedRoots: [String]?
+    let labsState = LabsStoreState()
     /// The sessions the lists show under the current scope.
     var scopedSessions: [SessionModel] {
         guard let root = selectedRoot else { return sessions }
@@ -321,6 +323,7 @@ final class Store: @unchecked Sendable {
             conn.start()
             connection = conn
             pushedRoots = nil
+            resetLabs()
             // Right after `upgrade.begin` the old muyad still listens for a moment: it is not the restarted service.
             if service.restarting, let old = service.oldPeer, conn.peerPID == old, !Self.noInstanceGuard { throw ClientError.socket("the previous background service is still shutting down") }
             guard case let .sessions(list) = try conn.request(.list) else { throw ClientError.handshake("bad list reply") }
@@ -335,6 +338,7 @@ final class Store: @unchecked Sendable {
             connected = true
             loadClaudeBin()
             pushWorkspaceRoots()
+            refreshLabs()
             delegate?.store(self, connectionChanged: true, message: "")
             delegate?.storeDidChangeSessions(self)
             // An EMPTY list right after connecting is usually a daemon that is still finding its
@@ -485,7 +489,7 @@ final class Store: @unchecked Sendable {
     /// snapshot of its terminal, then live output.
     private func adopt(_ info: SessionInfo) throws {
         guard let replica = Replica(cols: Int(info.cols), rows: Int(info.rows), theme: theme) else { throw ClientError.handshake("terminal allocation failed") }
-        let cwd = SessionModel.currentDirectory(of: info.pid) ?? home
+        let cwd = LabsLogic.isFolder(info.cwd) ? info.cwd : SessionModel.currentDirectory(of: info.pid) ?? home
         let model = SessionModel(id: info.id, pid: info.pid, name: "", cwd: cwd, replica: replica)
         model.exited = info.exited
         model.uuid = info.uuid
@@ -593,8 +597,10 @@ final class Store: @unchecked Sendable {
                 guard let self else { return }
                 self.eventsSeen += 1
                 self.adoptStartedTerminal(name, payload)
+                self.handleLabsEvent(name)
                 self.daemonEvent(name, payload)
                 if name == "refresh-changed" { self.refreshAsk() }
+                if name == "muya://agents-wait-for-store" { self.notifier.agentsWaitForStore(payload: payload) }
                 if name.hasPrefix("muya://gateway-") { self.notifier.gateway(name, payload: payload) }
                 if name.hasPrefix("muya://model-provider-") { self.notifier.modelProvider(name, payload: payload) }
                 NotificationCenter.default.post(name: Store.eventNotification, object: self, userInfo: ["name": name, "payload": payload])
@@ -690,7 +696,7 @@ final class Store: @unchecked Sendable {
             let reply = try conn.request(.spawn(argv: argv, cwd: cwd, env: [], cols: UInt16(grid.cols), rows: UInt16(grid.rows)), timeout: 10)
             guard case let .spawned(id, pid) = reply else { return nil }
             let display = name ?? defaultName(cwd)
-            try adopt(SessionInfo(id: id, pid: pid, cols: UInt16(grid.cols), rows: UInt16(grid.rows), endSeq: 0, exited: nil, uuid: nil))
+            try adopt(SessionInfo(id: id, pid: pid, cols: UInt16(grid.cols), rows: UInt16(grid.rows), endSeq: 0, exited: nil, cwd: cwd, uuid: nil))
             if let s = sessions.last { setName(s, display) }
             resolveUUIDs()
             delegate?.storeDidChangeSessions(self)
@@ -839,18 +845,24 @@ final class Store: @unchecked Sendable {
         }
     }
 
+    /// The folder of the selected terminal, when it is one to work in: nil without a local work folder.
+    var workFolder: String? { selected.map(\.cwd).flatMap { LabsLogic.isFolder($0) ? nil : $0 } }
+
     func cancelCall(_ req: UInt64) { if req != 0 { connection?.cancelCall(req) } }
 
     /// `muya://terminal-opened` (the MCP `open_terminal`): muyad started a shell itself; adopt it under the name the agent gave it.
     /// The tab joins the list without taking the focus from what the operator is doing (unless nothing is selected).
     func adoptStartedTerminal(_ event: String, _ payload: String) {
-        guard event == "muya://terminal-opened", let t = StartedTerminal(payload: payload), !sessions.contains(where: { $0.id == t.id }) else { return }
-        do { try adopt(SessionInfo(id: t.id, pid: t.pid, cols: t.cols ?? UInt16(grid.cols), rows: t.rows ?? UInt16(grid.rows), endSeq: 0, exited: nil, uuid: nil)) } catch { return }
-        if let s = sessions.last { setName(s, t.name) }
-        resolveUUIDs()
-        delegate?.storeDidChangeSessions(self)
-        if selected == nil { select(sessions.last, persist: false) }
-        if wantFocus == t.id { wantFocus = nil; select(sessions.last) }
+        guard event == "muya://terminal-opened", let t = StartedTerminal(payload: payload) else { return }
+        if !sessions.contains(where: { $0.id == t.id }) {
+            do { try adopt(SessionInfo(id: t.id, pid: t.pid, cols: t.cols ?? UInt16(grid.cols), rows: t.rows ?? UInt16(grid.rows), endSeq: 0, exited: nil, cwd: t.cwd ?? "", uuid: nil)) } catch { return }
+            if let s = sessions.last { setName(s, t.name) }
+            resolveUUIDs()
+            delegate?.storeDidChangeSessions(self)
+            if selected == nil { select(sessions.last, persist: false) }
+            if wantFocus == t.id { wantFocus = nil; select(sessions.last) }
+        }
+        labsDidAdoptTerminal(t)
     }
 
     /// The SSH page's Connect: bring session `id` forward now, or as soon as its `terminal-opened` event adopts it.
@@ -1036,7 +1048,7 @@ extension Store {
         if ui != before { saveUISoon() }
     }
 
-    func defaultName(_ cwd: String) -> String { cwd == home || cwd.isEmpty ? "Shell" : (cwd as NSString).lastPathComponent }
+    func defaultName(_ cwd: String) -> String { LabsLogic.folderLabel(cwd) ?? (cwd == home || cwd.isEmpty ? "Shell" : (cwd as NSString).lastPathComponent) }
     func savedName(_ s: SessionModel) -> String? { uiMigrated ? ui.names[s.uiKey] : legacyUI.names[s.uiKey] }
 
     func setName(_ s: SessionModel, _ name: String) {

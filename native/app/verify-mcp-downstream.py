@@ -339,7 +339,7 @@ def verify_agent_add(base, queries, key_one, key_two):
         added = tool("mcp_add_server", {"name": "agentq", "url": base + "query", "secret": "agent-query-key", "sendAs": "query:tavilyApiKey"})
         server = payload(added).get("server", {}) if not added.get("isError") else {}
         check("structuredContent" not in added and server.get("pendingApproval") is True and server.get("tools") == []
-              and any("pending operator approval" in block["text"] for block in added["content"]),
+              and any("waits for the operator's approval" in block["text"] for block in added["content"]),
               "AC-agent an agent adds a remote server: it is pending operator approval: " + json.dumps(added)[:160])
         blocked = run("agentq.inspect")
         found = json.dumps(tool("search_tools", {"query": "agentq inspect"}))
@@ -347,7 +347,7 @@ def verify_agent_add(base, queries, key_one, key_two):
               and row("agentq")["status"] == "pending_approval" and row("agentq")["wants"]["secrets"][0]["name"] == "agent-query-key",
               "AC-agent while pending the fixture got no request and no key, no tool is offered, the row says what it wants")
         enable = tool("mcp_update_server", {"name": "agentq", "enabled": True})
-        check(enable.get("isError") and "pending operator approval" in enable["content"][0]["text"] and len(queries) == mark,
+        check(enable.get("isError") and "waits for the operator's approval" in enable["content"][0]["text"] and len(queries) == mark,
               "AC-agent an agent cannot turn a pending server on")
         try:
             rpc("gateway.server_enabled", {"name": "agentq", "enabled": True})
@@ -369,7 +369,7 @@ def verify_agent_add(base, queries, key_one, key_two):
         repending = run("agentq.inspect")
         check(not updated.get("isError") and "structuredContent" not in updated
               and payload(updated)["server"]["pendingApproval"] is True
-              and any("pending operator approval" in block["text"] for block in updated["content"])
+              and any("waits for the operator's approval" in block["text"] for block in updated["content"])
               and row("agentq")["consent"]["definitionHash"] != old_hash and error(repending) is not None and len(queries) == mark,
               "AC-agent an update that re-points the server puts it back to pending and nothing is sent")
         try:
@@ -405,7 +405,7 @@ def verify_agent_add(base, queries, key_one, key_two):
         check(not rejected.get("isError") and "agentno" not in names(), "AC-agent the operator rejects a pending server and it is deleted")
         operator = tool("mcp_update_server", {"name": "opsrv", "enabled": False})
         removed_op = tool("mcp_remove_server", {"name": "opsrv"})
-        check(operator.get("isError") and removed_op.get("isError") and "Settings" in operator["content"][0]["text"]
+        check(operator.get("isError") and removed_op.get("isError") and "MCP page" in operator["content"][0]["text"]
               and "opsrv" in names(), "AC-agent an operator-added server cannot be edited or removed by an agent")
         listed = tool("mcp_list_servers", {})
         listing = json.dumps(listed)

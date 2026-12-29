@@ -1005,7 +1005,7 @@ extension MainController {
                 guard let self else { return }
                 (self.inspector.superview as? InspectorSplit)?.toggle()
                 self.inspector.select(tab: t == "files" ? .files : t == "activity" ? .activity : .changes)
-                self.inspector.cwd = self.store.selected?.cwd
+                self.inspector.cwd = self.store.workFolder
                 if let f = ProcessInfo.processInfo.environment["MUYA_INSPECTOR_FILE"] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.inspector.selectChange(path: f) }
                 }
@@ -1016,7 +1016,7 @@ extension MainController {
     @objc func toggleInspector() {
         guard let split = inspector.superview as? InspectorSplit else { return }
         split.toggle()
-        if !inspector.isHidden { inspector.cwd = store.selected?.cwd }
+        if !inspector.isHidden { inspector.cwd = store.workFolder }
         if !panelLayoutLocked { onInspectorChoice?(!inspector.isHidden) }   // an automatic hide / show runs with the layout locked
     }
 }

@@ -39,6 +39,9 @@ use tokio::net::UnixListener;
 use tokio::sync::{Mutex, Semaphore};
 use zeroize::Zeroizing;
 
+use crate::background::manager::ToolCall;
+use crate::background::tools::REQUEST;
+use crate::background::waits::{self, Refused};
 use crate::inject::{CommandOutput, PromptStop};
 use crate::ssh::Server;
 
@@ -105,6 +108,10 @@ pub trait BrokerHost: Send + Sync + 'static {
     fn background(&self) -> Option<&Arc<crate::background::manager::Manager>> { None }
     /// The crews that work with them.
     fn crews(&self) -> Option<&Arc<crate::background::crew_run::Crews>> { None }
+    fn extension_op(&self, _op: &str) -> Option<ExtensionOp> { None }
+    fn extension_tool(&self, _op: &str, _args: Value, _place: Place<'_>) -> Result<Value, String> {
+        Err("Tool extension is not available here.".into())
+    }
     /// The Muya tab that `pid` runs in, with the agent program of that tab, for a caller verified as `caller`.
     fn caller_tab(&self, _pid: i32, _caller: &str) -> Option<crate::background::notice::OwnerTab> { None }
     /// Whether anything waits to be told to a session; cheap.
@@ -1294,7 +1301,7 @@ fn handed<H: BrokerHost>(host: &H) -> Option<&crate::background::handed::Handed>
 fn value_for<H: BrokerHost>(host: &H, list: Option<&str>, name: &str) -> Result<Zeroizing<String>, String> {
     match list {
         Some(list) => handed(host).ok_or("Password Store entries cannot be handed on here.")?.value(list, name),
-        None if !secret_exists(host, name)? => Err(format!("no secret named '{name}' (see list_secrets)")),
+        None if !secret_exists(host, name).inspect_err(|_| note_locked(host))? => Err(format!("no secret named '{name}' (see list_secrets)")),
         None => host.vault_secret_for_ref(name),
     }
 }
@@ -1306,6 +1313,7 @@ fn value_for_config<H: BrokerHost>(host: &H, list: Option<&str>, reference: &str
         return value_for(host, list, reference);
     }
     if !host.vault_is_unlocked() {
+        waits::refuse(Refused::Locked);
         return Err(crate::credstore::LOCKED_MSG.into());
     }
     host.vault_secret_for_ref(reference)
@@ -1398,7 +1406,7 @@ async fn handle_run_with_secrets<H: BrokerHost>(host: &H, req: &mut BrokerReq) -
         || req.stdin.as_deref().is_some_and(|t| !crate::secret_refs::names_in(t).is_empty());
     // With a list the copies of handed entries count too, and `value_for` says what is missing.
     if uses_secret && req.list.is_none() && !host.vault_is_unlocked() {
-        return err_resp(crate::credstore::LOCKED_MSG);
+        return locked_resp();
     }
     let cwd = match req.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
         Some(c) if Path::new(c).is_absolute() && Path::new(c).is_dir() => c.to_string(),
@@ -1535,7 +1543,7 @@ async fn handle_http_request<H: BrokerHost>(host: &H, req: &mut BrokerReq) -> St
         .any(|t| !crate::secret_refs::names_in(t).is_empty());
     // With a list the copies of handed entries count too, and `value_for` says what is missing.
     if uses_secret && req.list.is_none() && !host.vault_is_unlocked() {
-        return err_resp(crate::credstore::LOCKED_MSG);
+        return locked_resp();
     }
     if req.list.is_some() && !uses_secret {
         return err_resp("FORBIDDEN: this agent can send requests only with a Password Store entry it was given. Put {{muya-secret:NAME}} into the url, a header or the body.");
@@ -1662,6 +1670,38 @@ fn redact_with(secrets: Vec<(String, Zeroizing<String>)>, resp: String) -> Strin
             v.to_string()
         }
         Err(_) => crate::secret_refs::redact(&resp, &secrets),
+    }
+}
+
+/// A checked path on this Mac. `write` selects the download guard.
+pub type Place<'a> = &'a dyn Fn(&str, bool) -> Result<std::path::PathBuf, String>;
+
+/// An extension's operation and the wording for its broker checks.
+#[derive(Clone, Copy)]
+pub struct ExtensionOp {
+    pub name: &'static str,
+    pub path_field: &'static str,
+    pub secret_error: &'static str,
+    pub refused: fn(&str),
+}
+
+fn handle_extension<H: BrokerHost>(host: &H, op: ExtensionOp, req: &mut BrokerReq, guest: Option<&crate::background::tools::Guest>) -> String {
+    let args = req.resource_args.take().unwrap_or_else(|| json!({}));
+    if ["command", "cwd"].iter().any(|k| args[*k].as_str().is_some_and(|t| !crate::secret_refs::names_in(t).is_empty())) {
+        (op.refused)(op.name);
+        return err_resp(op.secret_error);
+    }
+    let place = |path: &str, write: bool| {
+        // A background agent has its own folder and no other.
+        let roots = match guest {
+            Some(g) => vec![g.cwd.clone()],
+            None => crate::workspace_roots::load_workspace_roots()?,
+        };
+        crate::local_guard::resolve_local_scp_path(path, &roots, write).map_err(|e| e.replace("localPath", op.path_field).replace("ssh_scp", op.name))
+    };
+    match blocking(|| host.extension_tool(op.name, args, &place)) {
+        Ok(data) => redact_resp(host, json!({"ok": true, "data": data}).to_string()),
+        Err(e) => redact_resp(host, err_resp(e)),
     }
 }
 
@@ -1870,8 +1910,90 @@ pub async fn handle_request<H: BrokerHost>(host: &H, line: &str) -> String {
     handle_request_from(host, line, None).await
 }
 
-/// [`handle_request`] for a request that arrived from peer process `pid`.
+/// [`handle_request`] for a request that arrived from peer process `pid`. A call of a background agent that the locked
+/// Password Store refused before anything was sent is held and made once more after the unlock.
 pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Option<i32>) -> String {
+    handle_tracked(host, line, pid, &mut None).await
+}
+
+async fn handle_tracked<H: BrokerHost>(host: &H, line: &str, pid: Option<i32>, active: &mut Option<ToolCall>) -> String {
+    let (resp, refused) = waits::attempt(handle_once(host, line, pid, active)).await;
+    match (refused, pid, host.background()) {
+        (Some(Refused::Locked), Some(p), Some(m)) => match blocking(|| m.guest(p)) {
+            Some(agent) => wait_for_store(host, m, &agent.id, line, pid, resp, active).await,
+            None => resp,
+        },
+        _ => resp,
+    }
+}
+
+/// How often a held call looks for the unlock, a stop and its limit.
+const STORE_LOOK: Duration = Duration::from_millis(200);
+
+async fn wait_for_store<H: BrokerHost>(host: &H, m: &crate::background::manager::Manager, id: &str, line: &str, pid: Option<i32>, mut resp: String, active: &mut Option<ToolCall>) -> String {
+    let Some((turn, mut held)) = m.hold(id, None) else { return resp };
+    let op = serde_json::from_str::<Value>(line).ok().and_then(|v| v["op"].as_str().map(str::to_string)).unwrap_or_default();
+    loop {
+        if let Some(agents) = m.tell_waiting() {
+            // With no app attached there is nobody to tell; the list of agents shows it.
+            let _ = host.emit(waits::EVENT, json!({ "agents": agents }));
+        }
+        loop {
+            tokio::time::sleep(STORE_LOOK).await;
+            if waits::caller_gone() || pid.is_some_and(|p| unsafe { libc::kill(p, 0) } != 0) || !held.is_held() {
+                drop(held);
+                m.wait_ended();
+                return locked_reply(&op, "The call was stopped while it waited for the Password Store. Nothing was sent.");
+            }
+            if held.over() {
+                if held.expire() {
+                    m.give_up_store(id);
+                }
+                return locked_reply(&op, waits::STAYED_LOCKED);
+            }
+            if host.vault_is_unlocked() {
+                break;
+            }
+        }
+        m.store_unlocked();
+        if !m.send_held(id, turn, &held) {
+            continue;
+        }
+        // Every check is made anew, the caller's included.
+        let (again, refused) = waits::attempt(handle_once(host, line, pid, active)).await;
+        resp = again;
+        if refused.is_none() {
+            return resp;
+        }
+        match m.hold(id, Some((turn, &held))) {
+            Some((_, next)) => held = next,
+            None => return resp,
+        }
+    }
+}
+
+/// The last answer of a held call, in the shape its caller reads.
+fn locked_reply(op: &str, message: &str) -> String {
+    if matches!(op, "gw.run" | "gw.client_run" | "gw.describe") {
+        return crate::gateway::downstream::Failure::new("vault_locked", message).reply().to_string();
+    }
+    json!({"ok": false, "error": message, "kind": "vault_locked"}).to_string()
+}
+
+/// The store was asked while locked and nothing was sent: today's text, and the type beside it.
+fn locked_resp() -> String {
+    waits::refuse(Refused::Locked);
+    err_resp(crate::credstore::LOCKED_MSG)
+}
+
+/// For an error of the store itself: it may be repeated only when the store is what is locked.
+fn note_locked<H: BrokerHost>(host: &H) {
+    if !host.vault_is_unlocked() {
+        waits::refuse(Refused::Locked);
+    }
+}
+
+async fn handle_once<H: BrokerHost>(host: &H, line: &str, pid: Option<i32>, active: &mut Option<ToolCall>) -> String {
     let mut req: BrokerReq = match serde_json::from_str(line) {
         Ok(r) => r,
         Err(e) => return err_resp(format!("bad request: {e}")),
@@ -1883,10 +2005,48 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
     if req.op == "background_tools" {
         return guest.map_or_else(|| err_resp("only a background agent has a list of attached tools"), |g| g.list().to_string());
     }
+    if matches!(req.op.as_str(), REQUEST | "background_tools_received") {
+        let Some((m, g)) = host.background().zip(guest.as_ref()).filter(|(_, g)| g.allows(REQUEST, || false).is_ok()) else {
+            return err_resp("FORBIDDEN: only a background agent can request tools.");
+        };
+        let value = serde_json::from_str::<Value>(line).unwrap_or_default();
+        if req.op == "background_tools_received" {
+            if let Some(id) = value["restartId"].as_str() {
+                m.tools_delivered(g, id);
+            }
+            return json!({"ok": true}).to_string();
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Request { group: String, reason: String }
+        let Ok(request) = serde_json::from_value::<Request>(value["arguments"].clone()) else {
+            return err_resp("Give one tool group and one reason.");
+        };
+        let mut redacted = Value::String(request.reason);
+        crate::secret_refs::redact_gateway_value(&mut redacted, &all_secrets(host));
+        let reason = crate::background::shown(redacted.as_str().unwrap_or_default(), 200);
+        if reason.is_empty() || waits::caller_gone() {
+            return err_resp("Give one reason for needing this group.");
+        }
+        return m.request_tools(g, &request.group, reason).await.to_string();
+    }
+    if let (Some(m), Some(g)) = (host.background(), &guest) {
+        if active.is_none() {
+            match m.track_tool_call(g) {
+                Ok(call) => *active = call,
+                Err(e) => return err_resp(e),
+            }
+        }
+    }
+    let read_only = guest.as_ref().is_some_and(|g| g.files == crate::background::roles::Files::Read);
     if let Some(g) = &guest {
         let id = || serde_json::from_str::<Value>(line).ok().and_then(|v| v["id"].as_str().map(str::to_string)).unwrap_or_default();
-        let reads = || host.gateway().is_some_and(|w| w.entries().iter().any(|e| e.read_only && e.id == id()));
+        let reads = || host.gateway().is_some_and(|w| w.run_reads(&id()));
         if let Err(e) = g.allows(&req.op, reads) {
+            if req.op == "gw.run" && read_only && e.contains("not marked as only reading")
+                && matches!(muya_tool_catalog::parse_id(&id()), Some(muya_tool_catalog::ToolId::Inner(..))) {
+                return err_resp(format!("{e} For an inner tool marked read-only, search for it first."));
+            }
             return err_resp(e);
         }
     }
@@ -1945,15 +2105,24 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
         // Nothing can be typed or pushed into a background agent, so it is nobody's place to report or answer to.
         (req.opened_by, req.split_with, req.session_id) = (None, None, None);
     }
-    req.caller = guest.as_ref().map(|g| g.caller()).unwrap_or_else(|| verified_caller(pid));
-    if req.caller.is_empty() {
-        if let Some(p) = pid {
-            req.caller = bind_by_ancestry(host, p).await;
+    // These searches don't open an approval or audit a call under a tab's name. The guest's
+    // tool check already ran above; do not spend the search deadline enumerating tab sessions.
+    if !matches!(req.op.as_str(), "gw.search_inside" | "gw.rerank") {
+        req.caller = guest.as_ref().map(|g| g.caller()).unwrap_or_else(|| verified_caller(pid));
+        if req.caller.is_empty() {
+            if let Some(p) = pid {
+                req.caller = bind_by_ancestry(host, p).await;
+            }
         }
+    } else {
+        req.caller.clear();
     }
     req.caller_pid = pid;
     req.list = guest.as_ref().and_then(|g| g.list.clone());
 
+    if let Some(op) = host.extension_op(&req.op) {
+        return handle_extension(host, op, &mut req, guest.as_ref());
+    }
     if is_history(&req.op) {
         return handle_history(host, req, guest).await;
     }
@@ -1981,7 +2150,7 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
     // The gateway's ops (`gw.*`) are answered before the config load: an audit record must not depend on the SSH
     // config, and a reserved op gets the same answer whatever state it is in (PRD D26).
     if req.op.starts_with("gw.") {
-        return match crate::gateway::handle(host, &req.op, line, &req.caller, pid).await {
+        return match crate::gateway::handle(host, &req.op, line, &req.caller, pid, guest.as_ref()).await {
             Some(resp) => resp,
             None => err_resp(format!("unknown op '{}'", req.op)),
         };
@@ -2057,9 +2226,7 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
                     // (CyberArk/prompt sources are handled by ssh_pty_connect.)
                     if server.credential_source.kind == "local" {
                         if !host.vault_is_unlocked() {
-                            return err_resp(
-                                crate::credstore::LOCKED_MSG,
-                            );
+                            return locked_resp();
                         }
                     }
                     // A stable session id the agent keeps and later targets with
@@ -2266,7 +2433,10 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
                         .collect();
                     json!({"ok": true, "secrets": secrets}).to_string()
                 }
-                Err(e) => err_resp(e),
+                Err(e) => {
+                    note_locked(host);
+                    err_resp(e)
+                }
             }
         }
         // AC17 — store a NEW secret the agent generated/received. CREATE-ONLY and
@@ -2289,7 +2459,8 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
                 .to_string();
             let description = req.description.clone().unwrap_or_default();
             let group = req.group.clone().filter(|g| !g.trim().is_empty());
-            let added = host.vault_add_credential(name.clone(), description, kind, value);
+            // Only the first step: after it the entry is there, and a repeat would be another thing.
+            let added = host.vault_add_credential(name.clone(), description, kind, value).inspect_err(|_| note_locked(host));
             let added = match (added, group) {
                 (Ok(m), Some(g)) => host.vault_edit_credential(
                     &m.label,
@@ -2321,7 +2492,7 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
             // The agent never sees the value: it gets a placeholder that Muya swaps for the real
             // secret when it is typed/run (ssh_send, ssh_run, ssh_session_exec, send_terminal).
             if req.list.is_none() && !host.vault_is_unlocked() {
-                return err_resp(crate::credstore::LOCKED_MSG);
+                return locked_resp();
             }
             let there = match req.list.as_deref() {
                 Some(list) => handed(host).ok_or_else(|| "Password Store entries cannot be handed on here.".to_string()).and_then(|h| h.entry(list, name)).map(|_| true),
@@ -2371,7 +2542,10 @@ pub async fn handle_request_from<H: BrokerHost>(host: &H, line: &str, pid: Optio
                     })
                     .to_string()
                 }
-                Err(e) => err_resp(e),
+                Err(e) => {
+                    note_locked(host);
+                    err_resp(e)
+                }
             }
         }
         "list_operations" => match crate::agent_ops::load_ops() {
@@ -4775,6 +4949,7 @@ async fn resolve_injectable_secret<H: BrokerHost>(
     match server.credential_source.kind.as_str() {
         "local" => {
             if list.is_none() && !host.vault_is_unlocked() {
+                waits::refuse(Refused::Locked);
                 return Err(
                     crate::credstore::LOCKED_MSG.into(),
                 );
@@ -5218,16 +5393,33 @@ async fn serve_connection<H: BrokerHost>(stream: tokio::net::UnixStream, host: A
                     serve_subscription(session_id, peer_pid.unwrap_or(0), verified, reader, write_half).await;
                     return;
                 }
-                let op = serde_json::from_str::<Value>(&line).ok().and_then(|v| v["op"].as_str().map(is_history));
-                let mut resp = if op == Some(true) {
+                let request = serde_json::from_str::<Value>(&line).ok();
+                let op = request.as_ref().and_then(|v| v["op"].as_str()).unwrap_or_default();
+                if op == "background_call_scope" {
+                    // The sidecar can work between broker requests. Its connection lives until its result is out.
+                    let scope = host.background().and_then(|m| {
+                        blocking(|| m.guest(peer_pid.unwrap_or(0))).map(|g| m.track_tool_call(&g))
+                    });
+                    if let Some(Ok(Some(_scope))) = scope {
+                        if write_half.write_all(b"{\"ok\":true}\n").await.is_ok() {
+                            let _ = tokio::time::timeout(Duration::from_secs(7200), hung_up(&mut reader)).await;
+                        }
+                    } else {
+                        let _ = write_half.write_all(b"{\"ok\":false,\"error\":\"Only an active background agent can use this call scope.\"}\n").await;
+                    }
+                    return;
+                }
+                let search = is_history(op) || matches!(op, "gw.search_inside" | "gw.rerank");
+                let mut active = None;
+                let mut resp = if search {
                     // A search is long, and worth nothing without the one who asked.
                     tokio::select! {
                         biased;
-                        r = handle_request_from(&*host, &line, peer_pid) => r,
+                        r = handle_tracked(&*host, &line, peer_pid, &mut active) => r,
                         _ = hung_up(&mut reader) => break,
                     }
                 } else {
-                    handle_request_from(&*host, &line, peer_pid).await
+                    waits::with_caller(handle_tracked(&*host, &line, peer_pid, &mut active), hung_up(&mut reader)).await
                 };
                 let after = crate::background::notice_reply::add(&*host, &line, peer_pid, &mut resp).await;
                 resp.push('\n');
@@ -5254,6 +5446,10 @@ async fn serve_connection<H: BrokerHost>(stream: tokio::net::UnixStream, host: A
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+#[path = "broker_wait_tests.rs"]
+mod wait_tests;
 
 #[cfg(test)]
 mod tests {

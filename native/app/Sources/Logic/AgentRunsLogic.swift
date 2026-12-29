@@ -13,7 +13,7 @@ public enum AgentRunsLogic {
         public var name: String { switch self { case let .agent(a): a.name; case let .crew(r): r.crew } }
         /// History is what neither works nor can be stopped or closed.
         public var tab: Tab { switch self { case let .agent(a): a.isOpen ? .running : .history; case let .crew(r): r.canStop ? .running : .history } }
-        public var asks: Bool { switch self { case let .agent(a): !a.asks.isEmpty; case let .crew(r): r.state == .needsYou } }
+        public var asks: Bool { switch self { case let .agent(a): !a.asks.isEmpty || a.toolRequest != nil; case let .crew(r): r.state == .needsYou } }
         public var stateLabel: String { switch self { case let .agent(a): a.stateLabel; case let .crew(r): r.stateLabel } }
         /// The time a row shows.
         public var changedMs: Int64 { switch self { case let .agent(a): a.changedMs; case let .crew(r): r.endedMs > 0 ? r.endedMs : r.createdMs } }
@@ -67,9 +67,22 @@ public enum AgentRunsLogic {
         let t = s.hasPrefix("started by ") ? String(s.dropFirst(11)) : s
         return named ? t : t.prefix(1).uppercased() + t.dropFirst()
     }
+    static func toolLabels(_ tools: [String]) -> [String] {
+        let names = ["mcp": "MCP", "skills": "Skills", "ssh": "SSH", "secrets": "Password Store", "sessions": "Sessions", "operations": "Operations",
+                     "schedules": "Schedules", "bridge": "Other Macs", "misc": "Plan board and usage", "all": "All Muya tools"]
+        return tools.map { names[$0] ?? $0 }
+    }
+
+    /// The small labels of a list row: three, then how many more.
+    static func rowLabels(_ tools: [String]) -> [String] {
+        let all = toolLabels(tools)
+        return all.count <= 3 ? all : all.prefix(2) + ["+\(all.count - 2)"]
+    }
+
     public static func facts(_ a: BackgroundAgent, engine: String) -> [Fact] {
         var f = [Fact("Model", engine), Fact("Started by", by(a.startedBy, named: a.crew.isEmpty && !a.owner.isEmpty && !a.ownerName.isEmpty)), Fact("Folder", a.cwd)]
-        if !a.tools.isEmpty { f.append(Fact("Tools", a.tools.joined(separator: ", "))) }
+        f.append(Fact("Tools", a.tools.isEmpty ? "No Muya tools" : toolLabels(a.shownTools).joined(separator: ", ")))
+        if !a.usedServers.isEmpty { f.append(Fact("Used", a.usedServers.joined(separator: ", "))) }
         if !a.secrets.isEmpty { f.append(Fact("May use", a.secrets.joined(separator: ", "))) }
         if a.projectRules { f.append(Fact("Rules", "This project's rules")) }
         if !a.message.isEmpty { f.append(Fact("Message", a.message)) }

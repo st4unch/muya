@@ -426,7 +426,15 @@ impl Muyad {
             Ok(None) => (Vec::new(), None),
             Err(why) => (Vec::new(), Some(why)),
         };
-        let cwd = if !e.cwd.is_empty() && Path::new(&e.cwd).is_dir() { e.cwd.clone() } else { std::env::var("HOME").unwrap_or_else(|_| "/".into()) };
+        let cwd = if !e.cwd.is_empty() && Path::new(&e.cwd).is_dir() {
+            e.cwd.clone()
+        } else {
+            // A missing folder may still belong to the extension; don't bypass its check with a home shell.
+            if let Some(extension) = self.rpc.get().and_then(|r| r.extension()) {
+                extension.argv_in(&e.cwd, Vec::new()).map_err(std::io::Error::other)?;
+            }
+            std::env::var("HOME").unwrap_or_else(|_| "/".into())
+        };
         self.spawn_with(Some(e.uuid.clone()), argv, cwd, Vec::new(), COLS, ROWS, preload.map(|p| p.stream()))?;
         Ok(refused)
     }

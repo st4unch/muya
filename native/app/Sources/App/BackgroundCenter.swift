@@ -1,4 +1,4 @@
-// The background agents as the app knows them (docs/prd-background-agents.md, P3): one list for the Agents page and the Control page's bar.
+// The background agents as the app knows them (docs/prd-background-agents.md, P3): one list for the Agents page and operator requests.
 // It reloads when muyad says something changed (`background-changed`), when the connection or the window comes back, and after its own calls. No polling.
 
 import AppKit
@@ -48,7 +48,14 @@ final class BackgroundCenter {
         }
     }
 
+    lazy var requests = RequestCenter(background: self)
+
     var asks: [BackgroundAsk] { agents.flatMap(\.asks) }
+    var questions: [OperatorRequest] {
+        asks.map(RequestLogic.ask) + agents.compactMap { agent in
+            agent.toolRequest.map { RequestLogic.tools($0, sinceMs: agent.toolWaitSinceMs) }
+        }
+    }
 
     /// A working agent changes many times in a row: one reload for the burst. The timer is not pushed back, so a steady stream still shows.
     private func soon() {
@@ -91,9 +98,9 @@ final class BackgroundCenter {
     private func apply(_ next: [BackgroundAgent], problem p: String?) {
         guard next != agents || p != problem || !loaded else { return }
         loaded = true; agents = next; problem = p
-        let open = Set(asks.map { "\($0.agentID)/\($0.id)" })
-        for a in asks where !told.contains("\(a.agentID)/\(a.id)") { store.notifier.backgroundAsk(a) }
-        told = open
+        let open = questions
+        for request in open where !told.contains(request.id) { store.notifier.backgroundAsk(request) }
+        told = Set(open.map(\.id))
         NotificationCenter.default.post(name: Self.changed, object: self)
     }
 

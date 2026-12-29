@@ -35,10 +35,13 @@ public struct ModelProviderRecord: Equatable, Sendable {
     public let compat: [String: CompatValue], source: String, proposedBy: String, note: String, lastTest: [TestCheck]?, usedBy: [String]
     /// The one field that is still coming from the engine: "never had a key" and "the vault entry is gone" look alike without it.
     public let keyLost: Bool
+    public let proposedAt: Int64
     /// The tab or agent that added it, empty = the operator; until `shared` only that session and the operator can use it.
     public let addedBy: String, addedAt: Int64, shared: Bool
     /// The Password Store entry a proposing agent named: its id, and its name while the store is open.
     public let suggestedKey: String?, suggestedKeyName: String
+    /// Its name before an agent renamed it.
+    public let suggestedKeyWas: String?
     public var onlyForItsSession: Bool { !addedBy.isEmpty && !shared }
 
     public init?(json: [String: Any]) {
@@ -52,6 +55,7 @@ public struct ModelProviderRecord: Equatable, Sendable {
         compat = (json["compat"] as? [String: Any] ?? [:]).compactMapValues(CompatValue.init)
         let by = json["proposedBy"] as? [String: Any] ?? [:]
         proposedBy = by["session"] as? String ?? ""; note = by["note"] as? String ?? ""
+        proposedAt = (by["at"] as? NSNumber)?.int64Value ?? 0
         lastTest = ((json["lastTest"] as? [String: Any])?["checks"] as? [[String: Any]]).map { $0.compactMap { c in
             guard let n = (c["check"] as? NSNumber)?.intValue, let o = c["outcome"] as? String else { return nil }
             return TestCheck(check: n, outcome: o, text: c["text"] as? String ?? "")
@@ -63,6 +67,7 @@ public struct ModelProviderRecord: Equatable, Sendable {
         addedBy = added == nil ? "" : who.isEmpty ? "an agent" : who
         addedAt = (added?["at"] as? NSNumber)?.int64Value ?? 0; shared = json["shared"] as? Bool ?? false
         suggestedKey = json["suggestedSecret"] as? String; suggestedKeyName = json["suggestedSecretName"] as? String ?? ""
+        suggestedKeyWas = json["suggestedSecretWas"] as? String
     }
 }
 
@@ -77,6 +82,9 @@ public struct AgentConfig: Equatable, Sendable {
     public let rolesWithBuiltinModel: [RoleWithModel]
     public let claude: ClaudeSignInState
     public let providers: [ModelProviderRecord]
+    public let defaultTools: [String]?
+    /// The operator has not answered whether new agents get tools.
+    public let asksDefaultTools: Bool
     /// Whether agents add model providers on their own, and when the page last showed what they added.
     public let agentsAdd: Bool, agentsAddSeenAt: Int64
 
@@ -92,6 +100,7 @@ public struct AgentConfig: Equatable, Sendable {
         }
         let c = j["claude"] as? [String: Any] ?? [:]
         claude = ClaudeSignInState(signedIn: c["signedIn"] as? Bool ?? false, source: c["source"] as? String ?? "none", host: c["host"] as? String ?? "", useUserSignIn: c["useUserSignIn"] as? Bool ?? false)
+        defaultTools = AgentToolDefaults.parse(j["defaultTools"]); asksDefaultTools = AgentToolDefaults.asks(j, readOnly: j["readOnly"] is String)
         providers = list.compactMap(ModelProviderRecord.init(json:))
         agentsAdd = j["agentsAdd"] as? Bool ?? false; agentsAddSeenAt = (j["agentsAddSeenAt"] as? NSNumber)?.int64Value ?? 0
     }
@@ -422,6 +431,7 @@ public enum AgentConfigLogic {
     public static func suggestedKeyLine(_ p: ModelProviderRecord) -> String? {
         guard p.suggestedKey != nil else { return nil }
         return p.suggestedKeyName.isEmpty ? "The agent chose an entry of the Password Store. Unlock it to see which one." : "Key: entry “\(oneLine(p.suggestedKeyName))”, chosen by the agent"
+            + (p.suggestedKeyWas.map { ". An agent renamed it, before it was “\(oneLine($0))”" } ?? "")
     }
     public static func addedNotice(name: String, session: String, server: String) -> String {
         "\(oneLine(session)) added the model provider \(oneLine(name)) (\(oneLine(server))). Only that session can use it until you release it under Agents › Configuration."

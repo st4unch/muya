@@ -24,6 +24,7 @@ final class BackgroundAgentsPage: PageView {
     private let agentsView = NSStackView()
     private let hint = ThemedText.plainHelper(""), hintLink = ModalButton("Open Configuration")
     private var hintRow = NSStackView()
+    let toolQuestion = ToolDefaultsQuestion()
     private var connectionWords: (status: String, helper: String, tone: BackgroundAgentsLogic.Connection.Tone) = ("Checking…", "Asking Claude Code about its sign-in.", .unknown)
     private var newButton = ModalButton("")
     var hintText: String { hintRow.isHidden ? "" : hint.stringValue }
@@ -118,7 +119,12 @@ final class BackgroundAgentsPage: PageView {
                 v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
         }
-        fill(agentsView, [hintRow, kinds, crewsGrid, rolesGrid, message, runsView])
+        toolQuestion.onSave = { [weak self] tools in
+            self?.center.configure("defaultTools", ["tools": tools]) { [weak self] _, e in self?.toolQuestion.report(e?.sentence) }
+        }
+        toolQuestion.onChoose = { [weak self] in self?.showView(1); self?.configView.revealToolDefaults() }
+        fill(agentsView, [toolQuestion, hintRow, kinds, crewsGrid, rolesGrid, message, runsView])
+        agentsView.setCustomSpacing(16, after: toolQuestion)
         for v in [kinds, crewsGrid, rolesGrid] as [NSView] { agentsView.setCustomSpacing(v === kinds ? 12 : 18, after: v) }
         agentsView.setCustomSpacing(16, after: hintRow)
         rolesGrid.isHidden = true
@@ -138,9 +144,10 @@ final class BackgroundAgentsPage: PageView {
     func showKind(_ i: Int) { kindSwitch.selected = i; crewsGrid.isHidden = i != 0; rolesGrid.isHidden = i == 0; newCrew.isHidden = i != 0 }
 
     /// A click on a proposal's notification: the Configuration view, at its row.
-    func showProposal(_ id: String) {
+    func showProposal(_ id: String, review: Bool = false) {
         showView(1)
         configView.reveal(id)
+        if review { configView.reviewProposal(id) }
     }
 
     func showView(_ i: Int) {
@@ -150,10 +157,12 @@ final class BackgroundAgentsPage: PageView {
         configButton.setAccessibilityLabel(configButton.title)
         agentsView.isHidden = i != 0; configView.isHidden = i == 0; newButton.isHidden = i != 0
         if i == 1 { configView.show(); center.loadConfig() }
+        runsView.onDetailsChange?()
     }
 
     @objc private func configChanged() {
         configView.show()
+        toolQuestion.show(center.config)
         showClaude()
         roleRows.forEach { $0.show(center.config) }
         runsView.relabel()
@@ -257,7 +266,7 @@ final class BackgroundAgentsPage: PageView {
     }
     func openCrew(_ kind: CrewForm.Kind, folder: String? = nil, goal: String = "") {
         guard form == nil, roleForm == nil, crewForm == nil, let window else { return }
-        let f = CrewForm(kind, center: center, folder: folder ?? store.selected?.cwd ?? "", goal: goal, room: window.contentLayoutRect.height)
+        let f = CrewForm(kind, center: center, folder: folder ?? store.workFolder ?? "", goal: goal, room: window.contentLayoutRect.height)
         f.onDone = { [weak self] in self?.crewForm = nil }
         crewForm = f; f.present(on: window)
     }
@@ -296,7 +305,7 @@ final class BackgroundAgentsPage: PageView {
 
     func openForm(role: String = "", again: BackgroundAgent? = nil) {
         guard form == nil, roleForm == nil, crewForm == nil, let window else { return }
-        let f = BackgroundAgentForm(center: center, roles: roles, tools: toolGroups, role: role, piReady: piRow.state?.row.tone == .good, piInstalled: piInstalled, config: center.config, usage: usage, folder: again?.cwd ?? store.selected?.cwd ?? "", again: again, room: window.contentLayoutRect.height)
+        let f = BackgroundAgentForm(center: center, roles: roles, tools: toolGroups, role: role, piReady: piRow.state?.row.tone == .good, piInstalled: piInstalled, config: center.config, usage: usage, folder: again?.cwd ?? store.workFolder ?? "", again: again, room: window.contentLayoutRect.height)
         f.onDone = { [weak self] in self?.form = nil }
         f.onStart = { [weak self] in self?.runsView.expectNew() }; f.onRefused = { [weak self] in self?.runsView.expectNothing() }
         form = f
@@ -319,29 +328,35 @@ final class BackgroundAgentCard: RunDetails, NSTextFieldDelegate {
     /// The reply in full, only while the details are open: a box with its own scrolling, and Copy.
     private let replyHost = NSStackView()
     let copy = ModalButton("Copy")
+    let unlock = ModalButton("Unlock")
     private var replyBox: NSView?, boxText = "", full: String?, fullKey = ""
     static var pasteboard = NSPasteboard.general
     var onAgain: ((BackgroundAgent) -> Void)?
-    private let asksHost = NSStackView(), composer = NSStackView()
+    private let asksHost: RequestsList
+    private let composer = NSStackView()
     let field = Kit.field("", label: "Message")
     let send = ModalButton("Send", style: .primary, height: 32), stop = ModalButton("Stop", height: 32), close = ModalButton("Close", height: 32)
     let remove = ModalButton("", style: .danger, icon: .trash, height: 32, iconOnly: true, label: "Remove"), again = ModalButton("Run again", icon: .again, height: 32)
     private let whyNot = BackgroundAskParts.text("", ThemeFont.sans(12), .textFaint)
-    private(set) var askCards: [BackgroundAskCard] = []
+    func askCard(_ ask: BackgroundAsk) -> RequestCard? { asksHost.card(RequestLogic.ask(ask).id) }
+    #if MUYA_TEST_HOOKS
+    var toolCard: RequestCard? { agent.toolRequest.flatMap { asksHost.card(RequestLogic.tools($0).id) } }
+    #endif
     private(set) var isOpened = false
     static let replyLimit: CGFloat = 240
 
     init(_ a: BackgroundAgent, center: BackgroundCenter) {
         agent = a; self.center = center
+        asksHost = RequestsList(center: center.requests, place: .agent(a.id))
         super.init(frame: .zero)
         problem.textColor = Theme.dynamic(.dangerText); error.textColor = Theme.dynamic(.dangerText); error.isHidden = true; note.textColor = Theme.dynamic(.warningText)
         for l in [note, problem, error] { l.isSelectable = true; l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal); Self.cut(l, lines: 8) }
         for s in [replyHost, taskHost] { s.orientation = .vertical; s.alignment = .leading; s.spacing = 6 }
         copy.setAccessibilityLabel("Copy the reply of \(a.name)")
         copy.onClick = { [weak self] in guard let self else { return }; Self.pasteboard.clearContents(); Self.pasteboard.setString(self.boxText, forType: .string) }
-        asksHost.orientation = .vertical; asksHost.spacing = 8; asksHost.alignment = .leading
         field.delegate = self; field.target = self; field.action = #selector(submit)
         send.onClick = { [weak self] in self?.submit() }
+        unlock.onClick = { [weak self] in self?.center.requests.unlockStore?() }
         stop.onClick = { [weak self] in self?.act("stop") }; close.onClick = { [weak self] in self?.act("close") }; remove.onClick = { [weak self] in self?.act("remove") }
         again.onClick = { [weak self] in guard let self else { return }; self.onAgain?(self.agent) }
         stop.toolTip = "Ends what it is doing now. The agent stays open."
@@ -353,7 +368,7 @@ final class BackgroundAgentCard: RunDetails, NSTextFieldDelegate {
         send.setContentHuggingPriority(.required, for: .horizontal)
         // A question comes first: it must not hide below the rest.
         compose(body: [RunDetails.head(a.engine == "claude" ? .claude : a.engine == "pi" ? .pi : .role, name, [pill]), asksHost, problem, note, error, result, replyHost, factsView, usage, taskHost],
-                bar: [whyNot, composer, RunDetails.buttons(remove, [stop, close, again])], label: "Background agent \(a.name)")
+                bar: [whyNot, composer, RunDetails.buttons(remove, [unlock, stop, close, again])], label: "Background agent \(a.name)")
         show()
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -431,16 +446,13 @@ final class BackgroundAgentCard: RunDetails, NSTextFieldDelegate {
         problem.stringValue = a.problem ?? ""; problem.isHidden = a.problem == nil; problem.toolTip = a.problem
         result.stringValue = a.resultLine ?? ""; result.isHidden = a.resultLine == nil
         fetchReply(); showReply(); showTask()
+        unlock.isHidden = a.storeWaitSinceMs == nil
         stop.isHidden = !a.canStop; close.isHidden = !a.isOpen; remove.isHidden = a.isOpen
         again.isHidden = !AgentRunsLogic.canRunAgain(a)
         whyNot.stringValue = AgentRunsLogic.whyNotAgain(a) ?? ""; whyNot.isHidden = whyNot.stringValue.isEmpty
         field.placeholderAttributedString = NSAttributedString(string: a.sendHint, attributes: [.font: ThemeFont.sans(13), .foregroundColor: Theme.dynamic(.textFaint)])
         send.isEnabled = !field.stringValue.isEmpty && !sending
-        if askCards.map(\.ask) != a.asks {   // unchanged questions keep their view: a press never lands on a moved button
-            askCards = a.asks.map { BackgroundAskCard($0, center: center) }
-            Self.refill(asksHost, askCards)
-        }
-        asksHost.isHidden = askCards.isEmpty
+
     }
 
     private func report(_ why: String?) { error.stringValue = why ?? ""; error.isHidden = why == nil }
@@ -554,6 +566,14 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
     var rulesNoteText: String { rulesNote.isHidden ? "" : rulesNote.stringValue }
     private let toolGroups: [BackgroundToolGroup], toolHelp = ThemedText.plainHelper("")
     let toolButtons: [DayToggle]
+    /// The run that is run again, and whether the operator changed a tick: the defaults then stay away.
+    private let earlier: BackgroundAgent?
+    private var toolsTouched = false
+    #if MUYA_TEST_HOOKS
+    /// The `tools` of the last start; the form is gone by the time a check reads it.
+    static var debugSentTools: [String]?
+    #endif
+    private var handed: Bool { earlier.map { $0.limited || !$0.secrets.isEmpty } ?? false }
     /// From the run before, without a button here.
     private var otherTools: [String] = []
     var pickedTools: [String] { toolButtons.filter { $0.state == .on }.map { toolGroups[$0.tag].id } + otherTools }
@@ -580,9 +600,11 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
     init(center: BackgroundCenter, roles: [BackgroundRole], tools: [BackgroundToolGroup], role: String, piReady: Bool, piInstalled: Bool, config: AgentConfig?, usage: [String: BackgroundAgentsLogic.PlanUsage], folder path: String, again: BackgroundAgent? = nil, room: CGFloat) {
         self.center = center; self.piReady = piReady; self.piInstalled = piInstalled; self.config = config; self.usage = usage; self.roles = roles; toolGroups = tools
         toolButtons = tools.enumerated().map { DayToggle($1.name, tag: $0, width: 160) }
+        earlier = again
         roleSelect = ThemedSelect(["None"] + roles.map(\.name), selected: (roles.firstIndex { $0.id == role } ?? -1) + 1)
         panel = EditorPanel(contentRect: NSRect(x: 0, y: 0, width: 540, height: 560), styleMask: [.titled], backing: .buffered, defer: false)
         super.init()
+        for b in toolButtons { b.target = self; b.action = #selector(toolPicked) }
         panel.title = "New background agent"
         panel.onSubmit = { [weak self] in self?.submit() }; panel.onCancel = { [weak self] in self?.close() }
         start.onClick = { [weak self] in self?.submit() }
@@ -620,18 +642,31 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
         fillModels()
         showRole()
         if let again { fill(again) }
+        showDefaults()
     }
 
     private func fill(_ a: BackgroundAgent) {
         name.stringValue = a.name; task.string = a.task; rules.isOn = a.projectRules
         if let n = AgentRunsLogic.taskNote(a.task) { taskHelp.stringValue = n; taskHelp.textColor = Theme.dynamic(.warningText) }
-        for b in toolButtons where a.tools.contains(toolGroups[b.tag].id) { b.state = .on }
         otherTools = AgentRunsLogic.otherTools(a.tools, groups: toolGroups.map(\.id)); showToolHelp()
         if !a.permission.isEmpty { wantedPermission = a.permission }
         choose(engine: a.engine)
         if isPi { fillModels(keep: a.model) } else { model.stringValue = a.model }
         permission.selected = choices.firstIndex { $0.id == wantedPermission } ?? 0
         showEngine()
+    }
+
+    @objc private func toolPicked() { toolsTouched = true }
+    /// The ticks as they will be sent; the configuration may arrive after the form is open.
+    private func showDefaults() {
+        let on = AgentToolDefaults.initial(config?.defaultTools, handed: handed, again: earlier?.tools)
+        for b in toolButtons {
+            let group = toolGroups[b.tag]
+            b.title = AgentToolDefaults.tickTitle(group.name, id: group.id, defaults: config?.defaultTools)
+            b.setAccessibilityLabel(b.title)
+            if !toolsTouched { b.state = on.contains(group.id) ? .on : .off }
+        }
+        showToolHelp()
     }
 
     /// The name of the role that was filled in by itself, so that another role may replace it.
@@ -647,7 +682,7 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
 
     private func showToolHelp() {
         let usual = role?.readsOnly == true ? "This role gets only the tools that read." : "None are needed for work in the folder. They run outside the agent's sandbox."
-        toolHelp.stringValue = [usual, AgentRunsLogic.otherToolsNote(otherTools)].compactMap { $0 }.joined(separator: " ")
+        toolHelp.stringValue = [usual, handed ? AgentToolDefaults.handedNote : nil, AgentRunsLogic.otherToolsNote(otherTools)].compactMap { $0 }.joined(separator: " ")
     }
 
     private var choices: [BackgroundAgentsLogic.PermissionChoice] { BackgroundAgentsLogic.permissions(engine: engineID) }
@@ -656,7 +691,7 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
     private func pickedPermission() { wantedPermission = choices[permission.selected].id; showPermission() }
     /// Answers that came after the form was opened.
     func learned(piReady: Bool, piInstalled: Bool, config: AgentConfig?, usage: [String: BackgroundAgentsLogic.PlanUsage]) {
-        self.piReady = piReady; self.piInstalled = piInstalled; self.config = config; self.usage = usage; fillModels(); showEngine()
+        self.piReady = piReady; self.piInstalled = piInstalled; self.config = config; self.usage = usage; fillModels(); showDefaults(); showEngine()
     }
 
     /// The ChatGPT models, then the custom ones by provider name; one that cannot start says why and cannot be chosen.
@@ -728,6 +763,9 @@ final class BackgroundAgentForm: NSObject, NSTextFieldDelegate, NSTextViewDelega
         if let why = BackgroundAgentsLogic.formProblem(name: name.stringValue, folder: folder.stringValue, task: task.string) { report(why); return }
         busy = true; start.isEnabled = false; start.title = "Starting…"; report(nil); onStart?()
         let cwd = (folder.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+        #if MUYA_TEST_HOOKS
+        Self.debugSentTools = pickedTools
+        #endif
         center.act("start", ["name": name.stringValue, "task": task.string, "cwd": cwd, "engine": engineID, "role": role?.id ?? "",
                              "model": engineID.isEmpty ? "" : !isPi ? model.stringValue : piModelIDs.indices.contains(piModel.selected) ? piModelIDs[piModel.selected] : "", "projectRules": rules.isOn, "tools": pickedTools, "permission": choices[permission.selected].id]) { [weak self] why in
             guard let self else { return }

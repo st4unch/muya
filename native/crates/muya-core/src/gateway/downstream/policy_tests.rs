@@ -78,8 +78,10 @@ fn seed(dir: &Path, definition: Definition, relay: bool) {
         },
         enabled: true,
         client_relay: relay,
+        search_inside: false,
         tools: tools(),
         added_by: None,
+        held_off: false,
     });
     config::save(&dir.join(config::FILE), &store).unwrap();
 }
@@ -739,4 +741,26 @@ fn the_audit_keeps_the_new_outcomes_and_never_a_value() {
     let odd = crate::gateway::sanitize(&json!({"id": "fx.say", "decision": "root"}), "", "t");
     assert_eq!(odd["decision"], "allow");
     assert!(odd.get("canonicalTool").is_none());
+}
+
+#[test]
+fn inner_rules_persist_by_lowercase_id_and_follow_the_server_identity() {
+    let rig = rig();
+    let gateway = &rig.gateway;
+    gateway.inner_policy_save("fx", "Tracker.Get_Issue", &json!("on")).unwrap();
+    rig.save("echo", json!({"ask":true})).unwrap();
+    let reopened = rig.reopen();
+    assert_eq!(reopened.tool_policies("fx").unwrap()["inner"], json!([{"id":"tracker.get_issue","mode":"on"}]));
+    reopened.tool_policy_reset("fx", "echo").unwrap();
+    assert_eq!(reopened.tool_policies("fx").unwrap()["inner"].as_array().unwrap().len(), 1);
+    let changed = definition(&["another"]);
+    reopened.put(changed.clone(), Some(&changed.fingerprint().unwrap())).unwrap();
+    let listing = reopened.tool_policies("fx").unwrap();
+    assert_eq!(listing["stale"], true);
+    assert_eq!(listing["inner"], json!([]));
+    reopened.inner_policy_save("fx", "wiki.get_page", &json!("off")).unwrap();
+    assert_eq!(reopened.tool_policies("fx").unwrap()["inner"], json!([{"id":"wiki.get_page","mode":"off"}]));
+    reopened.inner_policy_save("fx", "Wiki.Get_Page", &Value::Null).unwrap();
+    let saved = policy::load(&rig.state.path().join(policy::FILE));
+    assert!(saved.servers.is_empty() && saved.inner.is_empty());
 }

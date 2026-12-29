@@ -20,6 +20,15 @@ private func client(_ c: String, _ name: String, project: String? = nil, kind: S
 }
 
 func runMcpPageTests() {
+    test("nested gateway: recognition is separate from the opt-in") {
+        func row(_ extra: [String: Any]) -> McpRow {
+            McpPageLogic.rows(servers: [managed("nested").merging(extra) { $1 }], clients: [], health: [:])[1]
+        }
+        check(!row([:]).offersSearchInside && !row([:]).searchInside, "older daemon")
+        check(row(["nested": true]).offersSearchInside && !row(["nested": true]).searchInside, "recognition alone is off")
+        check(row(["searchInside": true]).offersSearchInside, "can turn off if pair disappears")
+        check(!row(["pending": true, "nested": true]).offersSearchInside, "pending cannot opt in")
+    }
     let servers = [managed("ElevenLabs", status: "idle", imported: true, tools: 3), managed("docs", status: "disabled", enabled: false, kind: "remote", auth: "oauth"),
                    managed("agent-added", pending: true)]
     let clients = [client("codex", "docs", kind: "http", enabled: false), client("claude", "tavily", kind: "http"),
@@ -147,7 +156,7 @@ func runMcpPageTests() {
         check(McpTab.title(.gateway, gatewayMode: "compact") == "Gateway · Compact" && McpTab.title(.gateway, gatewayMode: nil) == "Gateway", "mode in the Gateway tab")
         check(McpTab.title(.servers, gatewayMode: "compact") == "Servers", "other tabs keep their name")
         check(McpTab.title(.servers, gatewayMode: nil, count: 14) == "Servers  14" && McpTab.title(.gateway, gatewayMode: "full", unsaved: true) == "Gateway · Full •", "counts and the mark for unsaved changes")
-        check(McpTab.allCases.map(\.title) == ["Servers", "Inventory", "Activity", "Gateway"], "tab order")
+        check(McpTab.allCases.map(\.title) == ["Servers", "Inventory", "Activity", "Gateway", "Always allowed"], "tab order")
         check(McpSubtab.allCases.map(\.title) == ["Overview", "Configuration", "Tools", "Diagnostics"] && McpSubtab.named("diagnostics") == .diagnostics, "sub-tabs")
     }
 

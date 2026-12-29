@@ -35,6 +35,13 @@ if command -v gh >/dev/null 2>&1; then
             --jq '.[] | select(.isDraft|not) | .tagName' 2>/dev/null |
           sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1 || true)"
 fi
+# A companion checkout can have releases of its own, installed on real Macs: their numbers are taken too.
+if [ -e native/labs/.git ] && command -v gh >/dev/null 2>&1; then
+  own="$(cd native/labs && gh release list --limit 100 --json tagName,isDraft --jq '.[] | select(.isDraft|not) | .tagName')" ||
+    fail "the releases of the companion repository cannot be read"
+  last="$(printf '%s\n' "$last" "$own" | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' |
+          sort -t. -k1,1n -k2,2n -k3,3n | tail -1 || true)"
+fi
 if [ -z "$last" ]; then
   last="$(git tag -l 'v*' | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' |
           sort -t. -k1,1n -k2,2n -k3,3n | tail -1 || true)"

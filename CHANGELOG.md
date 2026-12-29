@@ -4,6 +4,47 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.34] - 2026-12-29
+
+5.0.33 was given out as a trial only. Its changes are listed here too.
+
+### Added
+
+- **One card for every request of an agent.** When an agent wants to add an MCP server or needs a tool, the card shows on every page with what
+  is asked, by whom and what it would get. You approve or reject it there, in the server's row or from the notification, and the session that
+  asked is told.
+- **"Approve and always allow".** You can let one agent session add servers of the same kind without asking again. The rules are listed on the
+  MCP page, and you can remove them there.
+- **An agent waits for a locked Password Store.** It says what it waits for, and goes on by itself once you unlock it.
+- **An agent can ask for a tool it was not given,** and goes on after your answer.
+- **Tools that new agents get.** Under Agents > Configuration you choose whether they get MCP servers and skills. Nothing is given until you choose.
+- **Search inside an MCP server that is itself a gateway.** Switch it on per server; a question then took two calls instead of four in our trial.
+  You can allow, ask for or switch off single tools behind it.
+- **Labs: Linux machines for projects that should not run on your Mac.** A lab sees none of your files, passwords or sign-ins, and stops by itself
+  when nobody uses it. You choose which addresses it may reach, and the page lists what it tried and was refused. Labs needs a key, which you
+  enter on the Labs page.
+- **A marketplace on the Labs page.** Debian 13 with Claude Code, Docker and git; Parrot OS; and HexStrike AI, whose security tools Claude, Codex
+  and OpenCode can call. A project is ready only after Muya has tried one of its tools.
+- **Copy a project into a lab and choose which changes come back.** Files that you take back replace yours only after a copy of the old ones is kept.
+- **A lab is a workspace.** Its terminals and its files show in Muya like those of a folder.
+- **Say "install HexStrike" and it goes into a lab.** With a Labs key, Claude, Codex and OpenCode are told to put security tools, servers and
+  unknown code into a lab. Say "on this Mac" and it goes there. Everyday programs stay on the Mac.
+- **Agents can do on the Labs page what you can,** except entering or removing the key.
+- **A tool of another MCP server may take longer than a minute.** Muya used to end it after 60 seconds. Now the agent gets an id after 50 seconds
+  and collects the result when it is done, up to 30 minutes later.
+
+### Changed
+
+- **An approval of a server that uses the Password Store is kept in the Password Store.** While the store is locked, such a server can be switched
+  off, but not changed or removed.
+
+### Fixed
+
+- **A crew no longer counts a check that could not be run as a failure of the work.**
+- **The last line of a wrapped text is no longer cut off** on some pages.
+- **The list of third-party licences in the app is complete again.**
+- **This version recognises the terminal service of 5.0.32 and 5.0.33.** It needs this to keep your open terminals running through the update.
+
 ## [5.0.32] - 2026-12-27
 
 ### Added

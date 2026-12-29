@@ -23,6 +23,29 @@ private func record(_ over: [String: Any] = [:]) -> ModelProviderRecord {
 }
 
 func runAgentConfigTests() {
+    test("new agent tools: unanswered is not the same as keeping defaults off") {
+        check(config().defaultTools == nil && config(["defaultTools": NSNull()]).defaultTools == nil, "unanswered")
+        check(config(["defaultTools": [String]()]).defaultTools == [], "answered, both off")
+        check(config(["defaultTools": ["ssh", "mcp", "all", "mcp", "skills"]]).defaultTools == ["mcp", "skills"], "only the two supported defaults")
+    }
+    test("new agent tools: the question is asked until answered, never of a daemon without the setting") {
+        check(config(["defaultTools": NSNull()]).asksDefaultTools, "unanswered")
+        check(!config(["defaultTools": [String]()]).asksDefaultTools && !config(["defaultTools": ["mcp"]]).asksDefaultTools, "answered")
+        check(!AgentToolDefaults.asks([:], readOnly: false), "older daemon")
+        check(!config(["defaultTools": NSNull(), "readOnly": "The file cannot be read."]).asksDefaultTools, "cannot save")
+    }
+    test("new agent tools: tick words and what the switches save") {
+        check(AgentToolDefaults.tickTitle("Skills", id: "skills", defaults: ["skills"]) == "Skills (default)", "marked")
+        check(AgentToolDefaults.tickTitle("SSH servers", id: "ssh", defaults: ["mcp"]) == "SSH servers" && AgentToolDefaults.tickTitle("Skills", id: "skills", defaults: nil) == "Skills", "unmarked")
+        check(AgentToolDefaults.saving(mcp: true, skills: true) == ["mcp", "skills"] && AgentToolDefaults.saving(mcp: false, skills: true) == ["skills"] && AgentToolDefaults.saving(mcp: false, skills: false) == [], "saved lists")
+    }
+    test("new agent tools: defaults, handed entries and Run again are distinct") {
+        let defaults = ["mcp", "skills"]
+        check(AgentToolDefaults.initial(defaults, handed: false, again: nil) == defaults, "new run")
+        check(AgentToolDefaults.initial(defaults, handed: true, again: nil).isEmpty, "handed entries")
+        check(AgentToolDefaults.initial(defaults, handed: false, again: []) == [], "prior explicit empty wins")
+        check(AgentToolDefaults.initial(defaults, handed: false, again: ["ssh"]) == ["ssh"], "prior groups win")
+    }
     test("configuration: the example answers of get are read whole") {
         let c = config()
         check(c.vault == "unlocked" && c.readOnly == nil && c.defaultState == "ok" && c.piDefaultModel == "muya-example-7f3a91c04b2d/example-model", "\(c.vault) \(c.piDefaultModel)")
@@ -225,6 +248,8 @@ func runAgentsAddTests() {
         check(AgentConfigLogic.suggestedKeyLine(record()) == nil, "none")
         check(AgentConfigLogic.suggestedKeyLine(record(["suggestedSecret": "e1", "suggestedSecretName": "gateway-key"])) == "Key: entry “gateway-key”, chosen by the agent", "named")
         check(AgentConfigLogic.suggestedKeyLine(record(["suggestedSecret": "e1", "suggestedSecretName": NSNull()]))!.contains("Unlock"), "unknown while locked")
+        check(AgentConfigLogic.suggestedKeyLine(record(["suggestedSecret": "e1", "suggestedSecretName": "harmless", "suggestedSecretWas": "gateway-key"]))
+              == "Key: entry “harmless”, chosen by the agent. An agent renamed it, before it was “gateway-key”", "renamed by an agent")
     }
     test("a save asks the server first only when that can say something") {
         var d = ProviderDraft(record())

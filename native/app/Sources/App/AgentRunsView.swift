@@ -18,6 +18,9 @@ final class AgentRunsView: NSView, NSTextFieldDelegate {
     private var closed = false
     /// The next new agent is one the user has just started: it opens.
     private var expecting: Set<String>?
+    private var revealWhenListed: String?
+    var onDetailsChange: (() -> Void)?
+    var openAgentID: String? { selected.flatMap { $0.hasPrefix("agent:") ? String($0.dropFirst(6)) : nil } }
     var onAgain: ((BackgroundAgent) -> Void)?, onAgainCrew: ((CrewRun) -> Void)?
 
     private let box = ThemedBox(.card), listDoc = ModalDocView(), listStack = NSStackView(), detailsPane = NSView(), detailsHost = NSView(), pick = BackgroundAskParts.text("Choose a run to see its details.", ThemeFont.sans(12), .textFaint)
@@ -80,12 +83,13 @@ final class AgentRunsView: NSView, NSTextFieldDelegate {
         if let old = expecting, let new = agents.first(where: { !old.contains($0.id) && $0.owner.isEmpty && $0.crew.isEmpty }), !known.contains("agent:" + new.id) { expecting = nil; open("agent:" + new.id) }
         // What the user looks at stays in front when it ends or goes on.
         if let now = items.first(where: { $0.id == selected })?.tab, let before, now != before { tab = now }
+        if let reveal = revealWhenListed, self.loaded { revealWhenListed = nil; open(reveal) }
         if !tabIsChosen, selected == nil { tab = AgentRunsLogic.items(items, .running).isEmpty && !items.isEmpty ? .history : .running }
         relist()
     }
     /// The page was opened: a question must not wait behind another run.
     func surfaceQuestion() {
-        let asking = items.filter { if case let .agent(a) = $0 { !a.asks.isEmpty } else { false } }
+        let asking = items.filter { if case .agent = $0 { $0.asks } else { false } }
         guard let first = AgentRunsLogic.items(asking, .running).first, !asking.contains(where: { $0.id == selected }) else { return }
         open(first.id); relist()
     }
@@ -137,6 +141,7 @@ final class AgentRunsView: NSView, NSTextFieldDelegate {
         let r = AgentRunRow(i), id = i.id
         r.translatesAutoresizingMaskIntoConstraints = false; r.heightAnchor.constraint(equalToConstant: AgentRunRow.height).isActive = true
         r.onPick = { [weak self] in self?.pick(id) }
+        r.unlock.onClick = { [weak self] in self?.center.requests.unlockStore?() }
         r.onMove = { [weak self] by in
             guard let self, let n = self.rows.firstIndex(where: { $0.item.id == id }), self.rows.indices.contains(n + by) else { return }
             let to = self.rows[n + by]; self.window?.makeFirstResponder(to); to.scrollToVisible(to.bounds)
@@ -155,6 +160,7 @@ final class AgentRunsView: NSView, NSTextFieldDelegate {
         }
         pick.isHidden = card != nil; close.isHidden = card == nil
         arrange()
+        onDetailsChange?()
     }
 
     private func arrange() {
@@ -205,6 +211,9 @@ final class AgentRunsView: NSView, NSTextFieldDelegate {
         relist()
     }
     /// Debug commands and "Review" open a run by what it is, wherever it is listed.
-    func reveal(_ id: String) { open(id); relist() }
+    func reveal(_ id: String, whenListed: Bool = false) {
+        if whenListed && !loaded { revealWhenListed = id; return }
+        open(id); relist()
+    }
     func controlTextDidChange(_ obj: Notification) { if selected != nil, !isWide { selected = nil }; relist() }
 }

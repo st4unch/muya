@@ -66,7 +66,7 @@ stack() {
   printf '#!/bin/sh\ncase "$1" in --version) echo 0.0.0-test ;; session) echo "[]" ;; esac\nexit 0\n' > "$W/bin/opencode"
   cat > "$W/bin/claude" <<EOS
 #!/bin/sh
-case "\$1" in --version) echo "9.9.9 (fake)"; exit 0 ;; agents) echo "[]"; exit 0 ;; esac
+case "\$1" in --version) echo "9.9.9 (fake)"; exit 0 ;; agents) echo "[]"; exit 0 ;; --help) exit 0 ;; esac
 echo "\$\$ \$*" >> "$W/claude-argv.log"
 echo "FAKE CLAUDE \$*"
 exec sleep 100000
@@ -184,6 +184,7 @@ settle() { local want=$1 i
   if [ -n "${MARKT:-}" ]; then local age=$(( $(date +%s) - MARKT )); [ "$age" -lt 12 ] && sleep $((12 - age)); fi
   : > "$W/claude-argv.log"; }
 argv_count() { grep -c -- " --resume $1\( \|\$\)" "$W/claude-argv.log" 2>/dev/null; }
+# Conversations only: the fake Claude does not log `--help`, with which Muya asks what this version can do.
 argv_total() { grep -c . "$W/claude-argv.log" 2>/dev/null; }
 reg_dups() { regsum | sed -n 's/^n=\([0-9-]*\) uniq=\([0-9-]*\).*/\1:\2/p'; }
 
@@ -309,7 +310,7 @@ scenario_annotate_facts() {
   # This stack's fake Claude stays until told to quit (exit 0), so the tab goes on as a login shell, as a real Claude's /exit does.
   cat > "$W/bin/claude" <<EOS
 #!/bin/sh
-case "\$1" in --version) echo "9.9.9 (fake)"; exit 0 ;; agents) echo "[]"; exit 0 ;; esac
+case "\$1" in --version) echo "9.9.9 (fake)"; exit 0 ;; agents) echo "[]"; exit 0 ;; --help) exit 0 ;; esac
 echo "\$\$ \$*" >> "$W/claude-argv.log"
 while [ ! -f "$W/quit-\$\$" ]; do sleep 0.2; done
 exit 0
@@ -363,7 +364,7 @@ scenario_agent_identity() {
   new_stack agent-identity agent-identity
   cat > "$W/bin/claude" <<EOS
 #!/bin/sh
-case "\$1" in --version) echo "9.9.9 (fake)"; exit 0 ;; agents) cat "$W/agents.json" 2>/dev/null || echo "[]"; exit 0 ;; esac
+case "\$1" in --version) echo "9.9.9 (fake)"; exit 0 ;; agents) cat "$W/agents.json" 2>/dev/null || echo "[]"; exit 0 ;; --help) exit 0 ;; esac
 echo "\$\$ \$(basename "\$PWD") \$*" >> "$W/claude-argv.log"
 exec sleep 100000
 EOS

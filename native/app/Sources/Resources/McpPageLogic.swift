@@ -5,9 +5,9 @@
 import Foundation
 
 enum McpTab: Int, CaseIterable {
-    case servers, inventory, activity, gateway
+    case servers, inventory, activity, gateway, rules
 
-    var title: String { ["Servers", "Inventory", "Activity", "Gateway"][rawValue] }
+    var title: String { ["Servers", "Inventory", "Activity", "Gateway", "Always allowed"][rawValue] }
 
     /// The Gateway tab carries the current tool mode ("Gateway · Compact") once it is known.
     static func title(_ tab: McpTab, gatewayMode: String?, count: Int? = nil, unsaved: Bool = false) -> String {
@@ -61,6 +61,12 @@ struct McpRow {
     var auth = ""
     var toolCount: Int?
     var toolNames: [String] = []
+    var nested = false
+    var searchInside = false
+    static let searchInsideTitle = "Search inside this gateway"
+    static let searchInsideHelp = "What agents search for is sent to this server."
+    static let searchInsideHint = "This server has its own search and run tools. Turn this on so agents can find what is behind it."
+    var offersSearchInside: Bool { kind == .managed && !pending && (nested || searchInside) }
     var source = ""
     /// The client id of a client row (`claude`, `codex`, `opencode`).
     var client = ""
@@ -69,8 +75,8 @@ struct McpRow {
     var importedFrom = false
     var oauthEligible = false
     var unsandboxed = false
-    var wants: [String: Any]?
     var addedBy: String?
+    var ruleHost: String?
     var expiry: String?
     var lastCall: String?
 
@@ -151,6 +157,8 @@ enum McpPageLogic {
                              status: managedStatus(pending ? "pending_approval" : raw),
                              switchState: pending ? .none : (enabled ? .on : .off), pending: pending,
                              auth: auth == "none" ? "None" : pretty(auth))
+            row.nested = entry["nested"] as? Bool == true
+            row.searchInside = entry["searchInside"] as? Bool == true
             row.toolCount = entry["toolCount"] as? Int ?? 0
             row.toolNames = toolNames(entry["tools"] ?? definition["tools"])
             row.source = definition["importedFrom"] != nil ? "Moved into Muya from a client" : "Muya gateway"
@@ -158,7 +166,7 @@ enum McpPageLogic {
             row.importedFrom = definition["importedFrom"] != nil
             row.oauthEligible = auth == "oauth" && raw != "disabled" && !pending
             row.unsandboxed = entry["unsandboxed"] as? Bool == true
-            row.wants = pending ? entry["wants"] as? [String: Any] : nil
+            row.ruleHost = (entry["rule"] as? [String: Any])?["host"] as? String
             row.addedBy = (entry["addedBy"] as? [String: Any])?["session"] as? String
             row.expiry = entry["tokenExpiry"] as? String
             row.lastCall = entry["lastCall"] as? String

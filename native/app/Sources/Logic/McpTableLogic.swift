@@ -209,7 +209,7 @@ enum McpTableLogic {
     /// Why a row has a lock where others have a switch.
     static func lockReason(_ r: McpRow) -> String {
         if r.kind == .builtin { return "Muya's own tools are always available." }
-        if r.pending { return "Waits for your approval at the top of this page." }
+        if r.pending { return "Waits for your approval." }
         if r.client == "claude" { return "Claude manages this server. Muya shows it read-only; move it to Muya to switch it here." }
         return "\(r.owner) does not report a switch for this server, so Muya shows it read-only."
     }
@@ -221,7 +221,7 @@ enum McpTableLogic {
         case "Idle": return "Not running now. Muya starts it at the first call."
         case "Running": return "Muya has it running."
         case "Built-in": return "Muya's own tools, always available."
-        case "Pending approval": return "Nothing is started until you approve it at the top of this page."
+        case "Pending approval": return "Nothing is started until you approve it."
         default: return r.status.text
         }
     }

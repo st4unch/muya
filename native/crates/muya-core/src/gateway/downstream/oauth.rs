@@ -140,7 +140,7 @@ fn read(vault: &dyn OAuthVault, record: &Record) -> Result<Option<Saved>> {
 fn read_raw(vault: &dyn OAuthVault, record: &Record) -> Result<Option<(Zeroizing<String>, Saved)>> {
     let contents = vault
         .oauth_get(&record.definition.name)
-        .map_err(|_| Failure::new("vault_locked", "Unlock the vault in Muya."))?;
+        .map_err(|_| Failure::new("vault_locked", "The Password Store is locked: the user has to unlock it in Muya."))?;
     let saved = contents.and_then(|raw| serde_json::from_str::<Saved>(&raw).ok().map(|saved| (raw, saved)));
     Ok(saved.filter(|(_, saved)| config_matches(record, saved)))
 }
@@ -194,7 +194,7 @@ impl Gateway {
             .get()
             .filter(|vault| vault.unlocked())
             .cloned()
-            .ok_or_else(|| Failure::new("vault_locked", "Unlock the vault in Muya."))
+            .ok_or_else(|| Failure::new("vault_locked", "The Password Store is locked: the user has to unlock it in Muya."))
     }
 
     pub(super) fn oauth_redactions(&self) -> Vec<Secret> {
@@ -262,6 +262,7 @@ impl Gateway {
     }
 
     pub fn vault_unlocked(self: &Arc<Self>) {
+        self.settle_approvals();
         let Ok(vault) = self.oauth_vault() else {
             return;
         };

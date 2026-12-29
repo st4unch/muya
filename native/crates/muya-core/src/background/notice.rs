@@ -12,6 +12,9 @@ const MAX_SHORT: usize = 24;
 const MAX_NAMES: usize = 5;
 /// An answer whose write was never reported does not hold a notice for longer.
 const ANSWER_LOST: Duration = Duration::from_secs(60);
+/// The operator's answer is news for this long.
+const KEPT_MS: u64 = 60 * 60 * 1000;
+const MAX_DECISIONS: usize = 64;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +25,9 @@ pub enum Reason {
     Failed,
     Waiting,
     Interrupted,
+    /// The operator's word about a server or model provider that a session asked for.
+    Approved,
+    Rejected,
     /// Written by a later version. One word that is not known must not make the whole file unreadable.
     #[serde(other)]
     Other,
@@ -101,6 +107,8 @@ impl OwnerTab {
 pub enum Kind {
     Agent,
     Crew,
+    Server,
+    Provider,
 }
 
 impl Kind {
@@ -108,7 +116,13 @@ impl Kind {
         match self {
             Self::Agent => "agent",
             Self::Crew => "crew",
+            Self::Server => "server",
+            Self::Provider => "provider",
         }
+    }
+
+    pub fn is_decision(self) -> bool {
+        matches!(self, Self::Server | Self::Provider)
     }
 }
 
@@ -185,6 +199,14 @@ pub fn short(name: &str) -> String {
 
 /// The one line for all of `of`, which has at least one.
 pub fn line(of: &[Notice]) -> String {
+    let (decided, rest): (Vec<Notice>, Vec<Notice>) = of.iter().cloned().partition(|n| n.kind.is_decision());
+    if !decided.is_empty() {
+        let mut lines: Vec<String> = decided.iter().take(MAX_NAMES).map(|n| decision(n.kind, n.due.reason, &n.name)).collect();
+        if !rest.is_empty() {
+            lines.push(line(&rest));
+        }
+        return lines.join(" ");
+    }
     if let [n] = of {
         let (id, name) = (clean(&n.id), short(&n.name));
         return match n.kind {
@@ -194,10 +216,11 @@ pub fn line(of: &[Notice]) -> String {
                     Reason::Failed => "failed",
                     Reason::Waiting => "needs the operator",
                     Reason::Interrupted => "was interrupted by a restart of Muya",
-                    Reason::Other => "has stopped",
+                    Reason::Approved | Reason::Rejected | Reason::Other => "has stopped",
                 };
                 format!("[Muya] Background agent \"{name}\" ({id}) {how}. Read it with read_background_agents.")
             }
+            Kind::Server | Kind::Provider => decision(n.kind, n.due.reason, &n.name),
             Kind::Crew => format!("[Muya] Crew run {id} of \"{name}\" {}. Read it with read_crew_run.", match n.due.reason { Reason::Finished => "is done", Reason::Other => "has stopped", _ => "needs an answer" }),
         };
     }
@@ -210,6 +233,66 @@ pub fn line(of: &[Notice]) -> String {
 }
 
 /// Answers on their way to an owner. They end the notice once they were written, and hold it until then.
+/// What a session is told about its request, short enough for one paste.
+pub fn decision(kind: Kind, reason: Reason, name: &str) -> String {
+    let name: String = short(name);
+    match (kind, reason) {
+        (Kind::Provider, Reason::Approved) => format!("[Muya] The operator approved the model provider \"{name}\". See background_agent_models."),
+        (Kind::Provider, _) => format!("[Muya] The operator rejected the model provider \"{name}\". Do not propose it again."),
+        (_, Reason::Approved) => format!("[Muya] The operator approved the MCP server \"{name}\". Find its tools with search_tools."),
+        _ => format!("[Muya] The operator rejected the MCP server \"{name}\". Do not add it again."),
+    }
+}
+
+/// The operator's answers to requests, until the session that asked has heard them. They are not kept over a restart: the lists show them.
+#[derive(Default)]
+pub struct Decisions {
+    due: Mutex<Vec<Notice>>,
+    bell: Bell,
+}
+
+impl Decisions {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<Notice>> {
+        let mut l = self.due.lock().unwrap_or_else(|e| e.into_inner());
+        let now = super::manager::now_ms();
+        l.retain(|n| now.saturating_sub(n.due.since_ms) < KEPT_MS);
+        l
+    }
+
+    pub fn on_notice(&self, ring: impl Fn() + Send + Sync + 'static) {
+        self.bell.set(ring);
+    }
+
+    pub fn add(&self, kind: Kind, name: &str, owner: &str, tab: OwnerTab, approved: bool) {
+        let due = Due::new(if approved { Reason::Approved } else { Reason::Rejected }, None);
+        let id = format!("{:016x}", rand::random::<u64>());
+        {
+            let mut l = self.list();
+            if l.len() >= MAX_DECISIONS {
+                l.remove(0);
+            }
+            l.push(Notice { kind, id, name: name.into(), owner: owner.into(), owner_name: String::new(), tab, due, reading: false });
+        }
+        self.bell.ring();
+    }
+
+    pub fn notices(&self) -> Vec<Notice> {
+        self.list().clone()
+    }
+
+    pub fn change(&self, k: &Key, c: Change) -> bool {
+        let mut l = self.list();
+        let Some(i) = l.iter().position(|n| n.key() == *k) else { return false };
+        let mut due = Some(l[i].due.clone());
+        let done = c.on(&mut due, k.since_ms);
+        match due.filter(|_| done) {
+            Some(d) => l[i].due = d,
+            None => drop(l.remove(i)),
+        }
+        done
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Answers(Mutex<Vec<(String, u64, Instant)>>);
 
@@ -327,6 +410,28 @@ mod tests {
         assert_eq!((d[0].reason, d[0].since_ms, d[1].reason), (Reason::Other, 5, Reason::Failed));
         assert!(line(&[notice(Kind::Agent, "a", Reason::Other)]).contains("(00ab) has stopped."));
         assert_eq!(Due::new(Reason::Failed, Some(&Due { since_ms: u64::MAX, ..Due::default() })).since_ms, u64::MAX);
+    }
+
+    #[test]
+    fn a_decision_is_told_once_and_stays_until_it_was() {
+        let d = Decisions::default();
+        d.add(Kind::Server, "jira", "s", OwnerTab::default(), true);
+        d.add(Kind::Provider, "Corp. AI", "s", OwnerTab::default(), false);
+        let all = d.notices();
+        assert_eq!(line(&all[..1]), "[Muya] The operator approved the MCP server \"jira\". Find its tools with search_tools.");
+        assert_eq!(line(&all[1..]), "[Muya] The operator rejected the model provider \"Corp_ AI\". Do not propose it again.");
+        let mixed = line(&[all[0].clone(), notice(Kind::Agent, "a", Reason::Finished)]);
+        assert!(mixed.starts_with("[Muya] The operator approved") && mixed.ends_with("(00ab) finished. Read it with read_background_agents."), "{mixed}");
+        let k = all[0].key();
+        assert!(d.change(&k, Change::Sent(true)) && d.notices()[0].due.sent);
+        assert!(d.change(&k, Change::Ended) && !d.change(&k, Change::Ended));
+        assert_eq!(d.notices(), all[1..]);
+        // opencode shows a longer paste as a stand-in, and then it cannot be checked.
+        for kind in [Kind::Server, Kind::Provider] {
+            for reason in [Reason::Approved, Reason::Rejected] {
+                assert!(decision(kind, reason, &"x".repeat(64)).len() <= 120);
+            }
+        }
     }
 
     #[test]

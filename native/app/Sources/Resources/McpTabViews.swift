@@ -11,12 +11,12 @@ final class McpLayoutView: NSView {
     private var counts: [McpTab: Int] = [:]
     /// The Gateway tab holds changes that are not saved.
     var unsaved = false { didSet { if unsaved != oldValue { retitle() } } }
-    static let icons: [GlyphIcon] = [.server, .boxes, .activity, .waypoints]
+    static let icons: [GlyphIcon] = [.server, .boxes, .activity, .waypoints, .shieldCheck]
     /// Told after every tab change (the page refreshes what that tab shows).
     var onSelect: ((McpTab) -> Void)?
 
-    init(pending: PendingApprovalsView, servers: NSView, inventory: NSView, activity: NSView, gateway: NSView) {
-        views = [.servers: servers, .inventory: inventory, .activity: activity, .gateway: gateway]
+    init(pending: RequestsList, servers: NSView, inventory: NSView, activity: NSView, gateway: NSView, rules: NSView) {
+        views = [.servers: servers, .inventory: inventory, .activity: activity, .gateway: gateway, .rules: rules]
         super.init(frame: .zero)
         tabs.setAccessibilityLabel("MCP sections"); tabs.keyboard = true
         tabs.drawIcon = { i, ctx, color in Self.icons[i].draw(in: ctx, size: 14, color: color, stroke: 1.75) }
@@ -24,6 +24,9 @@ final class McpLayoutView: NSView {
         let strip = NSView()
         tabs.translatesAutoresizingMaskIntoConstraints = false
         strip.addSubview(tabs)
+        // In a narrow window the tabs share what there is.
+        tabs.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tabs.trailingAnchor.constraint(lessThanOrEqualTo: strip.trailingAnchor, constant: -16).isActive = true
         NSLayoutConstraint.activate([tabs.leadingAnchor.constraint(equalTo: strip.leadingAnchor, constant: 16), tabs.topAnchor.constraint(equalTo: strip.topAnchor, constant: 10), tabs.bottomAnchor.constraint(equalTo: strip.bottomAnchor, constant: -10)])
         let divider = Kit.divider()
         let top = NSStackView(views: [pending, strip, divider]); top.orientation = .vertical; top.alignment = .leading; top.spacing = 0

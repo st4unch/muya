@@ -47,6 +47,8 @@ pub struct Policies {
     pub version: u32,
     #[serde(default)]
     pub servers: BTreeMap<String, ServerPolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inner: BTreeMap<String, BTreeMap<String, Mode>>,
 }
 
 impl Default for Policies {
@@ -54,8 +56,18 @@ impl Default for Policies {
         Self {
             version: 1,
             servers: BTreeMap::new(),
+            inner: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode { On, Ask, Off }
+
+pub(super) fn inner<'a>(record: &Record, policies: &'a Policies) -> Option<&'a BTreeMap<String, Mode>> {
+    let name = &record.definition.name;
+    (policies.servers.get(name)?.identity == identity(&record.definition)).then(|| policies.inner.get(name)).flatten()
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -557,6 +569,7 @@ impl Gateway {
             "discovered": !record.tools.is_empty(),
             "tools": view.tools.iter().map(tool_json).collect::<Vec<_>>(),
             "orphaned": view.orphaned,
+            "inner": inner(record, &state.policies).into_iter().flatten().map(|(id, mode)| json!({"id":id,"mode":mode})).collect::<Vec<_>>(),
         }))
     }
 
@@ -576,6 +589,7 @@ impl Gateway {
         let mut next = state.policies.clone();
         let entry = next.servers.entry(name.to_owned()).or_default();
         if entry.identity != current {
+            next.inner.remove(name);
             *entry = ServerPolicy {
                 identity: current,
                 tools: BTreeMap::new(),
@@ -588,7 +602,7 @@ impl Gateway {
         } else {
             entry.tools.insert(tool.to_owned(), policy);
         }
-        if entry.tools.is_empty() {
+        if entry.tools.is_empty() && !next.inner.contains_key(name) {
             next.servers.remove(name);
         }
         self.publish_policies(&mut state, next)?;
@@ -601,6 +615,39 @@ impl Gateway {
         drop(state);
         self.policy_changed(name, Some(tool));
         Ok(result)
+    }
+
+    pub fn inner_policy_save(&self, name: &str, id: &str, mode: &Value) -> Result<()> {
+        if !muya_tool_catalog::valid_inner_id(id) {
+            return Err(bad("Use a valid inner tool id."));
+        }
+        let mode: Option<Mode> = serde_json::from_value(mode.clone()).map_err(|_| bad("Mode must be on, ask, off or null."))?;
+        let id = id.to_ascii_lowercase();
+        let mut state = self.state.lock().unwrap();
+        let record = state.config.servers.iter().find(|r| r.definition.name == name)
+            .ok_or_else(|| Failure::new("not_found", "Server not found."))?;
+        let mut next = state.policies.clone();
+        if let Some(mode) = mode {
+            let current = identity(&record.definition);
+            let server = next.servers.entry(name.to_owned()).or_default();
+            if current != server.identity {
+                *server = ServerPolicy { identity: current, ..Default::default() };
+                next.inner.remove(name);
+            }
+            next.inner.entry(name.to_owned()).or_default().insert(id, mode);
+        } else if let Some(rules) = next.inner.get_mut(name) {
+            rules.remove(&id);
+            if rules.is_empty() {
+                next.inner.remove(name);
+                if next.servers.get(name).is_some_and(|s| s.tools.is_empty()) {
+                    next.servers.remove(name);
+                }
+            }
+        }
+        self.publish_policies(&mut state, next)?;
+        drop(state);
+        self.policy_changed(name, None);
+        Ok(())
     }
 
     /// Remove the policy of one tool and nothing else.
@@ -621,7 +668,7 @@ impl Gateway {
         if entry.tools.remove(tool).is_none() {
             return Ok(());
         }
-        if entry.tools.is_empty() {
+        if entry.tools.is_empty() && !next.inner.contains_key(name) {
             next.servers.remove(name);
         }
         self.publish_policies(&mut state, next)?;
@@ -635,6 +682,7 @@ impl Gateway {
         if state.policies.servers.contains_key(name) {
             let mut next = state.policies.clone();
             next.servers.remove(name);
+            next.inner.remove(name);
             let _ = save(&self.dir.join(FILE), &next).map(|()| state.policies = next);
         }
     }
@@ -673,7 +721,7 @@ impl Gateway {
             .ok_or_else(|| Failure::new("not_found", "Server not found."))?;
         let id = format!("{name}.{tool}");
         let started = std::time::Instant::now();
-        let audited = self.run_audited(&id, arguments, access, relay, "muya-app").await;
+        let audited = self.run_audited(&id, arguments, access, relay, super::calls::APP).await;
         let elapsed = started.elapsed().as_millis() as u64;
         let summary: Map<String, Value> = arguments
             .as_object()

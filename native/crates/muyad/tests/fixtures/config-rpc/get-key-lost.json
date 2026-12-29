@@ -1,4 +1,4 @@
-{"schema": 1, "readOnly": null, "vault": "unlocked", "piDefaultModel": "", "defaultState": "ok", "rolesWithBuiltinModel": [],
+{"schema": 1, "readOnly": null, "vault": "unlocked", "piDefaultModel": "", "defaultTools": null, "defaultState": "ok", "rolesWithBuiltinModel": [],
  "agentsAdd": false,
  "agentsAddSeenAt": 0,
   "claude": {"signedIn": true, "source": "account", "useUserSignIn": false},

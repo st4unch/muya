@@ -11,6 +11,7 @@ import Foundation
 final class DebugServer {
     private let path: String
     let controller: MainController
+    var heldRequestCard: RequestCard?
 
     init(path: String, controller: MainController) {
         self.path = path
@@ -436,12 +437,14 @@ extension DebugServer {
         case "gw-reply-format", "gw-reply-format-state": return runInventory(cmd, arg)
         case "rail-state", "rail-menu", "update-said", "rail-flip", "rail-key", "rail-pick", "sidebar-set", "mock-many": return runRail(cmd, arg)
         default:
+            if let r = MainActor.assumeIsolated({ runLabs(cmd, arg) }) { return r }
             if let r = runRestore(cmd, arg) { return r }
             if let r = runIdentity(cmd, arg) { return r }
             if let r = runMcpLayout(cmd, arg) { return r }
             if let r = runBackground(cmd, arg) { return r }
             if let r = runConfiguration(cmd, arg) { return r }
             if let r = runRefresh(cmd, arg) { return r }
+            if let r = runRequests(cmd, arg) { return r }
             if let r = runInventory(cmd, arg) { return r }
             if let r = runGroups(cmd, arg) { return r }
             if let r = runFolderAccess(cmd, arg) { return r }

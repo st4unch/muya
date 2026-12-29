@@ -2,7 +2,7 @@
   "schema": 1,
   "readOnly": null,
   "vault": "unlocked",
-  "piDefaultModel": "",
+  "piDefaultModel": "", "defaultTools": null,
   "defaultState": "ok",
   "rolesWithBuiltinModel": [],
   "agentsAdd": false,

@@ -32,7 +32,7 @@ enum DebugSnap {
             } else if let rep = render(w) {
                 NSGraphicsContext.saveGraphicsState()
                 if w.backgroundColor == .clear { NSBezierPath(roundedRect: r, xRadius: 12, yRadius: 12).addClip() }   // rounded dialogs: cacheDisplay paints the masked corners opaque
-                rep.draw(in: r)
+                rep.draw(in: r, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
                 NSGraphicsContext.restoreGraphicsState()
             }
             for c in w.childWindows ?? [] { overlay(c) }

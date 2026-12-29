@@ -142,7 +142,10 @@ impl Handed {
         match credstore::secret_for_id(&self.vault, &entry.id) {
             Ok(Some(value)) => Ok(value),
             Ok(None) => Err("NOT_FOUND: That Password Store entry no longer exists.".into()),
-            Err(_) => self.lock().copies.get(&entry.id).cloned().ok_or_else(|| format!("VAULT_LOCKED: {LOCKED_MSG}")),
+            Err(_) => self.lock().copies.get(&entry.id).cloned().ok_or_else(|| {
+                super::waits::refuse(super::waits::Refused::Locked);
+                format!("VAULT_LOCKED: {LOCKED_MSG}")
+            }),
         }
     }
 

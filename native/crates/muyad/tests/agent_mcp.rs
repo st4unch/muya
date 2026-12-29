@@ -584,7 +584,7 @@ fn a_pending_server_does_nothing_until_the_operator_approves_it() {
     assert!(rpc(&env, "gateway.server_enabled", json!({"name": "web", "enabled": true})).unwrap_err().contains("Approve or reject"));
     let r = update(&env, json!({"name": "web", "enabled": true}));
     assert_eq!((r["ok"].clone(), r["kind"].clone()), (json!(false), json!("pending_approval")), "{r}");
-    assert!(r["error"].as_str().unwrap().contains("Settings > MCP"), "{r}");
+    assert!(r["error"].as_str().unwrap().contains("MCP page"), "{r}");
     // An agent may switch its own server off, never on.
     assert_eq!(update(&env, json!({"name": "web", "enabled": false}))["ok"], true);
     // A stale hash approves nothing.
@@ -664,8 +664,9 @@ fn update(env: &Env, arguments: Value) -> Value {
     raw(env, json!({"op": "gw.mcp_update", "arguments": arguments}))
 }
 
+/// The hash that the app shows and sends: for a waiting server it covers its Password Store entries too.
 fn consent_of(env: &Env, name: &str) -> String {
-    let v: Value = serde_json::from_str(&gateway_file(env)).unwrap();
+    let v = rpc(env, "gateway.servers", json!({})).unwrap();
     v["servers"].as_array().unwrap().iter().find(|s| s["definition"]["name"] == name).unwrap()["consent"]["definitionHash"].as_str().unwrap().to_string()
 }
 
@@ -736,7 +737,7 @@ fn an_agent_edits_its_servers_and_a_failed_edit_changes_nothing() {
         assert_eq!(gateway_file(&env), snapshot, "{patch}: the stored definition changed");
         assert!(!r.to_string().contains("no-such-secret") && !r.to_string().contains("SENTINEL-in-url"));
     }
-    assert!(keep(update(&env, json!({"name": "ops", "enabled": false})))["error"].as_str().unwrap().contains("Settings > MCP"));
+    assert!(keep(update(&env, json!({"name": "ops", "enabled": false})))["error"].as_str().unwrap().contains("MCP page"));
     // The old definition still works after the failed edits.
     assert_eq!(raw(&env, json!({"op": "gw.run", "id": "web.search", "arguments": {}}))["isError"], false);
     assert_eq!(keep(raw(&env, json!({"op": "gw.mcp_remove", "arguments": {"name": "web"}})))["ok"], true);
@@ -751,5 +752,189 @@ fn an_agent_edits_its_servers_and_a_failed_edit_changes_nothing() {
     let everything = format!("{}{}{}{}", replies.join("\n"), gateway_file(&env), serde_json::to_string(&audit).unwrap(), log);
     for secret in [SENTINEL, ENV_SENTINEL, SECOND] {
         assert!(!everything.contains(secret), "{secret} leaked");
+    }
+}
+
+// ---- standing approval (docs/prd-agent-reach.md 5.5, AC22-25, AC30) ----
+
+/// A port that only counts who connects: an `https` server there is reached (or not) without speaking TLS.
+fn counter() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (port, seen)
+}
+
+fn bearer(name: &str, port: u16, secret: &str) -> Value {
+    json!({"name": name, "url": format!("https://127.0.0.1:{port}/mcp"), "secret": secret, "sendAs": "bearer"})
+}
+
+fn row(env: &Env, name: &str) -> Value {
+    let listed = rpc(env, "gateway.servers", json!({})).unwrap();
+    listed["servers"].as_array().unwrap().iter().find(|s| s["definition"]["name"] == name).unwrap_or_else(|| panic!("{name}: {listed}")).clone()
+}
+
+fn allow(env: &Env, name: &str) -> Result<Value, String> {
+    rpc(env, "gateway.server_approve", json!({"name": name, "consentHash": consent_of(env, name), "allow": true}))
+}
+
+fn rules(env: &Env) -> Vec<Value> {
+    rpc(env, "gateway.rules", json!({})).unwrap()["rules"].as_array().unwrap().clone()
+}
+
+/// Nothing of the rules is in what an agent gets back.
+fn says_nothing_of_rules(env: &Env, answer: &Value) {
+    let text = answer.to_string().to_ascii_lowercase();
+    assert!(!text.contains("rule") && !text.contains("canallow") && !text.contains("bound"), "{answer}");
+    for rule in rules(env) {
+        assert!(!text.contains(rule["id"].as_str().unwrap()), "{answer}");
+    }
+}
+
+#[test]
+fn a_standing_rule_approves_a_matching_server_at_once_and_nothing_else() {
+    let env = verified("rule");
+    vault(&env);
+    let (port, seen) = counter();
+    let (other_port, other_seen) = counter();
+
+    assert_eq!(add(&env, bearer("first", port, "tavily-key"))["server"]["pendingApproval"], true);
+    assert_eq!(row(&env, "first")["canAllow"], true);
+    assert!(rules(&env).is_empty());
+    // A hash that was not shown saves no rule.
+    let stale = rpc(&env, "gateway.server_approve", json!({"name": "first", "consentHash": "0000", "allow": true})).unwrap_err();
+    assert!(stale.contains("consent_required"), "{stale}");
+    assert!(rules(&env).is_empty());
+    allow(&env, "first").unwrap();
+    let rule = rules(&env)[0].clone();
+    assert_eq!((rule["host"].clone(), rule["port"].clone()), (json!("127.0.0.1"), json!(port)), "{rule}");
+    assert_eq!(rule["entries"][0]["label"], "tavily-key", "{rule}");
+    assert!(rule["entries"][0]["id"].is_string() && rule["createdAt"].is_string(), "{rule}");
+    assert_eq!(rule["servers"], json!(["first"]));
+    assert_eq!(row(&env, "first")["rule"], json!({"id": rule["id"], "host": "127.0.0.1"}));
+    // The rule is in the store and nowhere else.
+    assert!(!gateway_file(&env).contains("127.0.0.1\",\"port\""));
+    assert!(!gateway_file(&env).contains("mcp_rules"));
+
+    let before = seen.load(std::sync::atomic::Ordering::SeqCst);
+    let added = add(&env, bearer("second", port, "tavily-key"));
+    assert_eq!((added["server"]["pendingApproval"].clone(), added["server"]["enabled"].clone()), (json!(false), json!(true)), "{added}");
+    says_nothing_of_rules(&env, &added);
+    says_nothing_of_rules(&env, &raw(&env, json!({"op": "gw.mcp_list", "arguments": {}})));
+    assert!(seen.load(std::sync::atomic::Ordering::SeqCst) > before, "its tools are looked for at once");
+    assert_eq!(row(&env, "second")["rule"]["id"], rule["id"]);
+    assert_eq!(rules(&env)[0]["servers"], json!(["first", "second"]));
+    let approvals: Vec<Value> = audit_lines(&env).into_iter().filter(|l| l["tool"] == "rule_approve_server").collect();
+    assert_eq!(approvals.len(), 1, "{approvals:?}");
+    assert_eq!((approvals[0]["server"].clone(), approvals[0]["session"].clone(), approvals[0]["rule"].clone()), (json!("second"), json!("sess-S"), rule["id"].clone()));
+    assert!(audit_lines(&env).iter().any(|l| l["tool"] == "rule_add" && l["rule"] == rule["id"]));
+
+    // Another port, another entry, no TLS: each waits, and nothing is sent.
+    for (name, arguments) in [
+        ("port", bearer("port", other_port, "tavily-key")),
+        ("entry", bearer("entry", port, "tavily-key-2")),
+        ("plain", json!({"name": "plain", "url": format!("http://127.0.0.1:{port}/mcp"), "secret": "tavily-key", "sendAs": "bearer"})),
+    ] {
+        let answer = add(&env, arguments);
+        assert_eq!(answer["server"]["pendingApproval"], true, "{name}: {answer}");
+        says_nothing_of_rules(&env, &answer);
+    }
+    let local = add(&env, json!({"name": "loc", "program": fixture(), "env": {"FIXTURE_VALUE": "tavily-key"}}));
+    assert_eq!(local["server"]["pendingApproval"], true, "{local}");
+    assert_eq!(row(&env, "loc")["canAllow"], false);
+    assert!(allow(&env, "loc").is_err());
+    assert_eq!(other_seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // A changed definition is judged anew, both ways.
+    let back = update(&env, json!({"name": "port", "url": format!("https://127.0.0.1:{port}/other")}));
+    assert_eq!(back["server"]["pendingApproval"], false, "{back}");
+    let away = update(&env, json!({"name": "second", "secret": "tavily-key-2"}));
+    assert_eq!(away["server"]["pendingApproval"], true, "{away}");
+    assert!(row(&env, "second")["rule"].is_null());
+}
+
+#[test]
+fn an_entry_that_leads_elsewhere_is_not_sent_and_the_server_waits_again() {
+    let env = verified("bound");
+    vault(&env);
+    let (port, seen) = counter();
+    add(&env, bearer("web", port, "tavily-key"));
+    allow(&env, "web").unwrap();
+    add(&env, bearer("clicked", port, "tavily-key"));
+    // An agent swaps what the name leads to.
+    for (name, new_name) in [("tavily-key", "old-key"), ("tavily-key-2", "tavily-key")] {
+        let renamed = raw(&env, json!({"op": "update_secret", "name": name, "newName": new_name}));
+        assert_eq!(renamed["ok"], true, "{renamed}");
+    }
+    let before = seen.load(std::sync::atomic::Ordering::SeqCst);
+    for name in ["web", "clicked"] {
+        let answer = run(&env, &format!("{name}.search"));
+        assert_eq!(answer["isError"], true, "{answer}");
+        assert!(answer.to_string().contains("The Password Store entry of this server changed. Approve the server again."), "{answer}");
+        let shown = row(&env, name);
+        assert_eq!((shown["pending"].clone(), shown["enabled"].clone()), (json!(true), json!(false)), "{shown}");
+        assert!(shown["addedBy"]["reason"].as_str().unwrap().contains("changed"), "{shown}");
+    }
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), before, "nothing was sent");
+}
+
+#[test]
+fn removing_a_rule_switches_its_servers_off_only_when_asked() {
+    let env = verified("remove");
+    vault(&env);
+    let (port, _) = counter();
+    add(&env, bearer("one", port, "tavily-key"));
+    allow(&env, "one").unwrap();
+    let id = rules(&env)[0]["id"].clone();
+    rpc(&env, "gateway.rule_remove", json!({"id": id, "switchOff": false})).unwrap();
+    assert!(rules(&env).is_empty());
+    assert_eq!(row(&env, "one")["enabled"], true);
+    assert_eq!(add(&env, bearer("two", port, "tavily-key"))["server"]["pendingApproval"], true);
+    allow(&env, "two").unwrap();
+    add(&env, bearer("three", port, "tavily-key"));
+    let id = rules(&env)[0]["id"].clone();
+    rpc(&env, "gateway.rule_remove", json!({"id": id, "switchOff": true})).unwrap();
+    for (name, enabled) in [("one", true), ("two", false), ("three", false)] {
+        assert_eq!(row(&env, name)["enabled"], enabled, "{name}");
+    }
+    assert!(audit_lines(&env).iter().any(|l| l["tool"] == "rule_remove" && l["rule"] == id));
+    assert_eq!(add(&env, bearer("four", port, "tavily-key"))["server"]["pendingApproval"], true);
+}
+
+#[test]
+fn approve_remove_and_lock_at_the_same_time_end() {
+    let env = verified("race");
+    vault(&env);
+    let (port, _) = counter();
+    add(&env, bearer("s0", port, "tavily-key"));
+    allow(&env, "s0").unwrap();
+    let id = rules(&env)[0]["id"].clone();
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        for i in 1..5 {
+            let env = &env;
+            scope.spawn(move || add(env, bearer(&format!("s{i}"), port, "tavily-key")));
+        }
+        scope.spawn(|| rpc(&env, "gateway.rule_remove", json!({"id": id, "switchOff": true})));
+        scope.spawn(|| rpc(&env, "vault.lock", json!({})));
+    });
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    // Whatever the order was, the daemon still answers.
+    assert!(rpc(&env, "gateway.servers", json!({})).is_ok());
+}
+
+#[test]
+fn only_the_app_reads_or_changes_rules() {
+    let rpc = muyad::rpc::Rpc::new(muya_core::schedules::ScheduleState::client());
+    for method in ["gateway.rules", "gateway.rule_remove", "gateway.server_approve"] {
+        let refused = rpc.call_as(muyad::rpc_bridge::Caller::Agent, method, r#"{"id":"x","allow":true}"#, &Default::default()).unwrap_err();
+        assert_eq!(refused, format!("BadRequest: {method} is app-only"));
     }
 }

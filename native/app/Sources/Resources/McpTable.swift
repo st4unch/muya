@@ -32,13 +32,15 @@ struct McpTableRow: Equatable {
     /// Read out for the whole row.
     var spoken: String
     var dimmed = false
+    var request: OperatorRequest?
 }
 
 @MainActor
 final class McpTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
     enum Key { case up, down, first, last, enter, escape, toggle }
     let columns: [McpColumn]
-    private let rowHeight: CGFloat
+    fileprivate let rowHeight: CGFloat
+    weak var requests: RequestCenter?
     private(set) var rows: [McpTableRow] = []
     private(set) var selected: String?
     var sort: McpSort? { didSet { header.sort = sort } }
@@ -110,10 +112,25 @@ final class McpTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
             for (i, r) in new.enumerated() where r != old[i] { view(at: i)?.show(r, selected: r.key == selected) }
         } else {
             builds += 1
-            table.reloadData()
+            let oldKeys = Set(old.map(\.key)), newKeys = Set(new.map(\.key))
+            if requests != nil, old.filter({ newKeys.contains($0.key) }).map(\.key) == new.filter({ oldKeys.contains($0.key) }).map(\.key) {
+                let removing = IndexSet(old.indices.filter { !newKeys.contains(old[$0].key) })
+                let inserting = IndexSet(new.indices.filter { !oldKeys.contains(new[$0].key) })
+                table.beginUpdates()
+                table.removeRows(at: removing, withAnimation: [])
+                table.insertRows(at: inserting, withAnimation: [])
+                table.endUpdates()
+                for (i, r) in new.enumerated() where oldKeys.contains(r.key) { view(at: i)?.show(r, selected: r.key == selected) }
+            } else { table.reloadData() }
             layoutSubtreeIfNeeded()
             let y = McpPageLogic.restoredOffset(previous: offset, contentHeight: table.frame.height, visibleHeight: scroll.contentView.bounds.height)
             scroll.contentView.scroll(to: NSPoint(x: 0, y: y)); scroll.reflectScrolledClipView(scroll.contentView)
+        }
+        let previous = Set(old.filter { $0.request != nil }.map(\.key))
+        let resized = IndexSet(new.indices.filter { (new[$0].request != nil) != previous.contains(new[$0].key) })
+        if !resized.isEmpty {
+            // At once: rows that are still moving when the window changes keep the width they had.
+            NSAnimationContext.runAnimationGroup { $0.duration = 0; $0.allowsImplicitAnimation = false; table.noteHeightOfRows(withIndexesChanged: resized) }
         }
         lastBuildMs = (CACurrentMediaTime() - t0) * 1000
     }
@@ -138,6 +155,10 @@ final class McpTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
     var fullyVisibleRows: Int { rows.filter { isVisible($0.key) }.count }
     func focus() { window?.makeFirstResponder(table) }
 
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        rowHeight + (rows.indices.contains(row) && rows[row].request != nil ? 88 : 0)
+    }
+
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
     func tableView(_ t: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
         let id = NSUserInterfaceItemIdentifier("mcp-row")
@@ -149,6 +170,13 @@ final class McpTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
 
     #if MUYA_TEST_HOOKS
+    /// The widths of the rows on screen, each beside that of the titles.
+    var debugWidths: [[CGFloat]] { rows.indices.compactMap { view(at: $0).map { [$0.frame.width, $0.superview?.frame.width ?? 0, header.contentWidth] } } }
+    func debugRequest(_ key: String) -> RequestCard? {
+        guard let i = rows.firstIndex(where: { $0.key == key }) else { return nil }
+        table.scrollRowToVisible(i); window?.layoutIfNeeded()
+        return view(at: i)?.requestCard
+    }
     func debugToggle(_ key: String) -> Bool {
         guard case let .toggle(on?, _, _)? = rows.first(where: { $0.key == key })?.cells["enabled"] else { return false }
         onToggle?(key, !on); return true
@@ -255,6 +283,7 @@ private final class McpTableRowView: NSView {
     private weak var owner: McpTable?
     private var cells: [String: McpCellView] = [:]
     private var row: McpTableRow?
+    private(set) var requestCard: RequestCard?
     var selected = false { didSet { if selected != oldValue { needsDisplay = true; setAccessibilitySelected(selected) } } }
     private var hover = false { didSet { if hover != oldValue { needsDisplay = true } } }
 
@@ -272,7 +301,15 @@ private final class McpTableRowView: NSView {
         guard force || r != row else { return }
         if r.key != row?.key { hover = false }
         row = r
-        alphaValue = r.dimmed ? 0.7 : 1
+        if requestCard?.request != r.request {
+            requestCard?.restoreFocus(); requestCard?.removeFromSuperview(); requestCard = nil
+            if let request = r.request, let center = owner?.requests {
+                let card = RequestCard(request, form: .row, center: center)
+                requestCard = card; addSubview(card)
+            }
+            needsLayout = true
+        }
+        alphaValue = r.dimmed && r.request == nil ? 0.7 : 1
         for (id, v) in cells {
             v.show(r.cells[id])
             v.onToggle = { [weak self] on in self?.owner?.onToggle?(r.key, on) }
@@ -284,10 +321,15 @@ private final class McpTableRowView: NSView {
     override var isFlipped: Bool { true }
     override func layout() {
         super.layout()
+        let top = owner?.rowHeight ?? McpPageLogic.rowHeight
+        if let card = requestCard {
+            card.setWidth(bounds.width - 24)
+            card.frame = NSRect(x: 12, y: top, width: max(0, bounds.width - 24), height: card.intrinsicContentSize.height)
+        }
         let at = Dictionary(uniqueKeysWithValues: McpColumns.layout(columns, width: bounds.width).map { ($0.id, $0) })
         for (id, v) in cells {
             v.isHidden = at[id] == nil
-            if let c = at[id] { v.frame = NSRect(x: c.x, y: 0, width: c.width, height: bounds.height) }
+            if let c = at[id] { v.frame = NSRect(x: c.x, y: 0, width: c.width, height: top) }
         }
     }
     override func draw(_ dirtyRect: NSRect) {

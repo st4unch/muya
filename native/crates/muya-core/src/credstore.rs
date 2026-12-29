@@ -148,9 +148,37 @@ struct StoreData {
     // Ids of credentials that were removed: an older Muya still has them and writes them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     removed: Vec<String>,
+    // Standing approvals of MCP servers (docs/prd-agent-reach.md 5.5). Here, because agents can write the settings files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mcp_rules: Vec<McpRule>,
+    // Which MCP servers were approved with what: name -> digest. The gateway's own file can be written by agents, so an approval
+    // there counts for a credential only with its digest here. None: an older Muya, whose approvals are taken over once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mcp_approved: Option<std::collections::BTreeMap<String, String>>,
+    // Entries that an agent renamed: id -> the name before. Shown wherever an agent asks for the entry by its new name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    agent_renamed: std::collections::BTreeMap<String, String>,
     // Fields of a newer Muya, kept so that a write by this one does not drop them.
     #[serde(flatten)]
     other: serde_json::Map<String, serde_json::Value>,
+}
+
+/// How many standing approvals the store holds.
+pub(crate) const MCP_RULES: usize = 64;
+
+/// "A server at this https host and port that is sent only these entries is approved." No entry: no credential.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct McpRule {
+    pub id: String,
+    /// As a parsed URL writes it.
+    pub host: String,
+    pub port: u16,
+    /// Ids of entries, not names: an entry can be renamed.
+    pub entries: Vec<String>,
+    pub created_at: String,
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The approved destination of a provider's key. Texts, not enums: a newer value must not make the vault unreadable.
@@ -903,6 +931,9 @@ pub fn credstore_cred_upsert(cred: CredInput, state: &CredStore) -> Result<Strin
                     .iter_mut()
                     .find(|c| c.id == existing)
                     .ok_or("credential not found")?;
+                if slot.label != cred.label {
+                    data.agent_renamed.remove(&existing);
+                }
                 slot.label = cred.label;
                 slot.username = cred.username;
                 slot.secret_kind = cred.secret_kind;
@@ -957,6 +988,12 @@ pub(crate) fn test_second_holder(dir: &Path) -> CredStore {
     CredStore(Mutex::new(Some(unlock_at(&dir.join("vault.enc"), b"pw").unwrap())))
 }
 
+/// `test_store`, unlocked again.
+#[cfg(test)]
+pub(crate) fn reopen_test_store(dir: &Path, store: &CredStore) {
+    *store.0.lock().unwrap() = Some(unlock_at(&dir.join("vault.enc"), b"pw").unwrap());
+}
+
 /// Makes `dir` the vault folder of this thread; a thread that a test starts has none of its own.
 #[cfg(test)]
 pub(crate) fn test_use_folder(dir: &Path) {
@@ -989,13 +1026,108 @@ pub fn secret_for_ref(store: &CredStore, reference: &str) -> Result<Zeroizing<St
     let u = guard
         .as_ref()
         .ok_or(LOCKED_MSG)?;
-    let cred = u
-        .data
-        .credentials
-        .iter()
-        .find(|c| c.label == reference || c.id == reference)
+    let cred = referred(&u.data, reference)
         .ok_or_else(|| format!("no stored secret named '{reference}' (check the name in muya-agent-ops.json matches a Password Store entry)"))?;
     Ok(cred.secret.clone())
+}
+
+/// The entry a reference leads to. One rule for what is checked and what is sent.
+fn referred<'a>(data: &'a StoreData, reference: &str) -> Option<&'a Credential> {
+    data.credentials.iter().find(|c| c.label == reference || c.id == reference)
+}
+
+/// The name that the operator knows, when an agent has renamed the entry `reference` leads to.
+pub(crate) fn name_before(store: &CredStore, reference: &str) -> Option<String> {
+    let guard = store.0.lock().ok()?;
+    let data = &guard.as_ref()?.data;
+    data.agent_renamed.get(&referred(data, reference)?.id).cloned()
+}
+
+/// What a request shows of the entries it names, read in one step: the id of each, and its name before when an agent renamed it.
+pub(crate) type Named = std::collections::BTreeMap<String, (Option<String>, Option<String>)>;
+pub(crate) fn entries_named(store: &CredStore, references: &[&str]) -> Result<Named, String> {
+    let guard = store.0.lock().map_err(|_| "state poisoned")?;
+    let data = &guard.as_ref().ok_or(LOCKED_MSG)?.data;
+    Ok(references.iter().map(|r| {
+        let id = referred(data, r).map(|c| c.id.clone());
+        let was = id.as_ref().and_then(|id| data.agent_renamed.get(id).cloned());
+        (r.to_string(), (id, was))
+    }).collect())
+}
+
+/// The id and the value of the entry `reference` leads to, read in one step. `None`: it leads nowhere.
+pub(crate) fn entry_for_ref(store: &CredStore, reference: &str) -> Result<Option<(String, Zeroizing<String>)>, String> {
+    let guard = store.0.lock().map_err(|_| "state poisoned")?;
+    let vault = guard.as_ref().ok_or(LOCKED_MSG)?;
+    Ok(referred(&vault.data, reference).map(|c| (c.id.clone(), c.secret.clone())))
+}
+
+/// Runs `act` with the rules and the ids that references lead to, while nothing can change either or lock the store.
+/// `act` must not ask the store for anything else.
+pub(crate) fn with_mcp_rules<T>(
+    store: &CredStore,
+    act: impl FnOnce(&[McpRule], &dyn Fn(&str) -> Option<String>) -> T,
+) -> Result<T, String> {
+    let guard = store.0.lock().map_err(|_| "state poisoned")?;
+    let data = &guard.as_ref().ok_or(LOCKED_MSG)?.data;
+    Ok(act(&data.mcp_rules, &|reference| referred(data, reference).map(|c| c.id.clone())))
+}
+
+/// Saves a rule; one that says the same is not saved twice.
+pub(crate) fn add_mcp_rule(store: &CredStore, host: String, port: u16, mut entries: Vec<String>) -> Result<McpRule, String> {
+    entries.sort();
+    entries.dedup();
+    edit_store(store, &default_store_path()?, LOCKED_MSG, |data| {
+        if let Some(same) = data.mcp_rules.iter().find(|r| r.host == host && r.port == port && r.entries == entries) {
+            return Ok(Edit::Nothing(same.clone()));
+        }
+        if data.mcp_rules.len() >= MCP_RULES {
+            return Err("There are already 64 rules. Remove one first.".into());
+        }
+        let rule = McpRule { id: new_id(), host, port, entries, created_at: chrono::Utc::now().to_rfc3339(), other: Default::default() };
+        data.mcp_rules.push(rule.clone());
+        Ok(Edit::Write(rule))
+    })
+}
+
+pub(crate) type Approvals = Option<std::collections::BTreeMap<String, String>>;
+
+/// Whether `name` is approved with `digest`. `None`: nothing was taken over from an older Muya yet.
+pub(crate) fn mcp_approved(store: &CredStore, name: &str, digest: &str) -> Result<Option<bool>, String> {
+    let guard = store.0.lock().map_err(|_| "state poisoned")?;
+    let data = &guard.as_ref().ok_or(LOCKED_MSG)?.data;
+    Ok(data.mcp_approved.as_ref().map(|all| all.get(name).is_some_and(|d| d == digest)))
+}
+
+/// Edits the approvals beside the rules as every copy of Muya has saved them; nothing can change them or the entries until
+/// they are saved. `act` must not ask the store for anything else.
+pub(crate) fn edit_mcp_approved<T>(
+    store: &CredStore,
+    act: impl FnOnce(&[McpRule], &mut Approvals, &dyn Fn(&str) -> Option<String>) -> Result<T, String>,
+) -> Result<T, String> {
+    edit_store(store, &default_store_path()?, LOCKED_MSG, |data| {
+        let mut all = data.mcp_approved.clone();
+        let out = act(&data.mcp_rules, &mut all, &|reference| referred(data, reference).map(|c| c.id.clone()))?;
+        data.mcp_approved = all;
+        Ok(Edit::Write(out))
+    })
+}
+
+/// The store as an older Muya left it.
+#[cfg(test)]
+pub(crate) fn forget_mcp_approved(store: &CredStore) {
+    edit_mcp_approved(store, |_, all, _| Ok(*all = None)).unwrap();
+}
+
+pub(crate) fn remove_mcp_rule(store: &CredStore, id: &str) -> Result<(), String> {
+    edit_store(store, &default_store_path()?, LOCKED_MSG, |data| {
+        let before = data.mcp_rules.len();
+        data.mcp_rules.retain(|r| r.id != id);
+        if data.mcp_rules.len() == before {
+            return Err("This rule is no longer there.".into());
+        }
+        Ok(Edit::Write(()))
+    })
 }
 
 pub(crate) fn gateway_oauth_get(store: &CredStore, name: &str) -> Result<Option<Zeroizing<String>>, String> {
@@ -1174,6 +1306,8 @@ pub struct CredEdit {
     pub description: Option<String>,
     pub kind: Option<String>,
     pub group: Option<String>,
+    /// An agent asks for it: a new name is remembered with the old one.
+    pub by_agent: bool,
 }
 
 /// Edit an EXISTING secret (value, name, description, kind, group), matched by NAME or id.
@@ -1223,7 +1357,15 @@ fn edit_credential_at(
             cred.secret = Zeroizing::new(v);
         }
         if let Some(n) = edit.new_name {
-            cred.label = n.trim().to_string();
+            let old = std::mem::replace(&mut cred.label, n.trim().to_string());
+            if !edit.by_agent {
+                data.agent_renamed.remove(&cred.id);
+            } else if old != cred.label {
+                let before = data.agent_renamed.entry(cred.id.clone()).or_insert(old).clone();
+                if before == cred.label {
+                    data.agent_renamed.remove(&cred.id);
+                }
+            }
         }
         if let Some(d) = edit.description {
             cred.description = d;
@@ -1414,6 +1556,25 @@ mod tests {
         assert!(!valid_secret_kind("apikey"));
         assert!(!valid_secret_kind("shell"));
         assert!(!valid_secret_kind(""));
+    }
+
+    #[test]
+    fn standing_rules_are_left_out_while_empty_and_limited() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = test_store(temp.path());
+        let json = |s: &CredStore| serde_json::to_string(&s.0.lock().unwrap().as_ref().unwrap().data).unwrap();
+        assert!(!json(&store).contains("mcp_rules"));
+        let first = add_mcp_rule(&store, "a.example".into(), 443, vec!["2".into(), "1".into()]).unwrap();
+        let same = add_mcp_rule(&store, "a.example".into(), 443, vec!["1".into(), "2".into()]).unwrap();
+        assert_eq!(first.id, same.id, "a rule that says the same is not saved twice");
+        for port in 1..MCP_RULES as u16 {
+            add_mcp_rule(&store, "a.example".into(), port, vec![]).unwrap();
+        }
+        assert!(add_mcp_rule(&store, "b.example".into(), 443, vec![]).is_err());
+        // It is in the file, and another holder reads it.
+        assert_eq!(with_mcp_rules(&test_second_holder(temp.path()), |all, _| all.len()), Ok(MCP_RULES));
+        remove_mcp_rule(&store, &first.id).unwrap();
+        assert!(remove_mcp_rule(&store, &first.id).is_err());
     }
 
     #[test]

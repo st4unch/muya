@@ -19,7 +19,9 @@ extension GlyphIcon {
 final class AgentIconTile: NSView {
     enum Kind { case claude, pi, crew, role }
     private let side: CGFloat, kind: Kind, token: Theme.Token
-    init(_ kind: Kind, side: CGFloat, token: Theme.Token? = nil) {
+    private let icon: ThemeIconDef?
+    init(_ kind: Kind, side: CGFloat, token: Theme.Token? = nil, icon: ThemeIconDef? = nil) {
+        self.icon = icon
         self.kind = kind; self.side = side
         self.token = token ?? (kind == .claude ? .agentClaude : kind == .crew ? .success : .accent)
         super.init(frame: .zero)
@@ -39,7 +41,9 @@ final class AgentIconTile: NSView {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let icon: GlyphIcon = kind == .claude ? .theme(.claudeKind) : kind == .crew ? .crew : .theme(.agentsRail), size = (side * 0.52).rounded()
         ctx.saveGState(); ctx.translateBy(x: (side - size) / 2, y: (side - size) / 2)
-        icon.draw(in: ctx, size: size, color: color); ctx.restoreGState()
+        if let custom = self.icon { ThemeIcons.draw(custom, in: ctx, size: size, color: color) }
+        else { icon.draw(in: ctx, size: size, color: color) }
+        ctx.restoreGState()
     }
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
@@ -53,7 +57,7 @@ class AgentTile: NSView {
     private(set) var choices: [(title: String, run: () -> Void)] = []
     private let tint: Theme.Token
 
-    init(kind: AgentIconTile.Kind, name: String, line text: String, tint: Theme.Token, onStart: @escaping () -> Void, menu: [(title: String, run: () -> Void)]) {
+    init(kind: AgentIconTile.Kind, name: String, line text: String, tint: Theme.Token, icon: ThemeIconDef? = nil, onStart: @escaping () -> Void, menu: [(title: String, run: () -> Void)]) {
         self.tint = tint; choices = menu
         start = ModalButton("", icon: .play, height: 34, iconOnly: true, label: "Start \(name)"); start.round = true
         super.init(frame: .zero)
@@ -66,7 +70,7 @@ class AgentTile: NSView {
         let texts = BackgroundAskParts.fill([title, line], spacing: 3)
         texts.setContentHuggingPriority(.defaultLow, for: .horizontal)
         for b in [more, start] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
-        let row = Kit.hstack([AgentIconTile(kind, side: 40, token: tint), texts, more, start], spacing: 12); row.distribution = .fill
+        let row = Kit.hstack([AgentIconTile(kind, side: 40, token: tint, icon: icon), texts, more, start], spacing: 12); row.distribution = .fill
         row.setCustomSpacing(4, after: more)
         row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
@@ -158,6 +162,10 @@ final class AgentRunRow: NSControl, KeyListRow {
     var onPick: (() -> Void)?, onMove: ((Int) -> Void)?
     private let name = ThemedText.title(""), line = NSTextField(labelWithString: ""), state = NSTextField(labelWithString: ""), time = NSTextField(labelWithString: "")
     private let glyph = GlyphView(.closedCircle, size: 13)
+    let unlock = ModalButton("Unlock", height: 24)
+    /// The Muya tool groups of an agent.
+    private let badges = NSStackView()
+    private(set) var labels: [String] = []
     var texts: (name: String, line: String, state: String, time: String) { (name.stringValue, line.stringValue, state.stringValue, time.stringValue) }
 
     init(_ i: AgentRunsLogic.Item) {
@@ -167,8 +175,15 @@ final class AgentRunRow: NSControl, KeyListRow {
         state.font = ThemeFont.sans(12, .medium); time.font = ThemeFont.sans(11); time.textColor = Theme.dynamic(.textFaint); time.alignment = .right
         for l in [name, line] { l.lineBreakMode = .byTruncatingTail; l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
         for l in [state, time] { l.setContentHuggingPriority(.required, for: .horizontal); l.setContentCompressionResistancePriority(.required, for: .horizontal) }
-        let texts = BackgroundAskParts.fill([name, line], spacing: 3); texts.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let word = Kit.hstack([glyph, state], spacing: 5), side = Kit.vstack([word, time], spacing: 4, alignment: .trailing)
+        badges.orientation = .horizontal; badges.spacing = 4; badges.setContentHuggingPriority(.required, for: .horizontal)
+        line.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        let under = Kit.hstack([line, badges, BackgroundAskParts.spacer()], spacing: 6); under.distribution = .fill
+        let texts = BackgroundAskParts.fill([name, under], spacing: 3); texts.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        state.lineBreakMode = .byTruncatingTail
+        state.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        unlock.keyboard = true
+        let word = Kit.hstack([glyph, state], spacing: 5)
+        let side = Kit.vstack([word, Kit.hstack([unlock, time], spacing: 6)], spacing: 4, alignment: .trailing)
         for s in [word, side] { s.setHuggingPriority(.required, for: .horizontal) }
         side.setContentCompressionResistancePriority(.required, for: .horizontal)
         let kind: AgentIconTile.Kind = switch i { case let .agent(a): a.engine == "claude" ? .claude : a.engine == "pi" ? .pi : .role; case .crew: .crew }
@@ -185,15 +200,24 @@ final class AgentRunRow: NSControl, KeyListRow {
         switch i {
         case let .agent(a):
             line.stringValue = engine
+            unlock.isHidden = a.storeWaitSinceMs == nil
             (icon, token) = a.problem != nil ? (.failedCircle, .dangerText) : a.state == .waiting ? (.askCircle, .warningLabel) : a.canStop ? (.activity, .accent) : a.state == .idle ? (.doneCircle, .successText) : (.closedCircle, .textMuted)
         case let .crew(r):
+            unlock.isHidden = true
             line.stringValue = "Crew  ·  \(r.progress)"
             (icon, token) = switch r.state { case .needsYou: (.askCircle, .warningLabel); case .running, .waiting: (.activity, .accent); case .done: (.doneCircle, .successText); case .stopped: (.closedCircle, .textMuted) }
         }
         name.stringValue = i.name; name.toolTip = i.name; line.toolTip = line.stringValue
-        state.stringValue = i.stateLabel; state.textColor = Theme.dynamic(token); glyph.icon = icon; glyph.token = token
+        state.stringValue = i.stateLabel; state.toolTip = i.stateLabel; state.textColor = Theme.dynamic(token); glyph.icon = icon; glyph.token = token
         time.stringValue = ScheduleFormat.relTime(ms: i.changedMs, now: Date())
-        setAccessibilityLabel([i.name, line.stringValue, i.stateLabel, time.stringValue].joined(separator: ", "))
+        let next: [String] = if case let .agent(a) = i { AgentRunsLogic.rowLabels(a.shownTools) } else { [] }
+        if next != labels {
+            labels = next
+            badges.arrangedSubviews.forEach { badges.removeArrangedSubview($0); $0.removeFromSuperview() }
+            for l in labels { badges.addArrangedSubview(ToolBadge(l, tone: .muted)) }
+        }
+        badges.isHidden = labels.isEmpty
+        setAccessibilityLabel(([i.name, line.stringValue] + labels + [i.stateLabel, time.stringValue]).joined(separator: ", "))
     }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -201,7 +225,10 @@ final class AgentRunRow: NSControl, KeyListRow {
         if isOn { Theme.dynamic(.bgSelected).setFill(); bounds.fill(); Theme.dynamic(.accent).setFill(); NSRect(x: 0, y: 0, width: 3, height: bounds.height).fill() }
         Theme.dynamic(.border).setFill(); NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
     }
-    override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        return hit === unlock ? unlock : self
+    }
     override func mouseDown(with event: NSEvent) { window?.makeFirstResponder(self); onPick?() }
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {

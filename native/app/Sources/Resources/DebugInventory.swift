@@ -14,9 +14,9 @@ extension DebugServer {
     }
 
     @MainActor
-    private func pendingView(_ page: String) -> PendingApprovalsView? {
+    private func pendingView(_ page: String) -> RequestsList? {
         switch page {
-        case "control": return controller.pendingBar
+        case "control", "bar": return controller.requestsBar
         case "mcp": return controller.mcpPage.pendingApprovals
         default: return nil
         }
@@ -84,7 +84,7 @@ extension DebugServer {
             // Window coordinates are y-up: the footer's top is its maxY, the bar's bottom is its minY.
             let bar = view.convert(view.bounds, to: nil), footer = c.frameView?.footer.convert(c.frameView!.footer.bounds, to: nil) ?? .zero
             let list = c.agentsPanel.frame
-            return "height=\(Int(view.isHidden ? 0 : view.frame.height.rounded())) hidden=\(view.isHidden) cards=\(view.cards.count) visible=\(!view.isHiddenOrHasHiddenAncestor) gapAboveFooter=\(Int((bar.minY - footer.maxY).rounded())) barWidth=\(Int(bar.width.rounded())) agentsList=\(Int(list.minX)),\(Int(list.minY)),\(Int(list.width)),\(Int(list.height)) agentsWanted=\(Int(c.agentsPanel.wantedHeight))"
+            return "height=\(Int(view.isHidden ? 0 : view.frame.height.rounded())) hidden=\(view.isHidden) cards=\(view.visibleRequests.filter { $0.kind == .server }.count) visible=\(!view.isHiddenOrHasHiddenAncestor && (arg != "control" || (c.currentPage == nil && !c.filesMode))) gapAboveFooter=\(Int((bar.minY - footer.maxY).rounded())) barWidth=\(Int(bar.width.rounded())) agentsList=\(Int(list.minX)),\(Int(list.minY)),\(Int(list.width)),\(Int(list.height)) agentsWanted=\(Int(c.agentsPanel.wantedHeight))"
         case "gw-pending-press":
             // gw-pending-press <control|mcp> <approve|reject> <name>: presses that card's real button
             let words = arg.split(separator: " ", maxSplits: 2).map(String.init)

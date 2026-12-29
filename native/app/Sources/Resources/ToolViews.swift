@@ -1,7 +1,3 @@
-// Small views shared by the per-server Tools UI (docs/prd-mcp-layout.md): the state badge, a framed text box for schemas, previews and
-// results, and the card of a tool call that waits for the operator. The card is used by the pending list at the top of the MCP page
-// and by the Test Tool sheet (a sheet blocks the page behind it, so a call the test itself started must be answerable inside it).
-
 import AppKit
 
 /// A short label with a tone ("Ask every time", "Disabled", "Invalid"). Words, never colour alone.
@@ -59,61 +55,6 @@ enum ToolTextBox {
                                      box.heightAnchor.constraint(equalToConstant: height)])
         return (box, tv)
     }
-}
-
-/// One tool call that waits for the operator: who asked, what it would run, the arguments with sensitive values hidden, when the
-/// request lapses. Approve and Deny carry the call as shown (the card's own `call.hash`).
-@MainActor
-final class PendingCallCard: NSView {
-    let call: ToolPolicyLogic.PendingCall
-    let approve = ThemedButton("Approve", style: .primary)
-    let deny = ThemedButton("Deny", style: .ghost)
-    /// true = Approve, false = Deny.
-    var onDecide: ((Bool) -> Void)?
-    private(set) var wrapped: [NSTextField] = []
-    private let expiry = NSTextField(labelWithString: "")
-
-    init(call: ToolPolicyLogic.PendingCall, heading: String? = nil, error: String? = nil, now: Date = Date()) {
-        self.call = call
-        super.init(frame: .zero)
-        let box = ThemedBox(.card)
-        Kit.pin(box, in: self)
-        func text(_ s: String, size: CGFloat = 11, bold: Bool = false, color: NSColor = Theme.dynamic(.textMuted)) -> NSTextField {
-            let l = Kit.label(s, size: size, bold: bold, color: color, lines: 0); wrapped.append(l); return l
-        }
-        let title = text(heading ?? "An agent wants to call \(call.title)", size: 13, bold: true, color: Theme.dynamic(.text))
-        expiry.font = ThemeFont.sans(11); expiry.textColor = Theme.dynamic(.warningText)
-        expiry.stringValue = ToolPolicyLogic.expiryText(call, now: now)
-        expiry.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let who = Kit.hstack([text(ToolPolicyLogic.sessionText(call.session) + "  ·  Request \(call.hash.prefix(10))"), expiry], spacing: 8)
-        who.distribution = .fill
-        let args = Kit.label(call.arguments, size: 11, color: Theme.dynamic(.text), lines: 8)
-        args.font = ThemeFont.mono(11); args.lineBreakMode = .byTruncatingTail
-        wrapped.append(args)
-        var fields: [NSView] = [title, who, text("Arguments (sensitive values are hidden)"), args]
-        if let error { fields.append(text(error, color: Theme.dynamic(.dangerText))) }
-        deny.setAccessibilityLabel("Deny \(call.title)")
-        approve.setAccessibilityLabel("Approve \(call.title)")
-        deny.onClick = { [weak self] in self?.onDecide?(false) }
-        approve.onClick = { [weak self] in self?.onDecide?(true) }
-        let actions = Kit.hstack([NSView(), deny, approve], spacing: 8)
-        actions.distribution = .fill
-        fields.append(actions)
-        let body = Kit.vstack(fields, spacing: 4)
-        for v in fields { v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalTo: body.widthAnchor).isActive = true }
-        Kit.pin(body, in: box, insets: NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12))
-        setAccessibilityElement(false)
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    func setWidth(_ width: CGFloat) {
-        let max = Swift.max(40, width - 24)
-        for l in wrapped where l.preferredMaxLayoutWidth != max { l.preferredMaxLayoutWidth = max }
-    }
-
-    func tick(now: Date) { expiry.stringValue = ToolPolicyLogic.expiryText(call, now: now) }
-
-    func setBusy(_ busy: Bool) { approve.isEnabled = !busy; deny.isEnabled = !busy }
 }
 
 /// A wrapping label that follows its own width at any line limit (the 2-line description of a tool row).

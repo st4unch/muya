@@ -244,18 +244,20 @@ Muya's gateway (`search_tools` / `run_tool`). Check `mcp_list_servers` first.
   send it in `sendAs`: `bearer`, `header:<Name>` or `query:<param>` (`tavilyApiKey`, `apiKey`, `api_key`, `key`,
   `token`, `access_token`, `accessKey`). Example for Tavily: `url: "https://mcp.tavily.com/mcp/"`,
   `secret: "tavily"`, `sendAs: "query:tavilyApiKey"`. A local server takes `env: {VAR: "<secret name>"}`. If the
-  secret is not in the vault yet, ask the operator to add it in Muya's Password Store (or `add_secret`, which asks).
-- **A new server is PENDING.** Nothing connects, starts or sends a credential, and none of its tools is offered, until
-  the operator approves it in Muya > Settings > MCP (one click; Reject deletes it). The operator is notified and sees
-  the host or program, the vault secret name and how it is sent. Tell the operator it waits, then check
-  `mcp_list_servers` (`pendingApproval`). You cannot turn a pending server on; refused for an agent: a host that is
-  loopback, private or link-local, and a name that exists in any letter case.
+  entry is not in the Password Store yet, ask the operator to add it in Muya's Password Store (or `add_secret`, which asks).
+- **A new server is usually PENDING; the answer says so.** Then nothing connects, starts or sends a credential, and none of
+  its tools is offered, until the operator approves it (one click; Reject deletes it). Muya shows the request on whatever page they are, and in the
+  server's row and details on the MCP page: the host or program, the network, the Password Store entry and how it is
+  sent. Tell the operator it waits and go on or end your turn: one `[Muya]` line tells this session what they decided.
+  You cannot turn a pending server on. Hosts of the internal network and of this Mac are accepted; refused for an agent:
+  a host that does not resolve or has a cloud metadata, link-local or reserved address, and a name that exists in any
+  letter case.
 - `mcp_update_server(name, …)` changes only what you give: `url` / `program` / `args` / `env` / the credential /
   `enabled`. Changing `url` / `program` / `args` / `env` / the credential switches the server off and back to
   pending: the operator approves it again. You may set `enabled: false`, never `true` on a pending server.
   No rename: remove and add again.
 - `mcp_remove_server(name)` removes servers **you or another agent added**. Servers the operator added are refused for
-  update and remove, and `mcp_list_servers` shows them by name only: the operator manages those in Settings > MCP.
+  update and remove, and `mcp_list_servers` shows them by name only: the operator manages those on Muya's MCP page.
 - All four need a verified Muya agent session or tab (Claude, Codex, opencode); every add, edit and removal is audited.
 
 ## Model providers for background agents (model_provider_propose / background_agent_models)
@@ -326,6 +328,8 @@ schema; `run_tool(id, arguments?)` runs a tool by id and returns exactly what th
   are keyed on the tool name it sees: a rule for `mcp__muya-mcp__get_secret` does not fire for a call made through
   `mcp__muya-mcp__run_tool`, and an allow rule for `mcp__muya-mcp__run_tool` allows every Muya tool. Operators who write permission rules
   should cover `mcp__muya-mcp__run_tool` too. Use `run_tool` only for a tool that is not listed (the operator can switch to Compact on the MCP Gateway card on Muya's MCP page (the MCP item in the rail), which lists only a few tools).
+- A tool of another server that needs more than 50 seconds answers "still running" with an id. `run_tool(id: that id)` waits for the result;
+  repeat it until the result comes, and do not start the tool again. A result is kept for one hour, for your session only; one call may take 30 minutes.
 - `run_tool` argument mistakes are the tool's own: `arguments` (not `args`) holds the tool's arguments; a missing required key gives the
   tool's own error text.
 - Calls of the three meta-tools are recorded (tool name, outcome, duration, argument names and sizes, never values) in `~/.claude/muya-audit/`; direct calls are not.

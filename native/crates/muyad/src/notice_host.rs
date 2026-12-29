@@ -7,8 +7,8 @@ use crate::prompt_watch::{HelperNotifier, Notifier};
 use crate::ready::{self, Look};
 use crate::{Muyad, Phase};
 use muya_core::background::crew_run::Crews;
-use muya_core::background::manager::{now_ms, Manager};
-use muya_core::background::notice::{ancestors, clean, line, short, Attached, Change, Key, Kind, Notice, OwnerTab};
+use muya_core::background::manager::{now_ms, Manager, Who};
+use muya_core::background::notice::{ancestors, clean, decision, line, Reason, short, Attached, Change, Key, Decisions, Kind, Notice, OwnerTab};
 use muya_core::cli_version;
 use muya_proto::SessionInfo;
 use std::collections::{HashMap, HashSet};
@@ -155,6 +155,7 @@ impl Tabs {
 struct Hub {
     agents: Option<Arc<Manager>>,
     crews: Option<Arc<Crews>>,
+    decisions: Decisions,
     times: Times,
     rung: (Mutex<bool>, Condvar),
     holds: AtomicBool,
@@ -211,6 +212,7 @@ impl Hub {
     fn all(&self) -> Vec<Notice> {
         let mut n = self.agents.as_ref().map(|m| m.notices()).unwrap_or_default();
         n.extend(self.crews.as_ref().map(|c| c.notices()).unwrap_or_default());
+        n.extend(self.decisions.notices());
         n
     }
 
@@ -218,6 +220,7 @@ impl Hub {
         match k.kind {
             Kind::Agent => self.agents.as_ref().is_some_and(|m| m.change_notice(&k.id, k.since_ms, c)),
             Kind::Crew => self.crews.as_ref().is_some_and(|m| m.change_notice(&k.id, k.since_ms, c)),
+            Kind::Server | Kind::Provider => self.decisions.change(k, c),
         }
     }
 
@@ -312,6 +315,7 @@ impl Muyad {
         let hub = Arc::new(Hub {
             agents,
             crews,
+            decisions: Decisions::default(),
             times,
             rung: Default::default(),
             holds: AtomicBool::new(false),
@@ -334,6 +338,8 @@ impl Muyad {
             let h = hub.clone();
             c.on_notice(move || h.ring());
         }
+        let h = Arc::downgrade(&hub);
+        hub.decisions.on_notice(move || { h.upgrade().iter().for_each(|h| h.ring()) });
         let me = Arc::downgrade(self);
         let _ = std::thread::Builder::new().name("notices".into()).spawn(move || {
             loop {
@@ -371,7 +377,7 @@ impl Muyad {
         self.tell_operator(hub, &all);
         let now = now_ms();
         let mut next = hub.times.look;
-        for n in all.iter().filter(|n| !n.due.told) {
+        for n in all.iter().filter(|n| !n.due.told && !n.kind.is_decision()) {
             let left = hub.times.operator.saturating_sub(Duration::from_millis(now.saturating_sub(n.due.since_ms)));
             // None left: it waits for its turn.
             next = if left.is_zero() { next } else { next.min(left) };
@@ -743,7 +749,8 @@ impl Muyad {
 
     /// AC-20, AC-23: the mark is on disk before the notification.
     fn tell_operator(&self, hub: &Arc<Hub>, all: &[Notice]) {
-        let late: Vec<&Notice> = all.iter().filter(|n| {
+        // The operator's own answer is no news to them.
+        let late: Vec<&Notice> = all.iter().filter(|n| !n.kind.is_decision()).filter(|n| {
             let after = if n.due.told { hub.times.again } else { hub.times.operator };
             now_ms().saturating_sub(n.due.since_ms.max(n.due.told_ms)) >= after.as_millis() as u64
         }).collect();
@@ -803,6 +810,40 @@ impl Muyad {
             conversation = caller.to_string();
         }
         Some(OwnerTab { tab: info.uuid?, program: program.into(), pid: p.pid, started: p.started, conversation })
+    }
+
+    /// The tab where `caller`, a session the broker knows, runs now. Tab numbers come again, so a program that started after `asked_ms`
+    /// is not the one that asked.
+    fn tab_of_session(&self, caller: &str, asked_ms: u64) -> Option<OwnerTab> {
+        let numbered = ["codex", "opencode"].into_iter().find_map(|p| Some((p, caller.strip_prefix(p)?.strip_prefix("-tab-")?.to_string())));
+        for info in self.sessions().into_iter().filter(|s| s.exited.is_none()) {
+            let program = match &numbered {
+                Some((p, id)) if *id == info.id.to_string() => *p,
+                Some(_) => continue,
+                None => "claude",
+            };
+            let Some(p) = cli_version::agent_in(info.pid, program) else { continue };
+            let conversation = self.conversation_of(info.id, program, &p, true);
+            let same = if numbered.is_some() { p.started as u64 <= asked_ms / 1000 + 1 } else { conversation == caller };
+            if same {
+                return Some(OwnerTab { tab: info.uuid?, program: program.into(), pid: p.pid, started: p.started, conversation });
+            }
+        }
+        muya_core::broker::channel_pid(caller).and_then(claude_above).filter(|t| t.conversation == caller)
+    }
+
+    /// Tells the session that asked for a server or provider what the operator said. A session that is gone is not looked for.
+    pub fn tell_decision(&self, kind: Kind, name: &str, caller: &str, asked_ms: u64, approved: bool) {
+        let Some(hub) = self.notices.hub.get().filter(|_| !caller.is_empty()) else { return };
+        if let Some(id) = caller.strip_prefix("background:") {
+            // One that is closed is not started again for it.
+            let open = |m: &&Arc<Manager>| m.view(Who::Operator, id).is_ok_and(|v| ["starting", "working", "waiting", "idle"].iter().any(|s| v["state"] == *s));
+            if let Some(m) = hub.agents.as_ref().filter(open) {
+                let _ = m.send(Who::Operator, id, &decision(kind, if approved { Reason::Approved } else { Reason::Rejected }, name));
+            }
+        } else if let Some(tab) = self.tab_of_session(caller, asked_ms) {
+            hub.decisions.add(kind, name, caller, tab, approved);
+        }
     }
 
     /// Gives the Claude in tab `id` the name that the tab got: its own `/rename`, typed once its box is empty and it works on nothing. A name that
@@ -919,7 +960,7 @@ mod tests {
     fn nothing_is_typed_during_a_refresh_or_a_handoff() {
         let m = Muyad::offline(std::path::Path::new("/nonexistent"), "0.1.0+0.0.0");
         let times = Times { quiet: Duration::ZERO, ..Times::standard() };
-        let hub = Hub { agents: None, crews: None, times, rung: Default::default(), holds: AtomicBool::new(false), waits: Default::default(), state: Default::default(), leaving: Default::default(), logged: Default::default(), file: None, notifier: Mutex::new(Arc::new(HelperNotifier::detect())), told: Default::default() };
+        let hub = Hub { agents: None, crews: None, times, rung: Default::default(), holds: AtomicBool::new(false), waits: Default::default(), state: Default::default(), leaving: Default::default(), logged: Default::default(), file: None, notifier: Mutex::new(Arc::new(HelperNotifier::detect())), told: Default::default(), decisions: Default::default() };
         let info = SessionInfo { id: 1, pid: 1, cols: 80, rows: 24, end_seq: 0, exited: None, cwd: String::new(), uuid: None };
         let why = || m.may_type(hub.times.quiet, None, &info, &OwnerTab::default()).unwrap_err().0;
         assert_eq!(why(), "not recognised");

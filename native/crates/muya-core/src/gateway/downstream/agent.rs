@@ -90,7 +90,7 @@ pub fn agent_definition(
             return Ok(());
         }
         Err(Failure::bad(format!(
-            "The vault has no secret with that name ({what}). See list_secrets. If the operator has not stored it yet, \
+            "The Password Store has no entry with that name ({what}). See list_secrets. If the operator has not stored it yet, \
              ask them to add it in Muya's Password Store, or store it with add_secret, which asks the operator."
         )))
     };
@@ -194,8 +194,16 @@ fn audit_name(name: &str) -> String {
         .collect()
 }
 
+/// Who approves: the operator with a click, the operator with "always allow", or a rule after an agent's add or change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum By {
+    Click,
+    Allow,
+    Agent,
+}
+
 impl Gateway {
-    fn audit_dir(&self) -> std::path::PathBuf {
+    pub(super) fn audit_dir(&self) -> std::path::PathBuf {
         self.home.join(".claude").join("muya-audit")
     }
 
@@ -218,7 +226,7 @@ impl Gateway {
     }
 
     /// Adds `definition` for `session` as a PENDING server: stored, disabled, never connected. Nothing is spawned,
-    /// no credential is resolved and no tool is offered until the operator approves it in Settings > MCP.
+    /// no credential is resolved and no tool is offered until the operator approves it.
     pub async fn agent_add_server(self: &Arc<Self>, definition: Definition, session: &str) -> Result<Value> {
         let name = definition.name.clone();
         let auth = definition.auth_method();
@@ -232,9 +240,10 @@ impl Gateway {
             return Err(error);
         }
         self.audit_agent("mcp_add_server", &name, session, "ok", auth);
+        let approved = self.judge(&name, session).await;
         (self.emit)(
             "muya://gateway-agent-added",
-            json!({"server": name, "session": session, "approvalNeeded": true}),
+            json!({"server": name, "session": session, "approvalNeeded": !approved}),
         );
         Ok(self.agent_view(&name).unwrap_or_else(|| json!({"name": name})))
     }
@@ -271,16 +280,20 @@ impl Gateway {
             return Err(Failure::bad("The gateway server limit is reached."));
         }
         let at = chrono::Utc::now().to_rfc3339();
+        let name = definition.name.clone();
         let mut next = state.config.clone();
         next.servers.push(Record {
             definition,
             consent: Consent { at: at.clone(), definition_hash: fingerprint },
             enabled: false,
             client_relay: false,
+            search_inside: false,
             tools: vec![],
-            added_by: Some(AddedBy { session: session.to_string(), at, approved_at: None, network: network.map(str::to_string) }),
+            added_by: Some(AddedBy { session: session.to_string(), at, approved_at: None, network: network.map(str::to_string), rule: None, bound_entries: vec![], reason: None}),
+            held_off: false,
         });
-        self.persist(&mut state, next)
+        self.persist(&mut state, next)?;
+        Ok(())
     }
 
     /// The operator approves what the row showed (`consent_hash` is that definition's hash): the server turns on
@@ -288,12 +301,19 @@ impl Gateway {
     /// A remote host is resolved again now (`addresses`) and must still be public: a name that pointed somewhere
     /// harmless when the agent added it may point inside the network by the time of approval.
     pub fn approve(&self, name: &str, consent_hash: Option<&str>, addresses: &dyn Fn(&str, u16) -> Vec<std::net::IpAddr>) -> Result<()> {
-        let definition = {
-            let state = self.state.lock().unwrap();
-            state.config.servers.iter().find(|r| r.definition.name == name && r.pending()).map(|r| r.definition.clone())
-        };
-        if let Some(Definition { transport: Transport::Remote { url, .. }, .. }) = &definition {
-            host_verdict(url, addresses)?;
+        self.approve_by(name, consent_hash, addresses, By::Click)?;
+        let auth = self.state.lock().unwrap().config.servers.iter().find(|r| r.definition.name == name).map(|r| r.definition.auth_method());
+        self.audit_agent("operator_approve_server", name, "", "ok", auth.unwrap_or_default());
+        Ok(())
+    }
+
+    /// One save that approves and enables, by a click or (`by_rule`) by a standing rule, which is read again in this
+    /// step. Answers the id of the rule.
+    pub(super) fn approve_by(&self, name: &str, consent_hash: Option<&str>, addresses: &dyn Fn(&str, u16) -> Vec<std::net::IpAddr>, how: By) -> Result<Option<String>> {
+        let by_rule = how != By::Click;
+        let shown = self.state.lock().unwrap().config.servers.iter().find(|r| r.definition.name == name && r.pending()).cloned();
+        if let Some(record) = shown {
+            self.still_there(&record, consent_hash, addresses)?;
         }
         let mut state = self.state.lock().unwrap();
         let mut next = state.config.clone();
@@ -305,22 +325,76 @@ impl Gateway {
         if !record.pending() {
             return Err(Failure::new("not_pending", "This server is not waiting for approval."));
         }
-        if consent_hash != Some(record.consent.definition_hash.as_str()) {
-            return Err(Failure::new(
-                "consent_required",
-                "The server changed after it was shown. Review it again.",
-            ));
+        if how == By::Agent && record.held_off {
+            return Err(Failure::new("tool_disabled", "The operator switched this server off."));
         }
+        let index = next.servers.iter().position(|r| r.definition.name == name).expect("found above");
+        next.servers[index].held_off = false;
+        let store = self.store();
+        let locked = store.as_ref().is_some_and(|s| !crate::credstore::is_unlocked(s));
+        // Without the store nothing says which entries the names lead to, and so which value would be sent.
+        if locked && next.servers[index].definition.has_credentials() {
+            return Err(Failure::new("vault_locked", "Unlock the Password Store to approve this server: it is sent an entry of it."));
+        }
+        if consent_hash != Some(self.shown_hash(&next.servers[index]).as_str()) {
+            return Err(Failure::new("consent_required", super::standing::CHANGED_SINCE));
+        }
+        let rule = match store.filter(|_| !locked) {
+            Some(store) => self.seal(&store, &mut next, index, by_rule, consent_hash)?,
+            None if by_rule => return Err(Failure::new("no_rule", "No rule covers this server.")),
+            None => None,
+        };
+        let record = &mut next.servers[index];
         record.enabled = true;
         if let Some(by) = record.added_by.as_mut() {
-            by.approved_at = Some(chrono::Utc::now().to_rfc3339());
+            (by.approved_at, by.reason) = (Some(chrono::Utc::now().to_rfc3339()), None);
+            by.rule = rule.clone();
         }
-        let auth = record.definition.auth_method();
         state.crashes.remove(name);
         self.persist(&mut state, next)?;
-        drop(state);
-        self.audit_agent("operator_approve_server", name, "", "ok", auth);
-        Ok(())
+        Ok(rule)
+    }
+
+    pub(super) fn still_there(&self, record: &Record, consent_hash: Option<&str>, addresses: &dyn Fn(&str, u16) -> Vec<std::net::IpAddr>) -> Result<()> {
+        match &record.definition.transport {
+            Transport::Remote { url, .. } => self.same_place(&record.definition.name, consent_hash, host_verdict(url, addresses)?),
+            _ => Ok(()),
+        }
+    }
+
+    /// The card said where the host is. If it leads somewhere else by now, the new place is stored for the next
+    /// look and this approval does not count.
+    fn same_place(&self, name: &str, consent_hash: Option<&str>, now: &str) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let mut next = state.config.clone();
+        let Some(record) = next.servers.iter_mut().find(|r| r.definition.name == name && r.pending() && consent_hash == Some(self.shown_hash(r).as_str())) else {
+            return Ok(()); // the approval itself says what is wrong
+        };
+        let Some(by) = record.added_by.as_mut() else { return Ok(()) };
+        if by.network.as_deref().is_none_or(|shown| shown == now) {
+            return Ok(());
+        }
+        by.network = Some(now.to_string());
+        self.persist(&mut state, next)?;
+        Err(Failure::new("consent_required", &format!("The host now leads to another place: {now}. Look at the request again.")))
+    }
+
+    /// Who asked for a pending server, and when (Unix milliseconds).
+    pub fn asked_by(&self, name: &str) -> Option<(String, u64)> {
+        self.asker(name, true)
+    }
+
+    /// The same for one that a rule has just approved.
+    pub fn asked_by_approved(&self, name: &str) -> Option<(String, u64)> {
+        self.asker(name, false)
+    }
+
+    fn asker(&self, name: &str, pending: bool) -> Option<(String, u64)> {
+        let state = self.state.lock().unwrap();
+        let record = state.config.servers.iter().find(|r| r.definition.name == name && r.pending() == pending)?;
+        let by = record.added_by.as_ref()?;
+        let at = chrono::DateTime::parse_from_rfc3339(&record.consent.at).ok()?.timestamp_millis();
+        Some((by.session.clone(), at.max(0) as u64))
     }
 
     /// The operator rejects a pending server: it is deleted.
@@ -345,8 +419,9 @@ impl Gateway {
                 None => Err(Failure::new("not_found", "No gateway server has this name.")),
                 Some(record) if record.added_by.is_none() => Err(Failure::new(
                     "not_agent_added",
-                    "The operator added this server. Only the operator can remove it, in Settings > MCP.",
+                    "The operator added this server. Only the operator can remove it, on Muya's MCP page.",
                 )),
+                Some(record) if record.held_off => Err(Failure::new("tool_disabled", "The operator switched this server off. Only the operator can remove it, on Muya's MCP page.")),
                 Some(_) => self.remove_in(&mut state, name),
             }
         };
@@ -426,7 +501,7 @@ impl Gateway {
                 None => Err(Failure::new("not_found", "No gateway server has this name.")),
                 Some(r) if r.added_by.is_none() => Err(Failure::new(
                     "not_agent_added",
-                    "The operator added this server. Only the operator can edit it, in Settings > MCP.",
+                    "The operator added this server. Only the operator can edit it, on Muya's MCP page.",
                 )),
                 Some(r) => Ok(r.clone()),
             }
@@ -456,7 +531,7 @@ impl Gateway {
             if old.pending() && patch.get("enabled") == Some(&json!(true)) {
                 return Err(Failure::new(
                     "pending_approval",
-                    "This server is pending operator approval in Muya > Settings > MCP. Only the operator can turn it on.",
+                    "This server waits for the operator's approval, in Muya's request card or on the MCP page. Only the operator can turn it on.",
                 ));
             }
             if changed_definition {
@@ -472,20 +547,24 @@ impl Gateway {
                 record.definition = definition.clone();
                 record.consent = Consent { at: chrono::Utc::now().to_rfc3339(), definition_hash: fingerprint };
                 record.tools = vec![];
+                record.search_inside = false;
                 record.enabled = false;
                 if let Some(by) = record.added_by.as_mut() {
-                    by.approved_at = None;
+                    by.withdraw();
+                    // Who asks now is who changed it, also when another session added it.
+                    by.session = session.to_string();
                     if let Some(network) = network {
                         by.network = network.map(str::to_string);
                     }
                 }
+                self.unseal(name, &state.config)?;
                 self.persist(&mut state, next)?;
                 Self::stop(&mut state, name);
                 state.oauth.remove(name);
                 self.delete_oauth(name);
                 state.crashes.remove(name);
             } else {
-                self.enable(name, enabled)?;
+                self.enable_by(name, enabled, true)?;
                 if enabled && self.record(name).is_ok_and(|r| r.tools.is_empty()) {
                     self.discover(name, access).await?;
                 }
@@ -496,7 +575,8 @@ impl Gateway {
         match result {
             Ok(()) => {
                 self.audit_agent_fields(tool, name, session, "ok", definition.auth_method(), &names);
-                (self.emit)("muya://gateway-agent-updated", json!({"server": name, "session": session, "fields": fields, "approvalNeeded": changed_definition}));
+                let approval_needed = changed_definition && !self.judge(name, session).await;
+                (self.emit)("muya://gateway-agent-updated", json!({"server": name, "session": session, "fields": fields, "approvalNeeded": approval_needed}));
                 Ok(self.agent_view(name).unwrap_or_else(|| json!({"name": name})))
             }
             Err(error) => {
@@ -639,8 +719,17 @@ async fn check_agent_host(definition: &Definition) -> Result<Option<&'static str
     host_verdict(url, &|_, _| resolved.clone()).map(Some)
 }
 
-/// What the operator is asked to approve, for the Settings row: where it connects (host only, never the query
-/// string) or what it runs, and which vault secret NAMES it wants and how each is sent. Never a value.
+/// The address with its path, which on a shared host decides who receives the credential. Of a query only the names.
+fn shown_address(url: &str) -> String {
+    let Ok(mut u) = remote::remote_endpoint(url) else { return String::new() };
+    let names: Vec<String> = u.query_pairs().map(|(k, _)| format!("{k}=…")).collect();
+    u.set_query(None);
+    u.set_fragment(None);
+    if names.is_empty() { u.to_string() } else { format!("{u}?{}", names.join("&")) }
+}
+
+/// What the operator is asked to approve, for the Settings row: where it connects (never a value of
+/// the query) or what it runs, and which vault secret NAMES it wants and how each is sent. Never a value.
 pub(super) fn wants(definition: &Definition, network: Option<&str>) -> Value {
     let mut secrets: Vec<Value> = vec![];
     let mut add = |name: &str, how: String| secrets.push(json!({"name": name, "sendAs": how}));
@@ -659,7 +748,7 @@ pub(super) fn wants(definition: &Definition, network: Option<&str>) -> Value {
             let host = remote::remote_endpoint(url).ok().and_then(|u| {
                 u.host_str().map(|h| match u.port() { Some(p) => format!("{h}:{p}"), None => h.to_string() })
             });
-            json!({"host": host.unwrap_or_default(), "network": network})
+            json!({"host": host.unwrap_or_default(), "address": shown_address(url), "network": network})
         }
         Transport::Stdio { command, args } => json!({"program": command, "args": args}),
     };
@@ -678,13 +767,13 @@ pub fn system_addresses(host: &str, port: u16) -> Vec<std::net::IpAddr> {
 }
 
 #[cfg(not(test))]
-async fn resolve(host: &str, port: u16) -> Vec<std::net::IpAddr> {
+pub(super) async fn resolve(host: &str, port: u16) -> Vec<std::net::IpAddr> {
     tokio::net::lookup_host((host, port)).await.map(|a| a.map(|s| s.ip()).collect()).unwrap_or_default()
 }
 
 /// Unit tests do not touch the network: every name answers with one public address. What a name that resolves
 /// elsewhere does is proven through `host_verdict` with injected answers.
 #[cfg(test)]
-async fn resolve(_: &str, _: u16) -> Vec<std::net::IpAddr> {
+pub(super) async fn resolve(_: &str, _: u16) -> Vec<std::net::IpAddr> {
     vec!["93.184.216.34".parse().unwrap()]
 }
