@@ -103,7 +103,7 @@ pub(super) fn finish(path: &Path, store: &CredStore, keys: &Keys, running: Runni
     let mut changed = commit(path, store, keys)?;
     drop(running);
     files::hooks::point(path, "before-keychain");
-    changed.touch_id = keychain::follow_change(path, &keys.new, &mut changed.notes);
+    changed.touch_id = keychain::follow_change(path, &keys.current, &keys.new, &mut changed.notes);
     Ok(changed)
 }
 

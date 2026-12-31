@@ -241,7 +241,7 @@ Tests: `native/crates/muya-mcp/tests/direct_parity.rs` (`direct_parity_45`, agai
 | The vault is `~/.claude/muya-ssh-vault.enc`, shared with classic. Secrets that belong to one purpose have their own map (`gateway_oauth`) outside the credential lists. A build that does not know a map drops it when it next writes the vault | `native/crates/muya-core/src/credstore.rs:115`, `:949` |
 | Entries handed to an agent or crew run are kept in memory only, by agent or run; one function, `value_for`, gives a value to a caller with such a list. Operations and SSH servers keep to it too | `native/crates/muya-core/src/background/handed.rs`, `native/crates/muya-core/src/broker.rs` |
 | Agents add providers on their own only when `agents_add` in the vault is on; the server is checked with the key first, and what was checked is what is stored | `native/crates/muya-core/src/background/providers_add.rs`, `native/crates/muya-core/src/background/provider_test.rs` |
-| The vault locks after 15 minutes without input on this Mac | `native/crates/muyad/src/vault_idle.rs:16` |
+| The vault locks once this Mac is locked and has had no input for 15 minutes | `native/crates/muyad/src/vault_idle.rs:16` |
 
 ### 15.10 Labs (a separate, licensed part)
 

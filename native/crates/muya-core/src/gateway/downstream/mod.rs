@@ -260,27 +260,57 @@ impl Gateway {
         )
     }
 
-    /// What both the operator's save and an agent's add check before a definition is stored: the vault is
-    /// open, and the definition holds no vault value (references only).
-    fn precheck(&self, definition: &Definition) -> Result<()> {
-        if let Some(store) = self.vault.get().and_then(std::sync::Weak::upgrade) {
-            let status = crate::credstore::credstore_status(&store)
-                .map_err(|_| Failure::unavailable("Could not check the vault status."))?;
-            if status.initialized && !status.unlocked {
-                // A definition that names no entry has nothing to wait for.
-                if definition.has_credentials() {
-                    crate::background::waits::refuse(crate::background::waits::Refused::Locked);
+    /// Checks for pasted vault values. True means the check must be repeated before launch.
+    fn precheck(&self, definition: &Definition) -> Result<bool> {
+        let mut secrets = vec![];
+        let mut deferred = false;
+        if let Some(store) = self.store() {
+            let failed = || Failure::unavailable("Could not check the vault status.");
+            let status = crate::credstore::credstore_status(&store).map_err(|_| failed())?;
+            match crate::credstore::gateway_values(&store).map_err(|_| failed())? {
+                Some(values) => {
+                    secrets = values.credentials;
+                    secrets.extend(oauth::redactions_from(values.oauth));
                 }
-                return Err(Failure::new(
-                    "vault_locked",
-                    "The Password Store is locked: unlock it before saving a server definition.",
-                ));
+                None if status.initialized && definition.has_credentials() => {
+                    crate::background::waits::refuse(crate::background::waits::Refused::Locked);
+                    return Err(Failure::new(
+                        "vault_locked",
+                        "The Password Store is locked: unlock it before saving a server definition.",
+                    ));
+                }
+                None => deferred = status.initialized,
+            }
+        } else {
+            secrets = self.oauth_redactions();
+        }
+        Self::check_definition_values(definition, &secrets)?;
+        Ok(deferred)
+    }
+
+    fn check_before_launch(&self, record: &Record) -> Result<()> {
+        if record.check_vault_before_launch {
+            let mut values = self.store().map(|store| crate::credstore::gateway_values(&store)).transpose()
+                .map_err(|_| Failure::unavailable("Could not check the server definition against the Password Store."))?
+                .flatten().ok_or_else(|| Failure::new("vault_locked", "Unlock the Password Store before starting this server so Muya can check its definition for pasted secrets."))?;
+            values.credentials.extend(oauth::redactions_from(values.oauth));
+            Self::check_definition_values(&record.definition, &values.credentials)?;
+            let mut state = self.state.lock().unwrap();
+            let mut next = state.config.clone();
+            if let Some(current) = next.servers.iter_mut().find(|r| r.definition.name == record.definition.name
+                && r.consent.definition_hash == record.consent.definition_hash && r.check_vault_before_launch) {
+                current.check_vault_before_launch = false;
+                self.persist(&mut state, next)?;
             }
         }
+        Ok(())
+    }
+
+    fn check_definition_values(definition: &Definition, secrets: &[Secret]) -> Result<()> {
         let value = serde_json::to_value(definition)
             .map_err(|_| Failure::bad("Invalid server definition."))?;
         let mut checked = value.clone();
-        crate::secret_refs::redact_gateway_value(&mut checked, &self.vault_redactions());
+        crate::secret_refs::redact_gateway_value(&mut checked, secrets);
         if checked != value {
             return Err(Failure::bad(
                 "Use vault references for secrets in server definitions.",
@@ -297,11 +327,11 @@ impl Gateway {
                 "Approve the current server definition before saving.",
             ));
         }
-        self.precheck(&definition)?;
-        self.save_definition(definition, fingerprint)
+        let deferred = self.precheck(&definition)?;
+        self.save_definition(definition, fingerprint, deferred)
     }
 
-    fn save_definition(&self, definition: Definition, fingerprint: String) -> Result<()> {
+    fn save_definition(&self, definition: Definition, fingerprint: String, check_vault_before_launch: bool) -> Result<()> {
         let name = definition.name.clone();
         let mut state = self.state.lock().unwrap();
         let mut next = state.config.clone();
@@ -322,6 +352,7 @@ impl Gateway {
         let enabled = previous.is_none_or(|r| r.enabled);
         let record = Record {
             definition,
+            check_vault_before_launch,
             consent: Consent {
                 at: chrono::Utc::now().to_rfc3339(),
                 definition_hash: fingerprint,
@@ -379,7 +410,7 @@ impl Gateway {
             return Err(Failure::bad("A server of Muya has no credentials."));
         }
         let (name, hash) = (definition.name.clone(), definition.fingerprint()?);
-        self.save_definition(definition, hash)?;
+        self.save_definition(definition, hash, false)?;
         self.discover_ready(&name, &NoVault).await
     }
 

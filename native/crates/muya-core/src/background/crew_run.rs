@@ -23,6 +23,8 @@ pub const OPS: [&str; 6] = ["list_crews", "save_crew", "run_crew", "read_crew_ru
 const MAX_RUNS: usize = 30;
 const MAX_CREWS: usize = 100;
 const MAX_WAIT: u64 = 50;
+const REPORT_PAGE: usize = 16 * 1024;
+const PREVIEW_BYTES: usize = 200;
 const MAX_GOAL: usize = 32 * 1024;
 /// What a member sees of one earlier result.
 const RESULT: usize = 3000;
@@ -80,6 +82,8 @@ pub struct Item {
     /// The background agent that has it, or had it last.
     pub agent: String,
     pub started_ms: u64,
+    /// The order in which reports arrived, not the order in which the steps started.
+    finished_order: u32,
     /// Files of the work that changed while a check looked at them.
     pub touched: Vec<String>,
     /// Of `agent`, already counted in the run.
@@ -295,16 +299,22 @@ impl Run {
     /// One more failed try of `id`.
     fn missed(&mut self, id: &str, why: &str) {
         let tries = self.crew.limits.tries;
+        let order = self.next_finished_order();
         if let Some(i) = self.item(id) {
             i.state = if i.tries >= tries { ItemState::Failed } else { ItemState::Open };
             i.reason = why.into();
+            if i.state == ItemState::Failed { i.finished_order = order; }
         }
+    }
+
+    fn next_finished_order(&self) -> u32 {
+        self.items.iter().map(|i| i.finished_order).max().unwrap_or(0).saturating_add(1)
     }
 
     /// Takes an answer that counts. Returns a crew that was written.
     fn take(&mut self, id: &str, a: Answer) -> Option<Box<Crew>> {
         let i = self.item(id)?;
-        match a {
+        let result = match a {
             Answer::Blocked(q) => {
                 i.state = ItemState::Blocked;
                 i.reason = q;
@@ -331,7 +341,10 @@ impl Run {
                 }
                 crew
             }
-        }
+        };
+        let order = self.next_finished_order();
+        if let Some(i) = self.item(id) { i.finished_order = order; }
+        result
     }
 
     /// A check found something: those items again, and every check that had seen them.
@@ -1266,16 +1279,31 @@ impl Crews {
                     let run = self.run(who, q)?;
                     Ok(json!({"attached": run["attached"], "run": run}))
                 }
-                "read_crew_run" if text("run").is_empty() => Ok(json!({"runs": self.runs(who)})),
                 "read_crew_run" => {
+                    let id = text("run").trim().to_string();
+                    let step = v.get("step").map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        .ok_or("`step` must be a step id.")).transpose()?;
+                    let offset = v.get("offset").map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok())
+                        .ok_or("`offset` must be a non-negative byte offset.")).transpose()?;
+                    if offset.is_some() && step.is_none() {
+                        return Err("Give `step` with `offset`.".into());
+                    }
+                    if id.is_empty() {
+                        if step.is_some() { return Err("Give `run` with `step`.".into()); }
+                        return Ok(json!({"runs": self.runs(who)}));
+                    }
                     let wait = v["waitSeconds"].as_u64().unwrap_or(0).min(MAX_WAIT);
                     let end = Instant::now() + Duration::from_secs(wait);
-                    let id = text("run").trim().to_string();
                     let mine = |r: &Run| r.id == id && r.owner_tab.as_ref().zip(tab.as_ref()).is_some_and(|(o, t)| o.is(t));
                     let _waiter = (wait > 0 && self.lock().runs.iter().any(mine)).then(|| self.awaited.wait(&id));
                     loop {
-                        let r = self.view(who, &id)?;
-                        if r["state"] != "running" || Instant::now() >= end {
+                        let result = {
+                            let mut g = self.lock();
+                            let r = Self::mine(&mut g, who, &id)?;
+                            (r.state != RunState::Running || Instant::now() >= end)
+                                .then(|| read_result(self.view_with(r), r, step, offset.unwrap_or(0))).transpose()?
+                        };
+                        if let Some(r) = result {
                             if let Some(since) = self.due_for(&id, tab.as_ref()).filter(|_| !matches!(r["state"].as_str(), Some("running" | "waiting"))) {
                                 self.answers.begin(&id, since);
                             }
@@ -1337,9 +1365,50 @@ fn view(r: &Run) -> Value {
     }
     for i in o["items"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
         i.remove("seen");
+        i.remove("finishedOrder");
         i.remove("touched");
     }
     v
+}
+
+/// The MCP read: one paged report and just a first line for each other step.
+fn read_result(mut v: Value, run: &Run, step: Option<&str>, offset: usize) -> Result<Value, String> {
+    let full = match step {
+        Some(id) => Some(run.items.iter().find(|i| i.step.id == id).ok_or("There is no such step in this run.")?),
+        None => run.items.iter().filter(|i| matches!(i.state, ItemState::Done | ItemState::Failed | ItemState::Blocked)
+            || (i.finished_order > 0 && !i.summary.is_empty()))
+            .max_by_key(|i| (i.finished_order, i.started_ms)),
+    };
+    let items = v["items"].as_array_mut().expect("a run has items");
+    if let Some(id) = step {
+        items.retain(|i| i["id"] == id);
+    }
+    for i in items {
+        for key in ["reason", "summary", "proof"] {
+            i.as_object_mut().expect("an item is an object").remove(key);
+        }
+        if let Some(item) = full.filter(|item| i["id"] == item.step.id.as_str()) {
+            let mut report = String::new();
+            for (label, text) in [(if item.state == ItemState::Blocked { "asks" } else { "why" }, &item.reason), ("result", &item.summary)] {
+                if !text.is_empty() { report += &format!("  {label}: {text}\n"); }
+            }
+            for proof in &item.proof { report += &format!("  evidence: {proof}\n"); }
+            if offset > report.len() || !report.is_char_boundary(offset) {
+                return Err("Use the offset given in the previous report page.".into());
+            }
+            let mut end = report.len().min(offset + REPORT_PAGE);
+            while !report.is_char_boundary(end) { end -= 1; }
+            i["report"] = json!(&report[offset..end]);
+            if end < report.len() { i["nextOffset"] = json!(end); }
+        } else if let Some(item) = run.items.iter().find(|item| i["id"] == item.step.id.as_str()) {
+            let text = if item.reason.is_empty() { &item.summary } else { &item.reason };
+            i["preview"] = json!(cut(text.split(['\n', '\r']).next().unwrap_or_default(), PREVIEW_BYTES));
+        }
+    }
+    if !run.items.is_empty() {
+        v["readSteps"] = json!(true);
+    }
+    Ok(v)
 }
 
 #[cfg(test)]
@@ -1351,6 +1420,38 @@ mod tests {
         let r = Run::default();
         let item = Item { step: Step { kind: Kind::Check, id: "check".into(), ..Default::default() }, ..Default::default() };
         assert!(r.prompt(&item).contains("say which tool or file it came from and treat it as not shown if it has no source"));
+    }
+
+    #[test]
+    fn read_reports_the_last_completed_step_and_pages_a_selected_step() {
+        let mut run = Run { items: ["review", "work"].into_iter().map(|id| Item {
+            step: Step { id: id.into(), ..Default::default() }, ..Default::default()
+        }).collect(), ..Default::default() };
+        let report = "éx".repeat(REPORT_PAGE);
+        let answer = |summary: &str| Answer::Done {
+            summary: summary.into(), proof: vec!["Evidence".into()], todo: vec![], failed: vec![], crew: None,
+        };
+        let _ = run.take("work", answer("First line\nPrivate to the full report"));
+        let _ = run.take("review", answer(&report));
+        let read = |step, offset| read_result(view(&run), &run, step, offset).unwrap();
+        let all = read(None, 0);
+        assert_eq!(all["items"][1]["preview"], "First line");
+        assert!(all["items"][1].get("report").is_none());
+        assert!(!all.to_string().contains("Private to the full report"));
+        assert_eq!(all["readSteps"], true);
+        let first = &all["items"][0];
+        let mut pages = first["report"].as_str().unwrap().to_string();
+        let mut next = first["nextOffset"].as_u64();
+        while let Some(offset) = next {
+            assert_eq!(offset as usize, pages.len(), "each page goes on where the last one stopped");
+            let page = read(Some("review"), offset as usize);
+            pages += page["items"][0]["report"].as_str().unwrap();
+            next = page["items"][0]["nextOffset"].as_u64();
+        }
+        assert_eq!(pages, format!("  result: {report}\n  evidence: Evidence\n"));
+        let work = read(Some("work"), 0);
+        assert_eq!(work["items"].as_array().unwrap().len(), 1);
+        assert!(work["items"][0]["report"].as_str().unwrap().contains("Private to the full report"));
     }
 
     #[test]

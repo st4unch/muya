@@ -20,7 +20,7 @@ use tokio::{
 };
 
 use super::{
-    arguments_for, bounded_result, config::Transport, Failure, Gateway, Record, Result, Secret,
+    arguments_for, bounded_result, config::Transport, Definition, Failure, Gateway, Record, Result, Secret,
     VaultAccess,
 };
 use muya_tool_catalog::{parse_id, ToolId};
@@ -383,19 +383,89 @@ fn runtime_names(command: &str, executable: &Path, args: &[String]) -> Vec<Strin
     names
 }
 
+const SYSTEM_READ: &[&str] = &[
+    "/System", "/usr", "/bin", "/sbin", "/opt/homebrew", "/Library/Apple",
+    "/private/etc", "/private/var/db/dyld", "/private/var/db/timezone",
+];
+
+pub(super) fn agent_read_paths(home: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    use crate::background::sandbox::{in_secrets, overlaps_secrets, settled};
+    const PROTECTED: &str = "Sandbox paths cannot include the home folder or protected folders.";
+    paths.iter().map(|path| {
+        // Before anything else: the answer must not tell what exists in there.
+        if path.is_absolute() && in_secrets(home, &settled(path)) {
+            return Err(Failure::bad(PROTECTED));
+        }
+        let folder = fs::canonicalize(path).ok().filter(|p| p.is_dir())
+            .ok_or_else(|| Failure::bad("Sandbox paths must be existing absolute folders."))?;
+        if !path.is_absolute() || overlaps_secrets(home, &folder) {
+            return Err(Failure::bad(PROTECTED));
+        }
+        Ok(folder)
+    }).collect()
+}
+
+impl Gateway {
+    pub(super) fn check_script_access(&self, definition: &Definition) -> Result<()> {
+        let Transport::Stdio { command, args } = &definition.transport else { return Ok(()) };
+        let executable = Path::new(command);
+        let canonical_executable = if executable.is_absolute() { fs::canonicalize(executable).ok() } else { None };
+        let work = self.dir.join("gateway-work").join(&definition.name);
+        let own = crate::background::sandbox::settled(&work);
+        let names = runtime_names(command, executable, args);
+        let interpreter = names.iter().any(|name| matches!(name.as_str(),
+            "python" | "python3" | "node" | "deno" | "bun" | "uv" | "sh" | "bash" | "zsh" | "ruby" | "perl" | "php" | "lua"));
+        let runtime = runtime_setup(&self.home, &self.dir.join("sandbox-runtimes"), &work, &names, &[]);
+        let roots = SYSTEM_READ.iter().copied().map(PathBuf::from)
+            .chain([work]).chain(definition.sandbox.paths.iter().cloned())
+            .chain(runtime.grants.iter().filter(|g| !g.exact).map(|g| g.path.clone()));
+        let roots: Vec<_> = roots.filter_map(|p| fs::canonicalize(p).ok()).collect();
+        for arg in args {
+            let path = Path::new(arg);
+            if !path.is_absolute() { continue; }
+            // The same answer whether it exists or not, so nobody can feel around in there.
+            let leads = crate::background::sandbox::settled(path);
+            if !leads.starts_with(&own) && crate::background::sandbox::in_secrets(&self.home, &leads) {
+                return Err(Failure::bad("The sandbox cannot read a path in a protected folder."));
+            }
+            let script_suffix = path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e,
+                "py" | "pyw" | "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "sh" | "bash" | "zsh" | "rb" | "pl" | "php" | "lua" | "r" | "R" | "ps1" | "jar"));
+            if !fs::metadata(path).is_ok_and(|m| m.is_file() &&
+                (interpreter || script_suffix || m.permissions().mode() & 0o111 != 0)) {
+                continue;
+            }
+            let Ok(file) = fs::canonicalize(path) else { continue };
+            if crate::background::sandbox::overlaps_secrets(&self.home, &file) {
+                return Err(Failure::bad("The sandbox cannot read a path in a protected folder."));
+            }
+            if canonical_executable.as_ref() == Some(&file) || roots.iter().any(|root| file.starts_with(root)) {
+                continue;
+            }
+            let Some(folder) = file.parent() else { continue };
+            if agent_read_paths(&self.home, &[folder.to_path_buf()]).is_err() {
+                return Err(Failure::bad("The sandbox cannot read this script. Put it in its own folder outside protected folders."));
+            }
+            let folder = crate::secret_refs::redact(&folder.to_string_lossy(), &self.vault_redactions());
+            return Err(Failure::bad(format!("The sandbox cannot read the script in {folder:?}. Include that absolute folder in `sandboxPaths` to ask the operator for read-only access.")));
+        }
+        Ok(())
+    }
+}
+
 fn profile(
     home: &Path,
     work: &Path,
     executable: &Path,
     allowed: &[PathBuf],
     runtime: &[Grant],
+    from_agent: bool,
 ) -> Result<String> {
     let rule = path_rule("subpath", work);
+    let system: String = SYSTEM_READ.iter().map(|p| path_rule("subpath", Path::new(p))).collect();
     let mut profile = format!(
         "(version 1)(deny default)(allow process*)(allow sysctl-read)(allow mach-lookup)\
          (allow network*)(allow file-read-metadata)\
-         (allow file-read* (literal \"/\")(subpath \"/System\")(subpath \"/usr\")(subpath \"/bin\")(subpath \"/sbin\")(subpath \"/opt/homebrew\")\
-          (subpath \"/Library/Apple\")(subpath \"/private/etc\")(subpath \"/private/var/db/dyld\")(subpath \"/private/var/db/timezone\")(literal \"/dev/null\"){rule})\
+         (allow file-read* (literal \"/\"){system}(literal \"/dev/null\"){rule})\
          (allow file-write* {rule}(literal \"/dev/null\"))"
     );
     let executable = fs::canonicalize(executable)
@@ -404,13 +474,15 @@ fn profile(
         "(allow file-read* {})",
         path_rule("literal", &executable)
     ));
-    for dir in allowed {
-        let path =
-            fs::canonicalize(dir).map_err(|_| Failure::bad("A sandbox path does not exist."))?;
-        profile.push_str(&format!(
-            "(allow file-read* {})",
-            path_rule("subpath", &path)
-        ));
+    if from_agent && agent_read_paths(home, allowed)?.as_slice() != allowed {
+        return Err(Failure::bad("A sandbox folder has moved. Update the server and ask the operator to approve it again."));
+    }
+    for path in allowed {
+        // Agent proposals approved the resolved path, not whatever a link might point to later.
+        let path = if from_agent { path.clone() } else {
+            fs::canonicalize(path).map_err(|_| Failure::bad("A sandbox path does not exist."))?
+        };
+        profile.push_str(&format!("(allow file-read* {})", path_rule("subpath", &path)));
     }
     for grant in runtime {
         // Only folders that exist: the caches are created before launch, everything else is read-only
@@ -453,23 +525,22 @@ fn profile(
     Ok(profile)
 }
 
-/// What to tell the operator when the server never answered `initialize`. A refused write cannot be fixed
-/// by Sandbox paths (they are read-only), so that case points at turning the sandbox off instead.
+/// What to tell the operator when the server never answered `initialize`.
 pub(super) fn init_failure(command: &str, last: &str, home: &Path) -> String {
     let lower = last.to_ascii_lowercase();
-    let denied = lower.contains("operation not permitted") || lower.contains("eperm") || lower.contains("permission denied");
-    let reads = ["read ", "reading", "readdir", "scandir", "stat ", "no such file"]
-        .iter()
-        .any(|w| lower.contains(w));
-    let mut message = if denied && !reads {
-        format!(
-            "Could not initialize {command}. The sandbox blocks it from writing there. Sandbox paths are read-only, so turn the sandbox off for this server if it must write outside its own folders."
-        )
-    } else {
-        format!(
-            "Could not initialize {command}. It may need a folder the sandbox blocks: add it under Sandbox paths or turn the sandbox off for this server."
-        )
+    let denied = ["operation not permitted", "eperm", "permission denied", "eacces"].iter().any(|w| lower.contains(w));
+    let writes = ["write ", "writing", "mkdir", "could not create", "cannot create", "rename ", "unlink ", "read-only file system"]
+        .iter().any(|w| lower.contains(w));
+    let opens = ["can't open", "cannot open", "could not open", "unable to open", "cannot find module"]
+        .iter().any(|w| lower.contains(w));
+    let reads = (opens && !writes) || ["read ", "reading", "readdir", "scandir", "stat ", "no such file"]
+        .iter().any(|w| lower.contains(w));
+    let hint = match (denied, reads, writes) {
+        (true, false, true) => "The sandbox blocks it from writing there. Sandbox paths are read-only. Use the server's own working folder for writes; only turn the sandbox off if you trust the server and it must write elsewhere.",
+        (_, true, false) => "If the sandbox blocks the server from reading a folder, add it under Sandbox paths.",
+        _ => "Start with Sandbox paths for any folder the server needs to read. If it was trying to write instead, use the server's own working folder: Sandbox paths are read-only.",
     };
+    let mut message = format!("Could not initialize {command}. {hint}");
     if !last.is_empty() {
         let home = home.to_string_lossy();
         let last = if home.len() > 1 { last.replace(&*home, "~") } else { last.to_string() };
@@ -480,7 +551,7 @@ pub(super) fn init_failure(command: &str, last: &str, home: &Path) -> String {
 
 #[cfg(test)]
 pub(super) fn profile_for_test(home: &Path, work: &Path, executable: &Path, runtime: &[Grant]) -> String {
-    profile(home, work, executable, &[], runtime).unwrap()
+    profile(home, work, executable, &[], runtime, false).unwrap()
 }
 
 async fn tools(
@@ -621,6 +692,7 @@ impl Gateway {
         access: &(impl VaultAccess + ?Sized),
         token: &CancellationToken,
     ) -> Result<Started> {
+        self.check_before_launch(record)?;
         let definition = &record.definition;
         let access = &self.bound(record, access);
         if let Transport::Remote { url, auth } = &definition.transport {
@@ -705,6 +777,7 @@ impl Gateway {
                     &executable,
                     &definition.sandbox.paths,
                     &grants,
+                    record.added_by.is_some(),
                 )?)
                 .arg(executable);
             cmd

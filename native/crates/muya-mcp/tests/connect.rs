@@ -61,7 +61,7 @@ fn version_line_is_app_version_plus_the_catalog_hash() {
     let home = throwaway("b");
     let out = run(&home.join("no-such.sock"), &home, &["--version"], "");
     // The hash covers the names and arguments of the whole list, including the agent MCP and reply format tools.
-    assert_eq!(out.trim_end(), format!("muya-mcp {}+tools-25bf93b0", app_version()));
+    assert_eq!(out.trim_end(), format!("muya-mcp {}+tools-100db98c", app_version()));
 }
 
 #[test]

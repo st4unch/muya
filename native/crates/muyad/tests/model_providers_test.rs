@@ -281,6 +281,10 @@ fn ac26_every_failure_carries_its_text() {
         ("302", answer(302, "text/plain", ""), 2, "The server redirects to another address. Enter the final address."),
         ("html", answer(200, "text/html; charset=utf-8", "<html>"), 2, "This address answers with a web page, not with a model. Check the address."),
         ("429", answer(429, "application/json", "{}"), 2, "The server says there were too many requests. Try again later."),
+        ("429 with a reason", answer(429, "application/json", r#"{"error":{"message":"Rate limit reached: 3 per minute."}}"#), 2,
+            "The server says there were too many requests. Try again later. It said: Rate limit reached: 3 per minute."),
+        ("429 without credit", answer(429, "application/json", r#"{"error":{"message":"You exceeded your current quota.","code":"insufficient_quota"}}"#), 2,
+            "The account of this key has no credit left, or its limit is used up. Waiting may not help: check the plan and billing at the provider. It said: You exceeded your current quota."),
         ("500", answer(500, "application/json", "broken\nthing"), 2, "The server answered with error 500. broken thing"),
         ("one piece", answer(200, "application/json", r#"{"choices":[]}"#), 2, "The server does not stream."),
         ("another format", step(vec![r#"{"type":"message_start"}"#.into()]), 2, "The answer is not in the chosen format. Check the type."),
@@ -578,4 +582,16 @@ fn ac58_check_4_with_the_real_pi_writes_the_file_from_its_sandbox() {
     assert_eq!(result(&events, 4), Some(("passed", "")), "{events:?}");
     assert_eq!(r.folders(), 0);
     assert!(!r.d.pi_folder().join("sessions").exists() || listing(&r.d.pi_folder().join("sessions")).is_empty());
+}
+
+/// All four checks against a server that runs, for example a model on this Mac.
+#[test]
+#[ignore = "needs MUYA_TEST_PI, MUYA_TEST_MODEL_URL and MUYA_TEST_MODEL_ID"]
+fn live_a_running_server_passes_every_check() {
+    let var = |n: &str| std::env::var(n).expect(n);
+    let r = rig_with("", Some(var("MUYA_TEST_PI")));
+    let events = r.test(draft(&var("MUYA_TEST_MODEL_URL"), json!({"models": [{"id": var("MUYA_TEST_MODEL_ID"), "contextWindow": 32768, "maxTokens": 8192}]})));
+    for check in 1..=4 {
+        assert_eq!(result(&events, check).map(|r| r.0), Some("passed"), "check {check}: {events:?}");
+    }
 }

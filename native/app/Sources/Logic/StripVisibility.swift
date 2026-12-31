@@ -5,8 +5,8 @@ import Foundation
 
 public enum StripVisibility {
     public static func showsProgress(working: Bool, composerOpen: Bool) -> Bool { working && composerOpen }
-    public static func shows(working: Bool, updateReady: Bool, composerOpen: Bool) -> Bool {
-        showsProgress(working: working, composerOpen: composerOpen) || updateReady
+    public static func shows(working: Bool, updateReady: Bool, composerOpen: Bool, storeLocked: Bool = false) -> Bool {
+        showsProgress(working: working, composerOpen: composerOpen) || updateReady || storeLocked
     }
     public static func height(working: Bool, updateReady: Bool, composerOpen: Bool, full: CGFloat) -> CGFloat {
         shows(working: working, updateReady: updateReady, composerOpen: composerOpen) ? full : 0

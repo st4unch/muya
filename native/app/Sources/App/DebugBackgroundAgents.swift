@@ -21,6 +21,15 @@ extension DebugServer {
                          "title": v?.request.title ?? "", "names": v?.request.facts.map(\.value) ?? [],
                          "buttons": v?.debugButtons.keys.sorted() ?? [], "unlockSheet": VaultUnlock.sheet?.window.isVisible == true,
                          "rows": rows.map { ["name": $0.item.name, "state": $0.texts.state, "unlock": $0.unlock.isEnabled] as [String: Any] }])
+        case "bg-store-strip":   // the strip at the bottom of the Control page; "press" presses its Unlock
+            if arg == "press" { guard !c.statusStrip.unlock.isHiddenOrHasHiddenAncestor, let go = c.statusStrip.unlock.onClick else { return "error: no such button now" }; go(); return "ok" }
+            c.window.contentView?.layoutSubtreeIfNeeded()
+            let s = c.statusStrip, b = s.unlock.frame
+            return json(["shown": !s.isHiddenOrHasHiddenAncestor && s.frame.height > 0, "locked": s.storeLocked, "button": !s.unlock.isHiddenOrHasHiddenAncestor,
+                         "inside": s.bounds.contains(b), "store": c.storeLock.isLocked, "page": c.sshPage.window == nil ? "" : "ssh"])
+        case "bg-store-type":   // the master password of the unlock sheet, and its button
+            guard let sheet = VaultUnlock.sheet, sheet.window.isVisible else { return "error: no unlock sheet" }
+            sheet.set("master", arg); sheet.submitTapped(); return "ok"
         case "bg-store-press":
             if arg == "notice" { return c.store.notifier.debugClickStoreWait() ? "ok" : "error: no store notice" }
             if let row = page.runsView.rows.first(where: { $0.item.name == arg }) { return press(row.unlock) }

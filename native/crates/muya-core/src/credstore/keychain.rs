@@ -1,5 +1,5 @@
-//! The derived key in the macOS Keychain, for the Touch ID unlock. A test build has only the stand-in: the calls into the
-//! system are not compiled into it, because a throwaway `HOME` does not separate the Keychain.
+//! The derived key for the Touch ID unlock: when it is written, followed and dropped. Where it lives is `enclave`. A test
+//! build has a stand-in, whose failures and pauses a test can switch. (The name is from when the key was in the Keychain.)
 
 use super::{biometric_available_at, files, set_biometric_pref_at, KEY_LEN};
 use std::collections::HashMap;
@@ -19,7 +19,7 @@ pub(super) fn delete_key(vault: &Path) -> Result<(), String> {
         if e.contains("not found") || e.contains("could not be found") {
             Ok(())
         } else {
-            Err(format!("Keychain delete failed: {e}"))
+            Err(format!("The Touch ID key could not be deleted: {e}"))
         }
     })
 }
@@ -39,7 +39,7 @@ fn count<T>(vault: &Path, f: impl FnOnce(&mut (usize, u64)) -> T) -> T {
     f(all.get_or_insert_default().entry(vault.to_owned()).or_default())
 }
 
-/// Held from before the commit until the Keychain has the new key or Touch ID is off.
+/// Held from before the commit until the new key is sealed or Touch ID is off.
 pub(super) struct Following(PathBuf);
 
 impl Following {
@@ -66,12 +66,12 @@ pub(super) fn turn_off_unless_changing(vault: &Path, seen: u64) -> Option<Vec<St
 }
 
 /// After a change of the master password: the new key replaces the cached one, or Touch ID is off. `None` when it was not on.
-pub(super) fn follow_change(vault: &Path, key: &[u8; KEY_LEN], notes: &mut Vec<String>) -> Option<Result<(), String>> {
+pub(super) fn follow_change(vault: &Path, old: &[u8; KEY_LEN], key: &[u8; KEY_LEN], notes: &mut Vec<String>) -> Option<Result<(), String>> {
     let prefs = files::beside(vault, files::PREFS);
     if !biometric_available_at(&prefs) {
         return None;
     }
-    let stored = store_key(vault, key).and_then(|()| {
+    let stored = store_key(vault, None, old, key).and_then(|()| {
         // Turned off while the key was being written: the operator's choice wins.
         if biometric_available_at(&prefs) { Ok(()) } else { Err("it was turned off meanwhile".into()) }
     });
@@ -81,89 +81,33 @@ pub(super) fn follow_change(vault: &Path, key: &[u8; KEY_LEN], notes: &mut Vec<S
     Some(stored)
 }
 
+/// The sealed file next to the vault (`enclave`).
 #[cfg(not(any(test, feature = "test-hooks")))]
 mod system {
+    use super::super::enclave::{self, EnclaveKey, Proof};
     use super::{Path, KEY_LEN};
-    use security_framework::passwords::{
-        delete_generic_password_options, generic_password, set_generic_password_options, AccessControlOptions, PasswordOptions,
-    };
 
-    #[cfg(not(feature = "e2e"))]
-    const SERVICE: &str = "com.staunch.muya.vault";
-    #[cfg(feature = "e2e")]
-    const SERVICE: &str = "com.staunch.muya.e2e.vault";
-    const ACCOUNT: &str = "master-key";
-
-    /// Bit flags proven against the `security-framework` 3.7.0 source
-    /// (`passwords_options.rs`): `OR` means EITHER constraint satisfies the gate.
-    fn biometric_or_passcode_flags() -> AccessControlOptions {
-        AccessControlOptions::BIOMETRY_CURRENT_SET | AccessControlOptions::DEVICE_PASSCODE | AccessControlOptions::OR
+    pub fn store_key(vault: &Path, new: Option<EnclaveKey>, known: &[u8; KEY_LEN], key: &[u8; KEY_LEN]) -> Result<(), String> {
+        enclave::store(vault, new, known, key)
     }
 
-    // D17: an e2e build runs with HOME redirected, and these calls go through the default keychain lookup (this item
-    // lives in the data-protection keychain, which has no path to name), so the e2e vault never touches a keychain.
-    fn e2e_no_keychain() -> Result<(), String> {
-        if cfg!(feature = "e2e") {
-            return Err("Touch ID unlock is not available in this test build".into());
-        }
-        Ok(())
+    pub fn load_key(vault: &Path, proof: Option<&Proof>) -> Result<[u8; KEY_LEN], String> {
+        enclave::load(vault, proof.ok_or("Touch ID did not answer.")?)
     }
 
-    /// Write `key` to the Keychain under the biometry-or-passcode gate. Deletes any
-    /// existing item first — access-control attributes are safest set on a fresh
-    /// insert rather than relying on `SecItemUpdate`'s partial-attribute semantics
-    /// (see PRD §2 "Re-key uyumu").
-    pub fn store_key(_: &Path, key: &[u8; KEY_LEN]) -> Result<(), String> {
-        e2e_no_keychain()?;
-        let _ = delete_generic_password_options(PasswordOptions::new_generic_password(SERVICE, ACCOUNT));
-        let mut opts = PasswordOptions::new_generic_password(SERVICE, ACCOUNT);
-        opts.use_protected_keychain();
-        opts.set_access_control_options(biometric_or_passcode_flags());
-        set_generic_password_options(key, opts).map_err(|e| format!("Keychain write failed: {e}"))
+    pub fn delete_key(vault: &Path) -> Result<(), String> {
+        enclave::delete(vault)
     }
 
-    /// Read the cached key back. This is the call that triggers the OS Touch
-    /// ID/passcode prompt (nothing on our side drives biometry directly).
-    pub fn load_key(_: &Path) -> Result<[u8; KEY_LEN], String> {
-        e2e_no_keychain()?;
-        let mut opts = PasswordOptions::new_generic_password(SERVICE, ACCOUNT);
-        opts.use_protected_keychain();
-        let bytes = generic_password(opts).map_err(|e| e.message().unwrap_or_else(|| "Touch ID unlock is not available".to_string()))?;
-        bytes.try_into().map_err(|_| "Keychain-cached key has the wrong length — re-enable Touch ID unlock".to_string())
-    }
-
-    pub fn delete_key(_: &Path) -> Result<(), String> {
-        e2e_no_keychain()?;
-        delete_generic_password_options(PasswordOptions::new_generic_password(SERVICE, ACCOUNT)).map_err(|e| e.message().unwrap_or_else(|| e.to_string()))
-    }
-
-    /// Whether THIS app can see the vault's Keychain item. Looks at attributes only and never asks for the secret or for
-    /// authentication, so it cannot raise the Touch ID prompt and decrypts nothing. Classic Muya's item is written into
-    /// classic's own keychain access group, so Native normally cannot see it until the user unlocks once with the master
-    /// password and Native writes its own (unlock itself is not wired in this build: S6).
-    pub fn visible(_: &Path) -> Result<bool, String> {
-        e2e_no_keychain()?;
-        use security_framework::item::{ItemClass, ItemSearchOptions};
-        let mut q = ItemSearchOptions::new();
-        q.class(ItemClass::generic_password())
-            .service(SERVICE)
-            .account(ACCOUNT)
-            .load_attributes(true)
-            .skip_authenticated_items(true)
-            .ignore_legacy_keychains();
-        match q.search() {
-            Ok(found) => Ok(!found.is_empty()),
-            Err(e) if e.code() == -25300 => Ok(false), // errSecItemNotFound
-            // errSecInteractionNotAllowed / errSecAuthFailed: the item exists but is gated.
-            Err(e) if e.code() == -25308 || e.code() == -25293 => Ok(true),
-            Err(e) => Err(format!("Keychain probe failed: {e}")),
-        }
+    pub fn visible(vault: &Path) -> Result<bool, String> {
+        Ok(enclave::exists(vault))
     }
 }
 
 /// `keychain/` in the hooks folder next to the vault. Without it every write is refused, as macOS does for an unsigned build.
 #[cfg(any(test, feature = "test-hooks"))]
 mod stand_in {
+    use super::super::enclave::{EnclaveKey, Proof};
     use super::{files::hooks, Path, KEY_LEN};
     use std::io::Write;
     use std::path::PathBuf;
@@ -178,12 +122,12 @@ mod stand_in {
         Some(dir)
     }
 
-    pub fn store_key(vault: &Path, key: &[u8; KEY_LEN]) -> Result<(), String> {
+    pub fn store_key(vault: &Path, _: Option<EnclaveKey>, _: &[u8; KEY_LEN], key: &[u8; KEY_LEN]) -> Result<(), String> {
         let dir = folder(vault, "store").filter(|_| !hooks::fails(vault, "keychain-store")).ok_or(REFUSED)?;
         std::fs::write(dir.join("item"), key).map_err(|e| e.to_string())
     }
 
-    pub fn load_key(vault: &Path) -> Result<[u8; KEY_LEN], String> {
+    pub fn load_key(vault: &Path, _: Option<&Proof>) -> Result<[u8; KEY_LEN], String> {
         let dir = folder(vault, "load").ok_or(MISSING)?;
         std::fs::read(dir.join("item")).map_err(|_| MISSING)?.try_into().map_err(|_| "wrong length".to_string())
     }

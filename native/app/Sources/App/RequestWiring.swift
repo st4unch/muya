@@ -84,7 +84,8 @@ extension MainController {
         if !agent.isEmpty { backgroundPage.runsView.reveal("agent:" + agent, whenListed: whenListed) }
     }
 
-    @MainActor private func unlockForWaitingAgents() {
+    /// Also the Unlock button of the strip at the bottom of the Control page.
+    @MainActor func unlockForWaitingAgents() {
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         guard window.attachedSheet == nil else { return }

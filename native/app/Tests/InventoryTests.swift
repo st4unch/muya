@@ -121,6 +121,14 @@ func runInventoryLogicTests() {
         check(text.contains("Name: PreToolUse") && text.contains("State: Active"), "fields text")
     }
 
+    test("InventoryLogicTests: hook rows show the matcher and safe script path") {
+        var hook = mk("h", kind: "hook", name: "PreToolUse")
+        hook.matcher = "Bash"; hook.command = "~/scripts/check.sh"; hook.script = "check.sh"
+        var snapshot = InventorySnapshot(); snapshot.items = [hook]
+        check(InventoryLogic.title(hook).contains("Bash") && InventoryLogic.detailLine(hook) == hook.command, "show the matcher and path")
+        check(InventoryLogic.items(snapshot, tab: .hooks, root: nil, query: "Bash") == [hook], "find a hook by matcher")
+    }
+
     test("InventoryLogicTests: the snapshot parses from the daemon's JSON; the row key is the item id") {
         let json: [String: Any] = ["enabled": true, "state": "ready", "generation": 3, "scannedAt": 10, "roots": [X], "refreshing": true,
             "tools": [["tool": "codex", "installed": true, "version": "1", "lookup": "found", "path": "/p"]],

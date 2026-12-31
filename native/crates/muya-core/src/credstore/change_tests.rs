@@ -330,7 +330,7 @@ fn an_unlock_overtaken_by_a_change_never_installs_the_old_key() {
         let (path, store) = (f.path.clone(), f.store.clone());
         let running = std::thread::spawn(move || {
             use_folder(&path);
-            if touch_id { block(credstore_unlock_biometric(&store)) } else { block(credstore_unlock(OLD.into(), &store)) }
+            if touch_id { block(credstore_unlock_biometric(None, &store)) } else { block(credstore_unlock(OLD.into(), &store)) }
         });
         f.reached("unlock-read");
         running
@@ -537,7 +537,7 @@ fn the_keychain_never_decides_the_outcome_of_a_change() {
     assert!(changed.notes.is_empty(), "a missing key is no problem: {:?}", changed.notes);
     assert!(!f.touch_id() && f.opens(NEW) && !f.switch("keychain/item").exists());
     // The stand-in says it as macOS does.
-    assert!(fails(keychain::load_key(&f.path)).contains(MISSING_KEY));
+    assert!(fails(keychain::load_key(&f.path, None)).contains(MISSING_KEY));
     keychain::delete_key(&f.path).unwrap();
 
     // The old key cannot be deleted either: only a note.
@@ -548,7 +548,7 @@ fn the_keychain_never_decides_the_outcome_of_a_change() {
     set_biometric_pref(true).unwrap();
     let changed = f.change().unwrap();
     assert!(changed.touch_id.unwrap().is_err() && !f.touch_id());
-    assert!(changed.notes.len() == 1 && changed.notes[0].starts_with("Keychain delete failed"), "{:?}", changed.notes);
+    assert!(changed.notes.len() == 1 && changed.notes[0].starts_with("The Touch ID key could not be deleted"), "{:?}", changed.notes);
 
     // Working: only the new key is there and it opens the store, which was locked during the change.
     let f = fx();
@@ -558,7 +558,7 @@ fn the_keychain_never_decides_the_outcome_of_a_change() {
     let changed = f.change().unwrap();
     assert!(!changed.unlocked && matches!(changed.touch_id, Some(Ok(()))));
     assert!(f.touch_id() && !is_unlocked(&f.store));
-    block(credstore_unlock_biometric(&f.store)).unwrap();
+    block(credstore_unlock_biometric(None, &f.store)).unwrap();
     assert_eq!(std::fs::read(f.switch("keychain/item")).unwrap(), f.key());
 
     // Off: not one call.
@@ -577,14 +577,14 @@ fn a_stale_touch_id_key_is_removed_unless_an_older_file_came_back() {
     f.change().unwrap();
     f.lock();
     set_biometric_pref(true).unwrap();
-    assert!(fails(block(credstore_unlock_biometric(&f.store))).contains("decryption failed"));
+    assert!(fails(block(credstore_unlock_biometric(None, &f.store))).contains("decryption failed"));
     assert!(!f.touch_id() && !f.switch("keychain/item").exists());
 
     let new_key = unlock_at(&f.path, NEW.as_bytes()).unwrap().key.to_vec();
     std::fs::write(f.switch("keychain/item"), &new_key).unwrap();
     set_biometric_pref(true).unwrap();
     std::fs::write(&f.path, &old_file).unwrap();
-    assert!(fails(block(credstore_unlock_biometric(&f.store))).contains("decryption failed"));
+    assert!(fails(block(credstore_unlock_biometric(None, &f.store))).contains("decryption failed"));
     assert!(f.touch_id() && f.switch("keychain/item").exists());
 }
 
@@ -649,5 +649,5 @@ fn tests_cannot_reach_the_real_home_or_keychain() {
         assert!(f.dir.path().join(name).exists(), "{name} is in the test's folder");
     }
     // No Keychain of any kind until a test sets up the stand-in.
-    assert!(keychain::store_key(&f.path, &[0; KEY_LEN]).is_err() && !keychain_item_visible().unwrap());
+    assert!(keychain::store_key(&f.path, None, &[0; KEY_LEN], &[0; KEY_LEN]).is_err() && !keychain_item_visible().unwrap());
 }

@@ -220,7 +220,7 @@ impl Hub {
         match k.kind {
             Kind::Agent => self.agents.as_ref().is_some_and(|m| m.change_notice(&k.id, k.since_ms, c)),
             Kind::Crew => self.crews.as_ref().is_some_and(|m| m.change_notice(&k.id, k.since_ms, c)),
-            Kind::Server | Kind::Provider => self.decisions.change(k, c),
+            Kind::Server | Kind::Provider | Kind::Task(_) => self.decisions.change(k, c),
         }
     }
 
@@ -834,15 +834,20 @@ impl Muyad {
 
     /// Tells the session that asked for a server or provider what the operator said. A session that is gone is not looked for.
     pub fn tell_decision(&self, kind: Kind, name: &str, caller: &str, asked_ms: u64, approved: bool) {
+        self.tell_session(kind, name, caller, asked_ms, if approved { Reason::Approved } else { Reason::Rejected });
+    }
+
+    /// The same for work that ended after the call that began it.
+    pub fn tell_session(&self, kind: Kind, name: &str, caller: &str, asked_ms: u64, reason: Reason) {
         let Some(hub) = self.notices.hub.get().filter(|_| !caller.is_empty()) else { return };
         if let Some(id) = caller.strip_prefix("background:") {
             // One that is closed is not started again for it.
             let open = |m: &&Arc<Manager>| m.view(Who::Operator, id).is_ok_and(|v| ["starting", "working", "waiting", "idle"].iter().any(|s| v["state"] == *s));
             if let Some(m) = hub.agents.as_ref().filter(open) {
-                let _ = m.send(Who::Operator, id, &decision(kind, if approved { Reason::Approved } else { Reason::Rejected }, name));
+                let _ = m.send(Who::Operator, id, &decision(kind, reason, name));
             }
         } else if let Some(tab) = self.tab_of_session(caller, asked_ms) {
-            hub.decisions.add(kind, name, caller, tab, approved);
+            hub.decisions.add(kind, name, caller, tab, reason);
         }
     }
 

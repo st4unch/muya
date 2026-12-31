@@ -548,6 +548,8 @@ It runs only on the operator's click, one at a time, through a one-time grant of
 | 3xx | "The server redirects to another address. Enter the final address." |
 | `text/html` | "This address answers with a web page, not with a model. Check the address." |
 | 429 | "The server says there were too many requests. Try again later." |
+| 429 that names credit, billing or `insufficient_quota` | "The account of this key has no credit left, or its limit is used up. Waiting may not help: check the plan and billing at the provider." |
+| Any 429 with a message, when the operator runs the test | the sentence above, then "It said: " and the message |
 | Another 4xx, or 5xx | "The server answered with error <status>." and the cleaned text, at most 300 characters |
 | An answer in one piece | "The server does not stream." |
 | Another format | "The answer is not in the chosen format. Check the type." |

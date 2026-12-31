@@ -9,12 +9,13 @@ use super::{
     remote, Failure, Gateway, Result, VaultAccess,
 };
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Servers one installation may hold that agents added (the operator's own are not counted).
 pub const MAX_AGENT_SERVERS: usize = 16;
 
-const KEYS: [&str; 7] = ["name", "url", "program", "args", "env", "secret", "sendAs"];
+const KEYS: [&str; 8] = ["name", "url", "program", "args", "env", "secret", "sendAs", "sandboxPaths"];
 
 /// `bearer`, `header:<Name>` or `query:<param>`.
 fn parse_auth(send_as: &str, secret: &str) -> Result<Auth> {
@@ -94,6 +95,11 @@ pub fn agent_definition(
              ask them to add it in Muya's Password Store, or store it with add_secret, which asks the operator."
         )))
     };
+    let paths = match args.get("sandboxPaths") {
+        None => vec![],
+        Some(value) => serde_json::from_value::<Vec<PathBuf>>(value.clone())
+            .map_err(|_| Failure::bad("`sandboxPaths` must be an array of absolute folder paths."))?,
+    };
     let (transport, env_refs) = match (url, command) {
         (Some(_), Some(_)) | (None, None) => {
             return Err(Failure::bad(
@@ -101,9 +107,9 @@ pub fn agent_definition(
             ))
         }
         (Some(url), None) => {
-            if map.contains_key("args") || map.contains_key("env") {
+            if map.contains_key("args") || map.contains_key("env") || map.contains_key("sandboxPaths") {
                 return Err(Failure::bad(
-                    "`args` and `env` apply to a local `program` server.",
+                    "`args`, `env` and `sandboxPaths` apply to a local `program` server.",
                 ));
             }
             let auth = match (secret, send_as) {
@@ -174,12 +180,12 @@ pub fn agent_definition(
             )
         }
     };
-    // The sandbox is the default one: on, no extra paths. An agent cannot widen it.
+    // An agent can propose read paths, but cannot turn off the sandbox.
     let definition = Definition {
         name,
         transport,
         env_refs,
-        sandbox: Sandbox::default(),
+        sandbox: Sandbox { enabled: true, paths },
         imported_from: None,
     };
     definition.fingerprint()?;
@@ -253,12 +259,15 @@ impl Gateway {
         self.agent_put_in(definition, session, None)
     }
 
-    pub(super) fn agent_put_in(&self, definition: Definition, session: &str, network: Option<&'static str>) -> Result<()> {
-        let fingerprint = definition.fingerprint()?;
+    pub(super) fn agent_put_in(&self, mut definition: Definition, session: &str, network: Option<&'static str>) -> Result<()> {
+        definition.fingerprint()?;
         if ["muya", "muya-mcp", "muya-ssh-mcp"].iter().any(|r| definition.name.eq_ignore_ascii_case(r)) {
             return Err(Failure::bad("This name is reserved."));
         }
-        self.precheck(&definition)?;
+        definition.sandbox.paths = super::process::agent_read_paths(&self.home, &definition.sandbox.paths)?;
+        let check_vault_before_launch = self.precheck(&definition)?;
+        self.check_script_access(&definition)?;
+        let fingerprint = definition.fingerprint()?;
         let mut state = self.state.lock().unwrap();
         // Tool ids are `<name>.<tool>` and are compared as written: two names that differ only in case would
         // read as one server to an agent, so the name is unique whatever its case.
@@ -284,6 +293,7 @@ impl Gateway {
         let mut next = state.config.clone();
         next.servers.push(Record {
             definition,
+            check_vault_before_launch,
             consent: Consent { at: at.clone(), definition_hash: fingerprint },
             enabled: false,
             client_relay: false,
@@ -468,11 +478,19 @@ impl Gateway {
                     "enabled": entry["enabled"], "status": entry["status"], "toolCount": entry["toolCount"],
                     "auth": entry["auth"], "addedByAgent": true, "pendingApproval": record.pending(),
                 });
+                if record.check_vault_before_launch {
+                    // Do not give agents unchecked URLs, commands or paths: they might contain pasted values.
+                    view["needsPasswordStoreCheck"] = json!(true);
+                    return Some(view);
+                }
                 match &record.definition.transport {
                     Transport::Remote { url, .. } => view["url"] = json!(url),
                     Transport::Stdio { command, args } => {
                         view["program"] = json!(command);
                         view["args"] = json!(args);
+                        if !record.definition.sandbox.paths.is_empty() {
+                            view["sandboxPaths"] = json!(record.definition.sandbox.paths);
+                        }
                     }
                 }
                 view["tools"] = json!(record.tools.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
@@ -515,7 +533,7 @@ impl Gateway {
         };
         let auth = old.definition.auth_method();
         let plan = plan_update(&old, patch, secret_exists);
-        let (definition, enabled, fields) = match plan {
+        let (mut definition, enabled, fields) = match plan {
             Ok(plan) => plan,
             Err(error) => {
                 self.audit_agent(tool, name, session, error.kind, auth);
@@ -535,9 +553,13 @@ impl Gateway {
                 ));
             }
             if changed_definition {
-                let fingerprint = definition.fingerprint()?;
                 let network = if fields.iter().any(|f| f == "url") { Some(check_agent_host(&definition).await?) } else { None };
-                self.precheck(&definition)?;
+                definition.sandbox.paths = super::process::agent_read_paths(&self.home, &definition.sandbox.paths)?;
+                let check_vault_before_launch = self.precheck(&definition)?;
+                if fields.iter().any(|f| matches!(f.as_str(), "program" | "args" | "sandboxPaths")) {
+                    self.check_script_access(&definition)?;
+                }
+                let fingerprint = definition.fingerprint()?;
                 let mut state = self.state.lock().unwrap();
                 let mut next = state.config.clone();
                 let record = next.servers.iter_mut().find(|r| r.definition.name == name && r.consent.definition_hash == old.consent.definition_hash);
@@ -545,6 +567,7 @@ impl Gateway {
                 // A changed definition is a new server for trust: off, unapproved, no cached tools, nothing running.
                 // The definition that was approved must never keep running with the new fields.
                 record.definition = definition.clone();
+                record.check_vault_before_launch = check_vault_before_launch;
                 record.consent = Consent { at: chrono::Utc::now().to_rfc3339(), definition_hash: fingerprint };
                 record.tools = vec![];
                 record.search_inside = false;
@@ -607,6 +630,7 @@ fn describe(definition: &Definition) -> Result<serde_json::Map<String, Value>> {
         Transport::Stdio { command, args: list } => {
             args.insert("program".into(), json!(command));
             args.insert("args".into(), json!(list));
+            args.insert("sandboxPaths".into(), json!(definition.sandbox.paths));
             let env: serde_json::Map<String, Value> = definition.env_refs.iter().map(|e| (e.name.clone(), json!(e.vault_ref))).collect();
             args.insert("env".into(), Value::Object(env));
         }
@@ -614,7 +638,7 @@ fn describe(definition: &Definition) -> Result<serde_json::Map<String, Value>> {
     Ok(args)
 }
 
-const UPDATE_KEYS: [&str; 8] = ["name", "url", "program", "args", "env", "secret", "sendAs", "enabled"];
+const UPDATE_KEYS: [&str; 9] = ["name", "url", "program", "args", "env", "secret", "sendAs", "enabled", "sandboxPaths"];
 
 /// The definition, the enabled flag and the NAMES of the fields that change when `patch` is applied to `old`.
 pub(super) fn plan_update(old: &Record, patch: &Value, secret_exists: &dyn Fn(&str) -> Result<bool>) -> Result<(Definition, bool, Vec<String>)> {
@@ -634,10 +658,10 @@ pub(super) fn plan_update(old: &Record, patch: &Value, secret_exists: &dyn Fn(&s
             merged.insert(key.into(), v.clone());
         }
     }
-    for key in ["program", "args", "env"] {
+    for key in ["program", "args", "env", "sandboxPaths"] {
         if let Some(v) = map.get(key) {
             if remote {
-                return Err(Failure::bad("`program`, `args` and `env` apply to a local server."));
+                return Err(Failure::bad("`program`, `args`, `env` and `sandboxPaths` apply to a local server."));
             }
             merged.insert(key.into(), v.clone());
         }
@@ -671,7 +695,7 @@ pub(super) fn plan_update(old: &Record, patch: &Value, secret_exists: &dyn Fn(&s
     if differs(&["url"]) {
         fields.push("url".to_string());
     }
-    for key in ["program", "args", "env"] {
+    for key in ["program", "args", "env", "sandboxPaths"] {
         if differs(&[key]) {
             fields.push(key.to_string());
         }
@@ -750,7 +774,7 @@ pub(super) fn wants(definition: &Definition, network: Option<&str>) -> Value {
             });
             json!({"host": host.unwrap_or_default(), "address": shown_address(url), "network": network})
         }
-        Transport::Stdio { command, args } => json!({"program": command, "args": args}),
+        Transport::Stdio { command, args } => json!({"program": command, "args": args, "sandboxPaths": definition.sandbox.paths}),
     };
     for e in &definition.env_refs {
         add(&e.vault_ref, format!("env {}", e.name));

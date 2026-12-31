@@ -17,6 +17,22 @@ use super::{
     oauth_protocol as wire, CancellationToken, Failure, Gateway, Record, Result, Secret, State,
 };
 
+pub(super) fn redactions_from(entries: impl IntoIterator<Item = Zeroizing<String>>) -> Vec<Secret> {
+    let mut values = Vec::new();
+    for entry in entries {
+        if let Ok(saved) = serde_json::from_str::<Saved>(&entry) {
+            values.push(("oauth-access".into(), saved.access));
+            if let Some(refresh) = saved.refresh {
+                values.push(("oauth-refresh".into(), refresh));
+            }
+            if let Some(secret) = saved.registration.client_secret {
+                values.push(("oauth-client".into(), secret));
+            }
+        }
+    }
+    values
+}
+
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 const DAY: i64 = 86_400;
@@ -201,19 +217,7 @@ impl Gateway {
         let Ok(vault) = self.oauth_vault() else {
             return vec![];
         };
-        let mut values = Vec::new();
-        for (_, entry) in vault.oauth_entries() {
-            if let Ok(saved) = serde_json::from_str::<Saved>(&entry) {
-                values.push(("oauth-access".into(), saved.access));
-                if let Some(refresh) = saved.refresh {
-                    values.push(("oauth-refresh".into(), refresh));
-                }
-                if let Some(secret) = saved.registration.client_secret {
-                    values.push(("oauth-client".into(), secret));
-                }
-            }
-        }
-        values
+        redactions_from(vault.oauth_entries().into_iter().map(|(_, entry)| entry))
     }
 
     pub(super) fn oauth_secrets(&self, record: &Record) -> Result<Vec<Secret>> {

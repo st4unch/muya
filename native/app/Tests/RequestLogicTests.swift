@@ -103,6 +103,15 @@ func runRequestLogicTests() {
         check(r?.who == RequestLogic.unknown, "no session identifier")
         check(RequestLogic.server(["pending": false], who: { _ in nil }) == nil, "no unrequested approval")
     }
+    test("request: proposed read folders must be shown before approval") {
+        let paths = ["/work/server", "/work/shared files"]
+        var row: [String: Any] = ["pending": true, "definition": ["name": "fixture", "sandbox": ["paths": paths]],
+            "consent": ["definitionHash": "one"], "wants": ["program": "fixture", "args": [String](), "secrets": [[String: Any]]()]]
+        check(RequestLogic.server(row, who: { _ in nil })?.approveTitle == nil, "missing read folders block approval")
+        row["wants"] = ["program": "fixture", "args": [String](), "secrets": [[String: Any]](), "sandboxPaths": paths]
+        let r = RequestLogic.server(row, who: { _ in nil })
+        check(r?.facts.filter { $0.label == "May read" }.map(\.value) == paths && r?.approveTitle == "Approve", "each read folder is shown")
+    }
     test("request: missing facts or proof never grants a server approval") {
         let base: [String: Any] = ["pending": true, "definition": ["name": "fixture"],
             "wants": ["host": "service.example", "network": "internet", "secrets": []]]

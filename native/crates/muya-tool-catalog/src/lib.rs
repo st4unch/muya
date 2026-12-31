@@ -25,8 +25,10 @@ pub use validate::validate_args;
 #[derive(Clone, Copy)]
 pub struct ToolPack {
     pub group: (&'static str, &'static str),
-    /// Whether to advertise this pack; installed tools can still be dispatched.
+    /// Whether this pack is open now. It is asked again each time: a process that runs for days must not keep the first answer.
     pub available: fn() -> bool,
+    /// What a caller is told who names a tool of this pack while it is closed.
+    pub closed: &'static str,
     pub title: &'static str,
     pub meta: &'static [ToolMeta],
     pub tools: fn() -> serde_json::Value,
@@ -39,8 +41,14 @@ pub fn install(pack: ToolPack) {
     assert!(PACK.set(pack).is_ok(), "tool pack already installed");
 }
 
+/// The pack while it is open: the catalog, the digest and the search know its tools only then.
 pub fn pack() -> Option<&'static ToolPack> {
-    PACK.get()
+    PACK.get().filter(|p| (p.available)())
+}
+
+/// Why the tool `name` is not here, when it belongs to a pack that is closed now.
+pub fn closed(name: &str) -> Option<&'static str> {
+    PACK.get().filter(|p| p.meta.iter().any(|m| m.name == name) && !(p.available)()).map(|p| p.closed)
 }
 
 // Keep the provider tools last among the native tools, as in the shipped list.

@@ -400,6 +400,8 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
     private let search = NSSearchField()
     private let status = Kit.label("", size: 13, color: Theme.dynamic(.success))
     private let addButton = ModalButton("Add credential", style: .primary, icon: .plus, height: 32, label: "Add a credential to the Password Store")
+    /// Turning it on makes sense: this Mac has a reader and an enrolled finger.
+    private var touchOffered = StoreEnclave.isOffered
     private let touchButton = ModalButton("Enable Touch ID", icon: .fingerprint, height: 32, label: "Turn Touch ID unlock on or off")
     private let lockButton = ModalButton("Lock", icon: .lockIcon, height: 32, label: "Lock the Password Store")
     private let importKeyButton = ModalButton("Import SSH key", icon: .upload, height: 32, label: "Import an SSH private key from a file")
@@ -494,6 +496,7 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
         let compact = bounds.width < 980
         for b in [importKeyButton, importCredButton, exportBackupButton] { b.isHidden = compact }
         let narrow = bounds.width < 760
+        touchButton.isHidden = !touchOn && !touchOffered
         touchButton.title = narrow ? "Touch ID" : (touchOn ? "Disable Touch ID" : "Enable Touch ID")
         lockButton.title = narrow ? "" : "Lock"; lockButton.toolTip = "Lock the Password Store"; touchButton.toolTip = touchOn ? "Stop offering Touch ID unlock" : "Unlock with Touch ID next time, without the master password"
     }
@@ -512,6 +515,7 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
         hub.service.vaultStatus { [weak self] st in
             guard let self else { return }
             self.touchOn = st.biometricAvailable
+            self.touchOffered = StoreEnclave.isOffered
             self.storeInitialized = st.initialized
             self.notice.read(st)
             self.syncUnlockCard()
@@ -783,6 +787,7 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
     func debugAct(_ arg: String) -> String {
         let p = arg.split(separator: " ", maxSplits: 1).map(String.init)
         switch p.first ?? "" {
+        case "touch": touchTapped(); return "ok"
         case "rows": return rows.map { r in "\(r.label)|\(r.username)|\(r.group)|\(r.kind)|\(revealed[r.id] ?? "••••••••")" }.joined(separator: "\n")
         case "layout":
             let lines = doc.groups.map { g -> String in
@@ -790,7 +795,7 @@ final class VaultPane: ListPane, NSSearchFieldDelegate {
                 let cards = g.cards.map { c in "\(Int(c.frame.minX)),\(Int(c.frame.minY)) \(Int(c.frame.width))x\(Int(c.frame.height))" }.joined(separator: ";")
                 return "\(g.groupName) \(box) cards=" + cards
             }
-            let bar = "toolbar=\(touchButton.title)|\(lockButton.title) width=\(Int(bounds.width))"
+            let bar = "toolbar=\(touchButton.isHidden ? "" : touchButton.title)|\(lockButton.title) width=\(Int(bounds.width))"
             return lines.joined(separator: "\n") + "\n" + bar
         case "lock": lockTapped(); return "ok"
         case "changepw": if unlockCard.isHidden { hub.changeMasterPassword() } else { unlockCard.onChangePassword?() }; return "ok"
@@ -936,6 +941,9 @@ final class SSHHubPage: PageView {
     /// The daemon locked the store (idle limit or Lock): close an open sheet and show the locked state.
     func vaultWasLocked() { closeForm(); reloadAll() }
 
+    /// Unlocked from another page: show what is in it. A form that is open stays.
+    func vaultWasUnlocked() { if form == nil { reloadAll() } }
+
     /// Touch ID first when it is set up, else (or after it fails / is cancelled) the master-password sheet.
     func unlockStore() {
         vaultPane.showMessage("", error: false)
@@ -966,7 +974,7 @@ final class SSHHubPage: PageView {
     private func askMaster(create: Bool) {
         var fields = [FormField(id: "master", title: "Master password", helper: create ? "Protects every secret in the store. There is no way to recover it." : "The password you chose when you created the Password Store — the same one classic Muya uses.", kind: .secure)]
         if create { fields.append(FormField(id: "again", title: "Repeat it", kind: .secure)) }
-        else { fields.append(FormField(id: "touch", title: "Touch ID", helper: "Unlock with your fingerprint next time.", kind: .check, value: "0")) }
+        else if StoreEnclave.isOffered { fields.append(FormField(id: "touch", title: "Touch ID", helper: "Unlock with your fingerprint next time.", kind: .check, value: "0")) }
         // Classic's create card: the text about AES-256-GCM, Create + "Export master password", and the plaintext warning.
         let sheetTitle: String = create ? "Create password store" : "Unlock Password Store"
         let subtitle: String? = create ? "Your credentials are stored encrypted with AES-256-GCM. Keep your master password safe — the app never stores it, so you can also export an encrypted backup once unlocked.\n⚠️ “Export master password” saves it to a plaintext file you pick. Prefer keeping it in a password manager — the app never stores it." : nil

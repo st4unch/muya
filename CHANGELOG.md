@@ -4,6 +4,39 @@ All notable changes to Muya are documented here, newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [5.0.35] - 2026-12-31
+
+### Added
+
+- **Labs: see how a long command gets on.** While an agent's command runs in a lab, you see its job number, how much the lab downloaded and
+  how fast, and whether it is trying again. A slow download and a stuck one now look different. The command and its output stay when the
+  call that began it ends early.
+- **Labs: commands in the background.** An agent gets the job number at once and is told when the command ended. It can list and stop its commands.
+- **Labs: what is in a lab.** An agent can ask for the free disk space, installed programs, Docker images and running commands.
+- **Labs: two copies of one project.** A second copy gets its own name, and an agent no longer replaces a copy without saying so.
+- **Labs: small files without a detour.** An agent can write a small text file straight into a lab.
+- **See that the Password Store is locked, and unlock it, on the Control page.** A notice with an Unlock button stands at the bottom while it is locked.
+- **An agent can ask to let its MCP server read a folder.** The request card shows each folder, and nothing is readable before you approve.
+- **One step of a crew's run can be read in full.** The run itself now shows the newest report and one line for each other step.
+- **Hooks show what they run.** The Hooks list and agents see the matcher and the script, never its arguments.
+
+### Fixed
+
+- **The Password Store locked itself while the Mac was in use.** It now stays open until the Mac's screen is locked and nobody has used it for 15 minutes.
+  A long sleep and the Lock button lock it too.
+- **Touch ID could not be turned on.** macOS refused the way it was stored. The key now lives in the Mac's security chip. The button shows only on a
+  Mac where a fingerprint is set up.
+- **An MCP server that cannot read its own script now says so** and names the folder, instead of advising to turn the sandbox off.
+- **An MCP server without credentials can be added while the Password Store is locked.** Muya checks it for pasted secrets before its first start.
+- **Deleting a lab warned about changes that were already on the Mac.**
+- **A model provider's "too many requests" error now says when your credit or quota is used up,** and shows the provider's own explanation.
+- **Open tabs get the "Update" mark when Muya's tools come or go,** also when the program itself did not change.
+- **Lab tools were missing in sessions opened before the Labs key.** They appear now without a restart, and a closed tool says why.
+- **Programs installed in a lab were not found by agents** when their installer changed only the console's settings.
+- **`pkill -f` in a lab could end the agent's own command.**
+
 ## [5.0.34] - 2026-12-29
 
 5.0.33 was given out as a trial only. Its changes are listed here too.

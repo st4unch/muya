@@ -18,8 +18,8 @@ mod mcp_text;
 
 const SIDECAR: &str = env!("CARGO_BIN_EXE_muya-ssh-mcp");
 /// FNV-1a of the full advertised tool list.
-const TOOLS_HASH: &str = "25bf93b0";
-const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes without anyone using this Mac";
+const TOOLS_HASH: &str = "100db98c";
+const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it: the Unlock button at the bottom of Muya's Control page, or the Password Store tab; it stays open until this Mac is locked and unused for 15 minutes";
 
 fn repo_file(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").join(rel)
@@ -524,7 +524,6 @@ fn describe_tool_cases() {
     assert_eq!(payload(&r)["error"]["kind"], "not_found");
     assert!(payload(&r)["error"]["suggestions"].as_array().unwrap().contains(&json!("muya.ssh_run")));
     assert_eq!(payload(&d("github.create_issue"))["error"]["kind"], "server_unavailable");
-    assert_eq!(payload(&d("muya.run_tool"))["error"]["kind"], "not_found");
 }
 
 fn run_vs_direct(tool: &str, args: Value) {
@@ -566,7 +565,7 @@ fn run_tool_passes_a_locked_vault_through() {
 #[test]
 fn run_tool_refuses_unknown_ids_without_touching_the_broker() {
     let dir = work("ids");
-    for id in ["muya.run_tool", "muya.search_tools", "muya.describe_tool", "muya.bridge_nope", "muya.nope"] {
+    for id in ["muya.bridge_nope", "muya.nope"] {
         let b = Broker::start(&dir, Stub::Silent);
         let t = Instant::now();
         let out = session(Path::new(SIDECAR), &dir, &b.sock, &[call("run_tool", json!({"id": id}))]).remove(0);
@@ -574,6 +573,27 @@ fn run_tool_refuses_unknown_ids_without_touching_the_broker() {
         assert_eq!(sc(&out)["error"]["kind"], "not_found", "{id}");
         assert!(b.requests().is_empty(), "{id} reached the broker");
     }
+}
+
+#[test]
+fn gateway_meta_tools_are_called_directly() {
+    let dir = work("meta-ids");
+    let broker = Broker::start(&dir, Stub::Silent);
+    let mut requests = vec![];
+    for name in ["run_tool", "search_tools", "describe_tool"] {
+        for via in ["run_tool", "describe_tool"] {
+            requests.push(call(via, json!({"id": format!("muya.{name}")})));
+        }
+    }
+    let replies = session(Path::new(SIDECAR), &dir, &broker.sock, &requests);
+    assert_eq!(replies.len(), requests.len());
+    for reply in replies {
+        let error = &sc(&reply)["error"];
+        assert_eq!(error["kind"], "call_directly");
+        assert!(error["message"].as_str().unwrap().contains("Call it directly by name"));
+        assert!(error.get("suggestions").is_none());
+    }
+    assert!(broker.requests().is_empty());
 }
 
 #[test]

@@ -331,6 +331,7 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
     var frameView: FrameView!
     var rootSplit: NSSplitView!
     let frameStats = FrameStats()
+    private(set) lazy var storeLock = StoreLock(store: store)
     lazy var requestsBar: RequestsBar = MainActor.assumeIsolated { RequestsBar(center: store.background.requests) }
     let pageBottom = NSLayoutGuide()
     var requestsBarControl, requestsBarPage, pageBottomFull, pageBottomInset: NSLayoutConstraint?
@@ -371,6 +372,9 @@ final class MainController: NSObject, NSTableViewDataSource, NSTableViewDelegate
         KeyWalk.main = window
         store.delegate = self
         statusStrip.onRestart = { [weak self] in self?.installUpdate() }
+        statusStrip.onUnlock = { [weak self] in MainActor.assumeIsolated { self?.unlockForWaitingAgents() } }
+        _ = storeLock
+        NotificationCenter.default.addObserver(forName: StoreLock.changed, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.refreshFrame() } }
         NotificationCenter.default.addObserver(forName: UpdateCenter.changed, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.refreshFrame() } }
         window.title = AppInfo.name
         window.delegate = self // the red close button: hide or quit (windowShouldClose)

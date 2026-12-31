@@ -782,6 +782,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_definition_saved_while_locked_is_checked_before_it_can_start() {
+        let f = fx();
+        credstore::lock_store(&f.store).unwrap();
+        let credential = f.definition(f.args("credential", f.port, "token"));
+        assert_eq!(f.gateway.agent_put(credential, "sess-a").unwrap_err().kind, "vault_locked");
+        let local = |name: &str, args: Value| f.definition(json!({"name": name, "program": "/bin/cat", "args": args}));
+        let clean = local("clean", json!([]));
+        let hash = clean.fingerprint().unwrap();
+        f.gateway.put(clean, Some(&hash)).unwrap();
+        f.gateway.agent_put(local("pasted", json!(["SENTINEL-rule-1"])), "sess-a").unwrap();
+        f.gateway.approve("pasted", Some(&f.hash("pasted")), &|_, _| vec![]).unwrap();
+        assert!(!f.gateway.agent_list().to_string().contains("SENTINEL-rule-1"));
+        let reopened = Gateway::open(f.temp.path(), f.temp.path()).unwrap();
+        reopened.attach_vault(&f.store);
+        let locked = reopened.discover("pasted", &*f.store).await.unwrap_err();
+        assert_eq!(locked.kind, "vault_locked");
+        assert!(locked.message.contains("pasted secrets"));
+        credstore::reopen_test_store(f.temp.path(), &f.store);
+        let rejected = reopened.discover("pasted", &*f.store).await.unwrap_err();
+        assert_eq!(rejected.message, "Use vault references for secrets in server definitions.");
+        let clean = reopened.record("clean").unwrap();
+        reopened.check_before_launch(&clean).unwrap();
+        assert!(!reopened.record("clean").unwrap().check_vault_before_launch, "a clean definition needs only one check");
+    }
+
+    #[tokio::test]
     async fn a_server_with_a_credential_is_not_approved_while_the_store_is_locked() {
         let f = fx();
         f.add("web", f.port, "other").await;

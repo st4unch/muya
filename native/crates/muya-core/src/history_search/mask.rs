@@ -79,7 +79,7 @@ impl Mask {
 
     /// Values can overlap, with each other and with what looks like a key: everything that any of them covers goes, and what stands there
     /// instead is always the same.
-    pub(super) fn hide(&self, text: String) -> String {
+    pub(crate) fn hide(&self, text: String) -> String {
         let mut found: Vec<(usize, usize)> = KEYS.find_iter(&text).filter(|m| like_a_key(m.as_str())).map(|m| (m.start(), m.end())).collect();
         if self.any.as_ref().is_some_and(|a| a.is_match(&text)) {
             for form in &self.forms {

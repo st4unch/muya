@@ -654,6 +654,7 @@ pub(super) mod tests {
             },
             enabled: true,
             search_inside: true,
+            check_vault_before_launch: false,
             client_relay: false,
             added_by: None,
             held_off: false,

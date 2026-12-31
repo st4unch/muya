@@ -235,7 +235,8 @@ extension MainController {
         f.header.layoutTabs.selected = GridChoice.allCases.firstIndex(of: GridState.layout) ?? 2
         f.footer.hint = gridMode ? "Tab to switch panels · ⌘↵ maximize" : ""
         composer.configure(store.selected)
-        statusStrip.configure(single ? store.selected : nil, updateReady: (store.mockMode && single) || UpdateCenter.available != nil, composerOpen: composerOpen)
+        statusStrip.configure(single ? store.selected : nil, updateReady: (store.mockMode && single) || UpdateCenter.available != nil, composerOpen: composerOpen,
+                              storeLocked: MainActor.assumeIsolated { storeLock.isLocked })
         sidebar?.count = { [unowned self] in
             usesLabFiles ? 1 : store.mockMode ? 3 : Set(store.sessions.map(\.cwd).filter { !LabsLogic.isFolder($0) }).count
         }

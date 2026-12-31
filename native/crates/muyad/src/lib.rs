@@ -14,7 +14,8 @@ use muya_core::broker::{ExtensionOp, Place};
 pub trait Extension: Send + Sync {
     fn call(&self, method: &str, caller: rpc_bridge::Caller, params: &str) -> Option<Result<serde_json::Value, String>>;
     fn ops(&self) -> &[ExtensionOp];
-    fn tool(&self, op: &str, args: serde_json::Value, place: Place<'_>) -> Result<serde_json::Value, String>;
+    /// `caller`: the verified session or background agent, or empty.
+    fn tool(&self, op: &str, args: serde_json::Value, place: Place<'_>, caller: &str) -> Result<serde_json::Value, String>;
     /// Return whether this terminal must stay out of the Mac's workspace folders.
     fn argv_in(&self, cwd: &str, argv: Vec<String>) -> Result<(Vec<String>, bool), String>;
 }

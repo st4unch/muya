@@ -106,7 +106,12 @@ enum RequestLogic {
             if row["unsandboxed"] as? Bool == true {
                 facts.append(.init("Sandbox", "Disabled. This process can read and write files accessible to your account.", danger: true))
             }
-            complete = args != nil
+            let paths = wants["sandboxPaths"] as? [String]
+            for path in paths ?? [] { facts.append(.init("May read", safe(path))) }
+            let saved = (d["sandbox"] as? [String: Any])?["paths"]
+            let savedPaths = saved as? [String]
+            complete = args != nil && (wants["sandboxPaths"] == nil || paths != nil)
+                && (saved == nil || savedPaths != nil) && (paths ?? []) == (savedPaths ?? [])
         }
         if let secrets = wants["secrets"] as? [[String: Any]] {
             if secrets.isEmpty { facts.append(.init("Password Store", "No entry requested.")) }

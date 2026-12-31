@@ -18,6 +18,7 @@ pub fn native_tools_json() -> Value {
                         "url": { "type": "string", "description": "Remote server address (https; no key in it). Use with `secret` + `sendAs` when it needs a credential." },
                         "program": { "type": "string", "description": "Local server: a command name or an absolute path. Starts only when a tool of it is used." },
                         "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments of `program`." },
+                        "sandboxPaths": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "Existing absolute folders a local server may read, subject to operator approval. These paths do not allow writes." },
                         "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Local server: environment variable -> NAME of a vault secret (never a value)." },
                         "secret": { "type": "string", "description": "Remote server: NAME of the vault secret that is its credential (from list_secrets)." },
                         "sendAs": { "type": "string", "description": "How the remote server takes the secret: \"bearer\", \"header:<Name>\" or \"query:<param>\" (tavilyApiKey, apiKey, api_key, key, token, access_token, accessKey)." }
@@ -28,7 +29,7 @@ pub fn native_tools_json() -> Value {
             },
             {
                 "name": "mcp_update_server",
-                "description": "Edit a gateway server an agent added; give only the fields to change: `url` (remote), `program`, `args`, `env` (local), the credential (`secret`, `sendAs`, or `sendAs` \"none\" to drop it) or `enabled`. Same checks as adding. Changing url/program/args/env/credential switches the server off and back to pending: the operator must approve it again; you cannot turn a pending server on, only off. Servers the operator added are edited on Muya's MCP page. No rename: remove and add.",
+                "description": "Edit a gateway server an agent added; give only the fields to change: `url` (remote), `program`, `args`, `env`, `sandboxPaths` (local), the credential (`secret`, `sendAs`, or `sendAs` \"none\" to drop it) or `enabled`. Same checks as adding. Changing url/program/args/env/sandboxPaths/credential switches the server off and back to pending: the operator must approve it again; you cannot turn a pending server on, only off. Servers the operator added are edited on Muya's MCP page. No rename: remove and add.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -36,6 +37,7 @@ pub fn native_tools_json() -> Value {
                         "url": { "type": "string", "description": "New address of a remote server (https; no key in it)." },
                         "program": { "type": "string", "description": "New command (name or absolute path) of a local server." },
                         "args": { "type": "array", "items": { "type": "string" }, "description": "New argument list of a local server." },
+                        "sandboxPaths": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "Replace the local server's read-only folders with these existing absolute folders. Use [] to remove them all. Requires new approval." },
                         "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "New environment of a local server: variable -> NAME of a vault secret (never a value)." },
                         "secret": { "type": "string", "description": "NAME of the vault secret that is the remote server's credential." },
                         "sendAs": { "type": "string", "description": "\"bearer\", \"header:<Name>\", \"query:<param>\", or \"none\" to drop the credential." },
@@ -175,6 +177,8 @@ pub fn native_tools_json() -> Value {
                     "type": "object",
                     "properties": {
                         "run": { "type": "string", "description": "Id of the run. Without it: all of yours." },
+                        "step": { "type": "string", "description": "With `run`: read the full report of this step by id. Omit for one-line summaries and the newest report." },
+                        "offset": { "type": "integer", "minimum": 0, "description": "With `step`: continue at the byte offset given when a report was cut." },
                         "waitSeconds": { "type": "integer", "description": "With `run`: wait up to this long (0-50) while it is running." }
                     },
                     "additionalProperties": false

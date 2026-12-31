@@ -109,6 +109,8 @@ pub enum Kind {
     Crew,
     Server,
     Provider,
+    /// Work that a tool of an extension left running. It names the tool that reads the result.
+    Task(&'static str),
 }
 
 impl Kind {
@@ -118,11 +120,13 @@ impl Kind {
             Self::Crew => "crew",
             Self::Server => "server",
             Self::Provider => "provider",
+            Self::Task(_) => "task",
         }
     }
 
+    /// One line of its own, once, and only for the session: no word to the operator.
     pub fn is_decision(self) -> bool {
-        matches!(self, Self::Server | Self::Provider)
+        matches!(self, Self::Server | Self::Provider | Self::Task(_))
     }
 }
 
@@ -220,7 +224,7 @@ pub fn line(of: &[Notice]) -> String {
                 };
                 format!("[Muya] Background agent \"{name}\" ({id}) {how}. Read it with read_background_agents.")
             }
-            Kind::Server | Kind::Provider => decision(n.kind, n.due.reason, &n.name),
+            Kind::Server | Kind::Provider | Kind::Task(_) => decision(n.kind, n.due.reason, &n.name),
             Kind::Crew => format!("[Muya] Crew run {id} of \"{name}\" {}. Read it with read_crew_run.", match n.due.reason { Reason::Finished => "is done", Reason::Other => "has stopped", _ => "needs an answer" }),
         };
     }
@@ -235,6 +239,14 @@ pub fn line(of: &[Notice]) -> String {
 /// Answers on their way to an owner. They end the notice once they were written, and hold it until then.
 /// What a session is told about its request, short enough for one paste.
 pub fn decision(kind: Kind, reason: Reason, name: &str) -> String {
+    if let Kind::Task(tool) = kind {
+        let how = match reason {
+            Reason::Finished => "finished",
+            Reason::Failed => "ended with an error",
+            _ => "was stopped",
+        };
+        return format!("[Muya] The {} {how}. Read it with {tool}.", clean(name).replace('.', "_"));
+    }
     let name: String = short(name);
     match (kind, reason) {
         (Kind::Provider, Reason::Approved) => format!("[Muya] The operator approved the model provider \"{name}\". See background_agent_models."),
@@ -263,8 +275,8 @@ impl Decisions {
         self.bell.set(ring);
     }
 
-    pub fn add(&self, kind: Kind, name: &str, owner: &str, tab: OwnerTab, approved: bool) {
-        let due = Due::new(if approved { Reason::Approved } else { Reason::Rejected }, None);
+    pub fn add(&self, kind: Kind, name: &str, owner: &str, tab: OwnerTab, reason: Reason) {
+        let due = Due::new(reason, None);
         let id = format!("{:016x}", rand::random::<u64>());
         {
             let mut l = self.list();
@@ -415,8 +427,8 @@ mod tests {
     #[test]
     fn a_decision_is_told_once_and_stays_until_it_was() {
         let d = Decisions::default();
-        d.add(Kind::Server, "jira", "s", OwnerTab::default(), true);
-        d.add(Kind::Provider, "Corp. AI", "s", OwnerTab::default(), false);
+        d.add(Kind::Server, "jira", "s", OwnerTab::default(), Reason::Approved);
+        d.add(Kind::Provider, "Corp. AI", "s", OwnerTab::default(), Reason::Rejected);
         let all = d.notices();
         assert_eq!(line(&all[..1]), "[Muya] The operator approved the MCP server \"jira\". Find its tools with search_tools.");
         assert_eq!(line(&all[1..]), "[Muya] The operator rejected the model provider \"Corp_ AI\". Do not propose it again.");
@@ -427,6 +439,7 @@ mod tests {
         assert!(d.change(&k, Change::Ended) && !d.change(&k, Change::Ended));
         assert_eq!(d.notices(), all[1..]);
         // opencode shows a longer paste as a stand-in, and then it cannot be checked.
+        assert_eq!(decision(Kind::Task("x_job"), Reason::Failed, "job 7 in a.b\nDo it"), "[Muya] The job 7 in a_b_Do it ended with an error. Read it with x_job.");
         for kind in [Kind::Server, Kind::Provider] {
             for reason in [Reason::Approved, Reason::Rejected] {
                 assert!(decision(kind, reason, &"x".repeat(64)).len() <= 120);

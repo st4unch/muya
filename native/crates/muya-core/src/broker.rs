@@ -109,7 +109,7 @@ pub trait BrokerHost: Send + Sync + 'static {
     /// The crews that work with them.
     fn crews(&self) -> Option<&Arc<crate::background::crew_run::Crews>> { None }
     fn extension_op(&self, _op: &str) -> Option<ExtensionOp> { None }
-    fn extension_tool(&self, _op: &str, _args: Value, _place: Place<'_>) -> Result<Value, String> {
+    fn extension_tool(&self, _op: &str, _args: Value, _place: Place<'_>, _caller: &str) -> Result<Value, String> {
         Err("Tool extension is not available here.".into())
     }
     /// The Muya tab that `pid` runs in, with the agent program of that tab, for a caller verified as `caller`.
@@ -1687,7 +1687,7 @@ pub struct ExtensionOp {
 
 fn handle_extension<H: BrokerHost>(host: &H, op: ExtensionOp, req: &mut BrokerReq, guest: Option<&crate::background::tools::Guest>) -> String {
     let args = req.resource_args.take().unwrap_or_else(|| json!({}));
-    if ["command", "cwd"].iter().any(|k| args[*k].as_str().is_some_and(|t| !crate::secret_refs::names_in(t).is_empty())) {
+    if ["command", "cwd", "content"].iter().any(|k| args[*k].as_str().is_some_and(|t| !crate::secret_refs::names_in(t).is_empty())) {
         (op.refused)(op.name);
         return err_resp(op.secret_error);
     }
@@ -1699,7 +1699,7 @@ fn handle_extension<H: BrokerHost>(host: &H, op: ExtensionOp, req: &mut BrokerRe
         };
         crate::local_guard::resolve_local_scp_path(path, &roots, write).map_err(|e| e.replace("localPath", op.path_field).replace("ssh_scp", op.name))
     };
-    match blocking(|| host.extension_tool(op.name, args, &place)) {
+    match blocking(|| host.extension_tool(op.name, args, &place, &req.caller)) {
         Ok(data) => redact_resp(host, json!({"ok": true, "data": data}).to_string()),
         Err(e) => redact_resp(host, err_resp(e)),
     }

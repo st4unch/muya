@@ -53,6 +53,43 @@ fn inventory_claude_hooks() {
 }
 
 #[test]
+fn a_file_that_a_hook_only_names_is_not_shown_as_its_command() {
+    let fx = Fx::new();
+    let file = fx.h("private/token-file", "x");
+    let script = fx.h("scripts/run.js", "x");
+    fx.h(".claude/settings.json", &s(json!({"hooks": {"Stop": [{"hooks": [
+        {"type": "command", "command": format!("curl --netrc-file {} https://example.com", file.display())},
+        {"type": "command", "command": format!("node --no-warnings {} --key x", script.display())}
+    ]}]}})));
+    let hits = super::discovery::search(&fx.scan(&[]), json!({"kind": "hook", "query": "Stop"})).unwrap();
+    let mut shown: Vec<_> = hits["items"].as_array().unwrap().iter().map(|i| i["command"].as_str().unwrap().to_string()).collect();
+    shown.sort();
+    assert_eq!(shown, ["curl", "~/scripts/run.js"]);
+}
+
+#[test]
+fn hook_search_and_read_show_the_matcher_and_safe_script_path() {
+    let fx = Fx::new();
+    let fake_key = &format!("sk-test{}", "1234567890".repeat(3));
+    let script = fx.h(&format!("scripts/{fake_key}/check.sh"), "#!/bin/sh");
+    fx.h(".claude/settings.json", &s(json!({"hooks": {"PreToolUse": [
+        {"matcher": format!("Bash|{fake_key}"), "hooks": [
+            {"type": "command", "command": format!("bash \"{}\" --token NOT-A-DISPLAY-VALUE", script.display())}
+        ]}
+    ]}})));
+    let snap = fx.scan(&[]);
+    let hit = super::discovery::search(&snap, json!({"kind": "hook", "query": "Bash"})).unwrap();
+    assert_eq!(hit["total"], 1);
+    let row = &hit["items"][0];
+    let read = super::discovery::read(&snap, json!({"id": row["id"]})).unwrap();
+    for result in [row, &read["resource"]] {
+        assert_eq!(result["matcher"], "Bash|[masked]");
+        assert_eq!(result["command"], "~/scripts/[masked]/check.sh");
+        assert!(!result.to_string().contains(fake_key) && !result.to_string().contains("NOT-A-DISPLAY-VALUE"));
+    }
+}
+
+#[test]
 fn inventory_claude_managed() {
     let fx = Fx::new();
     fx.h(".claude/settings.json", &s(json!({"enabledPlugins": {"plug@mk": false}})));

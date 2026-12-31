@@ -48,11 +48,12 @@ impl CatalogEntry {
 /// Every entry (the 45 classic tools, then the Muya 5 ones), in catalog order.
 pub fn entries() -> Vec<CatalogEntry> {
     let (classic, native) = (muya_tools_json(), native_tools_json());
+    let metas: Vec<_> = MUYA_TOOL_META.iter().chain(native_tool_meta()).collect();
     let tools = [&classic, &native].into_iter().flat_map(|l| l["tools"].as_array().into_iter().flatten());
     tools
         .map(|t| {
             let name = t["name"].as_str().unwrap_or_default().to_string();
-            let meta = MUYA_TOOL_META.iter().chain(native_tool_meta()).find(|m| m.name == name);
+            let meta = metas.iter().find(|m| m.name == name);
             CatalogEntry {
                 id: format!("{SERVER}.{name}"),
                 server: SERVER.to_string(),

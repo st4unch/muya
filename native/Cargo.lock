@@ -2483,6 +2483,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "reqwest 0.13.4",
+ "ring",
  "rmcp",
  "rustls",
  "scraper",

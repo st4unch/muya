@@ -20,7 +20,7 @@ final class StoreSSHRpc: SSHRpc {
     }
 }
 
-/// Tells the daemon that the operator uses Muya (it also counts input in other apps itself: muyad `vault_idle`), and refreshes the page when the daemon says it locked (`muya://vault-locked`).
+/// Tells the daemon that the operator uses Muya (it also counts input in other apps itself: muyad `vault_idle`), and refreshes the page when the daemon says it locked or was unlocked (`muya://vault-locked`, `muya://vault-unlocked`).
 @MainActor
 final class VaultIdleBridge: NSObject {
     private weak var store: Store?
@@ -47,8 +47,11 @@ final class VaultIdleBridge: NSObject {
     }
 
     @objc private func daemonEvent(_ n: Notification) {
-        guard (n.userInfo?["name"] as? String) == "muya://vault-locked" else { return }
-        hub?.vaultWasLocked()
+        switch n.userInfo?["name"] as? String {
+        case "muya://vault-locked": hub?.vaultWasLocked()
+        case "muya://vault-unlocked": hub?.vaultWasUnlocked()
+        default: break
+        }
     }
 }
 

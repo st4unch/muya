@@ -219,8 +219,8 @@ fn tool_definition(name: &str) -> Option<&'static Value> {
     if name == REQUEST_TOOLS {
         return Some(gateway::request_tools_definition());
     }
-    static TOOLS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    TOOLS.get_or_init(tools_list)["tools"]
+    static TOOLS: gateway::PerPack<Value> = [const { std::sync::OnceLock::new() }; 2];
+    gateway::per_pack(&TOOLS, tools_list)["tools"]
         .as_array()?
         .iter()
         .find(|tool| tool["name"] == name)
@@ -1563,11 +1563,14 @@ fn handle_local_tool(name: &str, args: Value) -> Result<Value, (i64, String)> {
                     let server = resp.get("server").cloned().unwrap_or_else(|| json!({}));
                     let id = server.get("name").and_then(Value::as_str).unwrap_or("");
                     let verb = if name == "mcp_update_server" { "Updated" } else { "Added" };
-                    let text = if server.get("pendingApproval").and_then(Value::as_bool) == Some(true) {
+                    let mut text = if server.get("pendingApproval").and_then(Value::as_bool) == Some(true) {
                         format!("{verb} gateway server '{id}'. It waits for the operator's approval, in Muya's request card or on the MCP page: nothing is connected or started, no credential is sent and none of its tools is available until the operator approves it. Ask the operator to approve it, then check mcp_list_servers.")
                     } else {
                         format!("{verb} gateway server '{id}'.")
                     };
+                    if server["needsPasswordStoreCheck"] == true {
+                        text += " Before the server can start, unlock the Password Store and discover its tools on the MCP page. Muya checks the definition for pasted secrets first.";
+                    }
                     Ok(tool_ok(
                         text,
                         Some(json!({ "server": server })),
@@ -1715,15 +1718,22 @@ fn handle_local_tool(name: &str, args: Value) -> Result<Value, (i64, String)> {
             let Some(pack) = PACK.get().filter(|p| p.catalog.meta.iter().any(|m| m.name == other)) else {
                 return Ok(tool_error(format!("unknown tool: {other}")));
             };
+            let ask = |op: &str, args: &Value| {
+                let resp = app_call(&json!({ "op": op, "resource_args": args }))?;
+                if resp["ok"] == true { Ok(resp["data"].clone()) } else { Err(resp["error"].as_str().unwrap_or(pack.no_answer).to_string()) }
+            };
+            if let Some(done) = (pack.run)(other, &args, &Link { ask: &ask, tell: &tell_progress, gone: &given_up, has: &|t| gateway::attached().is_none_or(|a| a.iter().any(|n| n == t)) }) {
+                return Ok(match done {
+                    Ok((text, data)) => tool_ok(text, text_output::legacy().then_some(data)),
+                    Err(e) => tool_error(e),
+                });
+            }
             let resp = app_call(&json!({ "op": other, "resource_args": args })).map_err(|e| (-32000, e))?;
             if resp["ok"] != true {
                 return Ok(tool_error(resp["error"].as_str().unwrap_or(pack.no_answer)));
             }
             let data = &resp["data"];
-            Ok(match (pack.text)(other, data) {
-                Some(text) => tool_ok(text, text_output::legacy().then(|| data.clone())),
-                None => tool_ok(text_output::data(data), Some(data.clone())),
-            })
+            Ok(tool_ok(text_output::data(data), Some(data.clone())))
         }
     }
 }
@@ -1765,6 +1775,8 @@ fn handle_method(method: &str, params: &Value) -> Result<Value, (i64, String)> {
         "tools/list" => Ok(gateway::listed_tools()),
         "tools/call" => {
             text_output::begin_call();
+            let token = &params["_meta"]["progressToken"];
+            PROGRESS.set((token.is_string() || token.is_number()).then(|| (token.clone(), 0)));
             notices::begin(gateway::attached().is_none());
             handle_tools_call(params)
         }
@@ -1857,7 +1869,20 @@ fn crew_text(resp: &Value) -> String {
         out += &format!("\n  {member}: {}", attached_text(attached));
     }
     for i in r["items"].as_array().into_iter().flatten() {
-        out += &format!("\n[{}] {} {} ({})", s(i, "state"), s(i, "id"), s(i, "title"), s(i, "member"));
+        let title = s(i, "title");
+        let title = if i["preview"].is_string() { title.split(['\n', '\r']).next().unwrap_or_default() } else { &title };
+        out += &format!("\n[{}] {} {title} ({})", s(i, "state"), s(i, "id"), s(i, "member"));
+        if let Some(preview) = i["preview"].as_str() {
+            if !preview.is_empty() { out += &format!(": {preview}"); }
+            continue;
+        }
+        if let Some(report) = i["report"].as_str() {
+            if !report.is_empty() { out += &format!("\n{}", report.strip_suffix('\n').unwrap_or(report)); }
+            if let Some(offset) = i["nextOffset"].as_u64() {
+                out += &format!("\n  Report cut here. Read the rest with read_crew_run(run: {:?}, step: {:?}, offset: {offset}).", s(r, "id"), s(i, "id"));
+            }
+            continue;
+        }
         for (k, label) in [("reason", if s(i, "state") == "blocked" { "asks" } else { "why" }), ("summary", "result")] {
             if !s(i, k).is_empty() {
                 out += &format!("\n  {label}: {}", s(i, k));
@@ -1866,6 +1891,9 @@ fn crew_text(resp: &Value) -> String {
         for p in i["proof"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             out += &format!("\n  evidence: {p}");
         }
+    }
+    if r["readSteps"] == true {
+        out += &format!("\nRead any step in full with read_crew_run(run: {:?}, step: the step id).", s(r, "id"));
     }
     out
 }
@@ -1994,10 +2022,54 @@ fn refuse_real_home() {
     }
 }
 
-/// Extra tools served by the same broker, with an optional plain text reply.
+/// The calls that a client waits for, and whether it gave one up.
+static WAITED: std::sync::Mutex<Vec<(Value, bool)>> = std::sync::Mutex::new(Vec::new());
+
+fn waited() -> std::sync::MutexGuard<'static, Vec<(Value, bool)>> {
+    WAITED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn given_up() -> bool {
+    CALL.with_borrow(|id| waited().iter().any(|(i, gone)| i == id && *gone))
+}
+
+thread_local! {
+    /// The number of the call on this thread.
+    static CALL: std::cell::RefCell<Value> = const { std::cell::RefCell::new(Value::Null) };
+    /// The token of a client that wants to hear how the call on this thread gets on, and the number of the last word.
+    static PROGRESS: std::cell::RefCell<Option<(Value, u64)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One line for the person who waits for this call. Clients show it, and some wait longer after it.
+fn tell_progress(message: &str) {
+    let line = PROGRESS.with_borrow_mut(|p| {
+        let (token, n) = p.as_mut()?;
+        *n += 1;
+        Some(json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": token, "progress": *n, "message": message}}))
+    });
+    if let Some(line) = line {
+        write_line(&mut std::io::stdout(), &line);
+    }
+}
+
+/// What a tool of a pack can do while it runs: ask the broker, as often as it needs to, and say how it gets on.
+pub struct Link<'a> {
+    pub ask: &'a dyn Fn(&str, &Value) -> Result<Value, String>,
+    pub tell: &'a dyn Fn(&str),
+    /// Whether the client waits no longer.
+    pub gone: &'a dyn Fn() -> bool,
+    /// Whether this client may call the tool: a background agent has only what it was given.
+    pub has: &'a dyn Fn(&str) -> bool,
+}
+
+/// The text for the model, and the data behind it.
+pub type Done = Result<(String, Value), String>;
+
+/// Extra tools served by the same broker.
 pub struct Pack {
     pub catalog: muya_tool_catalog::ToolPack,
-    pub text: fn(&str, &Value) -> Option<String>,
+    /// Runs a tool that needs more than one question to the broker or its own words. `None`: the broker's answer is shown as data.
+    pub run: fn(&str, &Value, &Link) -> Option<Done>,
     pub no_answer: &'static str,
     /// When to use these tools, before the other instructions of the server: a client may cut a long text at its end.
     pub instructions: &'static str,
@@ -2007,7 +2079,7 @@ pub struct Pack {
 fn instructions() -> String {
     let given = gateway::attached();
     let own = if given.is_some() { AGENT_INSTRUCTIONS } else { CHANNEL_INSTRUCTIONS };
-    let pack = PACK.get().filter(|p| given.is_none_or(|g| p.catalog.meta.iter().any(|m| g.iter().any(|n| n == m.name))));
+    let pack = PACK.get().filter(|p| muya_tool_catalog::pack().is_some() && given.is_none_or(|g| p.catalog.meta.iter().any(|m| g.iter().any(|n| n == m.name))));
     pack.map_or_else(|| own.to_string(), |p| format!("{} {own}", p.instructions))
 }
 
@@ -2074,12 +2146,18 @@ pub fn run(pack: Option<Pack>) {
         // Notifications (no id) — e.g. notifications/initialized — get no reply.
         let id = match id {
             Some(id) if !id.is_null() => id,
-            _ => continue,
+            _ => {
+                if method == "notifications/cancelled" {
+                    waited().iter_mut().filter(|(i, _)| *i == params["requestId"]).for_each(|w| w.1 = true);
+                }
+                continue;
+            }
         };
 
         // A tool call may run for minutes (run_with_secrets, ssh_run, an approval wait): it goes to a worker so the
         // next call does not wait behind it. Everything else (initialize, tools/list, ping) is answered in order here.
         if method == "tools/call" {
+            waited().push((id.clone(), false));
             let _ = calls.send((id, params));
         } else {
             answer(&mut stdout, id, method, &params);
@@ -2111,7 +2189,12 @@ fn call_workers() -> (std::sync::mpsc::Sender<Call>, Vec<std::thread::JoinHandle
                     Err(_) => return,
                 };
                 let Ok((id, params)) = next else { return };
-                answer(&mut std::io::stdout(), id, "tools/call", &params);
+                CALL.set(id.clone());
+                // Given up while it waited for its turn: it must not begin now.
+                if !given_up() {
+                    answer(&mut std::io::stdout(), id.clone(), "tools/call", &params);
+                }
+                waited().retain(|(i, _)| *i != id);
             })
         })
         .collect();

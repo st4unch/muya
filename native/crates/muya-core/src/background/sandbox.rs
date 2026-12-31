@@ -77,6 +77,39 @@ pub fn overlaps(own: &Path, cwd: &Path) -> bool {
     holds(&own, &cwd) || holds(&cwd, &own) || Path::new(DATA).starts_with(&cwd)
 }
 
+/// Where a path leads, also when its end does not exist: links are followed as far as there are any, `..` is taken out.
+pub(crate) fn settled(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut todo: Vec<PathBuf> = path.components().rev().map(|c| PathBuf::from(c.as_os_str())).collect();
+    let (mut at, mut links) = (PathBuf::new(), 0);
+    while let Some(part) = todo.pop() {
+        match part.components().next() {
+            Some(Component::ParentDir) => { at.pop(); }
+            Some(Component::CurDir) | None => {}
+            _ => {
+                let next = at.join(&part);
+                match std::fs::read_link(&next) {
+                    Ok(to) if links < 40 => {
+                        links += 1;
+                        todo.extend(to.components().rev().map(|c| PathBuf::from(c.as_os_str())));
+                    }
+                    _ => at = next,
+                }
+            }
+        }
+    }
+    // The existing part as the system spells it.
+    let there = at.ancestors().find(|p| p.exists()).unwrap_or(&at).to_path_buf();
+    let rest = at.strip_prefix(&there).unwrap_or(Path::new("")).to_path_buf();
+    if rest.as_os_str().is_empty() { real(&there) } else { real(&there).join(rest) }
+}
+
+/// A proposed read grant must not include a protected folder or any part of one.
+pub(crate) fn overlaps_secrets(home: &Path, folder: &Path) -> bool {
+    holds_secrets(home, folder) || in_secrets(home, folder)
+        || secrets(&real(home)).iter().any(|p| overlaps(p, folder))
+}
+
 /// True for a folder inside a secret one: the profile closes it.
 pub fn in_secrets(home: &Path, cwd: &Path) -> bool {
     let cwd = real(cwd);

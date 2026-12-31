@@ -81,7 +81,7 @@ func runSSHTests() {
 
     test("error classification: locked, not available yet, unknown method, other") {
         check(SSHErrorMap.classify("password store is locked — unlock it in the Password Store tab", as: [SecretMeta].self) == .locked, "locked")
-        check(SSHErrorMap.classify("password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes without anyone using this Mac", as: [SecretMeta].self) == .locked, "locked, the sentence that tells the operator what to do")
+        check(SSHErrorMap.classify("password store is locked — ask the operator to unlock it: the Unlock button at the bottom of Muya's Control page, or the Password Store tab; it stays open until this Mac is locked and unused for 15 minutes", as: [SecretMeta].self) == .locked, "locked, the sentence that tells the operator what to do")
         if case .notWired = SSHErrorMap.classify("CyberArk is not available in the native daemon yet", as: [SecretMeta].self) {} else { check(false, "not available") }
         if case let .notWired(m) = SSHErrorMap.classify("unknown method 'vault.list'", as: [SecretMeta].self) { check(m.contains("does not offer"), "friendly text: \(m)") } else { check(false, "unknown method") }
         if case .failed = SSHErrorMap.classify("connection closed", as: [SecretMeta].self) {} else { check(false, "other") }
@@ -215,7 +215,8 @@ func runSSHTests() {
             svc.importFile(label: "ic", username: "", secretKind: "token", description: "d", group: "G", path: "/tmp/t") { if case .success = $0 { xs += 1 } }
             check(xs == 4 && rpc.calls.contains(SSHMethod.exportBackup) && rpc.calls.contains(SSHMethod.importKey) && rpc.calls.contains(SSHMethod.importSecret), "export / import calls")
             var tid = false
-            svc.setTouchId(true) { if case .success = $0 { tid = true } }
+            svc.setTouchId(true, newKey: { StoreEnclave.Key(bytes: Data([1]), publicKey: Data([4, 2])) }) { if case .success = $0 { tid = true } }
+            for _ in 0..<100 where !tid { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
             var st = SSHService.VaultStatus()
             svc.vaultStatus { st = $0 }
             check(tid && st.biometricAvailable, "touch id on")

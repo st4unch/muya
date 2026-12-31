@@ -132,7 +132,7 @@ enum InventoryLogic {
         return snap.items.filter { it in
             guard self.tab(for: it) == tab, applies(it, in: root) else { return false }
             if q.isEmpty { return true }
-            return [it.name, it.description, it.command, it.urlHost, it.script, it.event].contains { $0.lowercased().contains(q) }
+            return [it.name, it.description, it.command, it.urlHost, it.script, it.event, it.matcher].contains { $0.lowercased().contains(q) }
         }
     }
 
@@ -280,6 +280,7 @@ enum InventoryLogic {
     }
 
     static func detailLine(_ it: InventoryItem) -> String {
+        if it.kind == "hook", !it.command.isEmpty { return it.command }
         for v in [it.script, it.command, it.urlHost, it.mcpServer.isEmpty ? "" : "\(it.mcpServer)/\(it.mcpTool)", it.description] where !v.isEmpty { return v }
         return it.handlerType
     }

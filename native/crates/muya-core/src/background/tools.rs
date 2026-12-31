@@ -19,7 +19,7 @@ const GROUPS: [(&str, &str); 9] = [
 ];
 
 pub fn groups() -> impl Iterator<Item = (&'static str, &'static str)> {
-    GROUPS.into_iter().chain(pack().filter(|p| (p.available)()).map(|p| (p.group.0, p.title)))
+    GROUPS.into_iter().chain(pack().map(|p| (p.group.0, p.title)))
 }
 
 /// The tools of the servers connected to Muya. Adding or removing a server has to be attached by its own name.

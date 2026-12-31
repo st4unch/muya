@@ -130,11 +130,31 @@ pub fn refresh_helper(beside: &Path, bin_dir: &Path) -> Result<PathBuf, String> 
 /// tabs that began before it, and an update without new tools must not mark every tab.
 fn tools_since(old: &Path, new: &Path) -> Option<std::time::SystemTime> {
     let tools = |p: &Path| {
-        let out = crate::opencode::output_capped(std::process::Command::new(p).arg("--version").env_clear(), crate::opencode::CLI_TIMEOUT).ok()?;
+        let mut ask = std::process::Command::new(p);
+        ask.arg("--version").env_clear();
+        // A helper can have tools that a file in the home folder opens; without HOME it leaves them out of its answer.
+        if let Some(home) = std::env::var_os("HOME") {
+            ask.env("HOME", home);
+        }
+        let out = crate::opencode::output_capped(&mut ask, crate::opencode::CLI_TIMEOUT).ok()?;
         String::from_utf8_lossy(&out.stdout).trim().split_once("+tools-").map(|v| v.1.to_string())
     };
     let since = std::fs::metadata(old).ok()?.modified().ok()?;
     (tools(old)? == tools(new)?).then_some(since)
+}
+
+/// The installed helper offers other tools from now on although its program stays: its date moves, so that open tabs are marked.
+pub fn tools_changed() {
+    if let Some(dir) = stable_bin_dir() {
+        tools_changed_in(&dir);
+    }
+}
+
+fn tools_changed_in(dir: &Path) {
+    let changed = std::fs::File::options().write(true).open(dir.join(MCP_BIN_NAME)).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    if let Err(e) = changed.or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) {
+        crate::debuglog::log(&format!("[mcp] could not date the helper: {e}"));
+    }
 }
 
 /// Copy `src` into `dir/name`, atomically and only when the content differs.
@@ -381,7 +401,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let src = fake_bundle(dir.path()).parent().unwrap().join(MCP_BIN_NAME);
         let bin = dir.path().join("support/bin");
-        let version = |v: &str| std::fs::write(&src, format!("#!/bin/sh\necho 'muya-mcp {v}'\n")).unwrap();
+        let version = |v: &str| std::fs::write(&src, format!("#!/bin/sh\necho \"muya-mcp {v}\"\n")).unwrap();
         version("5.0.29+tools-a3c8a1da");
         let dst = refresh_helper(&src, &bin).unwrap();
         let old = SystemTime::now() - Duration::from_secs(5000);
@@ -395,6 +415,18 @@ mod tests {
         version("5.0.31+tools-00000001");
         refresh_helper(&src, &bin).unwrap();
         assert!(date() > old + Duration::from_secs(4000), "other tools");
+        // Its program stays, its tools do not.
+        age();
+        tools_changed_in(&bin);
+        assert!(date() > old + Duration::from_secs(4000), "told so");
+        tools_changed_in(&dir.path().join("nowhere"));
+        // Tools that only a helper that knows the home folder can tell.
+        version("5.0.31+tools-00000001$HOME");
+        refresh_helper(&src, &bin).unwrap();
+        age();
+        version(&format!("5.0.32+tools-00000001{}", std::env::var("HOME").unwrap()));
+        refresh_helper(&src, &bin).unwrap();
+        assert_eq!(date(), old, "asked with the home folder");
         // One that does not say what it has counts as changed.
         age();
         version("5.0.32");

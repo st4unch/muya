@@ -11,6 +11,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 
 const KINDS: [&str; 4] = ["agent", "skill", "hook", "plugin"];
+
+/// A hook's program name or the path of its script. Anything else could be a command line, whose arguments never leave Muya.
+fn hook_command(item: &Item) -> &str {
+    let c = item.command.as_str();
+    let name = !c.contains(|ch: char| ch == '/' || ch.is_whitespace());
+    let path = !item.script.is_empty() && c.rsplit_once('/').is_some_and(|(_, last)| last == item.script);
+    if name || path { c } else { "" }
+}
 const PROVIDERS: [&str; 4] = ["claude", "codex", "opencode", super::own::TOOL];
 const MAX_DOCUMENT: u64 = 64 * 1024;
 const MAX_RESULTS: usize = 50;
@@ -36,7 +44,7 @@ fn visible(item: &Item) -> bool {
 }
 
 fn summary(item: &Item) -> Value {
-    json!({
+    let mut value = json!({
         "id": item.id,
         "kind": item.kind,
         "provider": item.tool,
@@ -49,7 +57,12 @@ fn summary(item: &Item) -> Value {
         "plugin": item.plugin_id,
         "pluginScope": item.plugin_scope,
         "event": item.event,
-    })
+    });
+    if item.kind == "hook" {
+        value["matcher"] = json!(item.matcher);
+        value["command"] = json!(hook_command(item));
+    }
+    value
 }
 
 fn score(item: &Item, query: &str, terms: &[&str]) -> u16 {
@@ -63,12 +76,13 @@ fn score(item: &Item, query: &str, terms: &[&str]) -> u16 {
         item.kind, item.tool, item.event, item.plugin_id
     )
     .to_lowercase();
+    let hook = if item.kind == "hook" { format!("{} {}", item.matcher, hook_command(item)).to_lowercase() } else { String::new() };
     terms
         .iter()
         .map(|word| {
             if name.contains(word) {
                 8
-            } else if description.contains(word) {
+            } else if description.contains(word) || hook.contains(word) {
                 3
             } else if context.contains(word) {
                 1

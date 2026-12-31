@@ -52,6 +52,7 @@ func runUiFixesTests() {
         check(!StripVisibility.showsProgress(working: false, composerOpen: true), "idle")
         check(StripVisibility.shows(working: false, updateReady: true, composerOpen: false), "update notice with chat closed")
         check(!StripVisibility.shows(working: true, updateReady: false, composerOpen: false), "no strip at all")
+        check(StripVisibility.shows(working: false, updateReady: false, composerOpen: false, storeLocked: true), "locked Password Store")
     }
     test("progress strip: terminal frame is unchanged by idle -> working with the chat box closed") {
         func terminalHeight(working: Bool, composerOpen: Bool) -> CGFloat {

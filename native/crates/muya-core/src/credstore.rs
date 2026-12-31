@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 mod change;
 #[cfg(test)]
 mod change_tests;
+pub mod enclave;
 mod files;
 mod keychain;
 mod marker;
@@ -512,16 +513,14 @@ pub async fn credstore_unlock(master: String, state: &CredStore) -> Result<(), S
 // ---------------------------------------------------------------------------
 // Touch ID / Keychain unlock (PRD vault-touchid-autolock — applies "Model A"
 // from prd-ssh-cyberark.md's D1/D4/ARCH1). The Argon2id-derived KEY (never the
-// master password) is cached in the macOS Keychain behind an access-control item
-// that requires Touch ID (BIOMETRY_CURRENT_SET) OR the Mac's own login password
-// (DEVICE_PASSCODE) — reading it triggers that OS prompt automatically, no
-// LocalAuthentication calls needed on our side. Master-password unlock always
-// remains available as the fallback (Touch ID never enrolled/canceled/disabled).
+// master password) is sealed for a Secure Enclave key that needs Touch ID or the
+// Mac's own login password (`enclave`, docs/prd-store-stays-open.md). Master-password
+// unlock always remains available (Touch ID never enrolled/canceled/disabled).
 // ---------------------------------------------------------------------------
 
-/// The one "store is locked" error, shown to agents and humans alike. It auto-locks after 15 minutes without anyone using this Mac,
+/// The one "store is locked" error, shown to agents and humans alike. It locks itself once this Mac was locked and unused for 15 minutes,
 /// so an agent holding a placeholder can hit it; say who can fix it and how.
-pub const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes without anyone using this Mac";
+pub const LOCKED_MSG: &str = "password store is locked — ask the operator to unlock it: the Unlock button at the bottom of Muya's Control page, or the Password Store tab; it stays open until this Mac is locked and unused for 15 minutes";
 
 /// `~/.claude/muya-vault-prefs.json` — deliberately its OWN file, not the shared
 /// `muya-settings.json` debug-logging uses: that file's writer overwrites the
@@ -560,24 +559,23 @@ pub fn credstore_biometric_available() -> bool {
     }
 }
 
-/// Whether THIS app can see the vault's Keychain item; never raises the Touch ID prompt.
+/// Whether this Mac has the store's sealed Touch ID key; never raises the Touch ID prompt.
 pub fn keychain_item_visible() -> Result<bool, String> {
     keychain::visible(&default_store_path()?)
 }
 
-/// The first-launch-after-switch notice: classic had Touch ID unlock on, but Native cannot read that Keychain item.
+/// The first-launch-after-switch notice: classic had Touch ID unlock on, but its key is in a Keychain that Native cannot read.
 pub fn touchid_reenable_needed() -> bool {
     credstore_biometric_available() && matches!(keychain_item_visible(), Ok(false))
 }
 
-/// Cache the CURRENTLY unlocked store's key in the Keychain. Requires the store
-/// to already be unlocked (by master password) — this is an explicit opt-in
-/// action, never automatic.
-pub fn credstore_enable_biometric_unlock(state: &CredStore) -> Result<(), String> {
+/// Seals the CURRENTLY unlocked store's key for the enclave key `new` that the app made, or for the one that is there.
+/// Requires the store to already be unlocked (by master password) — this is an explicit opt-in action, never automatic.
+pub fn credstore_enable_biometric_unlock(new: Option<enclave::EnclaveKey>, state: &CredStore) -> Result<(), String> {
     let path = default_store_path()?;
     let guard = state.0.lock().map_err(|_| "state poisoned")?;
     let u = guard.as_ref().ok_or("store is locked")?;
-    keychain::store_key(&path, &u.key)?;
+    keychain::store_key(&path, new, &u.key, &u.key)?;
     set_biometric_pref(true)
 }
 
@@ -586,14 +584,20 @@ pub fn credstore_disable_biometric_unlock() -> Result<(), String> {
     set_biometric_pref(false)
 }
 
-/// Unlock using the Keychain-cached key instead of a master password — skips the
+/// What the app has to ask the enclave before `credstore_unlock_biometric`.
+pub fn credstore_touchid_request() -> Result<enclave::Request, String> {
+    enclave::request(&default_store_path()?)
+}
+
+/// Unlock using the sealed key and the enclave's answer instead of a master password — skips the
 /// Argon2id re-derivation entirely (the key is already the derived one), so this
 /// is near-instant once Touch ID/passcode is satisfied.
-pub async fn credstore_unlock_biometric(state: &CredStore) -> Result<(), String> {
+pub async fn credstore_unlock_biometric(proof: Option<enclave::Proof>, state: &CredStore) -> Result<(), String> {
     let path = default_store_path()?;
+    let proof = std::sync::Arc::new(proof);
     for first in [true, false] {
-        let from = path.clone();
-        let found = tokio::task::spawn_blocking(move || open_with_touch_id(&from, first))
+        let (from, proof) = (path.clone(), proof.clone());
+        let found = tokio::task::spawn_blocking(move || open_with_touch_id(&from, (*proof).as_ref(), first))
             .await
             .map_err(|e| format!("unlock task failed: {e}"))??;
         if install(&path, state, found)? {
@@ -603,16 +607,16 @@ pub async fn credstore_unlock_biometric(state: &CredStore) -> Result<(), String>
     Err(OVERTAKEN.into())
 }
 
-fn open_with_touch_id(path: &Path, first: bool) -> Result<Unlocked, String> {
+fn open_with_touch_id(path: &Path, proof: Option<&enclave::Proof>, first: bool) -> Result<Unlocked, String> {
     let seen = keychain::changes(path);
-    let key = Zeroizing::new(keychain::load_key(path)?);
+    let key = Zeroizing::new(keychain::load_key(path, proof)?);
     let blob = read_blob(path)?;
     // Only a file that no longer has this key's password makes the key stale. It stays for a file that an older copy of Muya
     // brought back, and while a change that overtook this unlock may still be writing the new key.
     let keep = !first || marker::is_superseded(path, &blob.kdf.salt);
     let stale = open(&key, &blob.nonce, &blob.ciphertext).is_err();
     if stale && !keep {
-        // The file has the new password before the Keychain has the new key: then the old key says nothing about Touch ID.
+        // The file has the new password before the new key is sealed: then the old key says nothing about Touch ID.
         for problem in keychain::turn_off_unless_changing(path, seen).ok_or(OVERTAKEN)? {
             crate::debuglog::log(&format!("[vault] {problem}"));
         }
@@ -851,6 +855,20 @@ pub fn list_meta(store: &CredStore) -> Result<Vec<CredMeta>, String> {
             group: c.group.clone(),
         })
         .collect())
+}
+
+pub(crate) struct GatewayValues {
+    pub credentials: Vec<(String, Zeroizing<String>)>,
+    pub oauth: Vec<Zeroizing<String>>,
+}
+
+/// One snapshot for checking a server definition, so a lock midway cannot give a partial list.
+pub(crate) fn gateway_values(store: &CredStore) -> Result<Option<GatewayValues>, String> {
+    let guard = store.0.lock().map_err(|_| "state poisoned")?;
+    Ok(guard.as_ref().map(|u| GatewayValues {
+        credentials: u.data.credentials.iter().map(|c| (c.label.clone(), c.secret.clone())).collect(),
+        oauth: u.data.gateway_oauth.values().cloned().collect(),
+    }))
 }
 
 /// AC17 — CREATE-ONLY insert of a NEW secret from the SSH broker's `add_secret`

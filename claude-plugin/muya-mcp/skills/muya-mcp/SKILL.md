@@ -229,7 +229,8 @@ not list it, `read_resource(id: "muya:skill:muya-agents")` returns it.
   - run a tool that needs it in its environment: `run_with_secrets`, or `muyactl secret exec` from a session shell.
   Your OWN tools (Bash, Write, a shell line you type, a curl you run yourself) never substitute a placeholder:
   the literal `{{muya-secret:name}}` text lands in the file or request. If the store is locked, ask the operator
-  to unlock it in the Password Store tab; it locks itself after 15 minutes idle.
+  to unlock it in the Password Store tab; it locks itself once the Mac is locked and unused for
+  15 minutes.
 - `run_operation` arguments are policed by a fail-closed allow-list — pass flag values as
   `--flag=value`; unlisted flags/operands are rejected before the fixed program ever runs.
 

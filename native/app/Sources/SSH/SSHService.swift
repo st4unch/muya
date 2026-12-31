@@ -22,7 +22,7 @@ enum SSHMethod {
     static let psmpList = "ssh.psmp.list", psmpSave = "ssh.psmp.save", psmpDelete = "ssh.psmp.delete"
     static let connect = "ssh.connect"
     static let cyberarkSearch = "cyberark.accounts.search"
-    static let vaultList = "vault.list", vaultUnlock = "vault.unlock", vaultAdd = "vault.add", vaultUpdate = "vault.update", vaultReveal = "vault.reveal", vaultSave = "vault.save", vaultRemove = "vault.remove", vaultLock = "vault.lock", exportBackup = "vault.export_backup", exportCred = "vault.export_cred", exportMaster = "vault.export_master", importKey = "vault.import_key", importSecret = "vault.import_secret", touchIdEnable = "vault.touchid.enable", touchIdDisable = "vault.touchid.disable", vaultStatus = "vault.status", vaultInit = "vault.init"
+    static let vaultList = "vault.list", vaultUnlock = "vault.unlock", vaultAdd = "vault.add", vaultUpdate = "vault.update", vaultReveal = "vault.reveal", vaultSave = "vault.save", vaultRemove = "vault.remove", vaultLock = "vault.lock", exportBackup = "vault.export_backup", exportCred = "vault.export_cred", exportMaster = "vault.export_master", importKey = "vault.import_key", importSecret = "vault.import_secret", touchIdEnable = "vault.touchid.enable", touchIdDisable = "vault.touchid.disable", touchIdRequest = "vault.touchid.request", vaultStatus = "vault.status", vaultInit = "vault.init"
     static let vaultChangeMaster = "vault.change_password", vaultPutBackSeen = "vault.put_back_seen"
 }
 
@@ -139,15 +139,38 @@ final class SSHService {
     /// Unlocks with the master password (the text is wiped by the caller's buffer right after the call) or, with
     /// `biometric`, with Touch ID. `done` carries the note about turning Touch ID on, if it was asked for.
     func unlock(master: SecretBuffer? = nil, biometric: Bool = false, enableTouchId: Bool = false, _ done: @escaping @MainActor (Result<String?, RpcFailure>) -> Void) {
-        var params: [String: Any] = [:]
-        if let master { params["master"] = master.reveal(); params["enableTouchId"] = enableTouchId }
-        if biometric { params["biometric"] = true }
-        rpc.call(SSHMethod.vaultUnlock, params) { r in
+        if biometric { return unlockWithTouchId { done($0.map { nil }) } }
+        rpc.call(SSHMethod.vaultUnlock, ["master": master?.reveal() ?? ""]) { r in
             master?.wipe()
-            done(r.map { v in
-                let t = (v as? [String: Any])?["touchId"] as? [String: Any]
-                return (t?["enabled"] as? Bool) == false ? (t?["error"] as? String) : nil
-            })
+            guard case .success = r, enableTouchId else { return done(r.map { _ in nil }) }
+            self.setTouchId(true) { t in
+                if case let .failure(e) = t { done(.success(e.message)) } else { done(.success(nil)) }
+            }
+        }
+    }
+
+    /// The daemon says what to ask, the enclave answers after the prompt, and the answer opens the store.
+    private func unlockWithTouchId(_ done: @escaping @MainActor (Result<Void, RpcFailure>) -> Void) {
+        let rpc = rpc
+        rpc.call(SSHMethod.touchIdRequest, [:]) { r in
+            guard case let .success(v) = r else { return done(r.map { _ in () }) }
+            guard let o = v as? [String: Any], let ephemeral = o["ephemeral"] as? String, let from = Data(base64Encoded: ephemeral),
+                  let key = (o["enclaveKey"] as? String).flatMap({ Data(base64Encoded: $0) })
+            else { return done(.failure(RpcFailure(message: "The Touch ID key of this Mac cannot be read. Turn Touch ID off and on again."))) }
+            Self.offMain({ try StoreEnclave.agree(key: key, with: from).base64EncodedString() }) { answer in
+                switch answer {
+                case let .success(shared): rpc.call(SSHMethod.vaultUnlock, ["biometric": true, "ephemeral": ephemeral, "shared": shared]) { r in done(r.map { _ in () }) }
+                case let .failure(e): done(.failure(e))
+                }
+            }
+        }
+    }
+
+    /// The enclave waits for the person: that must not stop the window.
+    private static func offMain<T: Sendable>(_ work: @escaping @Sendable () throws -> T, _ done: @escaping @MainActor (Result<T, RpcFailure>) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = Result(catching: work).mapError { RpcFailure(message: StoreEnclave.words($0)) }
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(r) } }
         }
     }
 
@@ -204,8 +227,15 @@ final class SSHService {
     }
 
     /// Turns the Touch ID unlock on (store must be open) or off.
-    func setTouchId(_ on: Bool, _ done: @escaping @MainActor (Result<Void, RpcFailure>) -> Void) {
-        rpc.call(on ? SSHMethod.touchIdEnable : SSHMethod.touchIdDisable, [:]) { r in done(r.map { _ in () }) }
+    func setTouchId(_ on: Bool, newKey: @escaping @Sendable () throws -> StoreEnclave.Key = StoreEnclave.make, _ done: @escaping @MainActor (Result<Void, RpcFailure>) -> Void) {
+        guard on else { return rpc.call(SSHMethod.touchIdDisable, [:]) { r in done(r.map { _ in () }) } }
+        let rpc = rpc
+        Self.offMain({ try newKey() }) { key in
+            switch key {
+            case let .success(k): rpc.call(SSHMethod.touchIdEnable, ["enclaveKey": k.bytes.base64EncodedString(), "publicKey": k.publicKey.base64EncodedString()]) { r in done(r.map { _ in () }) }
+            case let .failure(e): done(.failure(e))
+            }
+        }
     }
 
     func lock(_ done: @escaping @MainActor (Result<Void, RpcFailure>) -> Void) {
@@ -262,7 +292,7 @@ final class FakeSSHRpc: SSHRpc {
         if method == SSHMethod.vaultAdd || method == SSHMethod.vaultUpdate || method == SSHMethod.vaultSave { lastSecretParam = params["secret"] as? String }
         if mode == .unwired { return done(.failure(RpcFailure(message: "unknown method '\(method)'"))) }
         let vaultCall = method.hasPrefix("vault.") || method == SSHMethod.cyberarkSearch
-        if mode == .locked, vaultCall, ![SSHMethod.vaultUnlock, SSHMethod.vaultStatus, SSHMethod.vaultChangeMaster].contains(method) { return done(.failure(RpcFailure(message: "password store is locked — ask the operator to unlock it in Muya's Password Store tab (Touch ID); it locks itself again after 15 minutes without anyone using this Mac"))) }
+        if mode == .locked, vaultCall, ![SSHMethod.vaultUnlock, SSHMethod.vaultStatus, SSHMethod.vaultChangeMaster].contains(method) { return done(.failure(RpcFailure(message: "password store is locked — ask the operator to unlock it: the Unlock button at the bottom of Muya's Control page, or the Password Store tab; it stays open until this Mac is locked and unused for 15 minutes"))) }
         switch method {
         case SSHMethod.connect:
             lastConnect = params["id"] as? String

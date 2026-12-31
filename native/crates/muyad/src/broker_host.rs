@@ -157,8 +157,8 @@ impl BrokerHost for MuyadBrokerHost {
         self.0.muyad.rpc.get()?.extension()?.ops().iter().find(|item| item.name == op).copied()
     }
 
-    fn extension_tool(&self, op: &str, args: Value, place: muya_core::broker::Place<'_>) -> Result<Value, String> {
-        self.0.muyad.rpc.get().and_then(|r| r.extension()).ok_or("Tool extension is not available here.")?.tool(op, args, place)
+    fn extension_tool(&self, op: &str, args: Value, place: muya_core::broker::Place<'_>, caller: &str) -> Result<Value, String> {
+        self.0.muyad.rpc.get().and_then(|r| r.extension()).ok_or("Tool extension is not available here.")?.tool(op, args, place, caller)
     }
 
     fn crews(&self) -> Option<&Arc<muya_core::background::crew_run::Crews>> {

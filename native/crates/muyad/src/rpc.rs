@@ -320,7 +320,7 @@ pub fn vault_operator_only(method: &str) -> bool {
     matches!(
         method,
         "vault.reveal" | "vault.save" | "vault.remove" | "vault.add" | "vault.update" | "vault.export_backup" | "vault.export_master" | "vault.export_cred" | "vault.import_key" | "vault.import_secret"
-            | "vault.change_password" | "vault.init" | "vault.unlock" | "vault.lock" | "vault.activity" | "vault.put_back_seen" | "vault.touchid.enable" | "vault.touchid.disable"
+            | "vault.change_password" | "vault.init" | "vault.unlock" | "vault.lock" | "vault.activity" | "vault.put_back_seen" | "vault.touchid.enable" | "vault.touchid.disable" | "vault.touchid.request"
     )
 }
 
@@ -331,12 +331,16 @@ struct VaultMasterParams {
 
 #[derive(Deserialize, Default)]
 struct VaultUnlockParams {
-    /// The master password. Absent + `biometric: true` = ask the Keychain (Touch ID).
+    /// The master password. Absent + `biometric: true` = Touch ID, with the enclave's answer to `vault.touchid.request`.
     #[serde(default)]
     master: Option<String>,
     #[serde(default)]
     biometric: bool,
-    /// After a master-password unlock, also turn Touch ID on (writes this app's own Keychain item).
+    #[serde(default)]
+    ephemeral: Option<String>,
+    #[serde(default)]
+    shared: Option<zeroize::Zeroizing<String>>,
+    /// After a master-password unlock, seal the key again for the enclave key that this Mac has already.
     #[serde(default, rename = "enableTouchId")]
     enable_touch_id: bool,
 }
@@ -377,7 +381,7 @@ pub fn unlock_error(e: &str) -> String {
     }
 }
 
-/// Words for a Keychain / Touch ID failure.
+/// Words for a Touch ID failure.
 pub fn touchid_error(e: String) -> String {
     let l = e.to_lowercase();
     if l.contains("entitlement") || l.contains("-34018") {
@@ -654,14 +658,15 @@ impl Rpc {
                 run_async(credstore::credstore_unlock(master.to_string(), &self.vault)).map_err(|e| unlock_error(&e))?;
                 if p.enable_touch_id {
                     // Best effort: the unlock itself already worked, so a Keychain refusal is reported next to it.
-                    touch = match credstore::credstore_enable_biometric_unlock(&self.vault) {
+                    touch = match credstore::credstore_enable_biometric_unlock(None, &self.vault) {
                         Ok(()) => json!({ "enabled": true }),
                         Err(e) => json!({ "enabled": false, "error": touchid_error(e) }),
                     };
                 }
             }
             None if p.biometric => {
-                run_async(credstore::credstore_unlock_biometric(&self.vault)).map_err(|e| touchid_error(e))?;
+                let proof = p.ephemeral.zip(p.shared).map(|(ephemeral, shared)| credstore::enclave::Proof { ephemeral, shared });
+                run_async(credstore::credstore_unlock_biometric(proof, &self.vault)).map_err(|e| touchid_error(e))?;
             }
             None => return Err("Type the master password.".into()),
         }
@@ -677,7 +682,15 @@ impl Rpc {
         if let Some(background) = &self.background {
             background.store_unlocked();
         }
+        self.tell_unlocked();
         Ok(json!({ "unlocked": true, "touchId": touch, "earlierPassword": credstore::credstore_file_facts().earlier_password }))
+    }
+
+    /// Every attached app shows the open store. An app that misses it asks again when its window comes back.
+    fn tell_unlocked(&self) {
+        if let Some(m) = self.muyad.upgrade() {
+            let _ = m.emit_event("muya://vault-unlocked", &Value::Null);
+        }
     }
 
     fn on_muyad(&self, f: impl FnOnce(&Muyad) -> Result<Value, String>) -> Result<Value, String> {
@@ -1240,8 +1253,7 @@ impl Rpc {
                 let mut status = json!({
                     "initialized": s.initialized,
                     "unlocked": s.unlocked,
-                    // Touch ID is offered only when it was turned on AND this app can see its own Keychain item
-                    // (classic's item lives in classic's access group: unlock once with the master password).
+                    // Touch ID is offered only when it was turned on AND this Mac has the sealed key.
                     "biometricAvailable": credstore::credstore_biometric_available() && credstore::keychain_item_visible().unwrap_or(false),
                     "touchidReenableNeeded": credstore::touchid_reenable_needed(),
                     "saltDigest": file.salt_digest,
@@ -1287,12 +1299,20 @@ impl Rpc {
                     providers.unlocked();
                 }
                 self.idle.touch();
+                self.tell_unlocked();
                 Ok(Value::Null)
             }
             "vault.touchid.enable" => {
-                credstore::credstore_enable_biometric_unlock(&self.vault).map_err(touchid_error)?;
+                // Without an enclave key: the one this Mac has already.
+                let new = match params.trim() {
+                    "" | "{}" | "null" => None,
+                    _ => Some(crate::rpc_vault::parse(params)?),
+                };
+                credstore::credstore_enable_biometric_unlock(new, &self.vault).map_err(touchid_error)?;
                 Ok(Value::Null)
             }
+            // What the app asks the Secure Enclave: that call shows the Touch ID prompt.
+            "vault.touchid.request" => serde_json::to_value(credstore::credstore_touchid_request().map_err(touchid_error)?).map_err(|e| e.to_string()),
             "vault.touchid.disable" => {
                 credstore::credstore_disable_biometric_unlock()?;
                 Ok(Value::Null)
@@ -1477,7 +1497,7 @@ mod operator_only_tests {
             assert!(!e.contains("operator-only"), "{m}: {e}");
         }
         // Without the operator's half: some of these work without parameters, and a unit test has no home of its own.
-        for m in ["vault.change_password", "vault.init", "vault.unlock", "vault.lock", "vault.activity", "vault.put_back_seen", "vault.touchid.enable", "vault.touchid.disable"] {
+        for m in ["vault.change_password", "vault.init", "vault.unlock", "vault.lock", "vault.activity", "vault.put_back_seen", "vault.touchid.enable", "vault.touchid.disable", "vault.touchid.request"] {
             let e = rpc.call_as(crate::rpc_bridge::Caller::Agent, m, "{}", &cancel).unwrap_err();
             assert!(e.contains("operator-only"), "{m}: {e}");
         }

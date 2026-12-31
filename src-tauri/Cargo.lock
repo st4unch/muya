@@ -3137,7 +3137,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "muya"
-version = "5.0.34"
+version = "5.0.35"
 dependencies = [
  "chrono",
  "libc",
@@ -3194,6 +3194,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "reqwest 0.13.4",
+ "ring",
  "rmcp",
  "rustls",
  "scraper",

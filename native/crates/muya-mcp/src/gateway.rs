@@ -163,11 +163,6 @@ pub(super) fn request_tools_definition() -> &'static Value {
 /// filtered; `tools/call` dispatches every tool in both modes.
 pub fn listed_tools() -> Value {
     let mut full = full_tools_list();
-    if let Some(pack) = muya_tool_catalog::pack().filter(|p| !(p.available)()) {
-        if let Some(tools) = full["tools"].as_array_mut() {
-            tools.retain(|t| !pack.meta.iter().any(|m| t["name"] == m.name));
-        }
-    }
     if let Some(given) = attached() {
         if let Some(tools) = full["tools"].as_array_mut() {
             tools.retain(|t| given.iter().any(|g| t["name"] == **g));
@@ -201,15 +196,32 @@ pub fn attached() -> Option<&'static [String]> {
         .as_deref()
 }
 
-fn catalog() -> &'static [CatalogEntry] {
-    static ENTRIES: OnceLock<Vec<CatalogEntry>> = OnceLock::new();
-    ENTRIES.get_or_init(|| entries().into_iter().filter(|e| attached().is_none_or(|a| a.contains(&e.name))).collect())
+/// What is built once with the extra tools and once without them: they can come and go while this process runs.
+pub(super) type PerPack<T> = [OnceLock<T>; 2];
+
+pub(super) fn per_pack<T>(both: &'static PerPack<T>, make: impl Fn() -> T) -> &'static T {
+    loop {
+        let open = muya_tool_catalog::pack().is_some();
+        let one = &both[usize::from(open)];
+        if let Some(v) = one.get() {
+            return v;
+        }
+        let v = make();
+        // They came or went meanwhile: this would be kept under the wrong name.
+        if muya_tool_catalog::pack().is_some() == open {
+            return one.get_or_init(|| v);
+        }
+    }
 }
 
-/// Built on the first search, never at startup.
-fn index() -> &'static Index {
-    static INDEX: OnceLock<Index> = OnceLock::new();
-    INDEX.get_or_init(|| Index::new(catalog()))
+/// The tools and the index over them, always of the same moment.
+fn catalog() -> &'static (Vec<CatalogEntry>, Index) {
+    static BOTH: PerPack<(Vec<CatalogEntry>, Index)> = [const { OnceLock::new() }; 2];
+    per_pack(&BOTH, || {
+        let all: Vec<_> = entries().into_iter().filter(|e| attached().is_none_or(|a| a.contains(&e.name))).collect();
+        let index = Index::new(&all);
+        (all, index)
+    })
 }
 
 struct Snapshot {
@@ -217,6 +229,7 @@ struct Snapshot {
     modified: std::time::SystemTime,
     size: u64,
     inode: u64,
+    pack: bool,
     servers: Vec<String>,
     search_inside: bool,
     entries: Vec<CatalogEntry>,
@@ -233,10 +246,11 @@ fn with_catalog<R>(f: impl FnOnce(&[CatalogEntry], &Index, &[String], bool) -> R
         let modified = meta.modified().ok()?;
         (meta.len() <= 5 * 1024 * 1024).then_some((path, modified, meta.len(), meta.ino()))
     };
-    let Some((path, modified, size, inode)) = open() else { return f(catalog(), index(), &[], false); };
+    let pack = muya_tool_catalog::pack().is_some();
+    let Some((path, modified, size, inode)) = open() else { return { let (all, index) = catalog(); f(all, index, &[], false) }; };
     VIEW.with(|view| {
         let mut view = view.borrow_mut();
-        if !view.as_ref().is_some_and(|v| v.path == path && v.modified == modified && v.size == size && v.inode == inode) {
+        if !view.as_ref().is_some_and(|v| v.path == path && v.modified == modified && v.size == size && v.inode == inode && v.pack == pack) {
             let read = || {
                 let mut bytes = Vec::new();
                 std::fs::File::open(&path).ok()?.take(5 * 1024 * 1024 + 1).read_to_end(&mut bytes).ok()?;
@@ -245,15 +259,15 @@ fn with_catalog<R>(f: impl FnOnce(&[CatalogEntry], &Index, &[String], bool) -> R
                 let remote: Vec<CatalogEntry> = serde_json::from_value(raw["entries"].take()).ok()?;
                 let servers: Vec<String> = serde_json::from_value(raw["servers"].take()).ok()?;
                 let search_inside = raw["searchInside"] == true;
-                let entries: Vec<_> = catalog().iter().cloned().chain(remote).collect();
+                let entries: Vec<_> = catalog().0.iter().cloned().chain(remote).collect();
                 let index = Index::new(&entries);
-                Some(Snapshot { path, modified, size, inode, servers, search_inside, entries, index })
+                Some(Snapshot { path, modified, size, inode, pack, servers, search_inside, entries, index })
             };
             *view = read();
         }
         match view.as_ref() {
             Some(v) => f(&v.entries, &v.index, &v.servers, v.search_inside),
-            None => f(catalog(), index(), &[], false),
+            None => { let (all, index) = catalog(); f(all, index, &[], false) },
         }
     })
 }
@@ -505,13 +519,20 @@ fn shown(text: &str) -> String {
 
 /// Resolve `muya.<tool>` to a catalog entry, or the typed error result.
 fn resolve(id: &str) -> Result<&'static CatalogEntry, Value> {
-    let entries = catalog();
+    if let Some(ToolId::Muya(tool @ ("run_tool" | "search_tools" | "describe_tool"))) = parse_id(id) {
+        return Err(gw_error("call_directly", format!("'{tool}' is a tool of its own. Call it directly by name, not through run_tool."),
+            "Its input schema is in your tool list.", vec![]));
+    }
+    let entries = &catalog().0;
     let not_found = |given: &str| {
+        if let Some(why) = muya_tool_catalog::closed(given) {
+            return gw_error("not_available", format!("The tool '{}' exists but is closed now.", shown(id)), why, vec![]);
+        }
         let near = suggestions(given, entries);
         gw_error(
             "not_found",
             format!("No tool with id '{}'. Nearest ids: {}", shown(id), near.join(", ")),
-            "Find an id with search_tools; ids look like muya.<tool>.",
+            "Find an id with search_tools; ids look like muya.<tool>. A tool that came to Muya after this session began is missing here until the session is updated: ask the user to press Update on its tab, or to start a new session.",
             vec![("suggestions", json!(near))],
         )
     };
@@ -895,6 +916,17 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::io::Write;
+
+    #[test]
+    fn resolving_a_meta_tool_tells_the_agent_to_call_it_directly() {
+        for tool in ["run_tool", "search_tools", "describe_tool"] {
+            let Err(reply) = resolve(&format!("muya.{tool}")) else { panic!("a meta tool is not a catalog target") };
+            let error = &reply["structuredContent"]["error"];
+            assert_eq!(error["kind"], "call_directly");
+            assert!(error["message"].as_str().unwrap().contains(tool));
+            assert!(error.get("suggestions").is_none());
+        }
+    }
 
     struct Log<'a>(&'a RefCell<Vec<&'static str>>);
     impl Write for Log<'_> {

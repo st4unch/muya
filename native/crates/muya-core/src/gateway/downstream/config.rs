@@ -360,6 +360,9 @@ pub struct Record {
     pub definition: Definition,
     pub consent: Consent,
     pub enabled: bool,
+    /// Saved while the Password Store was locked. Check for pasted values before connecting or starting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_vault_before_launch: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub client_relay: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

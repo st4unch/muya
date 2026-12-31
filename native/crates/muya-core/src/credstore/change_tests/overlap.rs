@@ -391,11 +391,11 @@ fn a_touch_id_unlock_during_a_change_does_not_turn_touch_id_off() {
         set_biometric_pref(true).unwrap();
         f.lock();
         let running = f.change_until(point);
-        assert!(fails(block(credstore_unlock_biometric(&f.store))).contains("Try again"), "{point}");
+        assert!(fails(block(credstore_unlock_biometric(None, &f.store))).contains("Try again"), "{point}");
         assert!(f.touch_id() && f.switch("keychain/item").exists(), "{point}");
         f.off(&format!("pause-{point}"));
         assert!(matches!(running.join().unwrap().unwrap().touch_id, Some(Ok(()))), "{point}");
-        block(credstore_unlock_biometric(&f.store)).unwrap();
+        block(credstore_unlock_biometric(None, &f.store)).unwrap();
         assert!(f.touch_id() && is_unlocked(&f.store));
     }
 }

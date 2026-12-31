@@ -28,6 +28,7 @@ die() { printf '\033[1;31m  x %s\033[0m\n' "$*" >&2; exit 1; }
 for f in "Muya-$VERSION-$ARCH.zip" "Muya-$VERSION-$ARCH.app.tar.gz" "Muya-$VERSION-$ARCH.app.tar.gz.sig" latest.json; do [ -f "$OUT/$f" ] || die "missing $OUT/$f (run release-v5.sh)"; done
 grep -q "\"version\": \"$VERSION\"" "$OUT/latest.json" || die "latest.json is not for $VERSION"
 ( cd "$REPO" && bash scripts/check-version.sh ) || die "version guard"
+( cd "$REPO" && bash native/scripts/push-check.sh check ) || die "the commits were not searched for secrets"
 gh release view "$TAG" >/dev/null 2>&1 && die "$TAG already exists"
 
 NOTES=$(mktemp)

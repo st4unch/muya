@@ -1,5 +1,5 @@
 //! Name and URL reduction (PRD D3, D12, D20): the only code that turns a command line or a
-//! URL into something a row may carry. Output is a bounded identifier, never a value.
+//! URL into something a row may carry. Keep only bounded display text, never arguments or credentials.
 
 use std::path::{Path, PathBuf};
 
@@ -131,6 +131,20 @@ pub struct HookBase {
     pub plugin: Option<PathBuf>,
 }
 
+/// Display only the executable or script, never its arguments or environment.
+pub(super) fn show_hook(path: &Path, home: &Path) -> String {
+    let shown = match path.strip_prefix(home) {
+        Ok(rest) if !home.as_os_str().is_empty() => Path::new("~").join(rest),
+        _ => path.to_path_buf(),
+    };
+    hook_text(&shown.to_string_lossy(), 512)
+}
+
+pub(super) fn hook_text(text: &str, max: usize) -> String {
+    crate::history_search::Mask::absent().hide(text.to_string()).chars()
+        .map(|c| if c.is_control() { ' ' } else { c }).take(max).collect()
+}
+
 fn expand(token: &str, base: &HookBase) -> String {
     let rest = |prefix: &str| token.strip_prefix(prefix).map(str::to_string);
     let join = |dir: &Path, tail: String| format!("{}{}", dir.display(), tail);
@@ -156,6 +170,8 @@ pub struct Script {
     pub name: String,
     pub path: Option<PathBuf>,
     pub missing: bool,
+    /// `path` is what the hook runs, not a file that one of its arguments names.
+    pub runs: bool,
 }
 
 /// Shell-form hook (rule 2): the first of 8 tokens that names an existing file, or an
@@ -163,9 +179,8 @@ pub struct Script {
 pub fn hook_script(command: &str, base: &HookBase, touched: &mut Vec<PathBuf>) -> Script {
     let tokens = split_words(command);
     let mut i = skip_prefix(&tokens);
-    if tokens.get(i).is_some_and(|t| {
-        INTERPRETERS.contains(&t.rsplit('/').next().unwrap_or(""))
-    }) {
+    let interpreter = tokens.get(i).is_some_and(|t| INTERPRETERS.contains(&t.rsplit('/').next().unwrap_or("")));
+    if interpreter {
         i += 1;
     }
     let candidates: Vec<String> = tokens
@@ -175,7 +190,9 @@ pub fn hook_script(command: &str, base: &HookBase, touched: &mut Vec<PathBuf>) -
         .map(|t| expand(t, base))
         .collect();
     let relative_base = base.project.as_ref().or(base.plugin.as_ref());
-    for token in &candidates {
+    // `node --no-warnings x.js` runs x.js; `curl --netrc-file x` does not run x.
+    let before_are_flags = |at: usize| at == 0 || interpreter && candidates[..at].iter().all(|t| t.starts_with('-'));
+    for (at, token) in candidates.iter().enumerate() {
         if INLINE_FLAGS.contains(&token.as_str()) {
             return Script::default();
         }
@@ -193,6 +210,7 @@ pub fn hook_script(command: &str, base: &HookBase, touched: &mut Vec<PathBuf>) -
                 name: safe_basename(&path.to_string_lossy()),
                 path: Some(path),
                 missing: false,
+                runs: before_are_flags(at),
             };
         }
     }
@@ -204,6 +222,7 @@ pub fn hook_script(command: &str, base: &HookBase, touched: &mut Vec<PathBuf>) -
                 name: safe_basename(first),
                 path: Some(PathBuf::from(first)),
                 missing: true,
+                runs: true,
             };
         }
     }
@@ -217,5 +236,6 @@ pub fn hook_exec(command: &str, base: &HookBase) -> Script {
         name: safe_basename(&token),
         path: token.starts_with('/').then(|| PathBuf::from(&token)),
         missing: false,
+        runs: true,
     }
 }

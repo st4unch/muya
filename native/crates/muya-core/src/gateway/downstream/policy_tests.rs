@@ -77,6 +77,7 @@ fn seed(dir: &Path, definition: Definition, relay: bool) {
             definition_hash: hash,
         },
         enabled: true,
+        check_vault_before_launch: false,
         client_relay: relay,
         search_inside: false,
         tools: tools(),

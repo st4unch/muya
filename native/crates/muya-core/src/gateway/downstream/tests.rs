@@ -419,6 +419,57 @@ fn stored(gateway: &Gateway, name: &str) -> Value {
 }
 
 #[tokio::test]
+async fn an_agent_proposes_read_folders_but_cannot_reuse_approval() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let gateway = Gateway::open(home, home).unwrap();
+    let scripts = home.join("scripts");
+    fs::create_dir(&scripts).unwrap();
+    let script = scripts.join("server.py");
+    fs::write(&script, "pass").unwrap();
+    let add = |paths: Option<Vec<PathBuf>>| {
+        let mut args = json!({"name": "local", "program": "python3", "args": [script]});
+        if let Some(paths) = paths { args["sandboxPaths"] = json!(paths); }
+        agent_def(args).unwrap()
+    };
+    let missing = gateway.agent_add_server(add(None), "sess-a").await.unwrap_err();
+    assert!(missing.message.contains(&*scripts.canonicalize().unwrap().to_string_lossy()) && missing.message.contains("`sandboxPaths`"));
+    assert_eq!(gateway.list()["servers"], json!([]), "nothing to approve yet");
+    for protected in [home.to_path_buf(), home.join(".ssh"), home.join(".claude"), home.join(".config/opencode")] {
+        fs::create_dir_all(&protected).unwrap();
+        assert!(gateway.agent_put(add(Some(vec![protected])), "sess-a").unwrap_err().message.contains("protected"));
+    }
+    let link = home.join("linked");
+    std::os::unix::fs::symlink(home.join(".ssh"), &link).unwrap();
+    assert!(gateway.agent_put(add(Some(vec![link.clone()])), "sess-a").is_err());
+    // No answer tells whether something exists in a protected folder.
+    fs::write(home.join(".ssh/there"), "x").unwrap();
+    std::os::unix::fs::symlink(home.join(".ssh/gone"), home.join("dangling")).unwrap();
+    let said = |r: Result<()>| r.unwrap_err().message;
+    let folder = said(gateway.agent_put(add(Some(vec![home.join(".ssh")])), "sess-a"));
+    for path in [home.join(".ssh/there"), home.join(".ssh/gone"), link.join("gone"), home.join("dangling"), home.join("scripts/../.ssh/gone")] {
+        assert_eq!(said(gateway.agent_put(add(Some(vec![path.clone()])), "sess-a")), folder, "{path:?}");
+        let probe = agent_def(json!({"name": "local", "program": "python3", "args": [path]})).unwrap();
+        assert_eq!(said(gateway.agent_put(probe, "sess-a")), "The sandbox cannot read a path in a protected folder.", "{path:?}");
+    }
+    assert!(gateway.agent_put(add(Some(vec![script.clone()])), "sess-a").unwrap_err().message.contains("existing absolute folders"));
+    assert!(agent_def(json!({"name": "web", "url": "https://example.com/mcp", "sandboxPaths": []})).is_err());
+    let answer = gateway.agent_add_server(add(Some(vec![scripts.clone()])), "sess-a").await.unwrap();
+    assert_eq!(answer["pendingApproval"], true);
+    let row = gateway.list()["servers"][0].clone();
+    assert_eq!(row["wants"]["sandboxPaths"], json!([scripts.canonicalize().unwrap()]));
+    assert_eq!(row["canAllow"], false);
+    let hash = row["consent"]["definitionHash"].as_str().unwrap();
+    gateway.approve("local", Some(hash), &|_, _| vec![]).unwrap();
+    let shared = home.join("shared");
+    fs::create_dir(&shared).unwrap();
+    let updated = gateway.agent_update_server("local", &json!({"name": "local", "sandboxPaths": [scripts, shared]}),
+        "sess-a", &Closed, &has(&[])).await.unwrap();
+    assert_eq!(updated["pendingApproval"], true);
+    assert_eq!(gateway.approve("local", Some(hash), &|_, _| vec![]).unwrap_err().kind, "consent_required");
+}
+
+#[tokio::test]
 async fn an_update_names_the_changed_fields_and_treats_a_new_definition_as_a_new_server() {
     let temp = tempfile::tempdir().unwrap();
     let events = Arc::new(Mutex::new(vec![]));
@@ -821,10 +872,28 @@ fn the_init_hint_depends_on_whether_a_write_or_a_read_failed() {
     let read = init_failure("node", "Error: EPERM: operation not permitted, scandir '/x'", home);
     assert!(read.contains("add it under Sandbox paths"), "{read}");
     let plain = init_failure("srv", "", home);
-    assert!(plain.contains("add it under Sandbox paths") && !plain.contains("Last output"));
+    assert!(plain.contains("Sandbox paths") && !plain.contains("Last output"));
 }
 
 /// A runtime folder never reopens a credential folder: the deny rules come after the grants.
+#[test]
+fn failed_opens_and_ambiguous_denials_do_not_assume_a_write() {
+    use super::process::init_failure;
+    for line in [
+        "python3: can't open file '/x/server.py': [Errno 1] Operation not permitted",
+        "Cannot open '/x/server.py': Permission denied",
+        "Can't open '/x/server.py': EPERM",
+        "Unable to open '/x/server.py': EACCES",
+        "Cannot find module '/x/server.py': EPERM",
+    ] {
+        let hint = init_failure("server", line, Path::new("/test-home"));
+        assert!(hint.contains("add it under Sandbox paths") && hint.contains("/x/server.py"), "{hint}");
+        assert!(!hint.contains("writing") && !hint.contains("turn the sandbox off"), "{hint}");
+    }
+    let hint = init_failure("server", "EPERM: operation not permitted, open '/x/server.py'", Path::new("/test-home"));
+    assert!(hint.contains("Start with Sandbox paths") && hint.contains("trying to write") && hint.contains("/x/server.py"), "{hint}");
+}
+
 #[test]
 fn a_runtime_grant_cannot_reach_a_credential_folder() {
     use super::process::{profile_for_test, runtime_setup};

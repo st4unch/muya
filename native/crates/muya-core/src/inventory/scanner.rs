@@ -191,9 +191,23 @@ impl Scanner {
     /// Rebuild from a cache file body. A newer version or a corrupt body is an error and the
     /// caller keeps the file as it is.
     pub fn from_cache(cfg: Config, runner: Arc<dyn CliRunner>, body: &str) -> Result<Scanner, String> {
-        let cache: Cache = serde_json::from_str(body).map_err(|_| "corrupt".to_string())?;
+        let mut cache: Cache = serde_json::from_str(body).map_err(|_| "corrupt".to_string())?;
         if cache.version != VERSION {
             return Err("version".into());
+        }
+        // Older cached hook rows did not have safe display paths. Scan their sources again.
+        for source in &mut cache.sources {
+            for row in source.rows.iter_mut().filter(|r| r.kind == "hook") {
+                row.matcher = super::names::hook_text(&row.matcher, 200);
+                if row.command.is_empty() && (row.handler_type == "command" || !row.script_path.is_empty()) {
+                    source.fingerprint.clear();
+                }
+            }
+        }
+        if let Some(snapshot) = &mut cache.snapshot {
+            for item in snapshot.items.iter_mut().filter(|i| i.kind == "hook") {
+                item.matcher = super::names::hook_text(&item.matcher, 200);
+            }
         }
         let mut s = Scanner::new(cfg, runner);
         s.generation = cache.generation;

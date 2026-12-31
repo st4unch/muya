@@ -232,7 +232,7 @@ pub fn hook_rows(hooks: &Hooks, site: &HookSite, ctx: &mut Ctx, rows: &mut Vec<R
     for (event, groups) in hooks {
         let mut pos = 0u32;
         for group in &groups.0 {
-            let matcher: String = group.0.matcher.0.clone().unwrap_or_default().chars().take(200).collect();
+            let matcher = names::hook_text(group.0.matcher.0.as_deref().unwrap_or_default(), 200);
             for handler in &group.0.hooks.0 {
                 let h = &handler.0;
                 let mut r = raw(site.tool, "hook", site.origin, event, site.source, site.path);
@@ -257,7 +257,11 @@ pub fn hook_rows(hooks: &Hooks, site: &HookSite, ctx: &mut Ctx, rows: &mut Vec<R
                             } else {
                                 names::hook_script(cmd, site.base, &mut ctx.touched)
                             };
-                            r.script = s.name;
+                            r.script = names::hook_text(&s.name, 128);
+                            r.command = s.path.as_deref().filter(|_| s.runs).map_or_else(
+                                || names::hook_text(&names::program_name(cmd), 128),
+                                |path| names::show_hook(path, &site.base.home),
+                            );
                             if let Some(p) = s.path {
                                 r.script_path = std::fs::canonicalize(&p)
                                     .unwrap_or(p)
@@ -518,7 +522,7 @@ fn skip_hook_file(name: &str) -> bool {
             .any(|s| name.ends_with(s))
 }
 
-fn emit_hook_files(c: &Path, mode: &Mode, s: &Site, ctx: &mut Ctx, rows: &mut Vec<Raw>) {
+fn emit_hook_files(c: &Path, mode: &Mode, s: &Site, home: &Path, ctx: &mut Ctx, rows: &mut Vec<Raw>) {
     for e in walk::list_dir(c, ctx) {
         if skip_hook_file(&e.name) || !std::fs::metadata(&e.path).is_ok_and(|m| m.is_file()) {
             continue;
@@ -532,6 +536,7 @@ fn emit_hook_files(c: &Path, mode: &Mode, s: &Site, ctx: &mut Ctx, rows: &mut Ve
         if escaped {
             r.diagnostics.push("symlink-escape".into());
         } else {
+            r.command = names::show_hook(&e.path, home);
             r.file = canon.to_string_lossy().into_owned();
             r.script_path = r.file.clone();
         }
@@ -554,7 +559,7 @@ pub fn scan_files_user(env: &Env) -> Out {
     emit_skills(&dir.join("skills"), &Mode::Free, &s, true, &mut ctx, &mut out.rows);
     emit_md(&dir.join("agents"), &Mode::Free, "agent", &s, &mut ctx, &mut out.rows);
     emit_md(&dir.join("commands"), &Mode::Free, "command", &s, &mut ctx, &mut out.rows);
-    emit_hook_files(&dir.join("hooks"), &Mode::Free, &s, &mut ctx, &mut out.rows);
+    emit_hook_files(&dir.join("hooks"), &Mode::Free, &s, &env.home, &mut ctx, &mut out.rows);
     out.finish(ctx)
 }
 
@@ -602,7 +607,7 @@ pub fn scan_files_project(env: &Env, root: &Root) -> Out {
                 "skills" => emit_skills(&c, &mode, &s, false, &mut ctx, &mut out.rows),
                 "commands" => emit_md(&c, &mode, "command", &s, &mut ctx, &mut out.rows),
                 "agents" => emit_md(&c, &mode, "agent", &s, &mut ctx, &mut out.rows),
-                _ => emit_hook_files(&c, &mode, &s, &mut ctx, &mut out.rows),
+                _ => emit_hook_files(&c, &mode, &s, &env.home, &mut ctx, &mut out.rows),
             }
         }
     }

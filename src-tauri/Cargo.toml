@@ -1,6 +1,6 @@
 [package]
 name = "muya"
-version = "5.0.34"
+version = "5.0.35"
 description = "Muya — control plane for parallel Claude Code agents"
 authors = ["staunch"]
 edition = "2021"

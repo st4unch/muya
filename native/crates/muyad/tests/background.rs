@@ -492,7 +492,9 @@ fn a_crew_is_saved_run_and_read_over_mcp() {
         (id, t)
     };
     let (id, t) = run(json!([]));
-    assert!(t.contains("): done") && t.contains("[done] count Count (hand)\n  result: counted\n  evidence: seen") && t.contains("[done] check"), "{t}");
+    assert!(t.contains("): done") && t.contains("[done] count Count (hand): counted") && t.contains("[done] check") && t.contains("step: the step id"), "{t}");
+    let (report, err) = tool(&env, "read_crew_run", json!({"run": id, "step": "count"}));
+    assert!(!err && report.contains("[done] count Count (hand)\n  result: counted\n  evidence: seen") && !report.contains("[done] check"), "{report}");
     let (_, t) = run(json!(["count"]));
     assert!(t.contains("): done") && !t.contains("check"), "a part of it: {t}");
     let (t, err) = tool(&env, "stop_crew_run", json!({"run": id}));

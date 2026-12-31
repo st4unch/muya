@@ -621,12 +621,28 @@ fn request(grant: &Grant, p: &Provider, ask: Ask, limit: Duration, clock: &Clock
     let why = match reply.status {
         300..=399 => "The server redirects to another address. Enter the final address.",
         401 | 403 => return Err(failed(refused_sign_in(p, &reply.body))),
-        429 => "The server says there were too many requests. Try again later.",
+        429 => return Err(failed(too_many(&reply.body, clock))),
         _ if reply.kind.starts_with("text/html") => "This address answers with a web page, not with a model. Check the address.",
         404 => "No such path or model. Check `/v1` and the type.",
         _ => return Ok(reply),
     };
     Err(failed(why))
+}
+
+/// 429 is also the answer to a key without credit, and then waiting does not help.
+fn too_many(body: &[u8], clock: &Clock) -> String {
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    let error = &v["error"];
+    let said = error["message"].as_str().or(error.as_str()).or(v["message"].as_str()).map(|m| plain(m, 300)).unwrap_or_default();
+    let lower = said.to_lowercase();
+    let unpaid = [&error["code"], &error["type"]].iter().any(|c| c.as_str() == Some("insufficient_quota"))
+        || ["billing", "credit balance", "insufficient balance", "insufficient credit", "budget"].iter().any(|w| lower.contains(w));
+    let base = if unpaid {
+        "The account of this key has no credit left, or its limit is used up. Waiting may not help: check the plan and billing at the provider."
+    } else {
+        "The server says there were too many requests. Try again later."
+    };
+    if clock.quiet || said.is_empty() { base.into() } else { format!("{base} It said: {said}") }
 }
 
 /// A wrong path can answer like a wrong key: some gateways do so for models on the bare `/v1`.
